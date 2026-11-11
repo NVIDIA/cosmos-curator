@@ -143,7 +143,7 @@ class GpsData:
 
 | Field | dtype | shape | unit | Notes |
 | --- | --- | --- | --- | --- |
-| `align_timestamps_ns` | `np.int64` | `(N,)` | ns | Reference timestamps requested from the `SamplingGrid`; must be strictly increasing. |
+| `align_timestamps_ns` | `np.int64` | `(N,)` | ns | The clock rows are aligned on: the recorded fix time in a source batch, or the requested `SamplingGrid` time in an aligned batch. Kept as recorded; alignment requires a strictly increasing source and checks that itself. |
 | `sensor_timestamps_ns` | `np.int64` | `(N,)` | ns | Source GPS/GNSS fix timestamps selected for each row; may differ from alignment times and may repeat under supersampling. |
 | `latitude_deg` | `np.float64` | `(N,)` | deg | WGS-84 latitude, positive north. |
 | `longitude_deg` | `np.float64` | `(N,)` | deg | WGS-84 longitude, positive east. |
@@ -225,15 +225,24 @@ structures.
 ## Validity and Status
 
 Use explicit validity arrays and normalized status fields instead of NaN
-sentinels for generic validity. Required numeric arrays should contain finite
-values. Downstream code should use `position_valid`, `velocity_valid`, and
-`fix_type` when deciding whether a row or axis is usable.
+sentinels for generic validity. Downstream code should use `position_valid`,
+`velocity_valid`, and `fix_type` when deciding whether a row or axis is usable.
 
 `satellites_used`, `horizontal_accuracy_m`, `vertical_accuracy_m`, `hdop`,
 `vdop`, and `pdop` each pair with a `*_valid` mask: a parser must provide both
-the value array and its validity array, or omit both. Values keep their raw
-measurement when the matching validity entry is false; only entries marked
-valid are required to satisfy the field's finite/nonnegative constraints.
+the value array and its validity array, or omit both.
+
+`GpsData` validates structure only: dtypes, shapes, one row count across every
+array, value/validity pairing, and that interpolation brackets contain their
+row's timestamp. It keeps values exactly as recorded, so a batch can hold
+timestamps that repeat or step backwards, non-finite or out-of-range positions
+marked valid, negative DOP or accuracy, unknown fix types, or a non-PSD
+covariance. The data-integrity pipeline measures those defects, and each
+consumer checks only what it relies on: alignment requires strictly increasing
+`align_timestamps_ns`, and interpolation also requires support positions that
+are marked valid, finite, and within latitude/longitude range. `GpsSensor.iter_recorded()` reads a topic in written order for
+consumers that judge the data; `read_all()` and `sample()` serve consumers
+that align it.
 
 Keep these source-specific values out of the required `GpsData` core unless a
 consumer needs compatible cross-source semantics:
@@ -247,31 +256,30 @@ consumer needs compatible cross-source semantics:
 
 ## Validation Constraints
 
-The reviewed ROS and PX4 references define units and message semantics more
-clearly than universal physical min/max ranges. `GpsData` enforces structural
-and basic geographic constraints, while avoiding arbitrary vehicle- or
-receiver-specific bounds.
-
-Timestamp dtype and ordering constraints are covered in the required-field
-table. Non-timestamp fields use these constraints:
+`GpsData` enforces structure only (see Validity and Status): the constraints
+below are dtypes, shapes, a shared row count, and value/validity pairing.
+Physical ranges and ordering are documented as meaning, not enforced: a field
+"in `[-90.0, 90.0]`" says what a good value is, and the data-integrity pipeline
+measures rows that fall outside it. Timestamps are `np.int64`, shape `(N,)`,
+with no ordering rule at construction.
 
 | Field | Constraint |
 | --- | --- |
 | all payload arrays | Same leading length `N` as `align_timestamps_ns`. |
-| `latitude_deg` | `np.float64`, shape `(N,)`, finite values in `[-90.0, 90.0]`. |
-| `longitude_deg` | `np.float64`, shape `(N,)`, finite values in `[-180.0, 180.0]`. |
-| `altitude_m` | `np.float64`, shape `(N,)`, finite values; no generic min/max. |
+| `latitude_deg` | `np.float64`, shape `(N,)`; good values are finite and in `[-90.0, 90.0]`. |
+| `longitude_deg` | `np.float64`, shape `(N,)`; good values are finite and in `[-180.0, 180.0]`. |
+| `altitude_m` | `np.float64`, shape `(N,)`; no generic min/max. |
 | `position_valid` | `np.bool_`, shape `(N, 3)`. |
-| `position_covariance_enu_m2` | Optional `np.float64`, shape `(N, 3, 3)`, finite values; must be symmetric positive semidefinite within tolerance when present. |
-| `velocity_enu_m_s` | Optional `np.float64`, shape `(N, 3)`, finite values; no generic min/max. |
+| `position_covariance_enu_m2` | Optional `np.float64`, shape `(N, 3, 3)`; a good covariance is finite and symmetric positive semidefinite. |
+| `velocity_enu_m_s` | Optional `np.float64`, shape `(N, 3)`; no generic min/max. |
 | `velocity_valid` | Optional `np.bool_`, shape `(N, 3)`. |
-| `fix_type` | Optional `np.uint8`, shape `(N,)`; values must be in `GpsFixType`. |
+| `fix_type` | Optional `np.uint8`, shape `(N,)`; parsers should write `GpsFixType` values. |
 | `satellites_used` / `satellites_used_valid` | Optional paired `np.uint32` and `np.bool_` arrays, shape `(N,)`; provide both or neither; no generic upper bound beyond dtype. |
-| `horizontal_accuracy_m` / `horizontal_accuracy_m_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; finite nonnegative values where validity is true. |
-| `vertical_accuracy_m` / `vertical_accuracy_m_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; finite nonnegative values where validity is true. |
-| `hdop` / `hdop_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; finite nonnegative values where validity is true. |
-| `vdop` / `vdop_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; finite nonnegative values where validity is true. |
-| `pdop` / `pdop_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; finite nonnegative values where validity is true. |
+| `horizontal_accuracy_m` / `horizontal_accuracy_m_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; good values are finite and nonnegative. |
+| `vertical_accuracy_m` / `vertical_accuracy_m_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; good values are finite and nonnegative. |
+| `hdop` / `hdop_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; good values are finite and nonnegative. |
+| `vdop` / `vdop_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; good values are finite and nonnegative. |
+| `pdop` / `pdop_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; good values are finite and nonnegative. |
 | `host_timestamps_ns` | Optional `np.int64`, shape `(N,)`. |
 | `utc_timestamps_ns` | Optional `np.int64`, shape `(N,)`; unavailable source sentinels should be normalized at parser boundaries. |
 | `sequence_counter` | Optional `np.uint64`, shape `(N,)`; no generic monotonicity rule because wrap, gaps, and reset behavior are source-specific. |
@@ -311,10 +319,13 @@ and filtering semantics than GPS/GNSS fix rows.
    and `(N, 3, 3)` covariance arrays.
 8. Validity should use explicit boolean masks and optional normalized status
    arrays instead of NaNs.
-9. Construction-time validation should cover dtype, shape, finite values,
-   latitude/longitude ranges, nonnegative accuracy/DOP, covariance symmetry and
-   positive semidefiniteness, normalized fix-type values, read-only views, and
-   shared leading batch length.
+9. Construction-time validation covers dtype, shape, value/validity pairing,
+   bracket provenance, read-only views, and shared leading batch length.
+   Finite values, latitude/longitude ranges, nonnegative accuracy/DOP,
+   covariance symmetry and positive semidefiniteness, fix-type values, and
+   timestamp ordering were originally checked here too; they moved to the
+   data-integrity pipeline and to the consumers that rely on them (see
+   Validity and Status).
 
 ## References
 

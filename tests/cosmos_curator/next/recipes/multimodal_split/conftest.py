@@ -366,6 +366,9 @@ def make_gps_mcap() -> Callable[..., Path]:
         # Offset the payload timestamp from log_time, which is what a converter
         # that transforms one and not the other produces.
         payload_skew_ns: int = 0,
+        # Indices whose fix repeats the previous fix's time, which alignment cannot
+        # bracket or pick between.
+        repeated: frozenset[int] = frozenset(),
     ) -> Path:
         descriptor = _location_fix_descriptor_set(
             timestamp_as_int=timestamp_as_int, singular_metadata=singular_metadata
@@ -388,7 +391,7 @@ def make_gps_mcap() -> Callable[..., Path]:
             for index in range(count):
                 if index in dropped:
                     continue
-                log_time = first_ns + index * period_ns
+                log_time = first_ns + (index - 1 if index in repeated else index) * period_ns
                 message = message_cls()
                 payload_ns = log_time + payload_skew_ns
                 if timestamp_as_int:

@@ -46,6 +46,7 @@ from cosmos_curator.core.sensors.sampling.spec import SamplingSpec
 from cosmos_curator.core.sensors.sensors.gps_sensor import GpsSensor
 from cosmos_curator.core.sensors.sensors.streaming_camera_sensor import StreamingCameraSensor
 from cosmos_curator.core.sensors.types.types import VideoFrameAlignmentField
+from cosmos_curator.core.sensors.utils.validation import require_strictly_increasing
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from cosmos_curator.next.recipes.multimodal_split.config import (
@@ -265,6 +266,8 @@ def split_aligned_session(
             schema_name=_GPS_SCHEMA_NAME,
             protobuf_mapping=_GPS_PROTOBUF_MAPPING,
         ).read_all()
+        # Checked once per source, not once per clip at alignment.
+        require_strictly_increasing(f"GPS source {sensor_key!r} align_timestamps_ns", decoded.align_timestamps_ns)
     except Exception as error:  # noqa: BLE001 -- one unreadable sensor is one failed sensor
         failures.append(failure(session_id, sensor_key, None, "open_sensor", error))
     else:

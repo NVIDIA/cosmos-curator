@@ -24,6 +24,7 @@ from foxglove_schemas_protobuf.LocationFix_pb2 import LocationFix
 from google.protobuf import descriptor_pb2
 from google.protobuf.descriptor import FileDescriptor
 from google.protobuf.message import Message
+from mcap import stream_reader as mcap_stream_reader
 
 from cosmos_curator.core.sensors.data.gps_data import GpsData
 from cosmos_curator.core.sensors.exceptions import AlignmentError, AlignmentFailureReason
@@ -244,6 +245,7 @@ def _write_custom_gps_mcap(
     schema_encoding: str = "protobuf",
     message_encoding: str = "protobuf",
     schema_data: bytes | None = None,
+    chunk_size: int = 1_048_576,
 ) -> None:
     """Write a synthetic customer GPS protobuf MCAP."""
     write_protobuf_mcap(
@@ -255,6 +257,7 @@ def _write_custom_gps_mcap(
         schema_encoding=schema_encoding,
         message_encoding=message_encoding,
         library="cosmos_curator gps sensor test",
+        chunk_size=chunk_size,
     )
 
 
@@ -761,8 +764,17 @@ def test_gps_sensor_uses_explicit_mapped_align_timestamp(tmp_path: Path) -> None
     np.testing.assert_array_equal(batch.sensor_timestamps_ns, np.array([100_000, 200_000], dtype=np.int64))
 
 
-def test_gps_sensor_rejects_duplicate_mapped_align_timestamps(tmp_path: Path) -> None:
-    """Mapped GPS rows require strictly increasing alignment timestamps."""
+def _custom_gps_sensor(path: Path, **extra_fields: object) -> GpsSensor:
+    return GpsSensor(
+        path,
+        topic=_CUSTOM_TOPIC,
+        schema_name=_CUSTOM_GPS_SCHEMA_NAME,
+        protobuf_mapping=_custom_gps_mapping(**extra_fields),
+    )
+
+
+def test_gps_sensor_reads_duplicate_align_timestamps_and_alignment_refuses_them(tmp_path: Path) -> None:
+    """Ordering is alignment's precondition, so the read keeps a repeat and sampling refuses it."""
     path = tmp_path / "duplicate_timestamps.mcap"
     _write_custom_gps_mcap(
         path,
@@ -771,15 +783,139 @@ def test_gps_sensor_rejects_duplicate_mapped_align_timestamps(tmp_path: Path) ->
             McapSample(log_time_ns=20_000_000, data=_custom_gps_payload(sensor_time_us=100)),
         ],
     )
+    sensor = _custom_gps_sensor(path)
+
+    np.testing.assert_array_equal(sensor.read_all().align_timestamps_ns, np.array([100_000, 100_000]))
+    for policy in (NearestTimestampPolicy(), GpsInterpolationPolicy()):
+        with pytest.raises(ValueError, match="strictly sorted"):
+            next(sensor.sample(one_window_spec(100_000, 100_001), policy=policy))
+
+
+def test_iter_recorded_keeps_written_order_when_both_clocks_step_back(tmp_path: Path) -> None:
+    """Sorting by log_time would hide a step back taken by both clocks; the written order shows it."""
+    path = tmp_path / "steps_back.mcap"
+    _write_custom_gps_mcap(
+        path,
+        [
+            McapSample(log_time_ns=10_000_000, data=_custom_gps_payload(sensor_time_us=10_000)),
+            McapSample(log_time_ns=30_000_000, data=_custom_gps_payload(sensor_time_us=30_000)),
+            McapSample(log_time_ns=20_000_000, data=_custom_gps_payload(sensor_time_us=20_000)),
+        ],
+    )
+
+    (batch,) = _custom_gps_sensor(path).iter_recorded()
+
+    assert isinstance(batch, GpsData)
+    np.testing.assert_array_equal(batch.sensor_timestamps_ns, np.array([10, 30, 20]) * 1_000_000)
+
+
+def test_iter_recorded_keeps_defective_values_and_optional_scalars(tmp_path: Path) -> None:
+    """NaN and out-of-range fixes marked valid, and a negative DOP, reach the consumer as recorded."""
+    path = tmp_path / "defects.mcap"
+    _write_custom_gps_mcap(
+        path,
+        [
+            McapSample(log_time_ns=10_000_000, data=_custom_gps_payload(sensor_time_us=10, lat=float("nan"))),
+            McapSample(log_time_ns=20_000_000, data=_custom_gps_payload(sensor_time_us=20, lon=200.0, hdop=-1.0)),
+        ],
+    )
+
+    (batch,) = _custom_gps_sensor(path, hdop={"from": "hdop", "type": "float"}).iter_recorded()
+
+    assert np.isnan(batch.latitude_deg[0])
+    assert batch.longitude_deg[1] == 200.0
+    assert batch.position_valid.all()
+    assert batch.hdop is not None
+    assert batch.hdop[1] == -1.0
+
+
+def test_iter_recorded_batches_concatenate_to_the_one_shot_read(tmp_path: Path) -> None:
+    """On an in-order recording, batching changes only how many rows each batch holds."""
+    path = tmp_path / "batched.mcap"
+    _write_custom_gps_mcap(
+        path,
+        [
+            McapSample(log_time_ns=(index + 1) * 1_000_000, data=_custom_gps_payload(sensor_time_us=index, lat=index))
+            for index in range(5)
+        ],
+    )
+    sensor = _custom_gps_sensor(path)
+
+    batches = list(sensor.iter_recorded(batch_size=2))
+
+    assert [len(batch.align_timestamps_ns) for batch in batches] == [2, 2, 1]
+    whole = sensor.read_all()
+    for field in ("align_timestamps_ns", "sensor_timestamps_ns", "latitude_deg", "longitude_deg", "altitude_m"):
+        np.testing.assert_array_equal(
+            np.concatenate([getattr(batch, field) for batch in batches]), getattr(whole, field)
+        )
+    np.testing.assert_array_equal(np.concatenate([batch.position_valid for batch in batches]), whole.position_valid)
+
+
+def test_iter_recorded_decodes_one_chunk_at_a_time_in_file_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first batch must not wait for every chunk, and a step back across chunks stays in place."""
+    path = tmp_path / "chunked.mcap"
+    log_times_ms = [*range(1, 21), 5, *range(21, 41)]
+    _write_custom_gps_mcap(
+        path,
+        [
+            McapSample(log_time_ns=ms * 1_000_000, data=_custom_gps_payload(sensor_time_us=ms * 1_000))
+            for ms in log_times_ms
+        ],
+        chunk_size=1,
+    )
+    decoded_chunks = 0
+    real_breakup_chunk = mcap_stream_reader.breakup_chunk
+
+    def counting_breakup_chunk(*args: object, **kwargs: object) -> object:
+        nonlocal decoded_chunks
+        decoded_chunks += 1
+        return real_breakup_chunk(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(mcap_stream_reader, "breakup_chunk", counting_breakup_chunk)
+    batches = _custom_gps_sensor(path).iter_recorded(batch_size=2)
+
+    next(batches)
+    assert decoded_chunks <= 2
+    rest = list(batches)
+
+    assert decoded_chunks == len(log_times_ms)
+    written = np.concatenate([batch.align_timestamps_ns for batch in rest])
+    np.testing.assert_array_equal(written, np.array(log_times_ms[2:], dtype=np.int64) * 1_000_000)
+
+
+def test_iter_recorded_raises_for_a_missing_topic(tmp_path: Path) -> None:
+    """A misnamed topic is a configuration error, unlike a topic with no messages."""
+    path = tmp_path / "other_topic.mcap"
+    _write_custom_gps_mcap(path, [McapSample(log_time_ns=1_000_000, data=_custom_gps_payload(sensor_time_us=1))])
     sensor = GpsSensor(
         path,
-        topic=_CUSTOM_TOPIC,
+        topic="/not/gps",
         schema_name=_CUSTOM_GPS_SCHEMA_NAME,
         protobuf_mapping=_custom_gps_mapping(),
     )
 
-    with pytest.raises(ValueError, match="strictly increasing align_timestamps_ns"):
-        sensor.read_all()
+    with pytest.raises(ValueError, match="no MCAP channel found"):
+        next(sensor.iter_recorded())
+
+
+def test_iter_recorded_yields_nothing_for_an_empty_topic(tmp_path: Path) -> None:
+    """A topic with no messages is an empty read, not an error."""
+    path = tmp_path / "empty.mcap"
+    _write_custom_gps_mcap(path, [])
+
+    assert list(_custom_gps_sensor(path).iter_recorded()) == []
+
+
+def test_iter_recorded_rejects_a_negative_batch_size(tmp_path: Path) -> None:
+    """A negative batch size is a caller error, raised at the call rather than on the first read."""
+    path = tmp_path / "one.mcap"
+    _write_custom_gps_mcap(path, [McapSample(log_time_ns=1_000_000, data=_custom_gps_payload(sensor_time_us=1))])
+
+    with pytest.raises(ValueError, match="batch_size must be non-negative"):
+        _custom_gps_sensor(path).iter_recorded(batch_size=-1)
 
 
 def test_gps_sensor_exposes_mcap_topic_timeline_with_mapping(tmp_path: Path) -> None:

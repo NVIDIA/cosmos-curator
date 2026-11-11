@@ -1980,6 +1980,32 @@ def test_a_source_whose_envelope_and_payload_disagree_is_refused(
     assert "a gap of 200000000 ns" in report["failures"][0]["message"]
 
 
+@pytest.mark.parametrize("sampling", ["nearest_neighbor", "interpolate"])
+def test_a_source_with_repeated_fix_times_is_refused_once(
+    tmp_path: Path,
+    make_session: Callable[..., Path],
+    make_gps_mcap: Callable[..., Path],
+    make_config: Callable[..., ResolvedMultimodalSplitConfig],
+    sampling: str,
+) -> None:
+    """A repeat is a defect of the whole source, so it is one open_sensor failure, not one per clip."""
+    root = tmp_path / "recordings"
+    session = make_session(root, "session-000")
+    make_gps_mcap(session, repeated=frozenset({5}))
+    config = make_config(
+        root, tmp_path / "media", gps_sensors={"gps": "gps/gps.mcap"}, sampling=sampling, duration_s=1.0
+    )
+    plans = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
+    gps_plan = next(row for row in plans if row["sensor_key"] == "gps")
+
+    outcomes = split_aligned_session(gps_plan, config=config)
+
+    assert [outcome["status"] for outcome in outcomes] == ["failure"] * len(outcomes)
+    report = json.loads(Path(sensor_error_uri(config.output.path, "session-000", "gps")).read_bytes())
+    assert [entry["stage"] for entry in report["failures"]] == ["open_sensor"]
+    assert "strictly sorted" in report["failures"][0]["message"]
+
+
 def test_a_source_whose_clocks_agree_is_not_refused(
     tmp_path: Path,
     make_session: Callable[..., Path],

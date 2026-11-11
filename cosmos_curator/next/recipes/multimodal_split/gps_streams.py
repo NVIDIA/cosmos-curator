@@ -94,7 +94,10 @@ def _describe_mismatch(descriptor: Descriptor, required: tuple[str, int, int, tu
 
 
 class GpsClipWriter(McapTopicWriter):
-    """Writes aligned GPS rows using the schema and topic of the source MCAP."""
+    """Writes aligned GPS rows using the schema and topic of the source MCAP.
+
+    Positions are written as aligned, with no quality checks.
+    """
 
     def __init__(
         self,

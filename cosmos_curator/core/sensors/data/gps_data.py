@@ -26,16 +26,13 @@ from cosmos_curator.core.sensors.utils.validation import (
     bool_batch,
     float64_array,
     float64_batch,
-    nondecreasing_int64_array,
+    int64_array,
     optional_bool_array,
     optional_float64_array,
     optional_int64_array,
+    optional_uint8_array,
     optional_uint32_array,
     optional_uint64_array,
-    require_finite_or_marked_invalid,
-    strictly_increasing_int64_array,
-    symmetric_psd_covariance_batch,
-    uint8_array,
 )
 
 if TYPE_CHECKING:
@@ -46,15 +43,13 @@ else:
 _VECTOR_COLUMNS = 3
 _BRACKET_NDIM = 2
 _BRACKET_COLUMNS = 2
-_VECTOR_BATCH_VALIDATOR = float64_batch((_VECTOR_COLUMNS,))
+_VECTOR_BATCH_VALIDATOR = float64_batch((_VECTOR_COLUMNS,), finite=False)
 _PER_AXIS_VALIDITY_VALIDATOR = bool_batch((_VECTOR_COLUMNS,))
-_OPTIONAL_COVARIANCE_VALIDATOR = attrs.validators.optional(symmetric_psd_covariance_batch(_VECTOR_COLUMNS))
+_OPTIONAL_COVARIANCE_VALIDATOR = attrs.validators.optional(
+    float64_batch((_VECTOR_COLUMNS, _VECTOR_COLUMNS), finite=False)
+)
 _OPTIONAL_VECTOR_BATCH_VALIDATOR = attrs.validators.optional(_VECTOR_BATCH_VALIDATOR)
 _OPTIONAL_PER_AXIS_VALIDITY_VALIDATOR = attrs.validators.optional(_PER_AXIS_VALIDITY_VALIDATOR)
-_MIN_LATITUDE_DEG = -90.0
-_MAX_LATITUDE_DEG = 90.0
-_MIN_LONGITUDE_DEG = -180.0
-_MAX_LONGITUDE_DEG = 180.0
 _SCALAR_VALIDITY_PAIRS = (
     ("satellites_used", "satellites_used_valid"),
     ("horizontal_accuracy_m", "horizontal_accuracy_m_valid"),
@@ -75,10 +70,6 @@ class GpsFixType(enum.IntEnum):
     RTK_FLOAT = 5
     RTK_FIXED = 6
     EXTRAPOLATED = 8
-
-
-_VALID_FIX_TYPES = frozenset(fix_type.value for fix_type in GpsFixType)
-_VALID_FIX_TYPES_ARRAY = np.asarray(sorted(_VALID_FIX_TYPES), dtype=np.uint8)
 
 
 class _HasGpsBatchFields(Protocol):
@@ -142,20 +133,6 @@ def _source_brackets_contain_alignment_timestamps(
         raise ValueError(msg)
 
 
-def _optional_fix_type(
-    instance: object,
-    attribute: AttrsAttribute,
-    value: npt.NDArray[np.uint8] | None,
-) -> None:
-    """Validate optional normalized GPS/GNSS fix type arrays."""
-    if value is None:
-        return
-    uint8_array(instance, attribute, value)
-    if not np.all(np.isin(value, _VALID_FIX_TYPES_ARRAY)):
-        msg = f"{attribute.name} must contain only valid fix type values: {sorted(_VALID_FIX_TYPES)}"
-        raise ValueError(msg)
-
-
 def _scalar_validity_pairs(
     instance: _HasGpsBatchFields,
     _attribute: object,
@@ -168,64 +145,6 @@ def _scalar_validity_pairs(
         if (value is None) != (validity is None):
             msg = f"{value_name} and {validity_name} must be provided together or both be None"
             raise ValueError(msg)
-
-
-def _require_range_or_marked_invalid(
-    name: str,
-    values: npt.NDArray[np.float64],
-    validity: npt.NDArray[np.bool_],
-    *,
-    minimum: float,
-    maximum: float,
-) -> None:
-    """Allow out-of-range values only when their matching validity entry is false."""
-    out_of_range = (values < minimum) | (values > maximum)
-    if np.any(out_of_range & validity):
-        msg = f"{name} values must be in [{minimum}, {maximum}] when matching validity mask entries are true"
-        raise ValueError(msg)
-
-
-def _require_nonnegative_or_marked_invalid(
-    name: str,
-    values: npt.NDArray[np.float64],
-    validity: npt.NDArray[np.bool_],
-) -> None:
-    """Allow negative values only when their matching validity entry is false."""
-    if np.any((values < 0) & validity):
-        msg = f"{name} must contain only nonnegative values when matching validity mask entries are true"
-        raise ValueError(msg)
-
-
-def _raw_value_constraints(
-    instance: _HasGpsBatchFields,
-    _attribute: object,
-    _value: object,
-) -> None:
-    """Validate raw GPS measurements against their matching validity masks."""
-    require_finite_or_marked_invalid("latitude_deg", instance.latitude_deg, instance.position_valid[:, 0])
-    require_finite_or_marked_invalid("longitude_deg", instance.longitude_deg, instance.position_valid[:, 1])
-    require_finite_or_marked_invalid("altitude_m", instance.altitude_m, instance.position_valid[:, 2])
-    _require_range_or_marked_invalid(
-        "latitude_deg",
-        instance.latitude_deg,
-        instance.position_valid[:, 0],
-        minimum=_MIN_LATITUDE_DEG,
-        maximum=_MAX_LATITUDE_DEG,
-    )
-    _require_range_or_marked_invalid(
-        "longitude_deg",
-        instance.longitude_deg,
-        instance.position_valid[:, 1],
-        minimum=_MIN_LONGITUDE_DEG,
-        maximum=_MAX_LONGITUDE_DEG,
-    )
-    for value_name, validity_name in _SCALAR_VALIDITY_PAIRS:
-        values = getattr(instance, value_name)
-        validity = getattr(instance, validity_name)
-        if values is None or validity is None or value_name == "satellites_used":
-            continue
-        require_finite_or_marked_invalid(value_name, values, validity)
-        _require_nonnegative_or_marked_invalid(value_name, values, validity)
 
 
 def _batch_lengths(
@@ -277,25 +196,22 @@ def _batch_lengths(
 
 @attrs.define(hash=False, frozen=True)
 class GpsData:
-    """GPS/GNSS point samples stored as structure-of-arrays batches.
+    """GPS/GNSS samples in WGS-84 coordinates.
 
-    Satisfies ``SensorData`` (``cosmos_curator.core.sensors.data.sensor_data``).
-    Required position fields use WGS-84 geodetic coordinates.
-    Optional scalar measurements with per-sample presence must be provided as a
-    value array plus matching ``*_valid`` mask, or both fields must be ``None``.
-    Measurements retain raw values when their matching validity entries are
-    false; valid entries satisfy their documented numeric constraints.
+    Validates dtypes, shapes, shared row counts, value/validity pairing,
+    and interpolation bracket consistency. Measurement quality and timestamp
+    ordering are checked by consumers.
     """
 
     __hash__ = None  # type: ignore[assignment]
 
     align_timestamps_ns: npt.NDArray[np.int64] = attrs.field(
         converter=as_readonly_view,
-        validator=strictly_increasing_int64_array,
+        validator=int64_array,
     )
     sensor_timestamps_ns: npt.NDArray[np.int64] = attrs.field(
         converter=as_readonly_view,
-        validator=nondecreasing_int64_array,
+        validator=int64_array,
     )
     latitude_deg: npt.NDArray[np.float64] = attrs.field(
         converter=as_readonly_view,
@@ -332,7 +248,7 @@ class GpsData:
     fix_type: npt.NDArray[np.uint8] | None = attrs.field(
         default=None,
         converter=as_optional_readonly_view,
-        validator=_optional_fix_type,
+        validator=optional_uint8_array,
     )
     satellites_used: npt.NDArray[np.uint32] | None = attrs.field(
         default=None,
@@ -419,6 +335,5 @@ class GpsData:
             _scalar_validity_pairs,
             _batch_lengths,
             _source_brackets_contain_alignment_timestamps,
-            _raw_value_constraints,
         ),
     )

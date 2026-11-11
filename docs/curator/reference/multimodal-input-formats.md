@@ -108,7 +108,11 @@ exposed by the mapping or returned Data class.
   LocationFix payload timestamp to equal MCAP `log_time`.
 - **Limitations:** the LocationFix mapping reads position and timestamp, assumes every position
   component is valid, and omits covariance, heading, velocity, frame ID, and key/value metadata.
-  It does not check receiver quality. GPS is not used for captioning ego context.
+  It does not check receiver quality. With nearest sampling, positions are copied as recorded, so
+  a NaN or out-of-range fix reaches the clip. With interpolation, positions are derived from the
+  two surrounding fixes, and a support fix that is non-finite or out of range fails that clip with
+  `GPS_INVALID_SUPPORT_POSITION`. Either way, run the data-integrity pipeline on the session first
+  and split only sessions that pass. GPS is not used for captioning ego context.
 
 ### Egotrajectory
 

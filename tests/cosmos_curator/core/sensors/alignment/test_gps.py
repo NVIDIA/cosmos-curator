@@ -483,3 +483,39 @@ def test_interpolation_empty_request_has_derived_schema() -> None:
     assert result.source_bracket_timestamps_ns is not None
     assert result.source_bracket_timestamps_ns.shape == (0, 2)
     assert result.hdop is None
+
+
+@pytest.mark.parametrize("source_timestamps_ns", [[100, 300, 200], [100, 200, 200]], ids=["unsorted", "repeated"])
+def test_interpolation_refuses_support_that_is_not_strictly_increasing(source_timestamps_ns: list[int]) -> None:
+    """GpsData keeps timestamps as recorded, so interpolation checks the order its bracket search needs."""
+    source = GpsData(
+        align_timestamps_ns=np.array(source_timestamps_ns, dtype=np.int64),
+        sensor_timestamps_ns=np.array(source_timestamps_ns, dtype=np.int64),
+        latitude_deg=np.array([37.0, 37.1, 37.2], dtype=np.float64),
+        longitude_deg=np.array([-122.0, -122.1, -122.2], dtype=np.float64),
+        altitude_m=np.array([10.0, 11.0, 12.0], dtype=np.float64),
+        position_valid=np.ones((3, 3), dtype=np.bool_),
+    )
+
+    with pytest.raises(ValueError, match=r"source\.align_timestamps_ns must be strictly sorted"):
+        align_gps_interpolated(source, np.array([150], dtype=np.int64), policy=GpsInterpolationPolicy())
+
+
+@pytest.mark.parametrize(
+    ("latitude_deg", "longitude_deg"), [(95.0, 10.0), (37.0, 200.0)], ids=["latitude", "longitude"]
+)
+def test_interpolation_refuses_out_of_range_support_marked_valid(latitude_deg: float, longitude_deg: float) -> None:
+    """GpsData keeps out-of-range fixes, and the ECEF round trip would turn one into a plausible wrong position."""
+    source = GpsData(
+        align_timestamps_ns=np.array([0, 100], dtype=np.int64),
+        sensor_timestamps_ns=np.array([0, 100], dtype=np.int64),
+        latitude_deg=np.array([latitude_deg, latitude_deg], dtype=np.float64),
+        longitude_deg=np.array([longitude_deg, longitude_deg], dtype=np.float64),
+        altitude_m=np.array([0.0, 0.0], dtype=np.float64),
+        position_valid=np.ones((2, 3), dtype=np.bool_),
+    )
+
+    with pytest.raises(AlignmentError) as exc_info:
+        align_gps_interpolated(source, np.array([50], dtype=np.int64), policy=GpsInterpolationPolicy())
+
+    assert exc_info.value.reason is AlignmentFailureReason.GPS_INVALID_SUPPORT_POSITION

@@ -25,7 +25,7 @@ import numpy.typing as npt
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtobufMessage
-from mcap.reader import McapReader
+from mcap.reader import McapReader, NonSeekingReader, SeekingReader
 from mcap.reader import make_reader as mcap_make_reader
 from mcap.records import Channel, Schema
 from mcap.records import Message as McapMessage
@@ -284,6 +284,24 @@ class McapTopicAccessor:
         self._cache_start_end_from_timeline(arr)
         self._message_log_times_ns_cache = arr
         return arr
+
+    def iter_messages_in_written_order(self) -> Iterator[tuple[Schema | None, Channel, McapMessage]]:
+        """Yield the topic's messages in file order, decoding one chunk at a time.
+
+        Raises:
+            ValueError: if the MCAP summary has no channel for the topic.
+
+        """
+        with open_data_source(self.source, mode="rb") as stream:
+            reader = mcap_make_reader(stream)  # type: ignore[no-untyped-call]
+            if isinstance(reader, SeekingReader):
+                summary = reader.get_summary()
+                if summary is not None and all(channel.topic != self.topic for channel in summary.channels.values()):
+                    msg = f"no MCAP channel found for topic {self.topic!r}"
+                    raise ValueError(msg)
+                stream.seek(0)
+                reader = NonSeekingReader(stream)
+            yield from reader.iter_messages(topics=[self.topic], log_time_order=False)
 
     def iter_messages(
         self,

@@ -14,7 +14,7 @@
 # limitations under the License.
 """MCAP protobuf GPS sensor."""
 
-from collections.abc import Callable, Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, SupportsInt
@@ -24,6 +24,7 @@ import numpy.typing as npt
 from google.protobuf.message import Message
 from mcap.reader import McapReader
 from mcap.records import Channel, Schema
+from mcap.records import Message as McapMessage
 
 from cosmos_curator.core.sensors.alignment.gps import align_gps
 from cosmos_curator.core.sensors.data.extrinsics import SensorExtrinsics
@@ -141,16 +142,8 @@ def _gps_data_from_samples(
     samples: list[DecodedGpsSample],
     mapped_optional_scalar_names: Collection[str],
 ) -> GpsData:
-    """Build a ``GpsData`` batch from decoded GPS samples."""
+    """Build a ``GpsData`` batch from decoded GPS samples, keeping their values and order as decoded."""
     align_timestamps_ns = np.array([sample.align_timestamp_ns for sample in samples], dtype=np.int64)
-    nonincreasing_timestamps = align_timestamps_ns[1:][align_timestamps_ns[1:] <= align_timestamps_ns[:-1]]
-    if len(nonincreasing_timestamps) > 0:
-        msg = (
-            f"GPS samples contain non-increasing align_timestamp_ns {int(nonincreasing_timestamps[0])}; "
-            "raw GpsData requires strictly increasing align_timestamps_ns"
-        )
-        raise ValueError(msg)
-
     sensor_timestamps_ns = np.array([sample.sensor_timestamp_ns for sample in samples], dtype=np.int64)
     hdop, hdop_valid = _optional_scalar_arrays(
         samples,
@@ -333,6 +326,17 @@ class GpsSensor:
             )
         return self._empty_gps_data
 
+    def _decode_message(self, schema: Schema | None, channel: Channel, message: McapMessage) -> DecodedGpsSample:
+        """Decode one MCAP message on the GPS topic into a mapped sample."""
+        resolved_cls = self._message_class_for_message(schema, channel)
+        message_obj = parse_protobuf_message(
+            resolved_cls,
+            message.data,
+            topic=self._topic,
+            sensor_label="GPS",
+        )
+        return self._protobuf_row_mapper(message_obj, mcap_logtime_ns=int(message.log_time))
+
     def _read_messages(
         self,
         reader: McapReader,
@@ -347,21 +351,43 @@ class GpsSensor:
             exclusive_end_ns,
             log_time_order=True,
         ):
-            resolved_cls = self._message_class_for_message(schema, channel)
-            message_obj = parse_protobuf_message(
-                resolved_cls,
-                message.data,
-                topic=self._topic,
-                sensor_label="GPS",
-            )
-            samples.append(self._protobuf_row_mapper(message_obj, mcap_logtime_ns=int(message.log_time)))
+            samples.append(self._decode_message(schema, channel, message))
 
         if not samples:
             return self._get_empty_gps_data()
         return _gps_data_from_samples(samples, self._mapped_optional_scalar_names)
 
+    def iter_recorded(self, batch_size: int = 0) -> Iterator[GpsData]:
+        """Yield ``GpsData`` batches in recorded order, no sorting.
+
+        The source remains open until iteration finishes or the iterator closes.
+
+        Args:
+            batch_size: messages per batch; ``0`` (default) yields the whole topic as one batch.
+
+        Raises:
+            ValueError: if ``batch_size`` is negative (at the call), or the topic is
+                missing from an indexed MCAP (on the first read).
+
+        """
+        if batch_size < 0:
+            msg = f"batch_size must be non-negative, got {batch_size}"
+            raise ValueError(msg)
+        return self._iter_recorded(batch_size)
+
+    def _iter_recorded(self, batch_size: int) -> Iterator[GpsData]:
+        """Decode and yield recorded-order batches; see :meth:`iter_recorded`."""
+        samples: list[DecodedGpsSample] = []
+        for schema, channel, message in self._mcap.iter_messages_in_written_order():
+            samples.append(self._decode_message(schema, channel, message))
+            if batch_size and len(samples) >= batch_size:
+                yield _gps_data_from_samples(samples, self._mapped_optional_scalar_names)
+                samples = []
+        if samples:
+            yield _gps_data_from_samples(samples, self._mapped_optional_scalar_names)
+
     def read_all(self) -> GpsData:
-        """Decode every message on the configured GPS topic into one source batch."""
+        """Decode every message on the topic into one batch, sorted by MCAP ``log_time``."""
         with self._mcap.open_reader() as reader:
             self._resolve_message_class(reader)
             try:

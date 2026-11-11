@@ -38,6 +38,10 @@ _WGS84_SECOND_ECCENTRICITY_SQUARED = (
 _POLE_ECEF_RADIUS_M = np.float64(1e-9)
 
 
+_MAX_ABS_LATITUDE_DEG = 90.0
+_MAX_ABS_LONGITUDE_DEG = 180.0
+
+
 def _wgs84_to_ecef(
     longitude_deg: npt.NDArray[np.float64],
     latitude_deg: npt.NDArray[np.float64],
@@ -88,6 +92,20 @@ def _select(
 ) -> npt.NDArray[np.generic] | None:
     """Select rows from an optional GPS column."""
     return None if values is None else values[indices]
+
+
+def _usable_positions(source: GpsData, indices: npt.NDArray[np.intp]) -> npt.NDArray[np.bool_]:
+    """Whether each indexed fix is marked valid on every axis, finite, and within WGS-84 ranges."""
+    latitude_deg = source.latitude_deg[indices]
+    longitude_deg = source.longitude_deg[indices]
+    marked_valid: npt.NDArray[np.bool_] = np.all(source.position_valid[indices], axis=1)
+    usable: npt.NDArray[np.bool_] = (
+        marked_valid
+        & (np.abs(latitude_deg) <= _MAX_ABS_LATITUDE_DEG)
+        & (np.abs(longitude_deg) <= _MAX_ABS_LONGITUDE_DEG)
+        & np.isfinite(source.altitude_m[indices])
+    )
+    return usable
 
 
 def align_gps(
@@ -242,6 +260,8 @@ def align_gps_interpolated(
         return _empty_interpolated_gps_data()
 
     source_timestamps_ns = source.align_timestamps_ns
+    # The bracket search needs sorted, distinct support times.
+    require_strictly_increasing("source.align_timestamps_ns", source_timestamps_ns)
     right_indices = np.searchsorted(source_timestamps_ns, requested_timestamps_ns, side="left")
     right_in_bounds = right_indices < len(source_timestamps_ns)
     exact_matches = np.zeros(len(requested_timestamps_ns), dtype=np.bool_)
@@ -289,15 +309,8 @@ def align_gps_interpolated(
                 max_gap_ns=policy.max_gap_ns,
             )
 
-    support_valid = np.all(source.position_valid[lower_indices], axis=1) & np.all(
-        source.position_valid[upper_indices], axis=1
-    )
-    support_valid &= np.isfinite(source.latitude_deg[lower_indices])
-    support_valid &= np.isfinite(source.longitude_deg[lower_indices])
-    support_valid &= np.isfinite(source.altitude_m[lower_indices])
-    support_valid &= np.isfinite(source.latitude_deg[upper_indices])
-    support_valid &= np.isfinite(source.longitude_deg[upper_indices])
-    support_valid &= np.isfinite(source.altitude_m[upper_indices])
+    # The ECEF round trip would turn an out-of-range fix into a plausible position.
+    support_valid = _usable_positions(source, lower_indices) & _usable_positions(source, upper_indices)
     if not np.all(support_valid):
         failing_index = int(np.flatnonzero(~support_valid)[0])
         msg = (

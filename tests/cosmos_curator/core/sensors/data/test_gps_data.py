@@ -122,8 +122,43 @@ def test_gps_data_accepts_scalar_validity_presence_modes() -> None:
     np.testing.assert_array_equal(partial.satellites_used_valid, np.array([True, False], dtype=np.bool_))
 
 
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("align_timestamps_ns", np.array([200, 100], dtype=np.int64)),
+        ("align_timestamps_ns", np.array([100, 100], dtype=np.int64)),
+        ("sensor_timestamps_ns", np.array([210, 90], dtype=np.int64)),
+        ("latitude_deg", np.array([37.4, 91.0], dtype=np.float64)),
+        ("longitude_deg", np.array([-122.1, 181.0], dtype=np.float64)),
+        ("altitude_m", np.array([10.0, np.nan], dtype=np.float64)),
+        ("position_covariance_enu_m2", np.full((2, 3, 3), np.nan, dtype=np.float64)),
+        ("position_covariance_enu_m2", np.tile(np.diag([1.0, -1.0, 1.0]), (2, 1, 1))),
+        (
+            "position_covariance_enu_m2",
+            np.tile(np.array([[1.0, 0.1, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), (2, 1, 1)),
+        ),
+        ("velocity_enu_m_s", np.array([[np.nan, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64)),
+        ("fix_type", np.array([3, 7], dtype=np.uint8)),
+        ("horizontal_accuracy_m", np.array([0.5, -0.1], dtype=np.float64)),
+        ("vertical_accuracy_m", np.array([0.5, np.inf], dtype=np.float64)),
+        ("hdop", np.array([0.7, -0.1], dtype=np.float64)),
+        ("vdop", np.array([0.7, np.nan], dtype=np.float64)),
+    ],
+)
+def test_gps_data_keeps_well_formed_defective_values(field_name: str, value: npt.NDArray[Any]) -> None:
+    """Quality defects are data integrity's to count, so a well-formed batch keeps them as recorded."""
+    overrides: dict[str, npt.NDArray[Any]] = {field_name: value}
+    validity_name = _SCALAR_VALIDITY_BY_VALUE_FIELD.get(field_name)
+    if validity_name is not None:
+        overrides[validity_name] = np.ones(len(value), dtype=np.bool_)
+
+    gps_data = _make_gps_data(**overrides)
+
+    np.testing.assert_array_equal(getattr(gps_data, field_name), value)
+
+
 def test_gps_data_accepts_invalid_raw_values_when_validity_false() -> None:
-    """Raw GPS values may violate numeric constraints only when masked invalid."""
+    """Values masked invalid keep their raw measurement, whatever it is."""
     gps_data = _make_gps_data(
         latitude_deg=np.array([np.nan, 91.0], dtype=np.float64),
         longitude_deg=np.array([np.inf, -181.0], dtype=np.float64),
@@ -276,12 +311,7 @@ def test_gps_data_creates_readonly_views_without_mutating_inputs() -> None:
 @pytest.mark.parametrize(
     ("field_name", "value", "match"),
     [
-        ("align_timestamps_ns", np.array([2, 1], dtype=np.int64), "strictly sorted"),
-        ("sensor_timestamps_ns", np.array([2, 1], dtype=np.int64), "sorted in ascending order"),
         ("latitude_deg", np.array([37.4, 37.5], dtype=np.float32), "dtype float64"),
-        ("latitude_deg", np.array([37.4, 91.0], dtype=np.float64), "latitude"),
-        ("longitude_deg", np.array([-122.1, 181.0], dtype=np.float64), "longitude"),
-        ("altitude_m", np.array([10.0, np.nan], dtype=np.float64), "finite"),
         ("position_valid", np.ones((2,), dtype=np.bool_), r"shape \(N, 3\)"),
         ("position_valid", np.ones((2, 3), dtype=np.int8), "dtype bool"),
         ("source_bracket_timestamps_ns", np.array([100, 200], dtype=np.int64), r"shape \(N, 2\)"),
@@ -299,7 +329,7 @@ def test_gps_data_rejects_invalid_required_fields(
     value: npt.NDArray[Any],
     match: str,
 ) -> None:
-    """GpsData should validate required timestamp, position, and validity fields."""
+    """GpsData should reject required fields with the wrong dtype or shape, or inconsistent brackets."""
     with pytest.raises(ValueError, match=match):
         _make_gps_data(**{field_name: value})
 
@@ -314,23 +344,11 @@ def test_gps_data_rejects_required_batch_length_mismatches() -> None:
     ("field_name", "value", "match"),
     [
         ("position_covariance_enu_m2", np.zeros((2, 3), dtype=np.float64), r"shape \(N, 3, 3\)"),
-        ("position_covariance_enu_m2", np.full((2, 3, 3), np.nan, dtype=np.float64), "finite"),
-        ("position_covariance_enu_m2", np.tile(np.diag([1.0, -1.0, 1.0]), (2, 1, 1)), "positive"),
-        (
-            "position_covariance_enu_m2",
-            np.tile(np.array([[1.0, 0.1, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), (2, 1, 1)),
-            "symmetric",
-        ),
         ("velocity_enu_m_s", np.zeros((2,), dtype=np.float64), r"shape \(N, 3\)"),
         ("velocity_enu_m_s", np.zeros((2, 3), dtype=np.float32), "dtype float64"),
         ("velocity_valid", np.ones((2,), dtype=np.bool_), r"shape \(N, 3\)"),
         ("velocity_valid", np.ones((2, 3), dtype=np.int8), "dtype bool"),
         ("fix_type", np.array([3, 6], dtype=np.int64), "dtype uint8"),
-        ("fix_type", np.array([3, 7], dtype=np.uint8), "valid fix type"),
-        ("horizontal_accuracy_m", np.array([0.5, -0.1], dtype=np.float64), "nonnegative"),
-        ("vertical_accuracy_m", np.array([0.5, np.inf], dtype=np.float64), "finite"),
-        ("hdop", np.array([0.7, -0.1], dtype=np.float64), "nonnegative"),
-        ("vdop", np.array([0.7, np.nan], dtype=np.float64), "finite"),
     ],
 )
 def test_gps_data_rejects_invalid_optional_fields(
@@ -338,7 +356,7 @@ def test_gps_data_rejects_invalid_optional_fields(
     value: npt.NDArray[Any],
     match: str,
 ) -> None:
-    """GpsData should validate optional field dtype, shape, finite, and value constraints."""
+    """GpsData should reject optional fields with the wrong dtype or shape."""
     overrides: dict[str, npt.NDArray[Any]] = {field_name: value}
     validity_name = _SCALAR_VALIDITY_BY_VALUE_FIELD.get(field_name)
     if validity_name is not None:
