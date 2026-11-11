@@ -5,10 +5,12 @@
 
 import io
 import struct
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
+from cosmos_curator.core.sensors.mp4 import indexing
 from cosmos_curator.core.sensors.mp4.box_primitives import (
     MAX_FTYP_BYTES,
     BoxNotFoundError,
@@ -131,3 +133,14 @@ def test_pyav_indexing_reads_fragmented_bframe_video() -> None:
     video = index_video(real_mp4.gop_fragmented_clip())
     assert video.metadata.frame_count == len(video.frame_index) == 240
     assert video.frame_index.composition_offset_ticks is not None
+
+
+@pytest.mark.parametrize("fragmented", [False, True])
+def test_custom_indexing_passes_actual_source_size(*, fragmented: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both custom paths receive the real stream size, not a box-declared length."""
+    data = real_mp4.fragmented_clip() if fragmented else real_mp4.CLIP.read_bytes()
+    parser_name = "parse_fragment_table" if fragmented else "parse_video_track"
+    parser = Mock(wraps=getattr(indexing, parser_name))
+    monkeypatch.setattr(indexing, parser_name, parser)
+    assert len(index_video(data, indexer=Mp4Indexer.CUSTOM).frame_index) == 240
+    assert parser.call_args.kwargs["file_size"] == len(data)

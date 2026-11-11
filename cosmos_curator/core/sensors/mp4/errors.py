@@ -18,3 +18,7 @@
 
 class UnindexableVideoError(ValueError):
     """A video cannot be read by this package's readers, for any reason -- not a bug in the caller."""
+
+
+class InvalidFrameByteRangeError(UnindexableVideoError):
+    """An indexed frame or sample run's byte range lies outside the source media."""

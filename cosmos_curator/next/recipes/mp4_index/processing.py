@@ -377,9 +377,9 @@ def _parse_mp4(  # noqa: PLR0913 -- the video's location, each extracted box, si
         raise _ExtensionContractError(exc) from exc
     try:
         track = (
-            parse_video_track(moov_bytes, uuid_handlers=handlers)
+            parse_video_track(moov_bytes, uuid_handlers=handlers, file_size=file_size)
             if moof_rows is None
-            else parse_fragment_table(moov_bytes, moof_rows, uuid_handlers=handlers)
+            else parse_fragment_table(moov_bytes, moof_rows, uuid_handlers=handlers, file_size=file_size)
         )
     except UuidCallbackError as exc:
         if isinstance(exc.error, UnindexableVideoError):

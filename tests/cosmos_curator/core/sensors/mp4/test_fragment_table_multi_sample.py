@@ -81,7 +81,7 @@ def test_ffmpeg_multi_sample_fragments_match_pyav(movflags: str | None) -> None:
     moov, moofs, sample_counts = _fragment_boxes(data)
     assert sample_counts == ([1] * 48 if movflags and "frag_every_frame" in movflags else [24, 24])
 
-    track = ft.parse_fragment_table(moov, moofs)
+    track = ft.parse_fragment_table(moov, moofs, file_size=len(data))
     with av.open(BytesIO(data)) as container:
         stream = container.streams.video[0]
         assert stream.time_base is not None
@@ -137,7 +137,7 @@ def test_initial_sample_tables_must_be_empty(name: str, count: int) -> None:
         with pytest.raises(ft.FragmentLayoutUnsupportedError, match="initial samples"):
             ft.parse_fragment_table(moov, fragments)
     else:
-        assert ft.parse_fragment_table(moov, fragments).size.tolist() == [20, 20]
+        assert ft.parse_fragment_table(moov, fragments, file_size=10_000).size.tolist() == [20, 20]
 
 
 def test_fragment_track_id_must_match_the_video_track() -> None:
@@ -157,7 +157,7 @@ def test_decode_time_versions_are_explicitly_supported(version: int) -> None:
         with pytest.raises(ft.FragmentLayoutUnsupportedError, match=r"tfdt.*unsupported version"):
             ft.parse_fragment_table(bf.synthetic_fragmented_moov(), [fragment])
     else:
-        track = ft.parse_fragment_table(bf.synthetic_fragmented_moov(), [fragment])
+        track = ft.parse_fragment_table(bf.synthetic_fragmented_moov(), [fragment], file_size=10_000)
         assert track.dts_ticks.tolist() == [decode_time, decode_time + 10]
 
 
@@ -244,7 +244,7 @@ def test_sample_defaults_follow_precedence(source: str) -> None:
     )
     trun = _trun(durations=[3, 4], sizes=[5, 6], sample_flags=[0x10000, 0]) if source == "trun" else _trun()
     tfhd = _tfhd() if source != "trex" else _tfhd(duration=None, size=None, sample_flags=None)
-    track = ft.parse_fragment_table(moov, [_fragment(trun, tfhd=tfhd)])
+    track = ft.parse_fragment_table(moov, [_fragment(trun, tfhd=tfhd)], file_size=10_000)
     if source == "trun":
         assert track.dts_ticks.tolist() == [100, 103]
         assert track.size.tolist() == [5, 6]
@@ -269,7 +269,9 @@ def test_first_sample_flags_only_override_the_first_sample(*, use_trex: bool) ->
     start, end = find_box(moov, ("moov",), 0, len(moov))
     moov = bf.pack_box("moov", moov[start:end] + bf.trex_box(default_sample_flags=0x10000))
     track = ft.parse_fragment_table(
-        moov, [_fragment(_trun(count=3, first_sample_flags=0), tfhd=_tfhd(sample_flags=None if use_trex else 0x10000))]
+        moov,
+        [_fragment(_trun(count=3, first_sample_flags=0), tfhd=_tfhd(sample_flags=None if use_trex else 0x10000))],
+        file_size=10_000,
     )
     assert track.is_keyframe.tolist() == [True, False, False]
 
@@ -288,22 +290,30 @@ def test_run_byte_offsets_use_the_selected_base(base_offset: int | None) -> None
 def test_missing_duration_cannot_be_estimated_within_a_run() -> None:
     """Missing interior durations leave subsequent DTS values unknowable."""
     with pytest.raises(ft.FragmentLayoutUnsupportedError, match="sample duration unresolved"):
-        ft.parse_fragment_table(bf.synthetic_fragmented_moov(), [_fragment(_trun(), tfhd=_tfhd(duration=None))])
+        ft.parse_fragment_table(
+            bf.synthetic_fragmented_moov(), [_fragment(_trun(), tfhd=_tfhd(duration=None))], file_size=10_000
+        )
 
 
-@pytest.mark.parametrize(("field", "value"), [("duration", 0), ("size", 0), ("sample_flags", 0)])
+@pytest.mark.parametrize(("field", "value"), [("duration", 0), ("sample_flags", 0)])
 def test_explicit_zero_defaults_are_preserved(field: str, value: int) -> None:
     """An explicit zero takes precedence over trex defaults."""
     track = ft.parse_fragment_table(
-        bf.synthetic_fragmented_moov(trex_sample_duration=7), [_fragment(_trun(), tfhd=_tfhd(**{field: value}))]
+        bf.synthetic_fragmented_moov(trex_sample_duration=7),
+        [_fragment(_trun(), tfhd=_tfhd(**{field: value}))],
+        file_size=10_000,
     )
     if field == "duration":
         assert track.dts_ticks.tolist() == [100, 100]
         assert track.duration == 0
-    elif field == "size":
-        assert track.size.tolist() == [0, 0]
     else:
         assert track.is_keyframe.tolist() == [True, True]
+
+
+def test_explicit_zero_sizes_are_preserved() -> None:
+    """Explicit trun sizes are not subject to the compact-run positivity check."""
+    track = ft.parse_fragment_table(bf.synthetic_fragmented_moov(), [_fragment(_trun(sizes=[0, 0]))])
+    assert track.size.tolist() == [0, 0]
 
 
 @pytest.mark.parametrize(("version", "offsets"), [(0, [0, 0]), (1, [0, 0]), (0, [0, 3]), (1, [0, -3])])
@@ -314,7 +324,10 @@ def test_composition_offsets_in_later_samples(version: int, offsets: list[int]) 
         with pytest.raises(ft.CompositionOffsetUnsupportedError):
             ft.parse_fragment_table(bf.synthetic_fragmented_moov(), [fragment])
     else:
-        assert ft.parse_fragment_table(bf.synthetic_fragmented_moov(), [fragment]).composition_offsets is None
+        assert (
+            ft.parse_fragment_table(bf.synthetic_fragmented_moov(), [fragment], file_size=10_000).composition_offsets
+            is None
+        )
 
 
 def test_truncated_entry_cannot_read_into_the_next_box() -> None:

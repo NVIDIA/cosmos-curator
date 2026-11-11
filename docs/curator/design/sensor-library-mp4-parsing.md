@@ -55,6 +55,18 @@ The box parsers preserve source fields and absence where possible:
 Direct box access preserves these fields and provides an extension point for UUID payloads alongside
 standard MP4 parsing.
 
+Both custom parsers accept `file_size`: the MP4's actual size from storage, never a size claimed
+inside the MP4. It bounds compact claims before they expand: a default-size `trun` run
+(`sample_count * size` must fit between its data offset and EOF, and runs together may not exceed
+`file_size`) and a constant-size `stsz` (`sample_count * sample_size <= file_size`). `stts` and
+`stsz` sample counts must agree before timestamps expand. Explicit size columns need no
+`file_size`; they are bounded by their box.
+
+Callers must pass `file_size` for compact tables; otherwise the parsers raise `ValueError`.
+`index_video(source, indexer=Mp4Indexer.CUSTOM)` and the indexing recipe pass it automatically.
+Violations raise `InvalidFrameByteRangeError`, an `UnindexableVideoError` subclass. Very large
+files still require memory for a complete index.
+
 ## Typed metadata and frame indexes
 
 `Mp4Metadata.from_video_track` builds metadata for decoding, including codec names and time-base
@@ -250,7 +262,7 @@ from cosmos_curator.core.sensors.mp4.moov import parse_video_track
 from cosmos_curator.core.sensors.mp4.moov_track import VideoTrack
 
 
-def parse_with_labels(moov_bytes: bytes) -> tuple[VideoTrack, list[tuple[BoxLocation, str]]]:
+def parse_with_labels(moov_bytes: bytes, file_size: int) -> tuple[VideoTrack, list[tuple[BoxLocation, str]]]:
     labels: list[tuple[BoxLocation, str]] = []
 
     def collect_label(payload: bytes, location: BoxLocation) -> None:
@@ -261,7 +273,7 @@ def parse_with_labels(moov_bytes: bytes) -> tuple[VideoTrack, list[tuple[BoxLoca
         parent_paths=frozenset({("moov",)}),
         callback=collect_label,
     )
-    track = parse_video_track(moov_bytes, uuid_handlers=(handler,))
+    track = parse_video_track(moov_bytes, uuid_handlers=(handler,), file_size=file_size)
     return track, labels
 ```
 
@@ -340,6 +352,7 @@ and as its cause. Callers decide whether that exception represents invalid sourc
 | `moov_track.py` | `VideoTrack`, track headers, sample descriptions, and composition-offset runs |
 | `moov.py` | Nonfragmented sample-table parsing |
 | `fragment_table.py` | Fragmented sample-index assembly |
+| `sample_validation.py` | Source-size validation and pre-expansion sample-data bounds |
 | `errors.py` | Source-format error base class |
 | `data/mp4.py` | Typed metadata and frame-index interpretation |
 

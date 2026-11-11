@@ -43,7 +43,7 @@ from cosmos_curator.core.sensors.mp4.box_primitives import (
     read_box_header,
 )
 from cosmos_curator.core.sensors.mp4.box_traversal import BoxScope, BoxTraversal, UuidHandler
-from cosmos_curator.core.sensors.mp4.errors import UnindexableVideoError
+from cosmos_curator.core.sensors.mp4.errors import InvalidFrameByteRangeError, UnindexableVideoError
 from cosmos_curator.core.sensors.mp4.moov_track import (
     CttsBox,
     MediaHeader,
@@ -77,10 +77,36 @@ class MalformedSampleTableError(UnindexableVideoError):
     """
 
 
-def parse_stts(buf: bytes, start: int, end: int) -> list[tuple[int, int]]:  # noqa: ARG001 -- end kept for symmetry with sibling parsers
+_UINT32_BYTES = 4
+_FULL_BOX_VERSION_FLAGS_BYTES = 4
+# version/flags, then entry_count. stts, ctts, stss, stsc, stco, and co64.
+_ENTRY_COUNT_HEADER_BYTES = _FULL_BOX_VERSION_FLAGS_BYTES + _UINT32_BYTES
+_STTS_ENTRY_BYTES = 2 * _UINT32_BYTES  # sample_count, sample_delta
+# version/flags, sample_size, sample_count. The per-sample table follows.
+_STSZ_HEADER_BYTES = _FULL_BOX_VERSION_FLAGS_BYTES + 2 * _UINT32_BYTES
+_STSZ_SAMPLE_COUNT_OFFSET = _FULL_BOX_VERSION_FLAGS_BYTES + _UINT32_BYTES
+
+
+def _require_header_within_box(header_bytes: int, start: int, end: int) -> None:
+    """Reject a box whose payload is shorter than its fixed header, so counts are never read from the next box."""
+    if start + header_bytes > end:
+        msg = f"box payload holds {end - start} byte(s), fewer than its {header_bytes}-byte header"
+        raise MalformedBoxHeaderError(msg)
+
+
+def _require_entries_within_box(entry_count: int, entry_bytes: int, header_bytes: int, start: int, end: int) -> None:
+    """Reject a declared *entry_count* whose entries would extend past the box ending at *end*."""
+    if start + header_bytes + entry_count * entry_bytes > end:
+        msg = f"box declares {entry_count} entries but holds {end - start - header_bytes} byte(s) of them"
+        raise MalformedBoxHeaderError(msg)
+
+
+def parse_stts(buf: bytes, start: int, end: int) -> list[tuple[int, int]]:
     """Parse ``stts`` into ``[(sample_count, sample_delta), ...]`` run-length pairs."""
-    entry_count = struct.unpack_from(">I", buf, start + 4)[0]
-    pairs = struct.unpack_from(f">{2 * entry_count}I", buf, start + 8)
+    _require_header_within_box(_ENTRY_COUNT_HEADER_BYTES, start, end)
+    entry_count = struct.unpack_from(">I", buf, start + _FULL_BOX_VERSION_FLAGS_BYTES)[0]
+    _require_entries_within_box(entry_count, _STTS_ENTRY_BYTES, _ENTRY_COUNT_HEADER_BYTES, start, end)
+    pairs = struct.unpack_from(f">{2 * entry_count}I", buf, start + _ENTRY_COUNT_HEADER_BYTES)
     return list(zip(pairs[0::2], pairs[1::2], strict=True))
 
 
@@ -103,12 +129,24 @@ def parse_stss(buf: bytes, start: int, end: int) -> set[int]:  # noqa: ARG001 --
     return set(struct.unpack_from(f">{entry_count}I", buf, start + 8))
 
 
-def parse_stsz(buf: bytes, start: int, end: int) -> list[int]:  # noqa: ARG001 -- end kept for symmetry with sibling parsers
-    """Parse ``stsz`` into per-sample byte sizes."""
-    sample_size, sample_count = struct.unpack_from(">II", buf, start + 4)
+def parse_stsz(buf: bytes, start: int, end: int, *, file_size: int | None = None) -> list[int]:
+    """Parse ``stsz`` into per-sample byte sizes.
+
+    A constant-size table is only a count, so *file_size* is required to bound it before expansion.
+    """
+    _require_header_within_box(_STSZ_HEADER_BYTES, start, end)
+    sample_size, sample_count = struct.unpack_from(">II", buf, start + _FULL_BOX_VERSION_FLAGS_BYTES)
     if sample_size != 0:
+        if sample_count:
+            if file_size is None:
+                msg = "file_size is required to expand constant-size stsz samples safely"
+                raise ValueError(msg)
+            if sample_count * sample_size > file_size:
+                msg = f"stsz claims {sample_count} samples of {sample_size} bytes in a {file_size}-byte file"
+                raise InvalidFrameByteRangeError(msg)
         return [sample_size] * sample_count
-    return list(struct.unpack_from(f">{sample_count}I", buf, start + 12))
+    _require_entries_within_box(sample_count, _UINT32_BYTES, _STSZ_HEADER_BYTES, start, end)
+    return list(struct.unpack_from(f">{sample_count}I", buf, start + _STSZ_HEADER_BYTES))
 
 
 def parse_stco(buf: bytes, start: int, end: int) -> list[int]:  # noqa: ARG001 -- end kept for symmetry with sibling parsers
@@ -174,22 +212,28 @@ def _expand_sample_offsets(
     return np.array(offsets, dtype=np.int64)
 
 
-def parse_video_track(buf: bytes, *, uuid_handlers: Sequence[UuidHandler] = ()) -> VideoTrack:
+def parse_video_track(
+    buf: bytes, *, uuid_handlers: Sequence[UuidHandler] = (), file_size: int | None = None
+) -> VideoTrack:
     """Parse one non-fragmented file's ``moov`` box (header included) into a faithful :class:`VideoTrack`.
 
     Args:
         buf: exactly one ``moov`` box, header included.
         uuid_handlers: invocation-local handlers for UUID boxes in visited scopes.
+        file_size: Actual MP4 size from storage, not a box field. Required for constant-size
+            stsz expansion; checks sample data size before allocating per-sample arrays.
 
     Raises:
         BoxNotFoundError: *buf* is not a ``moov`` box, or carries no video
             ``trak``.
         MalformedBoxHeaderError: *buf* is truncated or corrupt partway through parsing.
+        InvalidFrameByteRangeError: the declared sample bytes exceed the source size.
+        ValueError: *file_size* is missing for constant-size expansion.
         UuidCallbackError: a registered UUID handler failed; ``error`` retains its exception.
 
     """
     try:
-        return _parse_video_track(buf, uuid_handlers=uuid_handlers)
+        return _parse_video_track(buf, uuid_handlers=uuid_handlers, file_size=file_size)
     except (struct.error, IndexError) as exc:
         msg = f"moov buffer ({len(buf)} byte(s)) ran out mid-parse -- truncated or corrupt: {exc}"
         raise MalformedBoxHeaderError(msg) from exc
@@ -202,7 +246,22 @@ def _check_sample_count(actual: int, frame_count: int, source: str) -> None:
         raise MalformedSampleTableError(msg)
 
 
-def _parse_video_track(buf: bytes, *, uuid_handlers: Sequence[UuidHandler]) -> VideoTrack:
+def _parse_timing_and_sizes(
+    buf: bytes, traversal: BoxTraversal, stbl_scope: BoxScope, *, file_size: int | None
+) -> tuple[npt.NDArray[np.int64], list[int]]:
+    """Validate compact counts and agreement before expanding either sample table."""
+    stts_start, stts_end = traversal.find_bounds(stbl_scope, ("stts",))
+    stts = parse_stts(buf, stts_start, stts_end)
+    frame_count = sum(count for count, _delta in stts)
+    stsz_start, stsz_end = traversal.find_bounds(stbl_scope, ("stsz",))
+    _require_header_within_box(_STSZ_HEADER_BYTES, stsz_start, stsz_end)
+    declared_sample_count = struct.unpack_from(">I", buf, stsz_start + _STSZ_SAMPLE_COUNT_OFFSET)[0]
+    _check_sample_count(declared_sample_count, frame_count, "stsz")
+    sample_sizes = parse_stsz(buf, stsz_start, stsz_end, file_size=file_size)
+    return _expand_dts_ticks(stts), sample_sizes
+
+
+def _parse_video_track(buf: bytes, *, uuid_handlers: Sequence[UuidHandler], file_size: int | None) -> VideoTrack:
     box_type, box_size, header_len = read_box_header(buf, 0, len(buf))
     if box_type != "moov":
         msg = f"expected a moov box, found {box_type!r}"
@@ -233,8 +292,7 @@ def _parse_video_track(buf: bytes, *, uuid_handlers: Sequence[UuidHandler]) -> V
 
     sample_description = StsdBox.parse(buf, traversal, stsd_scope, fourcc)
 
-    stts_start, stts_end = traversal.find_bounds(stbl_scope, ("stts",))
-    dts_ticks = _expand_dts_ticks(parse_stts(buf, stts_start, stts_end))
+    dts_ticks, sample_sizes = _parse_timing_and_sizes(buf, traversal, stbl_scope, file_size=file_size)
     frame_count = len(dts_ticks)
 
     try:
@@ -258,10 +316,6 @@ def _parse_video_track(buf: bytes, *, uuid_handlers: Sequence[UuidHandler]) -> V
         )
     else:
         composition_offsets = None
-
-    stsz_start, stsz_end = traversal.find_bounds(stbl_scope, ("stsz",))
-    sample_sizes = parse_stsz(buf, stsz_start, stsz_end)
-    _check_sample_count(len(sample_sizes), frame_count, "stsz")
 
     stsc_start, stsc_end = traversal.find_bounds(stbl_scope, ("stsc",))
     stsc = parse_stsc(buf, stsc_start, stsc_end)

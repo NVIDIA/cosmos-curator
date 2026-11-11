@@ -29,7 +29,7 @@ from cosmos_curator.core.sensors.mp4.box_primitives import (
     read_box_header,
 )
 from cosmos_curator.core.sensors.mp4.box_traversal import BoxScope, BoxTraversal, UuidHandler
-from cosmos_curator.core.sensors.mp4.errors import UnindexableVideoError
+from cosmos_curator.core.sensors.mp4.errors import InvalidFrameByteRangeError, UnindexableVideoError
 from cosmos_curator.core.sensors.mp4.moov_track import (
     MediaHeader,
     MovieHeader,
@@ -38,6 +38,7 @@ from cosmos_curator.core.sensors.mp4.moov_track import (
     VideoTrack,
     video_track_scopes,
 )
+from cosmos_curator.core.sensors.mp4.sample_validation import check_sample_data_range
 
 # tfhd flags (ISO/IEC 14496-12 §8.8.7)
 _TFHD_BASE_DATA_OFFSET_PRESENT = 0x000001
@@ -214,13 +215,33 @@ def _sample_value(
     return tfhd_default if tfhd_default is not None else trex_default
 
 
-def _parse_fragment(
+def _check_default_size_run(
+    trun: _TrackRun, tfhd_size: int | None, trex_size: int | None, offset: int, file_size: int | None
+) -> None:
+    """Bound a run that only declares a sample count; explicit size columns are already bounded by their box."""
+    if trun.sizes is not None:
+        return
+    size = tfhd_size if tfhd_size is not None else trex_size
+    if size is None:
+        msg = "sample size/flags unresolved by trun, tfhd, or trex"
+        raise FragmentLayoutUnsupportedError(msg)
+    if size <= 0:
+        msg = "resolved sample size must be positive"
+        raise FragmentLayoutUnsupportedError(msg)
+    if file_size is None:
+        msg = "file_size is required to expand default-size trun samples safely"
+        raise ValueError(msg)
+    check_sample_data_range(offset, trun.sample_count * size, file_size)
+
+
+def _parse_fragment(  # noqa: PLR0913 -- source size and traversal context are invocation-local
     moof_row: tuple[int, bytes],
     trex_defaults: dict[str, int | None],
     *,
     uuid_handlers: Sequence[UuidHandler],
     fragment_index: int,
     expected_track_id: int | None,
+    file_size: int | None = None,
 ) -> Iterator[tuple[int, int, bool, int, int | None]]:
     """Yield each sample's offset, size, keyframe flag, DTS, and duration in file order."""
     moof_start, moof_bytes = moof_row
@@ -252,6 +273,9 @@ def _parse_fragment(
         msg = f"moof at offset {moof_start}: trun lacks data-offset-present -- unverified layout"
         raise FragmentLayoutUnsupportedError(msg)
     absolute_offset = base_offset + trun.data_offset
+    _check_default_size_run(
+        trun, tfhd["default_sample_size"], trex_defaults["default_sample_size"], absolute_offset, file_size
+    )
 
     for index in range(trun.sample_count):
         size = _sample_value(trun.sizes, index, tfhd["default_sample_size"], trex_defaults["default_sample_size"])
@@ -274,7 +298,11 @@ def _parse_fragment(
 
 
 def parse_fragment_table(
-    moov_bytes: bytes, moof_rows: list[tuple[int, bytes]], *, uuid_handlers: Sequence[UuidHandler] = ()
+    moov_bytes: bytes,
+    moof_rows: list[tuple[int, bytes]],
+    *,
+    uuid_handlers: Sequence[UuidHandler] = (),
+    file_size: int | None = None,
 ) -> VideoTrack:
     """Parse a fragmented video's ``moov`` plus every published ``moof`` row into a faithful :class:`VideoTrack`.
 
@@ -282,6 +310,8 @@ def parse_fragment_table(
         moov_bytes: exactly one ``moov`` box, header included.
         moof_rows: every ``(moof_start, moof_bytes)`` pair for this video, in file order.
         uuid_handlers: invocation-local handlers for UUID boxes in visited scopes.
+        file_size: Actual MP4 size from storage, not a box field. Required when a run uses
+            a default sample size; validates claimed sample bytes before expansion.
 
     Raises:
         BoxNotFoundError: *moov_bytes* is not a ``moov`` box, or carries no video ``trak``.
@@ -290,11 +320,13 @@ def parse_fragment_table(
         CompositionOffsetUnsupportedError: a sample carries a nonzero composition offset.
         MalformedBoxHeaderError: *moov_bytes* or a *moof_rows* entry is truncated or corrupt
             partway through parsing.
+        InvalidFrameByteRangeError: a run's sample bytes extend outside the source.
+        ValueError: *file_size* is missing for default-size expansion.
         UuidCallbackError: a registered UUID handler failed; ``error`` retains its exception.
 
     """
     try:
-        return _parse_fragment_table(moov_bytes, moof_rows, uuid_handlers=uuid_handlers)
+        return _parse_fragment_table(moov_bytes, moof_rows, uuid_handlers=uuid_handlers, file_size=file_size)
     except (struct.error, IndexError) as exc:
         msg = f"moov/moof buffer ran out mid-parse -- truncated or corrupt: {exc}"
         raise MalformedBoxHeaderError(msg) from exc
@@ -326,7 +358,11 @@ def _reject_initial_samples(buf: bytes, stbl_scope: BoxScope) -> None:
 
 
 def _parse_fragment_table(
-    moov_bytes: bytes, moof_rows: list[tuple[int, bytes]], *, uuid_handlers: Sequence[UuidHandler]
+    moov_bytes: bytes,
+    moof_rows: list[tuple[int, bytes]],
+    *,
+    uuid_handlers: Sequence[UuidHandler],
+    file_size: int | None,
 ) -> VideoTrack:
     box_type, box_size, header_len = read_box_header(moov_bytes, 0, len(moov_bytes))
     if box_type != "moov":
@@ -367,6 +403,7 @@ def _parse_fragment_table(
     is_keyframe: list[bool] = []
     decode_times: list[int] = []
     sample_durations: list[int | None] = []
+    claimed_bytes = 0
     for fragment_index, moof_row in enumerate(moof_rows):
         for offset, size, keyframe, decode_time, sample_duration in _parse_fragment(
             moof_row,
@@ -374,7 +411,14 @@ def _parse_fragment_table(
             uuid_handlers=uuid_handlers,
             fragment_index=fragment_index,
             expected_track_id=trak_scope.track_id,
+            file_size=file_size,
         ):
+            if file_size is not None:
+                check_sample_data_range(offset, size, file_size)
+            claimed_bytes += size
+            if file_size is not None and claimed_bytes > file_size:
+                msg = f"fragment samples claim more than the {file_size}-byte source holds"
+                raise InvalidFrameByteRangeError(msg)
             offsets.append(offset)
             sizes.append(size)
             is_keyframe.append(keyframe)

@@ -83,6 +83,11 @@ batches retain the existing default of 1,000 videos; tune
 hard byte bound: exceptionally long recordings may require smaller batches, and one complete
 video index must fit in memory.
 
+The custom box parser receives the actual source size from storage and rejects compact
+sample-count claims that cannot fit in it; see
+[`file_size`](sensor-library-mp4-parsing.md#parsing-inputs-and-results). Large files still
+require memory for the complete index.
+
 A consumer can project summaries for selection, then read selected `metadata`/`frames` fields
 in distributed input workers. `read_video_record(table, row_index=…)` unwraps the nested frame
 list into an ordinary frame table while reusing Arrow value buffers. The reader requires each

@@ -26,7 +26,7 @@ import pytest
 
 from cosmos_curator.core.sensors.data.mp4 import Mp4Metadata
 from cosmos_curator.core.sensors.mp4 import fragment_table as ft
-from cosmos_curator.core.sensors.mp4.box_primitives import BoxNotFoundError, MalformedBoxHeaderError
+from cosmos_curator.core.sensors.mp4.box_primitives import BoxNotFoundError, MalformedBoxHeaderError, find_box
 from cosmos_curator.core.sensors.mp4.box_traversal import BoxLocation, UuidCallbackError, UuidHandler
 from tests.cosmos_curator.core.sensors.mp4 import _box_fixtures as bf
 
@@ -306,9 +306,12 @@ def test_parse_fragment_table_raises_malformed_box_header_error_on_truncated_moo
         ft.parse_fragment_table(truncated, [])
 
 
-def test_parse_fragment_table_falls_back_to_trex_when_trun_and_tfhd_omit_sample_size() -> None:
+@pytest.mark.parametrize("trex_size", [0, 20])
+def test_parse_fragment_table_falls_back_to_trex_when_trun_and_tfhd_omit_sample_size(trex_size: int) -> None:
     """A trun/tfhd that both omit sample size falls back to mvex/trex's own default."""
-    moov = bf.synthetic_fragmented_moov()
+    moov = bytearray(bf.synthetic_fragmented_moov())
+    trex_start, _end = find_box(moov, ("moov", "mvex", "trex"), 0, len(moov))
+    struct.pack_into(">I", moov, trex_start + 16, trex_size)
     # real_trun always sets sample-size-present; build a traf by hand without it to exercise
     # the trex fallback specifically.
     tfhd = bf.real_tfhd(default_sample_duration=None)
@@ -320,9 +323,12 @@ def test_parse_fragment_table_falls_back_to_trex_when_trun_and_tfhd_omit_sample_
     traf = bf.pack_box("traf", tfhd + tfdt + trun)
     moof_rows = [(2000, bf.pack_moof(traf))]
 
-    table = ft.parse_fragment_table(moov, moof_rows)
-
-    assert table.size.tolist() == [0]  # trex_box()'s own default_sample_size default
+    if trex_size:
+        table = ft.parse_fragment_table(bytes(moov), moof_rows, file_size=2052)
+        assert table.size.tolist() == [20]
+    else:
+        with pytest.raises(ft.FragmentLayoutUnsupportedError, match="sample size must be positive"):
+            ft.parse_fragment_table(bytes(moov), moof_rows, file_size=2052)
 
 
 def test_parse_fragment_table_raises_when_sample_size_is_unresolved_by_trun_tfhd_and_trex() -> None:

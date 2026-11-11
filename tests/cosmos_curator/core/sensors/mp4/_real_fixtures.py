@@ -181,4 +181,8 @@ def moof_rows(data: bytes) -> list[tuple[int, bytes]]:
 def walker_track(data: bytes) -> VideoTrack:
     """Parse *data* with the box walker, as fragmented exactly when it carries a ``moof``."""
     rows = moof_rows(data)
-    return parse_fragment_table(moov_box(data), rows) if rows else parse_video_track(moov_box(data))
+    return (
+        parse_fragment_table(moov_box(data), rows, file_size=len(data))
+        if rows
+        else parse_video_track(moov_box(data), file_size=len(data))
+    )

@@ -39,7 +39,7 @@ from cosmos_curator.core.sensors.mp4.box_primitives import (
     find_box_bytes,
     read_box_header,
 )
-from cosmos_curator.core.sensors.mp4.errors import UnindexableVideoError
+from cosmos_curator.core.sensors.mp4.errors import InvalidFrameByteRangeError, UnindexableVideoError
 from cosmos_curator.core.sensors.mp4.moov_track import EmptySampleTableError, MediaHeader, trak_track_id
 from cosmos_curator.core.sensors.types.types import VideoIndexCreationMethod
 from cosmos_curator.core.sensors.utils.video import (
@@ -55,10 +55,6 @@ _LIBAV_TIMESCALE_LIMIT = 1 << 31
 #: ``stsd``'s version, flags, and entry count (8), then its first VisualSampleEntry's box header (8),
 #: reserved and data reference index (8), and pre_defined/reserved (16), before width and height.
 _STSD_FRAME_SIZE_OFFSET = 40
-
-
-class InvalidFrameByteRangeError(UnindexableVideoError):
-    """An indexed frame's byte range lies outside the source media."""
 
 
 class BoxProbeReadError(UnindexableVideoError):

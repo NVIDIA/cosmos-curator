@@ -114,7 +114,11 @@ def index_video(source: DataSource, *, indexer: Mp4Indexer = Mp4Indexer.PYAV, st
         frame_index = Mp4FrameIndex.from_video_probe(result.probe, elst_bytes=result.metadata.elst_bytes)
         return IndexedVideo(frame_index, result.metadata, moov)
     _require_single_video_track(moov, stream_idx)
-    track = parse_fragment_table(moov, moofs) if moofs else parse_video_track(moov)
+    track = (
+        parse_fragment_table(moov, moofs, file_size=file_size)
+        if moofs
+        else parse_video_track(moov, file_size=file_size)
+    )
     check_frame_byte_ranges(track.offset, track.size, file_size)
     return IndexedVideo(
         Mp4FrameIndex.from_video_track(track), Mp4Metadata.from_video_track(track, ftyp_bytes=ftyp), moov

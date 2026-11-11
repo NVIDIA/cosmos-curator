@@ -1,0 +1,181 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Reject compact sample-count bombs before per-sample work, using source bounds."""
+
+import struct
+from unittest.mock import Mock
+
+import pytest
+
+from cosmos_curator.core.sensors.mp4 import fragment_table as ft
+from cosmos_curator.core.sensors.mp4 import moov
+from cosmos_curator.core.sensors.mp4.box_primitives import MalformedBoxHeaderError, find_box
+from cosmos_curator.core.sensors.mp4.errors import InvalidFrameByteRangeError, UnindexableVideoError
+from tests.cosmos_curator.core.sensors.mp4 import _box_fixtures as bf
+
+
+def _fragment(count: int, *, size: int = 20, offset: int = 32, explicit_sizes: list[int] | None = None) -> bytes:
+    flags = ft._TRUN_DATA_OFFSET_PRESENT
+    if explicit_sizes is not None:
+        flags |= ft._TRUN_SAMPLE_SIZE_PRESENT
+    payload = struct.pack(">IIi", flags, count, offset)
+    if explicit_sizes is not None:
+        payload += struct.pack(f">{len(explicit_sizes)}I", *explicit_sizes)
+    trun = bf.pack_box("trun", payload)
+    tfhd = bf.pack_box("tfhd", struct.pack(">IIIII", 0x020038, 1, 10, size, 0))
+    return bf.pack_moof(bf.pack_box("traf", tfhd + bf.real_tfdt(base_media_decode_time=0) + trun))
+
+
+@pytest.mark.parametrize("count", [100, 0xFFFFFFFF])
+def test_stts_rejected_before_timestamp_expansion(count: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A forged stts cannot expand before its compact count agrees with stsz."""
+    buf = bytearray(bf.synthetic_moov(frame_count=2, keyframe_index=0, ctts_offset=None))
+    start, _end = find_box(buf, ("moov", "trak", "mdia", "minf", "stbl", "stts"), 0, len(buf))
+    struct.pack_into(">I", buf, start + 8, count)
+    arange = Mock(side_effect=AssertionError("timestamp expansion reached"))
+    monkeypatch.setattr(moov.np, "arange", arange)
+    with pytest.raises(UnindexableVideoError):
+        moov.parse_video_track(bytes(buf), file_size=10_000)
+    arange.assert_not_called()
+
+
+@pytest.mark.parametrize("size", [0, 20])
+def test_default_only_trun_bomb_rejected_before_first_sample(size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Huge counts with zero or positive defaults fail before any sample yield."""
+    sample_value = Mock(side_effect=AssertionError("sample expansion reached"))
+    monkeypatch.setattr(ft, "_sample_value", sample_value)
+    with pytest.raises(UnindexableVideoError):
+        ft.parse_fragment_table(
+            bf.synthetic_fragmented_moov(), [(1000, _fragment(0xFFFFFFFF, size=size))], file_size=2000
+        )
+    sample_value.assert_not_called()
+
+
+@pytest.mark.parametrize("file_size", [1071, 1072])
+def test_default_run_checks_exact_source_boundary(file_size: int) -> None:
+    """The second sample ends at 1072; equality at EOF is valid."""
+    args = (bf.synthetic_fragmented_moov(), [(1000, _fragment(2))])
+    if file_size == 1072:
+        assert ft.parse_fragment_table(*args, file_size=file_size).size.tolist() == [20, 20]
+    else:
+        with pytest.raises(UnindexableVideoError):
+            ft.parse_fragment_table(*args, file_size=file_size)
+
+
+@pytest.mark.parametrize("offset", [-1001, 1001])
+def test_default_run_rejects_invalid_start(offset: int) -> None:
+    """Negative and past-EOF starts cannot make a range check pass."""
+    with pytest.raises(UnindexableVideoError):
+        ft.parse_fragment_table(bf.synthetic_fragmented_moov(), [(1000, _fragment(1, offset=offset))], file_size=2000)
+
+
+def test_unused_zero_defaults_are_accepted() -> None:
+    """Explicit positive trun sizes override a zero tfhd and zero trex default."""
+    track = ft.parse_fragment_table(
+        bf.synthetic_fragmented_moov(), [(1000, _fragment(2, size=0, explicit_sizes=[10, 20]))], file_size=1062
+    )
+    assert track.size.tolist() == [10, 20]
+
+
+@pytest.mark.parametrize("offset", [-1001, 1001, 981])
+def test_explicit_sample_ranges_must_fit_source(offset: int) -> None:
+    """Reject negative starts, past-EOF starts, and a later sample crossing EOF."""
+    with pytest.raises(InvalidFrameByteRangeError):
+        ft.parse_fragment_table(
+            bf.synthetic_fragmented_moov(),
+            [(1000, _fragment(2, offset=offset, explicit_sizes=[10, 20]))],
+            file_size=2000,
+        )
+
+
+@pytest.mark.parametrize("file_size", [None, 1062])
+def test_explicit_samples_allow_exact_eof_and_zero_sizes(file_size: int | None) -> None:
+    """Explicit sizes remain usable without source bounds and may include empty samples at EOF."""
+    track = ft.parse_fragment_table(
+        bf.synthetic_fragmented_moov(),
+        [(1000, _fragment(3, explicit_sizes=[10, 20, 0]))],
+        file_size=file_size,
+    )
+    assert track.offset.tolist() == [1032, 1042, 1062]
+    assert track.size.tolist() == [10, 20, 0]
+
+
+def test_used_zero_tfhd_size_does_not_fall_back_to_trex() -> None:
+    """An explicit tfhd zero wins precedence and is rejected, even with a positive trex size."""
+    buf = bytearray(bf.synthetic_fragmented_moov())
+    start, _end = find_box(buf, ("moov", "mvex", "trex"), 0, len(buf))
+    struct.pack_into(">I", buf, start + 16, 20)
+    with pytest.raises(ft.FragmentLayoutUnsupportedError, match="sample size must be positive"):
+        ft.parse_fragment_table(bytes(buf), [(1000, _fragment(2, size=0))], file_size=2000)
+
+
+def test_default_run_requires_source_size() -> None:
+    """A box-only caller must supply a trusted bound for compact default expansion."""
+    with pytest.raises(ValueError, match="file_size is required"):
+        ft.parse_fragment_table(bf.synthetic_fragmented_moov(), [(1000, _fragment(2))])
+
+
+@pytest.mark.parametrize("file_size", [39, 40])
+def test_constant_stsz_checked_before_repeat(file_size: int) -> None:
+    """Constant-size stsz has the same multiplication risk as default-only trun."""
+    buf = struct.pack(">III", 0, 20, 2)
+    if file_size == 40:
+        assert moov.parse_stsz(buf, 0, len(buf), file_size=file_size) == [20, 20]
+    else:
+        with pytest.raises(UnindexableVideoError):
+            moov.parse_stsz(buf, 0, len(buf), file_size=file_size)
+
+
+@pytest.mark.parametrize("sample_size", [1, 20])
+def test_matching_stts_and_constant_stsz_bomb(sample_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Matching attacker counts cannot bypass validation by agreeing with each other."""
+    buf = bytearray(bf.synthetic_moov(frame_count=2, keyframe_index=0, ctts_offset=None))
+    path = ("moov", "trak", "mdia", "minf", "stbl")
+    start, _end = find_box(buf, (*path, "stts"), 0, len(buf))
+    struct.pack_into(">II", buf, start + 8, 0xFFFFFFFF, 1)
+    start, _end = find_box(buf, (*path, "stsz"), 0, len(buf))
+    struct.pack_into(">II", buf, start + 4, sample_size, 0xFFFFFFFF)
+    arange = Mock(side_effect=AssertionError("timestamp expansion reached"))
+    monkeypatch.setattr(moov.np, "arange", arange)
+    assert len(buf) < 1024
+    with pytest.raises(InvalidFrameByteRangeError):
+        moov.parse_video_track(bytes(buf), file_size=len(buf))
+    arange.assert_not_called()
+
+
+def test_no_fixed_sample_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A source-backed count above the former cap reaches expansion without allocating it."""
+    sample_value = Mock(side_effect=RuntimeError("validated expansion"))
+    monkeypatch.setattr(ft, "_sample_value", sample_value)
+    count = 1_000_001
+    with pytest.raises(RuntimeError, match="validated expansion"):
+        ft.parse_fragment_table(bf.synthetic_fragmented_moov(), [(1000, _fragment(count))], file_size=1032 + count * 20)
+
+
+def test_constant_stsz_requires_source_size() -> None:
+    """Missing storage bounds cannot leave the constant-size allocation unguarded."""
+    buf = struct.pack(">III", 0, 20, 0xFFFFFFFF)
+    with pytest.raises(ValueError, match="file_size is required"):
+        moov.parse_stsz(buf, 0, len(buf))
+
+
+def test_variable_stsz_cannot_borrow_sibling_bytes() -> None:
+    """Keep explicit-size expansion within the stsz box, not the whole moov."""
+    buf = struct.pack(">IIIII", 0, 0, 2, 10, 20)
+    with pytest.raises(MalformedBoxHeaderError):
+        moov.parse_stsz(buf, 0, len(buf) - 4, file_size=1000)
+
+
+def test_truncated_stsz_cannot_borrow_count_from_next_box() -> None:
+    """A stsz shorter than its 12-byte header must not read its count from the following box."""
+    buf = struct.pack(">II", 0, 20) + struct.pack(">I", 12) + b"free"
+    with pytest.raises(MalformedBoxHeaderError):
+        moov.parse_stsz(buf, 0, 8, file_size=1000)
+
+
+def test_fragment_runs_cannot_jointly_claim_more_than_the_source() -> None:
+    """Each 800-byte run fits alone in the 1100-byte source, but together they claim 1600."""
+    rows = [(100, _fragment(40, offset=32)), (200, _fragment(40, offset=32))]
+    with pytest.raises(InvalidFrameByteRangeError):
+        ft.parse_fragment_table(bf.synthetic_fragmented_moov(), rows, file_size=1100)
