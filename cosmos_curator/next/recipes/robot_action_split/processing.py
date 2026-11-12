@@ -34,6 +34,7 @@ import io
 import json
 import pickle
 import tempfile
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -46,8 +47,6 @@ import pyarrow.parquet as pq
 from cosmos_curator.core.utils.misc.retry_utils import do_with_retries
 from cosmos_curator.core.utils.storage.storage_utils import (
     get_storage_client,
-    is_remote_path,
-    path_to_prefix,
     read_bytes,
 )
 from cosmos_curator.next.media.action_binary import encode_action_bin, get_action_binary_spec
@@ -58,7 +57,7 @@ from cosmos_curator.next.recipes.robot_action_split.config import ResolvedRobotA
 from cosmos_curator.next.recipes.robot_action_split.contracts import CHUNK_SCHEMA, error_details
 from cosmos_curator.next.recipes.robot_action_split.discovery import SpanWorkItem, decode_chunk
 from cosmos_curator.next.recipes.robot_action_split.identities import make_action_id
-from cosmos_curator.next.utils.source_objects import is_unreadable_source
+from cosmos_curator.next.utils.media_reader import MediaObjectError, MediaObjectReader, classify_media_error
 from cosmos_curator.next.utils.storage import artifact_uri, write_media
 
 # ---------------------------------------------------------------------------
@@ -300,21 +299,6 @@ def _action_bytes(
 # ---------------------------------------------------------------------------
 
 
-def _download_chunk(chunk_mp4_uri: str, destination: str, *, storage_profile: str, attempts: int) -> None:
-    """Stage a remote chunk MP4 locally, retrying failed transfers; a final failure propagates for classification."""
-    client = get_storage_client(chunk_mp4_uri, profile_name=storage_profile)
-    if client is None:
-        msg = f"No storage client available for {chunk_mp4_uri}"
-        raise RuntimeError(msg)
-    do_with_retries(
-        partial(client.download_to_path, path_to_prefix(chunk_mp4_uri), destination),
-        max_attempts=attempts,
-        backoff_factor=4.0,
-        max_wait_time_s=64.0,
-        name="robot-action-split-chunk-download",
-    )
-
-
 def _cut_failure(item: SpanWorkItem, source_dataset: str, cut_rec: dict[str, Any]) -> dict[str, Any]:
     """Record a cut the source cannot yield as a failed clip; raise any other failure so the chunk is retried."""
     failure = cut_rec["failure"]
@@ -323,7 +307,7 @@ def _cut_failure(item: SpanWorkItem, source_dataset: str, cut_rec: dict[str, Any
     raise failure
 
 
-def cut_chunk(work_item: dict[str, Any], *, config: ResolvedRobotActionSplitConfig) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
+def cut_chunk(work_item: dict[str, Any], *, config: ResolvedRobotActionSplitConfig) -> dict[str, Any]:  # noqa: C901, PLR0915
     """Cut every span of one chunk and return its terminal outcome in ``CHUNK_SCHEMA``.
 
     Downloads the chunk MP4 to a local temp file once, builds the PTS index
@@ -347,14 +331,14 @@ def cut_chunk(work_item: dict[str, Any], *, config: ResolvedRobotActionSplitConf
 
     # Load the data parquet into memory (small) and stream the chunk MP4 to disk
     # (potentially very large — streaming avoids a full-file in-memory copy).
+    parquet_client = get_storage_client(chunk.data_parquet_uri, profile_name=input_profile)
     try:
-        parquet_bytes = read_bytes(
-            chunk.data_parquet_uri, client=get_storage_client(chunk.data_parquet_uri, profile_name=input_profile)
-        )
+        parquet_bytes = read_bytes(chunk.data_parquet_uri, client=parquet_client)
     except Exception as exc:
-        if is_unreadable_source(exc, chunk.data_parquet_uri, storage_profile=input_profile):
-            return failed_chunk("load", f"Data parquet unavailable: {exc}")
-        raise
+        failure = classify_media_error(chunk.data_parquet_uri, exc, storage_profile=input_profile)
+        if isinstance(failure, MediaObjectError):
+            return failed_chunk("load", f"Data parquet unavailable: {failure}")
+        raise failure from exc
 
     try:
         action_arrays = _load_action_arrays(parquet_bytes, {item.episode_index for item in items})
@@ -401,26 +385,12 @@ def cut_chunk(work_item: dict[str, Any], *, config: ResolvedRobotActionSplitConf
         finally:
             local_clip.unlink(missing_ok=True)
 
-    with tempfile.TemporaryDirectory(dir=tmp_dir) as tmp:
-        if not is_remote_path(chunk.chunk_mp4_uri):
-            # Local path (e.g. in tests) — read directly without staging a copy.
-            chunk_local = chunk.chunk_mp4_uri
-            if not Path(chunk_local).is_file():
-                return failed_chunk("chunk-stage", f"Chunk MP4 unavailable: {chunk_local}")
-        else:
-            # Remote: stage to a local file so cut_plan can seek it.
-            chunk_local = str(Path(tmp) / "chunk.mp4")
-            try:
-                _download_chunk(
-                    chunk.chunk_mp4_uri,
-                    chunk_local,
-                    storage_profile=input_profile,
-                    attempts=config.execution.chunk_download_attempts,
-                )
-            except Exception as exc:
-                if is_unreadable_source(exc, chunk.chunk_mp4_uri, storage_profile=input_profile):
-                    return failed_chunk("chunk-stage", f"Chunk MP4 unavailable: {exc}")
-                raise
+    with tempfile.TemporaryDirectory(dir=tmp_dir) as tmp, ExitStack() as media:
+        reader = MediaObjectReader(storage_profile=input_profile, max_attempts=config.execution.chunk_download_attempts)
+        try:
+            chunk_local = str(media.enter_context(reader.local_path(chunk.chunk_mp4_uri, directory=tmp)))
+        except MediaObjectError as exc:
+            return failed_chunk("chunk-stage", f"Chunk MP4 unavailable: {exc}")
 
         # cut_plan probes the PTS index once from chunk_local, then runs one ffmpeg per cut
         # and hands each record to `finish` as soon as that cut completes.

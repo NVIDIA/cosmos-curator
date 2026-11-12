@@ -19,7 +19,7 @@ from cosmos_curator.next.media.ffmpeg import VideoMetadata
 from cosmos_curator.next.recipes.video_cut import fixed_stride, pipeline
 from cosmos_curator.next.recipes.video_cut.config import ResolvedVideoCutConfig, resolve_config_data
 from cosmos_curator.next.recipes.video_cut.contracts import INPUT_SCHEMA, make_source_id
-from cosmos_curator.next.utils import source_objects
+from cosmos_curator.next.utils import media_reader
 from tests.cosmos_curator.next.recipes.video_cut.conftest import probed_source
 
 _URI = "s3://test-bucket/source.mp4"
@@ -44,9 +44,12 @@ def downloads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
         s3=SimpleNamespace(
             head_object=lambda **_: {"ContentLength": 5}, generate_presigned_url=lambda *_, **__: _SIGNED
         ),
+        stat=lambda _: SimpleNamespace(size_bytes=5),
         download_to_path=download,
     )
     monkeypatch.setattr(fixed_stride, "s3_client", lambda _: client)
+    monkeypatch.setattr(media_reader, "get_storage_client", lambda *_a, **_k: client)
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _: None)
     return downloaded
 
 
@@ -103,6 +106,22 @@ def test_remote_failure_falls_back_to_one_local_probe(
     assert len(downloads) == 1
     assert not downloads[0].exists()
     assert (row["error_stage"], row["source_size_bytes"], len(row["spans"])) == (None, 5, 3)
+
+
+def test_fallback_limit_can_be_raised_without_a_terminal_outcome(
+    config: ResolvedVideoCutConfig, downloads: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A disk staging cap fails the attempt, leaving the source eligible with a higher limit."""
+    monkeypatch.setattr(fixed_stride, "probe_video_source", Mock(side_effect=ProbeError("HTTP probe failed")))
+    monkeypatch.setattr(fixed_stride, "probe_video_path", lambda *_a, **_k: _METADATA)
+    limited = resolve_config_data(config.model_dump(mode="json"), overrides=["execution.source_max_bytes=4"])
+    with pytest.raises(media_reader.MediaSizeLimitError):
+        _cut(limited)
+    assert downloads == []
+    resumed = resolve_config_data(limited.model_dump(mode="json"), overrides=["execution.source_max_bytes=5"])
+    assert _cut(resumed)["error_stage"] is None
+    assert len(downloads) == 1
+    assert not downloads[0].exists()
 
 
 @pytest.mark.parametrize("probe_cpus", [0.25, 1.0])
@@ -197,16 +216,20 @@ def test_only_unreadable_objects_are_terminal(
             head_bucket=head_bucket,
             generate_presigned_url=lambda *_, **__: _SIGNED,
         ),
+        stat=(lambda _: fail()) if remote else (lambda _: SimpleNamespace(size_bytes=5)),
         download_to_path=fail,
     )
     monkeypatch.setattr(fixed_stride, "s3_client", lambda _: client)
-    monkeypatch.setattr(source_objects, "s3_client", lambda _: client)
+    monkeypatch.setattr(media_reader, "get_storage_client", lambda *_a, **_k: client)
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _: None)
+    monkeypatch.setattr(media_reader, "s3_client", lambda _: client)
     monkeypatch.setattr(fixed_stride, "probe_video_source", inconclusive)
     if terminal:
         row = _cut(config)
-        assert (row["error_stage"], row["error_message"]) == ("source-read", f"S3 source unavailable: {code}")
+        assert row["error_stage"] == "source-read"
+        assert code in row["error_message"]
     else:
-        with pytest.raises(ClientError):
+        with pytest.raises((media_reader.MediaTransportError, media_reader.MediaSystemicError)):
             _cut(config)
 
 

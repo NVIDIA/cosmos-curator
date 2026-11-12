@@ -225,6 +225,14 @@ class ExecutionConfig(AppendExecutionConfig):
     """
 
     probe_timeout_s: int = Field(default=120, ge=1)
+    media_attempts: int = Field(
+        default=3, ge=1, description="Attempts per source download for transient storage faults."
+    )
+    source_max_bytes: int = Field(
+        default=8 * 1024**3,
+        ge=1,
+        description="Maximum source download size (8 GiB by default). Exceeding it fails the attempt; raise to resume.",
+    )
     fixed_stride: FixedStrideExecutionConfig = Field(default_factory=FixedStrideExecutionConfig)
     transnetv2: TransNetV2ExecutionConfig = Field(default_factory=TransNetV2ExecutionConfig)
 

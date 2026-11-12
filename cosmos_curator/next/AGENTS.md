@@ -36,6 +36,12 @@ or measured performance, rather than every historical implementation choice.
 Scope extractions and adoptions to the task. Document shared assumptions and guarantees; extend the contract explicitly
 when semantics change, with tests for new and existing consumers.
 
+For media access, reuse [`MediaObjectReader`](utils/media_reader.py). `read` handles capped byte reads and optional
+size/checksum validation; `local_path` borrows a local file or stages a remote source for one worker-local context.
+Only `MediaTransportError` is retried inside the reader. Recipes map `MediaObjectError` to their terminal outcomes
+and propagate `MediaSystemicError`; propagate `MediaSizeLimitError` too when the cap is execution tuning that can
+be raised on resume. Specialized probes use `classify_media_error` rather than maintaining provider error-code lists.
+
 For checkpointing and recovery, `video_transcode` and `video_embed` (enrichment), `video_cut` (append), and their shared
 components are the canonical reference. Migrate other recipes and older recovery helpers toward that pattern, but check
 the [extensions it lacks](../../docs/curator/design/curator-next-checkpoint-recovery.md#expansion-across-curator-next)

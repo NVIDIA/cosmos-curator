@@ -86,7 +86,7 @@ def test_download_size_and_missing_errors(work_rows: list[dict[str, Any]]) -> No
     assert download_clip(row, max_attempts=1)["clip_bytes"] == b"mp4"
     changed = download_clip(row | {"clip_size_bytes": 4}, max_attempts=1)
     assert changed["clip_id"] == row["clip_id"]
-    assert changed["error_type"] == "MediaObjectError"
+    assert changed["error_type"] == "MediaIntegrityError"
     assert changed["clip_bytes"] is None
     Path(row["clip_uri"]).unlink()
     missing = download_clip(row, max_attempts=1)

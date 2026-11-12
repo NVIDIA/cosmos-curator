@@ -48,6 +48,7 @@ _MAP_RETRY_PATTERNS: list[str] = [
     "EndpointConnectionError",
     "ReadTimeoutError",
     "IncompleteRead",
+    "MediaTransportError",
     # Inconclusive media runs from cosmos_curator.next.media.failures. Ray matches the
     # raised class's own name, so every retryable media failure is named here.
     "ProbeError",

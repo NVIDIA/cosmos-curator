@@ -48,12 +48,12 @@ from cosmos_curator.next.recipes.multimodal_caption.ego_context import (
 from cosmos_curator.next.recipes.multimodal_caption.ego_context_adapter import append_ego_context_batch
 from cosmos_curator.next.recipes.video_caption.inference import (
     ItemMediaError,
-    SharedMediaError,
     canonicalize_llm_batch,
     caption_llm_postprocess,
     caption_llm_preprocess,
     fetch_media_batch,
 )
+from cosmos_curator.next.utils.media_reader import MediaSystemicError
 from tests.cosmos_curator.core.sensors.test_utils import McapSample, write_protobuf_mcap
 
 _SCHEMA_NAME = "foxglove.PoseInFrame"
@@ -592,9 +592,9 @@ def test_adapter_skips_prior_camera_failure_and_propagates_shared_storage(
     monkeypatch.setattr(
         ego_context_adapter,
         "read_and_validate_media",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(SharedMediaError("credentials")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(MediaSystemicError("credentials")),
     )
-    with pytest.raises(SharedMediaError, match="credentials"):
+    with pytest.raises(MediaSystemicError, match="credentials"):
         append_ego_context_batch(
             batch,
             storage_profile="default",
@@ -881,6 +881,28 @@ def test_adapter_translates_empty_in_span_context(tmp_path: Path) -> None:
     assert row["context_digest"] is None
 
 
+@pytest.mark.parametrize("recorded_size", [0, -1])
+def test_adapter_labels_invalid_ego_recorded_size(recorded_size: int) -> None:
+    """Invalid MCAP sizes use the same item-error path as invalid camera descriptors."""
+    row = append_ego_context_batch(
+        _adapter_batch(media_size_bytes=recorded_size),
+        storage_profile="default",
+        attempts=1,
+        schema_name=_SCHEMA_NAME,
+        protobuf_mapping=_MAPPING,
+        topic=_TOPIC,
+        frame=_FRAME,
+        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+        prompt_template="context={ego_trajectory_context}",
+        build_context=build_ego_trajectory_absolute_poses,
+    ).to_pylist()[0]
+
+    assert row["download_error_type"] == "ItemMediaError"
+    assert row["download_error_message"] == f"Ego MCAP: recorded size must be positive, got {recorded_size} bytes"
+    assert row["rendered_prompt"] is None
+    assert row["context_digest"] is None
+
+
 def test_adapter_labels_ego_integrity_failure(tmp_path: Path) -> None:
     """Ego descriptor failures identify MCAP media without changing camera diagnostics."""
     media_path = tmp_path / "integrity.mcap"
@@ -901,7 +923,9 @@ def test_adapter_labels_ego_integrity_failure(tmp_path: Path) -> None:
     ).to_pylist()[0]
 
     assert row["download_error_type"] == "ItemMediaError"
-    assert row["download_error_message"] == "Expected 2 Ego MCAP bytes but downloaded 1"
+    assert row["download_error_message"] == (
+        f"Ego MCAP: Media size mismatch for {media_path}: expected 2 bytes, received 1"
+    )
     assert row["rendered_prompt"] is None
     assert row["context_digest"] is None
 
@@ -909,8 +933,8 @@ def test_adapter_labels_ego_integrity_failure(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("media_location", "expected_message"),
     [
-        ("/does/not/exist.mcap", "Ego MCAP object is unavailable"),
-        ("https://example.com/ego.mcap", "Unsupported Ego MCAP URI scheme: https"),
+        ("/does/not/exist.mcap", "media object is missing"),
+        ("https://example.com/ego.mcap", "unsupported local media URI scheme 'https'"),
     ],
 )
 def test_adapter_labels_ego_read_failures(media_location: str, expected_message: str) -> None:
@@ -929,7 +953,9 @@ def test_adapter_labels_ego_read_failures(media_location: str, expected_message:
     ).to_pylist()[0]
 
     assert row["download_error_type"] == "ItemMediaError"
-    assert row["download_error_message"] == expected_message
+    assert row["download_error_message"].startswith("Ego MCAP: ")
+    assert expected_message in row["download_error_message"]
+    assert media_location in row["download_error_message"]
     assert row["rendered_prompt"] is None
     assert row["context_digest"] is None
 

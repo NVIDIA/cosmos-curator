@@ -81,21 +81,22 @@ def artifact_uri(location: str) -> str:
 
 
 @lru_cache(maxsize=8)
-def _s3_client(profile: str, *, overwrite: bool = False) -> S3Client:
+def s3_client(profile: str, *, overwrite: bool = False) -> S3Client:
+    """Reuse an S3 client within a worker process, including for listing and presigned probes."""
     return S3Client(get_s3_client_config(profile, can_overwrite=overwrite))
 
 
 def download_bytes(source_uri: str, *, storage_profile: str) -> bytes:
     """Read local or S3 object bytes with cached worker credentials."""
     if source_uri.startswith("s3://"):
-        return _s3_client(storage_profile).download_object_as_bytes(S3Prefix(source_uri))
+        return s3_client(storage_profile).download_object_as_bytes(S3Prefix(source_uri))
     return local_media_path(source_uri).read_bytes()
 
 
 def upload_bytes(payload: bytes, destination_uri: str, *, storage_profile: str) -> None:
     """Atomically replace a local or S3 destination on task replay."""
     if destination_uri.startswith("s3://"):
-        _s3_client(storage_profile, overwrite=True).upload_bytes(S3Prefix(destination_uri), payload)
+        s3_client(storage_profile, overwrite=True).upload_bytes(S3Prefix(destination_uri), payload)
     else:
         write_media(destination_uri, payload, storage_profile=storage_profile)
 

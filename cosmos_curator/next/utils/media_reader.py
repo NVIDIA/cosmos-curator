@@ -13,47 +13,62 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Capped, retrying reads of per-row media objects, plus the fault taxonomy for them.
+"""Media reads and worker-local file staging with one retry and failure policy.
 
-Reach for :mod:`cosmos_curator.next.utils.local_uri` to resolve what filesystem
-path a location names, and :mod:`cosmos_curator.next.utils.storage` to move bytes
-to and from one: those helpers are stateless and single-shot, and a backend
-failure reaches the caller as whatever the backend raised.
+Reuse a ``MediaObjectReader`` within a worker. Read small objects into bytes,
+optionally checking their immutable descriptor::
 
-Reach for this module when the bytes are a per-row media object pulled by a
-pipeline worker. That read carries three obligations a plain download helper must
-not take on, which is why it sits behind its own boundary:
+    payload = reader.read(uri, max_bytes=64 * 1024**2, expected_size=size, expected_sha256=digest)
 
-* a size ceiling enforced from the store's metadata BEFORE the transfer, so one
-  mis-populated URI cannot exhaust the worker's heap and cost every other row
-  that worker was holding;
-* a verdict on every failure, as one of the :class:`MediaReadError` subclasses,
-  so the caller can choose between dropping this row, spending a retry, and
-  failing the whole run without re-deriving each backend's error vocabulary;
-* a measurement of what those reads cost, because the retries happen INSIDE one
-  call: a timer wrapped around :meth:`MediaObjectReader.read` reports a clip
-  that succeeded on its third attempt as one slow transfer, and cannot see the
-  attempt count at all. Only the reader can separate the two, so it does, and
-  :meth:`MediaObjectReader.transport_stats` hands the terms back separately.
-  Nothing here logs them: a shared reader cannot know the right cadence for
-  every recipe on it, so reporting stays with the caller.
+For FFmpeg and other seekable-file consumers, borrow a local file or download a
+remote object into a temporary directory::
 
-Serving those obligations also makes a reader stateful and long-lived - it
-retries, it caches a storage client per backend across calls, and it accumulates
-what those calls cost - which the location and byte helpers next door
-deliberately are not.
+    with reader.local_path(uri, directory=scratch_directory) as path:
+        metadata = probe_video_path(path)
+
+Consume the path inside the context on the same worker. The reader removes its
+remote staging files, including after a failure; it never deletes local sources.
+S3 file downloads retain the storage client's multipart transfer.
+
+A metadata lookup precedes transfer, even when the caller knows the expected
+size. Limits are checked again on delivered bytes. This rejects most oversized
+objects before allocating their payload, but is not a hard heap/disk quota when
+metadata is missing or an object changes during transfer. Inputs are assumed
+immutable; expected sizes and checksums validate that assumption.
+
+``MediaObjectError`` identifies an unusable item. ``MediaTransportError`` alone
+consumes the bounded retry budget. ``MediaSystemicError`` stops immediately.
+Recipes own terminal-row policy: a source size limit can fail an attempt while a
+clip size limit can reject one item. Specialized access paths, such as remote
+probes, use ``classify_media_error`` to share the same failure vocabulary.
+
+S3 bare 404s require a successful HeadBucket before they become object errors.
+An unavailable bucket, denied bucket probe, or HEAD 403 fails the run instead of
+persisting missing-object rows. This deliberately requires bucket visibility to
+confirm ambiguous absence. Named missing/archived object errors need no probe.
+
+``transport_stats`` separates delivered transfers from retry/backoff cost.
+Credential profiles, clients, and statistics are worker-local; the reader is
+picklable and replacement workers rebuild their clients. URI parsing and
+single-shot storage operations remain in ``local_uri`` and ``storage``.
 """
 
 import errno
+import stat
 import threading
 import time
-from typing import Final
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Final, Literal
 from urllib.parse import urlsplit
 
 import attrs
 import tenacity
 from azure.core.exceptions import ClientAuthenticationError, ResourceNotFoundError
-from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 
 from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.core.utils.storage.storage_utils import (
@@ -63,6 +78,7 @@ from cosmos_curator.core.utils.storage.storage_utils import (
     path_to_prefix,
 )
 from cosmos_curator.next.utils.local_uri import local_media_path
+from cosmos_curator.next.utils.storage import s3_client
 
 # Errno values that report the URI itself is unusable as a location, rather than
 # a transfer that went wrong: too long to be a path, a path component that is
@@ -70,15 +86,17 @@ from cosmos_curator.next.utils.local_uri import local_media_path
 # never by ``OSError``, because a transient network fault is an ``OSError`` too.
 _UNUSABLE_LOCATION_ERRNOS: Final = frozenset({errno.ENAMETOOLONG, errno.ENOTDIR, errno.EINVAL})
 
-# S3 error codes that name one key rather than the bucket or credentials. Both
-# boto's modeled names and the generic HeadObject spellings are object-local.
-_OBJECT_S3_ERROR_CODES: Final = frozenset({"404", "NoSuchKey", "NotFound"})
+# A bare HEAD 404 can also mean a missing bucket. Confirm the bucket before
+# treating it as an object outcome; named GET errors need no extra request.
+_OBJECT_S3_ERROR_CODES: Final = frozenset({"NoSuchKey", "NoSuchObject", "InvalidObjectState"})
+_AMBIGUOUS_S3_ERROR_CODES: Final = frozenset({"404", "NotFound"})
 
 # S3 error codes that describe the whole request path rather than one key:
 # rejected or expired credentials, a bucket that does not exist, a disabled
 # account. Retrying any of them re-sends an identically doomed request.
 _SYSTEMIC_S3_ERROR_CODES: Final = frozenset(
     {
+        "403",
         "AccessDenied",
         "AllAccessDisabled",
         "AuthorizationHeaderMalformed",
@@ -128,6 +146,23 @@ class MediaReadError(Exception):
 
 class MediaObjectError(MediaReadError):
     """Refuse one object deterministically, so a retry would fail identically."""
+
+
+class MediaSizeLimitError(MediaObjectError):
+    """The object exceeds the caller's limit; source recipes may raise instead of recording a terminal row."""
+
+
+class MediaIntegrityError(MediaObjectError):
+    """Complete bytes disagree with an immutable media descriptor."""
+
+    def __init__(self, message: str, code: Literal["size_mismatch", "sha256_mismatch"]) -> None:
+        """Expose a stable reason for recipes that distinguish descriptor failures."""
+        super().__init__(message)
+        self.code = code
+
+    def __reduce__(self) -> tuple[type[Exception], tuple[str, str]]:
+        """Carry both message and reason through Ray's exception serialization."""
+        return type(self), (str(self), self.code)
 
 
 class MediaTransportError(MediaReadError):
@@ -237,7 +272,7 @@ class _TransportMeter:
 
 @attrs.frozen
 class MediaObjectReader:
-    """Read a stored media object into memory under a hard byte ceiling.
+    """Read media bytes or stage a source file with preflight size checks.
 
     Owns the transport for one storage profile: it resolves a storage client per
     backend, caches it for its own lifetime, refuses an oversized object before
@@ -340,12 +375,22 @@ class MediaObjectReader:
         """
         return self._meter.snapshot()
 
-    def read(self, uri: str, *, max_bytes: int) -> bytes:
+    def read(
+        self,
+        uri: str,
+        *,
+        max_bytes: int,
+        expected_size: int | None = None,
+        expected_sha256: str | None = None,
+    ) -> bytes:
         """Return the object's complete bytes, recording what the read cost.
 
         Args:
             uri: Local path, ``file://``, ``s3://``, or ``az://`` object URI.
             max_bytes: Ceiling on the object's size.
+            expected_size: Exact byte count from an immutable descriptor, when known.
+                This is checked after reading and does not replace the preflight stat.
+            expected_sha256: SHA-256 of the complete bytes, when known.
 
         Returns:
             The object's bytes, at least one and at most ``max_bytes``.
@@ -374,6 +419,82 @@ class MediaObjectReader:
         if max_bytes < 1:
             msg = f"max_bytes must be at least 1, got {max_bytes}"
             raise ValueError(msg)
+        if expected_size is not None and expected_size < 1:
+            msg = f"expected_size must be at least 1, got {expected_size}"
+            raise ValueError(msg)
+
+        def read_once() -> bytes:
+            data = self._read_once(uri, max_bytes=max_bytes)
+            if expected_size is not None and len(data) != expected_size:
+                msg = f"Media size mismatch for {uri}: expected {expected_size} bytes, received {len(data)}"
+                raise MediaIntegrityError(msg, code="size_mismatch")
+            if expected_sha256 is not None and sha256(data).hexdigest() != expected_sha256:
+                msg = f"Media SHA-256 differs from the expected digest for {uri}"
+                raise MediaIntegrityError(msg, code="sha256_mismatch")
+            return data
+
+        return self._transfer(read_once, size_bytes=len)
+
+    @contextmanager
+    def local_path(
+        self, uri: str, *, max_bytes: int | None = None, directory: str | Path | None = None
+    ) -> Iterator[Path]:
+        """Borrow a local source or stage a remote source for the duration of the context.
+
+        Remote downloads use the storage client's file transfer (multipart on S3)
+        and the same retry and failure policy as ``read``. Temporary files are
+        removed on success or failure. Local files are validated and borrowed,
+        never copied or deleted. Paths must be consumed in the same worker.
+
+        ``max_bytes=None`` allows large disk-backed sources without a byte cap.
+        A cap is checked before and after a download; it is not a disk quota.
+        Local borrowed files do not contribute to transport statistics.
+        """
+        if max_bytes is not None and max_bytes < 1:
+            msg = f"max_bytes must be at least 1, got {max_bytes}"
+            raise ValueError(msg)
+        if not is_remote_path(uri):
+            size = self._size_bytes(uri)
+            if size is not None:
+                _require_usable_size(uri, size, max_bytes)
+            yield local_media_path(uri)
+            return
+
+        with TemporaryDirectory(prefix="curator_media_", dir=directory) as temporary:
+            path = Path(temporary) / "media"
+
+            def download_once() -> int:
+                size = self._size_bytes(uri)
+                if size is not None:
+                    _require_usable_size(uri, size, max_bytes)
+                try:
+                    self._client(uri).download_to_path(path_to_prefix(uri), path)
+                except Exception as exc:
+                    path.unlink(missing_ok=True)
+                    failure = classify_media_error(uri, exc, storage_profile=self.storage_profile)
+                    if (
+                        isinstance(exc, OSError)
+                        and isinstance(failure, MediaObjectError)
+                        and _client_error_of(exc) is None
+                        and _resource_not_found_error_of(exc) is None
+                    ):
+                        # A local destination failure cannot establish that the remote object is missing.
+                        msg = f"Could not stage media from {uri} at {path}: {exc}"
+                        raise MediaSystemicError(msg) from exc
+                    raise failure from exc
+                try:
+                    delivered_size = path.stat().st_size
+                except OSError as exc:
+                    msg = f"Could not inspect staged media from {uri} at {path}: {exc}"
+                    raise MediaSystemicError(msg) from exc
+                _require_usable_size(uri, delivered_size, max_bytes)
+                return delivered_size
+
+            self._transfer(download_once, size_bytes=lambda size: size)
+            yield path
+
+    def _transfer[T](self, operation: Callable[[], T], *, size_bytes: Callable[[T], int]) -> T:
+        """Retry and measure a byte read or file download with one shared policy."""
         retrying = tenacity.Retrying(
             stop=tenacity.stop_after_attempt(self.max_attempts),
             wait=tenacity.wait_exponential(
@@ -383,59 +504,28 @@ class MediaObjectReader:
             retry=tenacity.retry_if_exception_type(MediaTransportError),
             reraise=True,
         )
-        # Started here rather than inside the retry wrapper, because the whole
-        # point is the difference between the two: this clock spans every
-        # attempt and every backoff, the inner one spans a single attempt.
+
+        def timed_attempt() -> tuple[T, float]:
+            started = time.monotonic()
+            try:
+                result = operation()
+            except Exception:
+                self._meter.record_failed_attempt()
+                raise
+            return result, time.monotonic() - started
+
         started = time.monotonic()
         try:
-            data, transport_seconds = retrying(self._timed_read_once, uri, max_bytes=max_bytes)
-        except MediaReadError:
-            # No attempt delivered bytes, so the entire call is undelivered
-            # time. The attempts themselves were charged one at a time as each
-            # one raised, which is why none is added here.
+            result, transport_seconds = retrying(timed_attempt)
+        except Exception:
             self._meter.record_undelivered(seconds=time.monotonic() - started)
             raise
-        # The second term is a RESIDUAL, not a second measurement: subtracting
-        # the delivering attempt from the call's wall time leaves the failed
-        # attempts, the backoff between them, and the retry bookkeeping, with no
-        # interval counted twice and none unaccounted for. Deriving it instead
-        # of timing it is what keeps the two terms from disagreeing.
         self._meter.record_delivered(
-            nbytes=len(data),
+            nbytes=size_bytes(result),
             transport_seconds=transport_seconds,
             undelivered_seconds=time.monotonic() - started - transport_seconds,
         )
-        return data
-
-    def _timed_read_once(self, uri: str, *, max_bytes: int) -> tuple[bytes, float]:
-        """Perform one attempt, returning its bytes beside how long that attempt took.
-
-        Args:
-            uri: The object URI, as :meth:`read` received it.
-            max_bytes: Ceiling on the object's size.
-
-        Returns:
-            The delivered bytes, and the seconds this one attempt spent on them.
-
-        Raises:
-            MediaReadError: Whatever the attempt raised, after charging it.
-
-        """
-        started = time.monotonic()
-        try:
-            data = self._read_once(uri, max_bytes=max_bytes)
-        except Exception:
-            # Broader than this module's own taxonomy on purpose. The count
-            # means "an attempt ran and delivered nothing", which is true of any
-            # exception, so a raise some later edit forgets to classify still
-            # shows up in the attempt total instead of vanishing from it.
-            self._meter.record_failed_attempt()
-            raise
-        # The duration and the bytes leave in ONE expression, which is what
-        # makes success-only counting structural rather than a matter of
-        # statement order: an attempt that raised never reaches this line, so no
-        # later rearrangement can hand its duration to the transport term.
-        return data, time.monotonic() - started
+        return result
 
     def _read_once(self, uri: str, *, max_bytes: int) -> bytes:
         """Perform one full attempt: size check, then transfer, then verify."""
@@ -461,11 +551,15 @@ class MediaObjectReader:
             try:
                 return client.stat(path_to_prefix(uri)).size_bytes
             except Exception as e:
-                raise _classified(uri, e) from e
+                raise classify_media_error(uri, e, storage_profile=self.storage_profile) from e
         try:
-            return local_media_path(uri).stat().st_size
+            metadata = local_media_path(uri).stat()
         except Exception as e:
-            raise _classified(uri, e) from e
+            raise classify_media_error(uri, e, storage_profile=self.storage_profile) from e
+        if not stat.S_ISREG(metadata.st_mode):
+            msg = f"media URI does not name a regular file: {uri}"
+            raise MediaObjectError(msg)
+        return metadata.st_size
 
     def _download(self, uri: str) -> bytes:
         """Transfer the object's bytes, classifying any failure."""
@@ -474,11 +568,11 @@ class MediaObjectReader:
             try:
                 return client.download_object_as_bytes(path_to_prefix(uri))
             except Exception as e:
-                raise _classified(uri, e) from e
+                raise classify_media_error(uri, e, storage_profile=self.storage_profile) from e
         try:
             return local_media_path(uri).read_bytes()
         except Exception as e:
-            raise _classified(uri, e) from e
+            raise classify_media_error(uri, e, storage_profile=self.storage_profile) from e
 
     def _client(self, uri: str) -> StorageClient:
         """Return the cached client for this URI's backend, building it on first use."""
@@ -510,17 +604,19 @@ class MediaObjectReader:
             return client
 
 
-def _require_usable_size(uri: str, size_bytes: int, max_bytes: int) -> None:
+def _require_usable_size(uri: str, size_bytes: int, max_bytes: int | None) -> None:
     """Raise :class:`MediaObjectError` unless the size is within (0, ``max_bytes``]."""
-    if size_bytes == 0:
+    if size_bytes <= 0:
         msg = f"media object is empty: {uri}"
         raise MediaObjectError(msg)
-    if size_bytes > max_bytes:
+    if max_bytes is not None and size_bytes > max_bytes:
         msg = f"media object is {size_bytes} bytes, above the {max_bytes}-byte limit: {uri}"
-        raise MediaObjectError(msg)
+        raise MediaSizeLimitError(msg)
 
 
-def _classified(uri: str, error: Exception) -> MediaReadError:
+def classify_media_error(  # noqa: PLR0911 -- explicit precedence across storage failure classes
+    uri: str, error: Exception, *, storage_profile: str = "default"
+) -> MediaReadError:
     """Map a backend exception onto the object / transport / systemic trichotomy.
 
     Ordering is part of the contract: local permissions, remote authorization,
@@ -533,13 +629,15 @@ def _classified(uri: str, error: Exception) -> MediaReadError:
     ends an attempt or receives another policy. This reader never creates a
     terminal row.
     """
+    if isinstance(error, MediaReadError):
+        return error
     credential_error = _credential_error_of(error)
     if credential_error is not None:
         return _classified_credential_error(uri, credential_error)
 
     client_error = _client_error_of(error)
     azure_error = _resource_not_found_error_of(error)
-    provider_failure = _classified_provider_resource(uri, client_error, azure_error)
+    provider_failure = _classified_provider_resource(uri, client_error, azure_error, storage_profile=storage_profile)
     if provider_failure is not None:
         return provider_failure
 
@@ -597,6 +695,8 @@ def _classified_provider_resource(
     uri: str,
     client_error: ClientError | None,
     azure_error: ResourceNotFoundError | None,
+    *,
+    storage_profile: str,
 ) -> MediaReadError | None:
     """Return the classification for a recognized provider resource code."""
     if client_error is not None:
@@ -605,8 +705,10 @@ def _classified_provider_resource(
             msg = f"media read rejected with {code} for {uri}; the read path itself is unusable"
             return MediaSystemicError(msg)
         if code in _OBJECT_S3_ERROR_CODES:
-            msg = f"media object is missing: {uri} (S3 {code})"
+            msg = f"media object is missing or archived: {uri} (S3 {code})"
             return MediaObjectError(msg)
+        if code in _AMBIGUOUS_S3_ERROR_CODES:
+            return _classify_s3_not_found(uri, storage_profile=storage_profile)
 
     if azure_error is not None:
         code = getattr(azure_error, "error_code", None)
@@ -618,6 +720,33 @@ def _classified_provider_resource(
             msg = f"media object is missing: {uri} (Azure {detail})"
             return MediaObjectError(msg)
     return None
+
+
+def _classify_s3_not_found(uri: str, *, storage_profile: str) -> MediaReadError:
+    """Require positive bucket evidence before a bare 404 becomes terminal data."""
+    bucket = urlsplit(uri).netloc
+    try:
+        client = s3_client(storage_profile)
+    except Exception as exc:  # noqa: BLE001 -- profile resolution is a systemic setup failure
+        return MediaSystemicError(
+            f"Could not resolve storage profile {storage_profile!r} to check bucket {bucket!r}: {exc}"
+        )
+    try:
+        client.s3.head_bucket(Bucket=bucket)
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        message = f"Cannot establish object absence in bucket {bucket!r}: HeadBucket returned {code}"
+        if code in _SYSTEMIC_S3_ERROR_CODES | _AMBIGUOUS_S3_ERROR_CODES:
+            return MediaSystemicError(message)
+        return MediaTransportError(message)
+    except (BotoCoreError, OSError) as exc:
+        # Bucket probing is optional evidence. A failed probe must never turn
+        # the original ambiguous object response into a permanent row error.
+        credential_error = _credential_error_of(exc)
+        if credential_error is not None:
+            return _classified_credential_error(uri, credential_error)
+        return MediaTransportError(f"Could not check bucket {bucket!r}: {exc}")
+    return MediaObjectError(f"media object is missing: {uri} (S3 404; bucket exists)")
 
 
 def _names_no_readable_object(error: Exception) -> bool:

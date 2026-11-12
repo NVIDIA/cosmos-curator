@@ -12,6 +12,7 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 import ray.data.llm as ray_data_llm
+import tenacity
 from botocore.exceptions import ClientError
 from ray.llm._internal.batch.stages import prepare_multimodal_stage
 
@@ -29,13 +30,13 @@ from cosmos_curator.next.recipes.video_caption.contracts import (
 from cosmos_curator.next.recipes.video_caption.inference import (
     CaptionRequest,
     MediaColumns,
-    SharedMediaError,
     canonicalize_llm_batch,
     caption_llm_postprocess,
     caption_llm_preprocess,
     fetch_media_batch,
 )
 from cosmos_curator.next.recipes.video_transcode.contracts import CLIP_SCHEMA
+from cosmos_curator.next.utils import media_reader
 
 _CLIP_MEDIA = MediaColumns(uri="clip_uri", size="clip_size_bytes")
 # Rows as the shared enrichment reader yields them for READ_COLUMNS.
@@ -97,9 +98,9 @@ def test_media_fetch_uses_exact_bytes_and_cross_node_data_url(tmp_path: Path) ->
 @pytest.mark.parametrize(
     ("uri", "size", "message"),
     [
-        ("/does/not/exist.mp4", 10, "unavailable"),
-        ("existing", 99, "Expected 99 MP4 bytes"),
-        ("https://example.com/clip.mp4", 10, "Unsupported MP4 URI scheme"),
+        ("/does/not/exist.mp4", 10, "missing"),
+        ("existing", 99, "expected 99 bytes"),
+        ("https://example.com/clip.mp4", 10, "does not name a readable object"),
     ],
 )
 def test_item_media_failures_become_rows(
@@ -130,6 +131,37 @@ def test_item_media_failures_become_rows(
     assert message in fetched["download_error_message"]
 
 
+def test_invalid_recorded_sizes_do_not_stop_valid_rows(tmp_path: Path) -> None:
+    """Bad row descriptors become item errors while later rows still receive media."""
+    payload = b"clip"
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(payload)
+    source = pa.Table.from_pylist(
+        [
+            {
+                "fragment_id": 0,
+                "row_offset": index,
+                "clip_id": f"clip-{index}",
+                "clip_uri": str(clip) if size > 0 else "/unused.mp4",
+                "clip_size_bytes": size,
+            }
+            for index, size in enumerate((0, -1, len(payload)))
+        ],
+        schema=_WORK_SCHEMA,
+    )
+
+    rows = fetch_media_batch(source, media=_CLIP_MEDIA, storage_profile="default", attempts=1).to_pylist()
+
+    assert [row["clip_id"] for row in rows] == ["clip-0", "clip-1", "clip-2"]
+    for row, size in zip(rows[:2], (0, -1), strict=True):
+        assert row["video_data_url"] is None
+        assert row["download_error_type"] == "ItemMediaError"
+        assert row["download_error_message"] == f"MP4: recorded size must be positive, got {size} bytes"
+    assert rows[2]["video_data_url"] == f"data:video/mp4;base64,{base64.b64encode(payload).decode('ascii')}"
+    assert rows[2]["download_error_type"] is None
+    assert rows[2]["download_error_message"] is None
+
+
 def test_shared_media_failure_stops_the_batch(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated shared filesystem failures stop processing instead of becoming rows."""
     source = pa.Table.from_pylist(
@@ -138,17 +170,18 @@ def test_shared_media_failure_stops_the_batch(monkeypatch: pytest.MonkeyPatch) -
     )
     attempts = 0
 
-    def unavailable(uri: str, *, storage_profile: str, media_label: str) -> bytes:
-        del uri, storage_profile, media_label
+    def unavailable(_reader: object, uri: str) -> bytes:
+        del uri
         nonlocal attempts
         attempts += 1
         msg = "shared mount unavailable"
-        raise OSError(msg)
+        raise media_reader.MediaTransportError(msg)
 
-    monkeypatch.setattr(inference, "_read_clip", unavailable)
-    monkeypatch.setattr(inference.time, "sleep", lambda _: None)
+    monkeypatch.setattr(media_reader.MediaObjectReader, "_download", unavailable)
+    monkeypatch.setattr(media_reader.MediaObjectReader, "_size_bytes", lambda *_: 1)
+    monkeypatch.setattr(tenacity.nap.time, "sleep", lambda _: None)
 
-    with pytest.raises(SharedMediaError, match="after 3 attempt"):
+    with pytest.raises(media_reader.MediaTransportError, match="shared mount unavailable"):
         fetch_media_batch(
             source,
             media=_CLIP_MEDIA,
@@ -170,18 +203,26 @@ def test_transient_s3_client_errors_use_the_retry_budget(
     """Transient service responses retry and can recover within the configured budget."""
     calls = 0
 
-    def flaky_read(uri: str, *, storage_profile: str, media_label: str) -> bytes:
-        del uri, storage_profile, media_label
+    def flaky_read(_prefix: object) -> bytes:
         nonlocal calls
         calls += 1
         if calls < 3:
             raise _s3_client_error(code, status)
         return b"clip"
 
-    monkeypatch.setattr(inference, "_read_clip", flaky_read)
-    monkeypatch.setattr(inference.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        media_reader,
+        "get_storage_client",
+        lambda *_a, **_k: SimpleNamespace(
+            stat=lambda _: SimpleNamespace(size_bytes=4), download_object_as_bytes=flaky_read
+        ),
+    )
+    inference._media_reader.cache_clear()
+    monkeypatch.setattr(tenacity.nap.time, "sleep", lambda _: None)
 
-    payload = inference._read_clip_with_retries("s3://bucket/clip.mp4", storage_profile="default", attempts=3)
+    payload = inference.read_and_validate_media(
+        "s3://bucket/clip.mp4", storage_profile="default", attempts=3, expected_size=4
+    )
 
     assert payload == b"clip"
     assert calls == 3
@@ -191,17 +232,19 @@ def test_permanent_s3_client_error_fails_without_retry(monkeypatch: pytest.Monke
     """Authentication and other permanent shared failures stop the phase immediately."""
     calls = 0
 
-    def denied(uri: str, *, storage_profile: str, media_label: str) -> bytes:
-        del uri, storage_profile, media_label
+    def denied(_prefix: object) -> bytes:
         nonlocal calls
         calls += 1
         code = "AccessDenied"
         raise _s3_client_error(code, 403)
 
-    monkeypatch.setattr(inference, "_read_clip", denied)
+    monkeypatch.setattr(media_reader, "get_storage_client", lambda *_a, **_k: SimpleNamespace(stat=denied))
+    inference._media_reader.cache_clear()
 
-    with pytest.raises(SharedMediaError, match="AccessDenied"):
-        inference._read_clip_with_retries("s3://bucket/clip.mp4", storage_profile="default", attempts=3)
+    with pytest.raises(media_reader.MediaSystemicError, match="AccessDenied"):
+        inference.read_and_validate_media(
+            "s3://bucket/clip.mp4", storage_profile="default", attempts=3, expected_size=4
+        )
     assert calls == 1
 
 

@@ -29,7 +29,14 @@ def test_normalization_and_contract_scope(config: ResolvedVideoCutConfig) -> Non
     raw = config.model_dump(mode="json")
     raw["input"]["uris"] = list(reversed(raw["input"]["uris"])) * 2
     tuned = resolve_config_data(
-        raw, overrides=["execution.rows_per_checkpoint=10", "execution.rows_per_fragment=99", "execution.max_items=2"]
+        raw,
+        overrides=[
+            "execution.rows_per_checkpoint=10",
+            "execution.rows_per_fragment=99",
+            "execution.max_items=2",
+            "execution.source_max_bytes=1234",
+            "execution.media_attempts=5",
+        ],
     )
     assert tuned.execution.max_items == 2
     assert tuned.input == config.input
@@ -120,6 +127,8 @@ def test_root_config_renders_without_discovery(tmp_path: Path, monkeypatch: pyte
         "split.min_duration_s=100.0",
         "execution.rows_per_checkpoint=0",
         "execution.max_items=0",
+        "execution.source_max_bytes=0",
+        "execution.media_attempts=0",
         "execution.fixed_stride.probe_mode=auto",
         "execution.typo=1",
         "kind=video_cut",

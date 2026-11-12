@@ -11,13 +11,11 @@ pool is needed. Spans depend only on the duration.
 """
 
 from collections.abc import Mapping
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 import pyarrow as pa
 import ray
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from cosmos_curator.core.utils.storage.s3_client import S3Prefix
 from cosmos_curator.next.media.failures import MediaError, ProbeError
@@ -30,8 +28,13 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
     media_fields,
     source_result,
 )
-from cosmos_curator.next.recipes.video_cut.sources import unreadable_source_error
-from cosmos_curator.next.utils.source_objects import s3_client
+from cosmos_curator.next.utils.media_reader import (
+    MediaObjectError,
+    MediaObjectReader,
+    MediaSizeLimitError,
+    classify_media_error,
+)
+from cosmos_curator.next.utils.storage import s3_client
 
 
 def probe_source(uri: str, *, execution: ExecutionConfig) -> tuple[VideoMetadata, int]:
@@ -39,7 +42,10 @@ def probe_source(uri: str, *, execution: ExecutionConfig) -> tuple[VideoMetadata
     client = s3_client(execution.storage_profile)
     prefix = S3Prefix(uri)
     timeout = execution.probe_timeout_s
-    size = int(client.s3.head_object(Bucket=prefix.bucket, Key=prefix.prefix)["ContentLength"])
+    try:
+        size = int(client.s3.head_object(Bucket=prefix.bucket, Key=prefix.prefix)["ContentLength"])
+    except (BotoCoreError, ClientError, OSError) as exc:
+        raise classify_media_error(uri, exc, storage_profile=execution.storage_profile) from exc
     signed = client.s3.generate_presigned_url(
         "get_object",
         Params={"Bucket": prefix.bucket, "Key": prefix.prefix},
@@ -50,9 +56,8 @@ def probe_source(uri: str, *, execution: ExecutionConfig) -> tuple[VideoMetadata
     except (MediaError, ProbeError):
         # A remote failure cannot establish whether the source itself is bad.
         pass
-    with TemporaryDirectory(prefix="curator_video_cut_") as directory:
-        path = Path(directory) / "source.mp4"
-        client.download_to_path(prefix, path)
+    reader = MediaObjectReader(storage_profile=execution.storage_profile, max_attempts=execution.media_attempts)
+    with reader.local_path(uri, max_bytes=execution.source_max_bytes) as path:
         return probe_video_path(path, timeout_s=timeout), path.stat().st_size
 
 
@@ -74,11 +79,10 @@ def plan_sources(batch: pa.Table, *, split: FixedStrideConfig, execution: Execut
         uri = source["source_uri"]
         try:
             metadata, size_bytes = probe_source(uri, execution=execution)
-        except ClientError as exc:
-            error = unreadable_source_error(exc, uri, storage_profile=execution.storage_profile)
-            if error is None:
-                raise
-            results.append(error_result(source, **error))
+        except MediaSizeLimitError:
+            raise  # Raising the download cap can resume this source.
+        except MediaObjectError as exc:
+            results.append(error_result(source, error_stage="source-read", error_message=str(exc)))
         except MediaError as exc:
             # Inconclusive ProbeErrors propagate; only a complete local probe settles bad media.
             results.append(error_result(source, error_stage="source-probe", error_message=str(exc)))

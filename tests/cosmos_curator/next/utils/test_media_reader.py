@@ -40,13 +40,17 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from types import SimpleNamespace
 from typing import Final, Never
 
 import attrs
+import botocore.session
 import pytest
 import tenacity
 from azure.core.exceptions import ClientAuthenticationError, ResourceNotFoundError
 from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.parsers import ResponseParserFactory
 
 from cosmos_curator.core.utils.storage.storage_client import StoragePrefix, StorageStat
 from cosmos_curator.next.utils import media_reader
@@ -573,7 +577,7 @@ def test_chained_credential_error_precedes_a_missing_object_wrapper(
     assert client.stat_calls == 1
 
 
-@pytest.mark.parametrize("code", ["404", "NoSuchKey", "NotFound"])
+@pytest.mark.parametrize("code", ["NoSuchKey", "NoSuchObject", "InvalidObjectState"])
 @pytest.mark.parametrize(
     "wrap_error",
     [_direct_error, _one_level_chained_error],
@@ -583,14 +587,17 @@ def test_s3_missing_object_code_is_object_local(
     code: str,
     wrap_error: WrapProviderError,
     install_stat_error_client: InstallStatErrorClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Refuse only the row carrying an S3 missing-key code."""
     client = install_stat_error_client(wrap_error(_s3_client_error(code)))
+    monkeypatch.setattr(media_reader, "s3_client", lambda _: pytest.fail("named object errors need no bucket probe"))
 
     with pytest.raises(media_reader.MediaObjectError, match=rf"is missing.*S3 {code}"):
         media_reader.MediaObjectReader().read("s3://bucket/clips/a.mp4", max_bytes=16)
 
     assert client.stat_calls == 1
+    assert client.download_calls == 0
 
 
 @pytest.mark.parametrize(
@@ -962,3 +969,180 @@ def test_concurrent_reads_lose_no_transport_samples() -> None:
     assert stats.transport_durations == pytest.approx((_STEPS_PER_TRANSPORT * _CLOCK_STEP_S,) * expected_reads)
     assert stats.attempts == expected_reads
     assert stats.delivered_bytes == expected_reads * len(_SCRIPTED_OBJECT_BYTES)
+
+
+@pytest.mark.usefixtures("instant_retry_sleep")
+@pytest.mark.parametrize("object_status", [403, 404])
+@pytest.mark.parametrize("bucket_status", [200, 403, 404, 503])
+def test_bodiless_s3_head_errors_require_bucket_evidence(
+    object_status: int, bucket_status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use botocore's real parser: HEAD has no XML resource code to classify."""
+    model = botocore.session.get_session().get_service_model("s3").operation_model("HeadObject")
+    parser = ResponseParserFactory().create_parser("rest-xml")
+    response = parser.parse({"status_code": object_status, "headers": {}, "body": b""}, model.output_shape)
+    assert response["Error"]["Code"] == str(object_status)
+    client = _FakeMediaClient(stat_result=ClientError(response, "HeadObject"), download_result=b"unused")
+    monkeypatch.setattr(media_reader, "get_storage_client", lambda *_a, **_k: client)
+    bucket_calls = []
+
+    def head_bucket(**kwargs: object) -> None:
+        bucket_calls.append(kwargs)
+        if bucket_status != 200:
+            raise _s3_client_error(str(bucket_status))
+
+    profiles = []
+
+    def s3_client(profile: str) -> object:
+        profiles.append(profile)
+        return SimpleNamespace(s3=SimpleNamespace(head_bucket=head_bucket))
+
+    monkeypatch.setattr(media_reader, "s3_client", s3_client)
+    if object_status == 403 or bucket_status in {403, 404}:
+        error_type = media_reader.MediaSystemicError
+    elif bucket_status == 200:
+        error_type = media_reader.MediaObjectError
+    else:
+        error_type = media_reader.MediaTransportError
+    with pytest.raises(error_type):
+        media_reader.MediaObjectReader(storage_profile="sources", max_attempts=3).read(
+            "s3://bucket/a.mp4", max_bytes=16
+        )
+    attempts = 3 if error_type is media_reader.MediaTransportError else 1
+    assert client.stat_calls == attempts
+    assert client.download_calls == 0
+    assert bucket_calls == ([{"Bucket": "bucket"}] * attempts if object_status == 404 else [])
+    assert profiles == (["sources"] * attempts if object_status == 404 else [])
+
+
+def test_media_descriptor_validation(tmp_path: pathlib.Path) -> None:
+    """Byte-count and checksum checks are shared with every caller and use the delivered bytes."""
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"clip")
+    reader = media_reader.MediaObjectReader()
+    assert reader.read(str(path), max_bytes=8, expected_size=4, expected_sha256=sha256(b"clip").hexdigest()) == b"clip"
+    with pytest.raises(media_reader.MediaIntegrityError) as failure:
+        reader.read(str(path), max_bytes=8, expected_size=5)
+    assert failure.value.code == "size_mismatch"
+    with pytest.raises(media_reader.MediaIntegrityError) as failure:
+        reader.read(str(path), max_bytes=8, expected_sha256=sha256(b"other").hexdigest())
+    assert failure.value.code == "sha256_mismatch"
+    restored = pickle.loads(pickle.dumps(failure.value))  # noqa: S301 -- local exception round-trip, as on Ray
+    assert isinstance(restored, media_reader.MediaIntegrityError)
+    assert str(restored) == str(failure.value)
+    assert restored.code == "sha256_mismatch"
+
+
+@pytest.mark.parametrize("as_uri", [False, True])
+def test_local_path_borrows_and_preserves_local_sources(tmp_path: pathlib.Path, *, as_uri: bool) -> None:
+    """Consumers may fail without deleting a borrowed local source."""
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"clip")
+    uri = source.as_uri() if as_uri else str(source)
+    reader = media_reader.MediaObjectReader()
+
+    def consume() -> None:
+        with reader.local_path(uri) as local:
+            assert local == source
+            message = "consumer failed"
+            raise RuntimeError(message)
+
+    with pytest.raises(RuntimeError, match="consumer failed"):
+        consume()
+    assert source.read_bytes() == b"clip"
+    with pytest.raises(media_reader.MediaSizeLimitError), reader.local_path(uri, max_bytes=1):
+        pytest.fail("oversized source was yielded")
+    with pytest.raises(media_reader.MediaObjectError), reader.local_path(str(tmp_path)):
+        pytest.fail("directory was yielded as a file")
+
+
+@pytest.mark.usefixtures("instant_retry_sleep")
+@pytest.mark.parametrize("consumer_fails", [False, True])
+def test_remote_local_path_retries_streams_and_cleans_up(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, *, consumer_fails: bool
+) -> None:
+    """File staging does not buffer whole sources and never exposes a failed transfer."""
+    paths = []
+
+    def download(_prefix: object, destination: pathlib.Path) -> None:
+        assert not destination.exists()
+        paths.append(destination)
+        if len(paths) == 1:
+            destination.write_bytes(b"partial")
+            message = "interrupted transfer"
+            raise ConnectionError(message)
+        destination.write_bytes(b"complete")
+
+    client = SimpleNamespace(stat=lambda _: StorageStat(size_bytes=8), download_to_path=download)
+    monkeypatch.setattr(media_reader, "get_storage_client", lambda *_a, **_k: client)
+    reader = media_reader.MediaObjectReader(max_attempts=3)
+
+    def consume() -> None:
+        with reader.local_path("s3://bucket/a.mp4", max_bytes=8, directory=tmp_path) as local:
+            assert local.read_bytes() == b"complete"
+            if consumer_fails:
+                message = "consumer failed"
+                raise RuntimeError(message)
+
+    if consumer_fails:
+        with pytest.raises(RuntimeError, match="consumer failed"):
+            consume()
+    else:
+        consume()
+    assert len(paths) == 2
+    assert list(tmp_path.iterdir()) == []
+    stats = reader.transport_stats()
+    assert stats.attempts == 2
+    assert stats.delivered_bytes == 8
+    assert len(stats.transport_durations) == 1
+
+
+@pytest.mark.parametrize("reported_size", [100, None])
+def test_file_staging_enforces_preflight_and_delivered_limits(
+    reported_size: int | None, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An oversized file is rejected and cleaned up even when metadata omits its size."""
+    downloads = []
+
+    def download(_prefix: object, path: pathlib.Path) -> None:
+        downloads.append(path)
+        path.write_bytes(b"too large")
+
+    client = SimpleNamespace(stat=lambda _: StorageStat(size_bytes=reported_size), download_to_path=download)
+    monkeypatch.setattr(media_reader, "get_storage_client", lambda *_a, **_k: client)
+    with (
+        pytest.raises(media_reader.MediaSizeLimitError),
+        media_reader.MediaObjectReader().local_path("s3://bucket/clip.mp4", max_bytes=4, directory=tmp_path),
+    ):
+        pytest.fail("oversized file was yielded")
+    assert len(downloads) == (0 if reported_size else 1)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.usefixtures("instant_retry_sleep")
+@pytest.mark.parametrize("failure", ["transport", "missing_destination", "no_file"])
+def test_failed_staging_never_turns_destination_failures_into_missing_sources(
+    failure: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exhausted transfers clean partial files; scratch failures propagate without terminal object errors."""
+    downloads = []
+
+    def download(_prefix: object, path: pathlib.Path) -> None:
+        downloads.append(path)
+        if failure == "no_file":
+            return
+        path.write_bytes(b"partial")
+        if failure == "missing_destination":
+            message = "staging directory disappeared"
+            raise FileNotFoundError(message)
+        message = "connection reset"
+        raise ConnectionError(message)
+
+    client = SimpleNamespace(stat=lambda _: StorageStat(size_bytes=8), download_to_path=download)
+    monkeypatch.setattr(media_reader, "get_storage_client", lambda *_a, **_k: client)
+    expected = media_reader.MediaTransportError if failure == "transport" else media_reader.MediaSystemicError
+    reader = media_reader.MediaObjectReader(max_attempts=3)
+    with pytest.raises(expected), reader.local_path("s3://bucket/clip.mp4", directory=tmp_path):
+        pytest.fail("failed staging was yielded")
+    assert len(downloads) == (3 if failure == "transport" else 1)
+    assert list(tmp_path.iterdir()) == []

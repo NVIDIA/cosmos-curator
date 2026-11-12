@@ -17,7 +17,6 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from hashlib import sha256
 from typing import Any, Final
 
 import lance
@@ -65,7 +64,7 @@ from cosmos_curator.next.recipes.multimodal_embedding.video_media import (
     decode_selected_frames,
     inspect_video,
 )
-from cosmos_curator.next.utils.media_reader import MediaObjectError, MediaObjectReader
+from cosmos_curator.next.utils.media_reader import MediaIntegrityError, MediaObjectError, MediaObjectReader
 
 _READY: Final = "ready"
 _ERROR: Final = "error"
@@ -181,31 +180,19 @@ class VideoDownloadActor:
             else:
                 try:
                     payload = self._reader.read(
-                        str(source["media_location"]), max_bytes=int(source["media_size_bytes"])
+                        str(source["media_location"]),
+                        max_bytes=int(source["media_size_bytes"]),
+                        expected_size=int(source["media_size_bytes"]),
+                        expected_sha256=source["media_sha256"],
                     )
                 except MediaObjectError as exc:
                     row.update(
                         download_status=_ERROR,
-                        download_error_code="media_object_error",
+                        download_error_code=exc.code if isinstance(exc, MediaIntegrityError) else "media_object_error",
                         download_error_message=str(exc),
                     )
                 else:
-                    if len(payload) != source["media_size_bytes"]:
-                        row.update(
-                            download_status=_ERROR,
-                            download_error_code="size_mismatch",
-                            download_error_message=(
-                                f"Media has {len(payload)} bytes; expected {source['media_size_bytes']}"
-                            ),
-                        )
-                    elif sha256(payload).hexdigest() != source["media_sha256"]:
-                        row.update(
-                            download_status=_ERROR,
-                            download_error_code="sha256_mismatch",
-                            download_error_message="Media SHA-256 differs from the episode descriptor",
-                        )
-                    else:
-                        row["media_bytes"] = payload
+                    row["media_bytes"] = payload
             rows.append(row)
         return pa.Table.from_pylist(rows, schema=self._output_schema)
 

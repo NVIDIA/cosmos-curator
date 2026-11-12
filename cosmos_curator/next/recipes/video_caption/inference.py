@@ -11,18 +11,14 @@ row's media, the identity carried into terminal rows, and how to build them.
 
 import base64
 import copy
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from functools import partial
-from hashlib import sha256
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Literal, Protocol
-from urllib.parse import unquote, urlsplit
 
 import pyarrow as pa
 import ray
-from botocore.exceptions import BotoCoreError, ClientError
 from loguru import logger
 
 from cosmos_curator.core.utils import environment
@@ -34,25 +30,8 @@ from cosmos_curator.next.recipes.video_caption.contracts import (
     resolved_max_output_tokens,
     resolved_sampling_params,
 )
-from cosmos_curator.next.utils.storage import download_bytes
+from cosmos_curator.next.utils.media_reader import MediaObjectError, MediaObjectReader
 
-_ITEM_S3_ERROR_CODES = frozenset({"404", "NoSuchKey", "NoSuchObject", "NotFound", "InvalidObjectState"})
-_RETRYABLE_S3_ERROR_CODES = frozenset(
-    {
-        "500",
-        "502",
-        "503",
-        "504",
-        "InternalError",
-        "RequestTimeout",
-        "RequestTimeoutException",
-        "ServiceUnavailable",
-        "SlowDown",
-        "Throttling",
-        "ThrottlingException",
-    }
-)
-_RETRYABLE_S3_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _VLLM_ENGINE_STAGE_NAME = "vLLMEngineStage"
 _BYTES_PER_GIB = 1024**3
 _PREPARE_MULTIMODAL_MEMORY_BYTES = 24 * _BYTES_PER_GIB
@@ -224,10 +203,6 @@ class _ExactVLLMBatchProcessor:
         if processor.postprocess is not None:
             dataset = dataset.map(processor.postprocess, **processor.postprocess_map_kwargs)
         return dataset
-
-
-class SharedMediaError(RuntimeError):
-    """A credentials or storage-availability failure that must stop processing."""
 
 
 class ItemMediaError(RuntimeError):
@@ -601,7 +576,12 @@ def _build_llm_processor(  # noqa: PLR0913 -- construction inputs map to indepen
     return _ExactVLLMBatchProcessor(processor, batch_size=config.inference_batch_size)
 
 
-def read_and_validate_media(  # noqa: PLR0913 -- explicit media contract inputs keep callers honest
+@lru_cache(maxsize=8)
+def _media_reader(storage_profile: str, attempts: int) -> MediaObjectReader:
+    return MediaObjectReader(storage_profile=storage_profile, max_attempts=attempts)
+
+
+def read_and_validate_media(  # noqa: PLR0913 -- explicit media descriptor and transport settings
     uri: str,
     *,
     storage_profile: str,
@@ -610,73 +590,18 @@ def read_and_validate_media(  # noqa: PLR0913 -- explicit media contract inputs 
     expected_sha256: str | None = None,
     media_label: str = "MP4",
 ) -> bytes:
-    """Read media with shared retry semantics and validate its descriptor."""
-    payload = _read_clip_with_retries(
-        uri,
-        storage_profile=storage_profile,
-        attempts=attempts,
-        media_label=media_label,
-    )
-    _validate_clip_size(payload, expected_size=expected_size, media_label=media_label)
-    if expected_sha256 is not None:
-        _validate_media_sha256(payload, expected_sha256=expected_sha256, media_label=media_label)
-    return payload
-
-
-def _read_clip_with_retries(uri: str, *, storage_profile: str, attempts: int, media_label: str = "Clip") -> bytes:
-    last_error: Exception | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            return _read_clip(uri, storage_profile=storage_profile, media_label=media_label)
-        except ClientError as exc:
-            code = str(exc.response.get("Error", {}).get("Code", ""))
-            if code in _ITEM_S3_ERROR_CODES:
-                msg = f"{media_label} object is unavailable ({code})"
-                raise ItemMediaError(msg) from exc
-            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-            if code not in _RETRYABLE_S3_ERROR_CODES and status not in _RETRYABLE_S3_HTTP_STATUSES:
-                msg = f"Shared S3 request failed ({code or type(exc).__name__})"
-                raise SharedMediaError(msg) from exc
-            last_error = exc
-            if attempt < attempts:
-                time.sleep(min(2 ** (attempt - 1), 8))
-        except (BotoCoreError, OSError) as exc:
-            last_error = exc
-            if attempt < attempts:
-                time.sleep(min(2 ** (attempt - 1), 8))
-    msg = f"Shared media storage remained unavailable after {attempts} attempt(s)"
-    raise SharedMediaError(msg) from last_error
-
-
-def _read_clip(uri: str, *, storage_profile: str, media_label: str = "Clip") -> bytes:
-    if uri.lower().startswith("s3://"):
-        return download_bytes(uri, storage_profile=storage_profile)
-    parsed = urlsplit(uri)
-    if parsed.scheme.lower() == "file" and parsed.netloc.lower() in {"", "localhost"}:
-        path = Path(unquote(parsed.path))
-    elif not parsed.scheme:
-        path = Path(uri)
-    else:
-        msg = f"Unsupported {media_label} URI scheme: {parsed.scheme or '<none>'}"
+    """Read a verified object and map item failures to the caption result vocabulary."""
+    # The limit comes from one item's descriptor, so an invalid size is an item failure.
+    if expected_size <= 0:
+        msg = f"{media_label}: recorded size must be positive, got {expected_size} bytes"
         raise ItemMediaError(msg)
     try:
-        return path.read_bytes()
-    except (FileNotFoundError, IsADirectoryError) as exc:
-        msg = f"{media_label} object is unavailable"
+        return _media_reader(storage_profile, attempts).read(
+            uri, max_bytes=expected_size, expected_size=expected_size, expected_sha256=expected_sha256
+        )
+    except MediaObjectError as exc:
+        msg = f"{media_label}: {exc}"
         raise ItemMediaError(msg) from exc
-
-
-def _validate_clip_size(payload: bytes, *, expected_size: int, media_label: str = "MP4") -> None:
-    if len(payload) != expected_size:
-        msg = f"Expected {expected_size} {media_label} bytes but downloaded {len(payload)}"
-        raise ItemMediaError(msg)
-
-
-def _validate_media_sha256(payload: bytes, *, expected_sha256: str, media_label: str = "MP4") -> None:
-    actual = sha256(payload).hexdigest()
-    if actual != expected_sha256:
-        msg = f"Expected {media_label} SHA-256 {expected_sha256} but downloaded {actual}"
-        raise ItemMediaError(msg)
 
 
 def _optional_int(value: object) -> int | None:

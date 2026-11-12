@@ -88,8 +88,11 @@ metadata reaches the checkpoint sink.
 
 The recipe reuses the shared CPU FFmpeg implementation: independently seekable multi-output encoding, optional audio
 copy/AAC, and an individual-span fallback after a multi-output failure. Decoder, filter, and encoder threads are
-bounded, and subprocess stdin is disconnected to prevent background-worker hangs. Source sizes, when recorded by
-cutting, are checked after download. Every encoded clip is probed before upload. Metadata is coalesced by a separate
+bounded, and subprocess stdin is disconnected to prevent background-worker hangs. Source downloads use
+`MediaObjectReader` with `execution.storage_attempts`, requiring a positive source size recorded by cutting.
+The reader checks the store's metadata before downloading, caps accepted bytes at that recorded size, and verifies
+exact length afterward. All read failures propagate without completing the source's pending spans. Every encoded
+clip is probed before upload. Metadata is coalesced by a separate
 streaming repartition into bounded groups before checkpoint writes.
 
 ## Identity and canonical output

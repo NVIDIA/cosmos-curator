@@ -18,6 +18,7 @@ from cosmos_curator.next.media.ffmpeg import TranscodeError, VideoMetadata
 from cosmos_curator.next.recipes.video_transcode import processing
 from cosmos_curator.next.recipes.video_transcode.config import ResolvedVideoTranscodeConfig
 from cosmos_curator.next.recipes.video_transcode.contracts import CLIP_FIELDS, READ_COLUMNS
+from cosmos_curator.next.utils.media_reader import MediaIntegrityError, MediaObjectReader, MediaTransportError
 from tests.cosmos_curator.next.enrichment.helpers import attempt_all
 
 _CLIP_BYTES = pa.field("clip_bytes", pa.large_binary(), nullable=False)
@@ -39,11 +40,11 @@ def test_download_once_and_stream_bounded_clips(
     """A downloaded source crosses the stage boundary without relying on its original path."""
     spans = _read_spans(enrichment_input)
     calls = []
-    download = processing.download_bytes
+    download = MediaObjectReader._download
 
-    def download_once(source: str, **kwargs: str) -> bytes:
+    def download_once(reader: MediaObjectReader, source: str) -> bytes:
         calls.append("download")
-        return download(source, **kwargs)
+        return download(reader, source)
 
     def encode(_source: Path, outputs: tuple, _config: object) -> None:
         assert _source.read_bytes() == b"source-video"
@@ -51,7 +52,7 @@ def test_download_once_and_stream_bounded_clips(
         for _, path in outputs:
             path.write_bytes(b"encoded-clip")
 
-    monkeypatch.setattr(processing, "download_bytes", download_once)
+    monkeypatch.setattr(MediaObjectReader, "_download", download_once)
     monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
     monkeypatch.setattr(processing, "_encode", encode)
     monkeypatch.setattr(
@@ -98,7 +99,7 @@ def test_download_rejects_changed_source(
     """A size mismatch fails in the download stage before scheduling any encoding."""
     spans = _read_spans(enrichment_input)
     source_path.write_bytes(b"changed")
-    with pytest.raises(ValueError, match="Source size changed since video-cut"):
+    with pytest.raises(MediaIntegrityError, match="Media size mismatch"):
         processing.SourceDownloader(config=config)(processing.group_source_spans(spans).to_pylist()[0])
 
 
@@ -110,10 +111,10 @@ def test_download_failure_produces_no_source(
 
     def fail(*_args: object, **_kwargs: object) -> bytes:
         message = "download unavailable"
-        raise OSError(message)
+        raise MediaTransportError(message)
 
-    monkeypatch.setattr(processing, "download_bytes", fail)
-    with pytest.raises(OSError, match="download unavailable"):
+    monkeypatch.setattr(MediaObjectReader, "_download", fail)
+    with pytest.raises(MediaTransportError, match="download unavailable"):
         processing.SourceDownloader(config=config)(processing.group_source_spans(spans).to_pylist()[0])
 
 

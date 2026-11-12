@@ -34,10 +34,9 @@ def _clip_reader(storage_profile: str, max_attempts: int) -> MediaObjectReader:
 def download_clip(row: dict[str, Any], *, storage_profile: str = "default", max_attempts: int = 3) -> dict[str, Any]:
     """Fetch encoded clip bytes, turning only deterministic object faults into terminal data."""
     try:
-        payload = _clip_reader(storage_profile, max_attempts).read(row["clip_uri"], max_bytes=row["clip_size_bytes"])
-        if len(payload) != row["clip_size_bytes"]:
-            msg = "Clip byte length differs from video-transcode metadata"
-            raise MediaObjectError(msg)  # noqa: TRY301 -- handle size and object faults identically
+        payload = _clip_reader(storage_profile, max_attempts).read(
+            row["clip_uri"], max_bytes=row["clip_size_bytes"], expected_size=row["clip_size_bytes"]
+        )
     except MediaObjectError as exc:
         return row | {"clip_bytes": None, "error_type": type(exc).__name__, "error_message": str(exc)}
     return row | {"clip_bytes": payload, "error_type": None, "error_message": None}

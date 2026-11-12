@@ -12,6 +12,7 @@ import pickle
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pyarrow as pa
@@ -23,7 +24,7 @@ from cosmos_curator.next.recipes.robot_action_split import processing
 from cosmos_curator.next.recipes.robot_action_split.config import ResolvedRobotActionSplitConfig
 from cosmos_curator.next.recipes.robot_action_split.contracts import CHUNK_SCHEMA, validate_chunk_results
 from cosmos_curator.next.recipes.robot_action_split.discovery import discover_items
-from cosmos_curator.next.utils import source_objects
+from cosmos_curator.next.utils import media_reader
 from tests.cosmos_curator.next.recipes.robot_action_split.conftest import FRAMES_PER_SUBTASK, MAIN_VIEW
 
 
@@ -233,7 +234,7 @@ def test_unclassified_read_failures_propagate(
         raise ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "GetObject")
 
     monkeypatch.setattr(processing, "read_bytes", denied)
-    with pytest.raises(ClientError):
+    with pytest.raises(media_reader.MediaSystemicError):
         processing.cut_chunk(_main_chunk(config), config=config)
 
 
@@ -327,6 +328,9 @@ class _FakeChunkClient:
         self._failures = failures
         self.attempts = 0
 
+    def stat(self, _prefix: object) -> object:
+        return SimpleNamespace(size_bytes=self._source.stat().st_size)
+
     def download_to_path(self, _prefix: object, destination: str) -> None:
         self.attempts += 1
         if self._failures:
@@ -349,7 +353,8 @@ def _remote_chunk(
             return client
         return original(uri, profile_name=profile_name, **kwargs)
 
-    monkeypatch.setattr(processing, "get_storage_client", storage_client)
+    monkeypatch.setattr(media_reader, "get_storage_client", storage_client)
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda _: None)
     monkeypatch.setattr(processing, "cut_plan", _cut)
     monkeypatch.setattr("cosmos_curator.core.utils.misc.retry_utils.time.sleep", lambda _seconds: None)
     return item | {"chunk_mp4_uri": "s3://source-bucket/videos/chunk-000/file-000.mp4"}, client, profiles
@@ -367,15 +372,17 @@ def test_a_remote_chunk_download_retries_with_the_input_profile(
     assert profiles == ["source-store"]
 
 
-def test_a_missing_remote_chunk_fails_the_chunk_after_retries(
+def test_a_missing_remote_chunk_fails_the_chunk_without_retries(
     config: ResolvedRobotActionSplitConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A bare 404 from the transfer's HEAD, in an existing bucket, is a missing chunk."""
     missing = [ClientError({"Error": {"Code": "404"}}, "HeadObject") for _ in range(3)]
     item, client, _profiles = _remote_chunk(config, monkeypatch, missing)
-    monkeypatch.setattr(source_objects, "_bucket_exists", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        media_reader, "s3_client", lambda _: SimpleNamespace(s3=SimpleNamespace(head_bucket=lambda **_: {}))
+    )
     assert _outcome(item, config)["error_stage"] == "chunk-stage"
-    assert client.attempts == config.execution.chunk_download_attempts
+    assert client.attempts == 1
 
 
 def test_a_denied_remote_chunk_propagates(
@@ -384,5 +391,5 @@ def test_a_denied_remote_chunk_propagates(
     """Credentials and permissions describe the environment, so the chunk stays retryable."""
     denied = [ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject") for _ in range(3)]
     item, _client, _profiles = _remote_chunk(config, monkeypatch, denied)
-    with pytest.raises(ClientError, match="AccessDenied"):
+    with pytest.raises(media_reader.MediaSystemicError, match="AccessDenied"):
         processing.cut_chunk(item, config=config)

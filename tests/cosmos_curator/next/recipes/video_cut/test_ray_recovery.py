@@ -15,7 +15,6 @@ import lance
 import pyarrow as pa
 import pytest
 import ray
-from botocore.exceptions import ClientError
 from lance.fragment import FragmentMetadata
 from ray.data.checkpoint import CheckpointConfig
 from ray.data.checkpoint.checkpoint_writer import CheckpointWriter
@@ -39,6 +38,7 @@ from cosmos_curator.next.recipes.video_cut.config import (
 from cosmos_curator.next.recipes.video_cut.contracts import make_source_id
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
 from cosmos_curator.next.recipes.video_cut.fixed_stride import plan_sources
+from cosmos_curator.next.utils.media_reader import MediaObjectError
 from tests.cosmos_curator.next.append.fresh_cluster import assert_fresh_cluster_resume
 from tests.cosmos_curator.next.fresh_driver import run_in_fresh_driver, start_local_cluster
 from tests.cosmos_curator.next.recipes.video_cut.conftest import RECIPE, plan_outcome
@@ -47,7 +47,7 @@ _MODULE = "tests.cosmos_curator.next.recipes.video_cut.test_ray_recovery"
 
 
 def _probe(uri: str, *, execution: object, allowed: set[str], log: Path, failures: int) -> tuple[VideoMetadata, int]:
-    """Stand in for remote FFprobe: record each source, fail its first ``failures`` probes, then settle it."""
+    """Stand in for source probing, including its classified failures, and record each source reached."""
     del execution
     assert uri in allowed, f"Checkpointed source reached probing: {uri}"
     with log.open("a") as stream:
@@ -60,7 +60,8 @@ def _probe(uri: str, *, execution: object, allowed: set[str], log: Path, failure
             msg = "injected FFprobe failure"
             raise ProbeError(msg)
     if uri.endswith("error.mp4"):
-        raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "synthetic missing source"}}, "HeadObject")
+        msg = "synthetic missing source"
+        raise MediaObjectError(msg)
     duration = 100 if uri.endswith("short.mp4") else 5_000_000_000
     if "/large-" in uri:
         duration = 120_000_000_000_000

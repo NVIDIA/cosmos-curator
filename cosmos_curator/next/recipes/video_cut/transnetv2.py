@@ -21,7 +21,6 @@ import numpy.typing as npt
 import pyarrow as pa
 import ray
 from av.video.reformatter import VideoReformatter
-from botocore.exceptions import ClientError
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
@@ -41,8 +40,7 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
     media_fields,
     source_result,
 )
-from cosmos_curator.next.recipes.video_cut.sources import unreadable_source_error
-from cosmos_curator.next.utils.storage import download_bytes
+from cosmos_curator.next.utils.media_reader import MediaObjectError, MediaObjectReader, MediaSizeLimitError
 
 _HEIGHT = 27
 _WIDTH = 48
@@ -73,19 +71,21 @@ def validate_weights() -> Path:
 class SourceDownloader:
     """One sequential source download per actor, passing the encoded bytes on for decoding."""
 
-    def __init__(self, *, storage_profile: str) -> None:
+    def __init__(self, *, execution: ExecutionConfig) -> None:
         """Retain credentials configuration without retaining downloaded sources."""
-        self._storage_profile = storage_profile
+        self._reader = MediaObjectReader(
+            storage_profile=execution.storage_profile, max_attempts=execution.media_attempts
+        )
+        self._max_bytes = execution.source_max_bytes
 
     def __call__(self, row: dict[str, Any]) -> dict[str, Any]:
         """Carry missing-object outcomes to the same source checkpoint as successes."""
         try:
-            payload = download_bytes(row["source_uri"], storage_profile=self._storage_profile)
-        except ClientError as exc:
-            error = unreadable_source_error(exc, row["source_uri"], storage_profile=self._storage_profile)
-            if error is None:
-                raise
-            return {**row, "video_bytes": b"", **error}
+            payload = self._reader.read(row["source_uri"], max_bytes=self._max_bytes)
+        except MediaSizeLimitError:
+            raise  # An execution limit must remain tunable on resume.
+        except MediaObjectError as exc:
+            return {**row, "video_bytes": b"", "error_stage": "source-read", "error_message": str(exc)}
         return {**row, "video_bytes": payload, "error_stage": None, "error_message": None}
 
 
@@ -247,7 +247,7 @@ def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig) -> ray.data.
     configure_download_actor_autoscaling(sources.context)
     downloaded = sources.map(
         cast("Any", SourceDownloader),
-        fn_constructor_kwargs={"storage_profile": config.execution.storage_profile},
+        fn_constructor_kwargs={"execution": config.execution},
         compute=ray.data.ActorPoolStrategy(min_size=1, max_tasks_in_flight_per_actor=1),
         num_cpus=0.25,
         resources={environment.CURATOR_IO_RESOURCE_NAME: 1.0},

@@ -77,8 +77,8 @@ This section describes what video-cut adds.
 Both cutting methods read the selected sources through the shared processing scope, one source per read block, so
 native checkpoint filtering skips completed sources before media access, each probe or download task handles one
 source, and a task retry repeats only that source. Both emit one canonical `SOURCE_SCHEMA` row per source. Each method
-owns its execution graph and shares only the source failure policy in
-[`sources.py`](../../../cosmos_curator/next/recipes/video_cut/sources.py):
+owns its execution graph and uses the shared media reader in
+[`media_reader.py`](../../../cosmos_curator/next/utils/media_reader.py):
 
 ```text
 fixed-stride: one task per source: remote probe -> local download/probe if needed -> plan
@@ -235,11 +235,15 @@ remote args, so Ray runs each source's read and probe as one task.
 `execution.probe_timeout_s` is shared by both cutters. Signed URLs are never persisted, and avoiding a full-object
 transfer is not guaranteed.
 
-Both methods classify storage failures with the same helper in
-[`sources.py`](../../../cosmos_curator/next/recipes/video_cut/sources.py). Input storage is stable, so a source that is
-unusable as stored stays unusable.
+Both methods use [`MediaObjectReader`](../../../cosmos_curator/next/utils/media_reader.py) for full downloads.
+Fixed-stride borrows a temporary local file; TransNetV2 reads encoded bytes. Specialized remote probes use the
+reader's shared error classifier. `execution.media_attempts` defaults to three attempts for transient download
+failures. `execution.source_max_bytes` defaults to 8 GiB to bound accepted full-source downloads, which previously
+had no limit. This is an operational guard, not a benchmark-derived memory budget: tune it alongside IO concurrency
+and available worker memory/disk. Exceeding it fails the attempt without a terminal source row; raise it to resume.
+Successful remote probes need no full download and are unaffected by that limit. Input storage is assumed immutable.
 
-- **Terminal errors:** missing or archived objects (`NoSuchKey`, `InvalidObjectState`, or a bare 404 whose bucket
+- **Terminal errors:** missing or archived objects (`NoSuchKey`, `NoSuchObject`, `InvalidObjectState`, or a bare 404 whose bucket
   exists), unsupported media after a successful download, local FFprobe failures explicitly reporting
   `AVERROR_INVALIDDATA`, and for TransNetV2, recognized invalid decoded media. These are checkpointed and skipped on
   later runs; retrying them requires a fresh output. A nonzero probe exit alone does not establish a terminal media
@@ -250,6 +254,10 @@ unusable as stored stays unusable.
   retryable too. These propagate without terminal checkpoints, and the saved selection resumes once the cause is
   fixed. Inconclusive probes receive up to three Ray map retries; exhaustion fails the attempt without publishing
   completion.
+
+A HEAD 403 or a failed bucket-visibility check never becomes a missing-object row. Named missing/archived errors
+need no bucket probe. Systemic failures stop immediately; transient failures receive the reader's bounded retries
+and then Ray map retries. Already-published terminal outcomes are not reclassified by this change.
 
 Terminal errors are published in the same Lance append as successful and empty outcomes, with their `source_id`,
 `source_uri`, `error_stage`, and `error_message`. The [shared summary](curator-next-checkpoint-recovery.md#run-summaries)

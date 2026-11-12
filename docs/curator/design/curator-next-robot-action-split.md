@@ -335,7 +335,7 @@ cut_chunk(work item: chunk_id, chunk_mp4_uri, data_parquet_uri, spans_json)
   │
   ├─ read_bytes(data_parquet_uri)        missing/archived → chunk error "load"
   ├─ parse parquet → action_arrays       unparseable      → chunk error "parquet-parse"
-  ├─ download chunk_mp4_uri to a temp file (cut_plan requires a local path), chunk_download_attempts times
+  ├─ stage chunk_mp4_uri with MediaObjectReader.local_path; retry transient faults up to chunk_download_attempts
   │                                      missing/archived → chunk error "chunk-stage"
   │
   ├─ cut_plan(chunk_local, cut_specs, bitrate=video_bitrate, smart_cut=True, workers=cut_cpus, on_cut=finish)
@@ -354,6 +354,12 @@ cut_chunk(work item: chunk_id, chunk_mp4_uri, data_parquet_uri, spans_json)
        ├─ write clip, action, and sidecar   → retried media_write_attempts times, then raise
        └─ remove the local clip
 ```
+
+`MediaObjectReader.local_path` borrows validated local files and stages remote chunks in temporary files beneath
+`execution.tmp_dir`. S3 retains multipart file downloads, so a source need not fit in memory. The reader cleans up
+remote staging files on success and failure. Missing or archived objects are terminal without spending the retry
+budget; credentials and unavailable buckets fail the attempt. A bare S3 404 is terminal only after HeadBucket
+confirms bucket visibility. The parquet read uses the same classifier with its existing storage access path.
 
 A chunk error fails every clip the chunk owes with the same stage and message. Every other failure — storage
 environment, credentials, permissions, throttling, tools, or anything unclassified — raises without an outcome,

@@ -5,7 +5,7 @@
 
 import tempfile
 from collections.abc import Iterator
-from functools import partial
+from functools import lru_cache, partial
 from itertools import batched
 from pathlib import Path
 from typing import Any
@@ -30,7 +30,8 @@ from cosmos_curator.next.recipes.video_transcode.contracts import (
     SPAN_WORK_SCHEMA,
     make_clip_id,
 )
-from cosmos_curator.next.utils.storage import download_bytes, upload_bytes
+from cosmos_curator.next.utils.media_reader import MediaObjectReader
+from cosmos_curator.next.utils.storage import upload_bytes
 
 
 def group_source_spans(batch: pa.Table) -> pa.Table:
@@ -76,19 +77,21 @@ def group_source_spans(batch: pa.Table) -> pa.Table:
     )
 
 
+@lru_cache(maxsize=8)
+def _source_reader(storage_profile: str, attempts: int) -> MediaObjectReader:
+    return MediaObjectReader(storage_profile=storage_profile, max_attempts=attempts)
+
+
 def download_source(source: dict[str, Any], *, config: ResolvedVideoTranscodeConfig) -> dict[str, Any]:
     """Download source bytes for handoff to a transcode task on any worker node."""
     source_uri = source["source_uri"]
     expected_size = source["source_size_bytes"]
-    payload = do_with_retries(
-        partial(download_bytes, source_uri, storage_profile=config.execution.storage_profile),
-        exceptions_to_retry=(BotoCoreError, OSError),
-        max_attempts=config.execution.storage_attempts,
-        name="source-download",
-    )
-    if expected_size is not None and len(payload) != expected_size:
-        msg = f"Source size changed since video-cut: {source_uri}"
+    if not isinstance(expected_size, int) or expected_size < 1:
+        msg = f"Source requires a positive byte size from video-cut: {source_uri}"
         raise ValueError(msg)
+    payload = _source_reader(config.execution.storage_profile, config.execution.storage_attempts).read(
+        source_uri, max_bytes=expected_size, expected_size=expected_size
+    )
     return source | {"source_bytes": payload}
 
 
