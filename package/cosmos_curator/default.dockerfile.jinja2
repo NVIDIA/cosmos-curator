@@ -4,13 +4,15 @@
 # Normal full and slim images use the root Pixi lock and conda-forge LGPL media
 # stack. Redistributable builds use distributable/pixi.toml plus a custom
 # FFmpeg/PyAV/OpenCV wheelhouse built in this template.
+# Pixi's CUDA 13.0.3 pins and build-time CONDA_OVERRIDE_CUDA remain aligned with
+# vLLM/PyTorch; they do not need to match the newer system CUDA toolkit.
 
 ARG DEBIAN_FRONTEND=noninteractive
 
 # ---------------------------------------------------------------------------
 # Tools/artifacts stage
 # ---------------------------------------------------------------------------
-FROM nvcr.io/nvidia/cuda:13.0.3-devel-ubuntu24.04 AS wheels-builder
+FROM nvcr.io/nvidia/cuda:13.5.0-devel-ubuntu26.04 AS wheels-builder
 
 ARG PIXI_VERSION=v0.84.0
 
@@ -35,7 +37,7 @@ RUN mkdir -p /opt/seedvr-artifacts \
 # ---------------------------------------------------------------------------
 # FFmpeg builder stage
 # ---------------------------------------------------------------------------
-FROM nvcr.io/nvidia/cuda:13.0.3-devel-ubuntu24.04 AS ffmpeg-builder
+FROM nvcr.io/nvidia/cuda:13.5.0-devel-ubuntu26.04 AS ffmpeg-builder
 
 SHELL ["/bin/bash", "-c"]
 
@@ -181,7 +183,7 @@ RUN mkdir -p /tmp && chmod 1777 /tmp && \
 # ---------------------------------------------------------------------------
 # PyPI's PyAV wheels bundle their own FFmpeg shared libs. Build from source
 # against /opt/ffmpeg so Python and the ffmpeg CLI share one codec policy.
-FROM nvcr.io/nvidia/cuda:13.0.3-devel-ubuntu24.04 AS pyav-builder
+FROM nvcr.io/nvidia/cuda:13.5.0-devel-ubuntu26.04 AS pyav-builder
 
 SHELL ["/bin/bash", "-c"]
 
@@ -225,7 +227,7 @@ RUN cd /pyav-build && \
 # Build from source against /opt/ffmpeg so cv2 uses the redistributable policy.
 # TIFF support is disabled because libtiff6 pulls libjbig0, which is
 # GPL-family and cannot ship without legal review.
-FROM nvcr.io/nvidia/cuda:13.0.3-devel-ubuntu24.04 AS opencv-builder
+FROM nvcr.io/nvidia/cuda:13.5.0-devel-ubuntu26.04 AS opencv-builder
 
 SHELL ["/bin/bash", "-c"]
 
@@ -254,7 +256,7 @@ RUN echo "/opt/ffmpeg/lib" > /etc/ld.so.conf.d/ffmpeg.conf && \
         libpcre2-16-0 \
         libpng16-16t64 \
         $(if [ "$(dpkg --print-architecture)" = "amd64" ]; then echo libquadmath0; fi) \
-        libvpx9 \
+        libvpx12 \
         libwebp7 \
         libwebpdemux2 \
         libwebpmux3 \
@@ -332,21 +334,26 @@ RUN cd /opencv-build && \
 # ---------------------------------------------------------------------------
 # Main stage
 # ---------------------------------------------------------------------------
-FROM nvcr.io/nvidia/cuda:13.0.3-devel-ubuntu24.04 AS main
+FROM nvcr.io/nvidia/cuda:13.5.0-devel-ubuntu26.04 AS main
 
 SHELL ["/bin/bash", "-c"]
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 ENV TZ=America/Los_Angeles
 
-# CVE-2026-109518: fixed in apt 2.8.4ubuntu0.1 via noble's standard archive (not Pro-gated); the
-# base image ships 2.8.3. Upgrade just these two rather than a blanket `apt-get upgrade`.
+# Ubuntu 26.04 bases inherit Canonical's multi-line description label. enroot < 4.1.2
+# writes labels into the container's /etc/rc as `#` comments, so the continuation lines
+# run as shell and pyxis fails to start the container. Keep this label on one line.
+LABEL org.opencontainers.image.description="Cosmos Curator"
+
+# CVE-2026-109518: fixed in apt 3.2.1ubuntu0.1 via resolute's standard archive; the
+# base image ships 3.2.0. Upgrade just these two rather than a blanket `apt-get upgrade`.
 RUN apt-get update \
     && apt-get install --no-install-recommends --option=Dpkg::Options::=--force-confdef --only-upgrade -y \
-    apt libapt-pkg6.0t64 \
+    apt libapt-pkg7.0 \
     && apt-get install --no-install-recommends --option=Dpkg::Options::=--force-confdef -y \
     ca-certificates \
 {%- if nsight %}
-    nsight-systems-2025.3.2 \
+    nsight-systems-2026.5.2 \
 {%- endif %}
 {%- if redistributable %}
     libaom3 \
@@ -360,7 +367,7 @@ RUN apt-get update \
     libpcre2-16-0 \
     libpng16-16t64 \
     $(if [ "$(dpkg --print-architecture)" = "amd64" ]; then echo libquadmath0; fi) \
-    libvpx9 \
+    libvpx12 \
     libwebp7 \
     libwebpdemux2 \
     libwebpmux3 \
