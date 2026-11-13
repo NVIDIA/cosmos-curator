@@ -145,8 +145,8 @@ def validate_terminal_values(
 
 
 # The shape of the engine turn. These live HERE, beside the digest that stamps
-# them, and are imported by `request.py`, `media.py`, `inference.py`, and
-# `engine.py` rather than restated there. The direction is the whole guarantee:
+# them, and are imported by `request.py`, `media.py`, and `inference.py`, which
+# passes the settings to the shared engine. The direction is the whole guarantee:
 # the digest decides which published rows are still valid, so a value it stamps
 # has to be the same object the run used. Move one back down into the module
 # that consumes it and the digest is stamping a copy - editing that copy would

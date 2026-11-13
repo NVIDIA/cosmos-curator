@@ -44,6 +44,8 @@ from ray.data.checkpoint import CheckpointConfig
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.models.registry import RegisteredModel
+from cosmos_curator.next.core.ray_runtime import ACTOR_RESTART_BOUNDS
+from cosmos_curator.next.inference.vllm import VllmStageMemory
 from cosmos_curator.next.recipes.robot_action_caption import inference
 from cosmos_curator.next.recipes.robot_action_caption.config import (
     ResolvedRobotActionCaptionConfig,
@@ -70,7 +72,6 @@ from cosmos_curator.next.recipes.robot_action_caption.datasource import (
     FragmentRead,
     plan_caption_scan,
 )
-from cosmos_curator.next.recipes.robot_action_caption.engine import ACTOR_RESTART_BOUNDS
 from cosmos_curator.next.recipes.robot_action_caption.inference import (
     _FetchVersusEngineCapacity,
     _MediaFetchCapacity,
@@ -1190,6 +1191,8 @@ def test_the_context_limit_reaches_the_engine_config() -> None:
     )
 
     assert resolved.max_model_len == 509
+    assert resolved.chat_template_kwargs == {"enable_thinking": False}
+    assert resolved.exact_batches is False
 
 
 def test_an_omitted_scheduler_budget_preserves_the_engine_default() -> None:
@@ -1417,7 +1420,7 @@ def test_the_processor_config_asks_for_the_media_preparation_stage() -> None:
 
     Pins only what this function decides. Whether the flag then reaches the
     pinned processor is the engine wiring's contract, covered against a stub
-    ``ray.data.llm`` in ``test_engine_wiring.py``.
+    ``ray.data.llm`` in ``next/inference/test_vllm_wiring.py``.
     """
     assert (
         processor_config(
@@ -1584,7 +1587,10 @@ def test_the_media_budget_is_the_frame_ceiling_times_the_frame_size() -> None:
     )
 
     # 12 frames x (800 x 600) px x 3 bytes of uint8 RGB.
-    assert resolved.media_bytes_per_row == 17_280_000
+    assert resolved.stage_memory == VllmStageMemory.for_decoded_media(
+        media_bytes_per_row=17_280_000,
+        batch_size=EXECUTION.inference_batch_size,
+    )
 
 
 def test_an_unbounded_temporal_group_falls_back_to_the_loader_frame_default() -> None:
@@ -1605,7 +1611,10 @@ def test_an_unbounded_temporal_group_falls_back_to_the_loader_frame_default() ->
     )
 
     # 32 frames x (800 x 600) px x 3 bytes, VideoMediaIO's num_frames default.
-    assert resolved.media_bytes_per_row == 46_080_000
+    assert resolved.stage_memory == VllmStageMemory.for_decoded_media(
+        media_bytes_per_row=46_080_000,
+        batch_size=EXECUTION.inference_batch_size,
+    )
 
 
 def test_an_unbounded_temporal_group_warns_that_the_budget_is_not_this_runs_own(
@@ -1647,3 +1656,20 @@ def test_a_configured_frame_ceiling_draws_no_warning(loguru_records: list[dict[s
     )
 
     assert [record for record in loguru_records if record["level"].name == "WARNING"] == []
+
+
+def test_the_published_reservation_figures_still_match_the_shipped_defaults() -> None:
+    """Keep the recipe's documented memory sizing intact through the shared builder."""
+    resolved = processor_config(
+        MODEL,
+        generation=GENERATION,
+        video=RobotActionCaptionVideoConfig(fps=3, min_frames=4, max_frames=64),
+        execution=RobotActionCaptionExecutionConfig(),
+        pending_rows=32,
+    )
+
+    # Published as 18.82 GiB and 13.55 GiB in curator-next-robot-action-caption.md.
+    assert resolved.stage_memory == VllmStageMemory(
+        preparation=20_208_156_672.0,
+        forwarding=14_545_846_272.0,
+    )

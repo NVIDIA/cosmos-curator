@@ -49,14 +49,15 @@ from cosmos_curator.next.utils.uris import normalize_s3_uri
 _YAML_SUFFIXES: Final = frozenset({".yaml", ".yml"})
 
 # Rows per Ray Data vLLM batch, and the payload multiplier in the per-worker heap
-# reservations ``stage_heap_reservations()`` declares on the three media-carrying
-# CPU stages. Those reservations bound how many such workers Ray places per node,
-# so this value trades engine batching efficiency against the parallelism those
-# stages get for frame decoding. It ALSO moves total media bytes in flight, which
-# a purely proportional reservation would not: admissible workers are node memory
-# over `resident + payload`, so the payload term no longer cancels and a smaller
-# batch admits proportionally less media at once. Lowering it therefore does buy
-# headroom, at the cost of paying the resident term over more workers.
+# reservations ``VllmStageMemory.for_decoded_media`` derives for the three
+# media-carrying CPU stages. Those reservations bound how many such workers Ray
+# places per node, so this value trades engine batching efficiency against the
+# parallelism those stages get for frame decoding. It ALSO moves total media
+# bytes in flight, which a purely proportional reservation would not: admissible
+# workers are node memory over `resident + payload`, so the payload term no
+# longer cancels and a smaller batch admits proportionally less media at once.
+# Lowering it therefore does buy headroom, at the cost of paying the resident
+# term over more workers.
 DEFAULT_INFERENCE_BATCH_SIZE: Final = 16
 DEFAULT_MAX_CONCURRENT_BATCHES: Final = 8
 

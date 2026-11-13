@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the robot-action-caption vLLM config and actor restart bounds.
+"""Tests for the shared vLLM config, stage memory, restart bounds, and exact-batch replay.
 
 The restart-bound tests run against a local stub processor rather than a real
 one: ``build_processor`` calls ``ray.init`` and downloads tokenizer files, so
@@ -15,24 +15,25 @@ import pickle
 import sys
 import types
 from collections.abc import Callable
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import attrs
+import pyarrow as pa
 import pytest
+import ray
 from ray.data import ActorPoolStrategy
+from ray.llm._internal.batch.processor.base import Processor
 
-from cosmos_curator.next.recipes.robot_action_caption import engine
-from cosmos_curator.next.recipes.robot_action_caption.config import (
-    DEFAULT_INFERENCE_BATCH_SIZE,
-    DEFAULT_SOURCE_FRAME_PIXELS,
-)
-from cosmos_curator.next.recipes.robot_action_caption.engine import (
-    StageHeapReservations,
+from cosmos_curator.next.inference import vllm as engine
+from cosmos_curator.next.inference.vllm import (
     VllmProcessorConfig,
-    apply_restart_bounds,
+    VllmStageMemory,
     build_vllm_transform,
-    is_actor_backed,
 )
+
+# Any valid pair; tests that size reservations derive their own.
+_MEDIA_STAGE_MEMORY = VllmStageMemory(preparation=8192, forwarding=4096)
 
 
 @attrs.define
@@ -159,26 +160,39 @@ def test_config_rejects_non_boolean_multimodal_choices(
 
 
 @pytest.mark.parametrize(
-    ("prepare_multimodal", "media_bytes_per_row"),
-    [(False, None), (True, 11 * 1024 * 1024)],
+    ("prepare_multimodal", "stage_memory"),
+    [(False, None), (True, _MEDIA_STAGE_MEMORY)],
 )
 def test_config_accepts_boolean_multimodal_choices(
     make_config: Callable[..., VllmProcessorConfig],
     prepare_multimodal: object,
-    media_bytes_per_row: int | None,
+    stage_memory: VllmStageMemory | None,
 ) -> None:
-    """Both explicit media-preparation choices remain valid, each with its own budget.
+    """Both explicit media-preparation choices remain valid, each with its own memory.
 
-    The budget is parametrized alongside the flag because the two are accepted
+    The memory is parametrized alongside the flag because the two are accepted
     only in agreement; the pairing itself is asserted elsewhere.
     """
-    config = make_config(prepare_multimodal=prepare_multimodal, media_bytes_per_row=media_bytes_per_row)
+    config = make_config(prepare_multimodal=prepare_multimodal, stage_memory=stage_memory)
     assert config.prepare_multimodal is prepare_multimodal
 
 
-def test_media_reservations_cover_every_batch_in_flight_and_the_resident_cost(
-    make_config: Callable[..., VllmProcessorConfig],
-) -> None:
+@pytest.mark.parametrize("field_name", ["preparation", "forwarding"])
+@pytest.mark.parametrize("invalid_value", [float("inf"), float("-inf"), float("nan"), 0, -1])
+def test_stage_memory_rejects_unusable_reservations(field_name: str, invalid_value: float) -> None:
+    """Every reservation must describe positive, finite schedulable memory."""
+    reservations = {"preparation": 8192, "forwarding": 4096, field_name: invalid_value}
+    with pytest.raises(ValueError, match=field_name):
+        VllmStageMemory(**reservations)
+
+
+def test_stage_memory_accepts_integer_and_float_reservations() -> None:
+    """Measured figures may be given in either numeric type."""
+    reservations = VllmStageMemory(preparation=8192, forwarding=4096.5)
+    assert (reservations.preparation, reservations.forwarding) == (8192, 4096.5)
+
+
+def test_media_reservations_cover_every_batch_in_flight_and_the_resident_cost() -> None:
     """Each reservation must cover both in-flight batches plus the resident cost.
 
     Pinned against literals rather than the formula: an assertion re-deriving
@@ -186,39 +200,31 @@ def test_media_reservations_cover_every_batch_in_flight_and_the_resident_cost(
     in-flight factor or the resident term were dropped, which is the regression
     that packs twice the actors a node can hold and OOM-kills it.
     """
-    config = make_config(prepare_multimodal=True, batch_size=7, media_bytes_per_row=11 * 1024 * 1024)
-
     # 3 GiB resident, plus 7 rows x 11 MiB x 2 batches in flight x the copies held.
-    assert config.stage_heap_reservations() == StageHeapReservations(
+    assert VllmStageMemory.for_decoded_media(media_bytes_per_row=11 * 1024 * 1024, batch_size=7) == VllmStageMemory(
         preparation=3_705_667_584.0,
         forwarding=3_544_186_880.0,
     )
 
 
-def test_the_published_reservation_figures_still_match_the_shipped_defaults(
-    make_config: Callable[..., VllmProcessorConfig],
+@pytest.mark.parametrize(
+    ("field_name", "invalid_value", "error"),
+    [
+        ("media_bytes_per_row", 0, ValueError),
+        ("media_bytes_per_row", 1.5, TypeError),
+        ("batch_size", 0, ValueError),
+        ("batch_size", True, TypeError),
+    ],
+)
+def test_derived_reservations_reject_unusable_inputs(
+    field_name: str,
+    invalid_value: object,
+    error: type[Exception],
 ) -> None:
-    """The design doc's worked figures must stay true of the shipped defaults.
-
-    Those figures are what an operator sizes a node from, and they are a product
-    of four private constants and two config defaults -- none of which any other
-    test ties to them, so all six can move while every gate stays green. The
-    inputs are read from the shipped constants and only the published results
-    are literals, so this reddens on a change to any of the six.
-    """
-    config = make_config(
-        prepare_multimodal=True,
-        batch_size=DEFAULT_INFERENCE_BATCH_SIZE,
-        # 64 frames of decoded RGB. Not a default -- video.max_frames is unset
-        # unless configured -- so the doc names it beside the two that are.
-        media_bytes_per_row=64 * DEFAULT_SOURCE_FRAME_PIXELS * 3,
-    )
-
-    # Published as 18.82 GiB and 13.55 GiB in curator-next-robot-action-caption.md.
-    assert config.stage_heap_reservations() == StageHeapReservations(
-        preparation=20_208_156_672.0,
-        forwarding=14_545_846_272.0,
-    )
+    """A zero or non-integer payload or batch would size a reservation for nothing."""
+    inputs: dict[str, Any] = {"media_bytes_per_row": 1024, "batch_size": 8, field_name: invalid_value}
+    with pytest.raises(error, match=field_name):
+        VllmStageMemory.for_decoded_media(**inputs)
 
 
 @pytest.fixture
@@ -316,12 +322,10 @@ def test_reservations_refuse_a_preparation_figure_that_does_not_exceed_forwardin
     no caller has to remember which figure belongs to which stage.
     """
     with pytest.raises(ValueError, match="preparation must reserve more"):
-        StageHeapReservations(preparation=1.0, forwarding=1.0)
+        VllmStageMemory(preparation=1.0, forwarding=1.0)
 
 
-def test_shrinking_the_batch_leaves_the_resident_cost_standing(
-    make_config: Callable[..., VllmProcessorConfig],
-) -> None:
+def test_shrinking_the_batch_leaves_the_resident_cost_standing() -> None:
     """Only the payload term scales with the batch; the resident cost does not.
 
     A purely per-batch formula trends to zero as the batch shrinks, which is
@@ -329,11 +333,8 @@ def test_shrinking_the_batch_leaves_the_resident_cost_standing(
     actor's footprint. Two batch sizes are compared because a single one cannot
     distinguish a fixed term from a proportional one.
     """
-    kwargs = {"prepare_multimodal": True, "media_bytes_per_row": 11 * 1024 * 1024}
-    wide = make_config(batch_size=7, **kwargs).stage_heap_reservations()
-    narrow = make_config(batch_size=1, **kwargs).stage_heap_reservations()
-    assert wide is not None
-    assert narrow is not None
+    wide = VllmStageMemory.for_decoded_media(media_bytes_per_row=11 * 1024 * 1024, batch_size=7)
+    narrow = VllmStageMemory.for_decoded_media(media_bytes_per_row=11 * 1024 * 1024, batch_size=1)
 
     # Six rows fewer, at 11 MiB each, over 2 batches in flight x 3 copies decoded.
     assert wide.preparation - narrow.preparation == 6 * 11 * 1024 * 1024 * 2 * 3
@@ -431,6 +432,36 @@ def test_config_rejects_engine_side_data_parallelism(make_config: Callable[..., 
     """Ray Data owns replication, so the engine must not fan out as well."""
     with pytest.raises(ValueError, match="data_parallel_size"):
         make_config(engine_kwargs={"data_parallel_size": 2})
+
+
+def test_config_rejects_overrides_without_media_preparation(make_config: Callable[..., VllmProcessorConfig]) -> None:
+    """Preparation overrides must not be silently discarded when their stage is disabled."""
+    with pytest.raises(ValueError, match=r"prepare_model_config_kwargs.*prepare_multimodal=True"):
+        make_config(
+            prepare_multimodal=False,
+            prepare_model_config_kwargs={"hf_overrides": {"architectures": ["Cosmos3ForConditionalGeneration"]}},
+        )
+
+
+def test_config_accepts_empty_overrides_without_media_preparation(
+    make_config: Callable[..., VllmProcessorConfig],
+) -> None:
+    """An explicitly empty override mapping remains valid for text-only processing."""
+    config = make_config(prepare_multimodal=False, prepare_model_config_kwargs={})
+    assert config.prepare_model_config_kwargs == {}
+
+
+@pytest.mark.parametrize("shared_key", ["model", "max_model_len", "media_io_kwargs"])
+def test_config_rejects_conflicting_preparation_model_settings(
+    make_config: Callable[..., VllmProcessorConfig], shared_key: str
+) -> None:
+    """Preparation and inference must agree on shared model settings."""
+    with pytest.raises(ValueError, match="must not override shared model settings"):
+        make_config(
+            prepare_multimodal=True,
+            stage_memory=_MEDIA_STAGE_MEMORY,
+            prepare_model_config_kwargs={shared_key: "conflict"},
+        )
 
 
 def test_config_survives_a_pickle_round_trip(make_config: Callable[..., VllmProcessorConfig]) -> None:
@@ -599,7 +630,7 @@ def test_repeated_builds_give_preparation_and_engine_independent_media_kwargs(
 
     config = make_config(
         prepare_multimodal=True,
-        media_bytes_per_row=11 * 1024 * 1024,
+        stage_memory=_MEDIA_STAGE_MEMORY,
         engine_kwargs={"media_io_kwargs": {"video": {"num_frames": 32}}},
     )
     build_vllm_transform(
@@ -699,17 +730,17 @@ def test_build_hands_the_replica_range_to_the_engine_pool_unchanged(
 
 def test_actor_pool_strategy_compute_is_recognized_as_actor_backed() -> None:
     """The pinned processor expresses its pool as an ActorPoolStrategy."""
-    assert is_actor_backed({"compute": ActorPoolStrategy(size=2)})
+    assert engine._is_actor_backed({"compute": ActorPoolStrategy(size=2)})
 
 
 def test_bare_concurrency_is_recognized_as_actor_backed() -> None:
     """A class-shaped UDF with only a concurrency knob still runs on actors."""
-    assert is_actor_backed({"concurrency": 1})
+    assert engine._is_actor_backed({"concurrency": 1})
 
 
 def test_kwargs_without_a_pool_signal_are_not_actor_backed() -> None:
     """A task-backed stage has no actor restarts to bound."""
-    assert not is_actor_backed({"batch_size": 8})
+    assert not engine._is_actor_backed({"batch_size": 8})
 
 
 def test_restart_bound_applies_to_every_actor_backed_stage() -> None:
@@ -721,7 +752,7 @@ def test_restart_bound_applies_to_every_actor_backed_stage() -> None:
         }
     )
 
-    bounded = apply_restart_bounds(processor)
+    bounded = engine._apply_restart_bounds(processor)
 
     assert bounded == ("PrepareMultimodalStage", "vLLMEngineStage")
     for name in bounded:
@@ -734,7 +765,7 @@ def test_restart_bound_preserves_the_stage_scheduling_kwargs() -> None:
     """Injecting a bound must not drop the resource knobs the stage already had."""
     processor = _StubProcessor({"vLLMEngineStage": _StubStage({"concurrency": 1, "num_gpus": 1, "batch_size": 32})})
 
-    apply_restart_bounds(processor)
+    engine._apply_restart_bounds(processor)
 
     kwargs = processor.get_stage_by_name("vLLMEngineStage").map_batches_kwargs
     assert kwargs["num_gpus"] == 1
@@ -750,7 +781,7 @@ def test_restart_bound_leaves_a_task_backed_stage_alone() -> None:
         }
     )
 
-    assert apply_restart_bounds(processor) == ("vLLMEngineStage",)
+    assert engine._apply_restart_bounds(processor) == ("vLLMEngineStage",)
     assert "max_restarts" not in processor.get_stage_by_name("TaskStage").map_batches_kwargs
 
 
@@ -759,7 +790,7 @@ def test_restart_bound_rejects_a_stage_that_ignores_the_assignment() -> None:
     processor = _StubProcessor({"vLLMEngineStage": _WriteResistantStage({"concurrency": 1})})
 
     with pytest.raises(ValueError, match="did not accept a restart bound"):
-        apply_restart_bounds(processor)
+        engine._apply_restart_bounds(processor)
 
 
 def test_restart_bound_rejects_a_processor_with_no_actor_backed_stage() -> None:
@@ -767,10 +798,148 @@ def test_restart_bound_rejects_a_processor_with_no_actor_backed_stage() -> None:
     processor = _StubProcessor({"TaskStage": _StubStage({"batch_size": 8})})
 
     with pytest.raises(ValueError, match="no actor-backed stage found"):
-        apply_restart_bounds(processor)
+        engine._apply_restart_bounds(processor)
 
 
 def test_restart_bound_rejects_an_empty_stage_list() -> None:
     """A renamed accessor surfaces here as a processor that exposes no stages."""
     with pytest.raises(ValueError, match="no actor-backed stage found"):
-        apply_restart_bounds(_StubProcessor({}))
+        engine._apply_restart_bounds(_StubProcessor({}))
+
+
+class _ReplayStage:
+    """Stage description shaped like the pinned ``StatefulStage``."""
+
+    def __init__(self, fn: object, **map_batches_kwargs: Any) -> None:  # noqa: ANN401 -- arbitrary stage knobs
+        self.fn = fn
+        self.map_batches_kwargs = map_batches_kwargs
+
+    def get_dataset_map_batches_kwargs(self, batch_size: int, data_column: str) -> dict[str, Any]:
+        """Combine the stage's knobs with the processor's batch size, as the pinned stage does."""
+        return {
+            **self.map_batches_kwargs,
+            "batch_size": batch_size,
+            "fn_constructor_kwargs": {"data_column": data_column},
+        }
+
+
+class _ReplayProcessor:
+    """Duck-typed processor that both Ray's ``Processor.__call__`` and the replay accept."""
+
+    DATA_COLUMN = "__data"
+
+    def __init__(
+        self,
+        stages: dict[str, _ReplayStage],
+        *,
+        batch_size: int,
+        preprocess: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        postprocess: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> None:
+        self.stages = stages
+        self.config = SimpleNamespace(batch_size=batch_size)
+        self.preprocess = preprocess
+        self.postprocess = postprocess
+        self.preprocess_map_kwargs: dict[str, Any] = {"num_cpus": 0.5}
+        self.postprocess_map_kwargs: dict[str, Any] = {"num_cpus": 0.25}
+
+    def list_stage_names(self) -> list[str]:
+        """Return the stage names in execution order."""
+        return list(self.stages)
+
+    def get_stage_by_name(self, name: str) -> _ReplayStage:
+        """Return one stage by name."""
+        return self.stages[name]
+
+
+class _RecordingPlan:
+    """Dataset stand-in recording every plan-building call, in order."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def __getattr__(self, name: str) -> Callable[..., "_RecordingPlan"]:
+        def record(*args: Any, **kwargs: Any) -> "_RecordingPlan":  # noqa: ANN401 -- records any plan call
+            self.calls.append((name, args, kwargs))
+            return self
+
+        return record
+
+
+def test_exact_batches_replay_rays_processor_call_with_one_repartition() -> None:
+    """The replay must stay the pinned ``Processor.__call__`` plus one strict repartition.
+
+    Compared against Ray's own method rather than a hand-written expectation, so
+    a Ray upgrade that changes how the processor builds its plan -- as 2.60 did
+    by moving to ``map_batches_internal`` -- fails here instead of leaving the
+    exact-batch recipes on a different code path from every other processor. The
+    stage kwargs carry remote arguments such as a restart bound, which are what
+    the public ``map_batches`` would route through its deprecated path.
+    """
+    engine_fn = object()
+    processor = _ReplayProcessor(
+        {
+            "ChatTemplateStage": _ReplayStage(object(), compute=ActorPoolStrategy(size=1), max_restarts=5),
+            "vLLMEngineStage": _ReplayStage(engine_fn, compute=ActorPoolStrategy(size=1), max_concurrency=8),
+            "DetokenizeStage": _ReplayStage(object(), compute=ActorPoolStrategy(size=1)),
+        },
+        batch_size=32,
+        preprocess=lambda row: row,
+        postprocess=lambda row: row,
+    )
+    rays_plan = _RecordingPlan()
+    Processor.__call__(cast("Any", processor), cast("Any", rays_plan))
+    replay_plan = _RecordingPlan()
+    engine._ExactVLLMBatchProcessor(processor)(cast("Any", replay_plan))
+
+    engine_call = next(index for index, call in enumerate(rays_plan.calls) if call[1][:1] == (engine_fn,))
+    repartition = ("repartition", (), {"target_num_rows_per_block": 32, "strict": True})
+    assert replay_plan.calls == [*rays_plan.calls[:engine_call], repartition, *rays_plan.calls[engine_call:]]
+
+
+def test_exact_batches_require_exactly_one_engine_stage() -> None:
+    """A stage layout this replay does not recognize must fail at build, not reorder silently."""
+    processor = _ReplayProcessor({"ChatTemplateStage": _ReplayStage(object())}, batch_size=32)
+
+    with pytest.raises(ValueError, match="Expected exactly one vLLMEngineStage"):
+        engine._ExactVLLMBatchProcessor(processor)
+
+
+class _ObserveBatchSize:
+    """Engine-stage stand-in that tags each row with the size of the batch it arrived in."""
+
+    def __init__(self, *, data_column: str) -> None:
+        del data_column
+
+    def __call__(self, batch: pa.Table) -> pa.Table:
+        """Append the observed batch size to every row."""
+        return batch.append_column("observed_batch_size", pa.array([batch.num_rows] * batch.num_rows, type=pa.int64()))
+
+
+@pytest.mark.integration
+def test_exact_batches_reach_the_engine_stage_whole_from_uneven_blocks(ray_local: None) -> None:
+    """Uneven input blocks reach the engine as exact batches, with only the final one short.
+
+    Without the repartition, Ray's rebundler hands this input to the engine as
+    32 + 13 and 32 + 8: it closes a bundle once the blocks reach the batch size,
+    and each bundle's tail becomes a short call of its own.
+    """
+    del ray_local
+    processor = _ReplayProcessor(
+        {
+            "vLLMEngineStage": _ReplayStage(
+                _ObserveBatchSize,
+                compute=ActorPoolStrategy(size=1),
+                batch_format="pyarrow",
+                num_cpus=1,
+            )
+        },
+        batch_size=32,
+    )
+    blocks = [
+        pa.table({"row": list(range(start, start + rows))}) for start, rows in ((0, 5), (5, 40), (45, 7), (52, 33))
+    ]
+
+    rows = engine._ExactVLLMBatchProcessor(processor)(ray.data.from_arrow(blocks)).take_all()
+
+    assert collections.Counter(row["observed_batch_size"] for row in rows) == {32: 64, 21: 21}

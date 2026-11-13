@@ -28,6 +28,12 @@ from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.models.registry import RegisteredModel
 from cosmos_curator.next.core.ray_checkpoints import installed_checkpoint
+from cosmos_curator.next.core.ray_runtime import ACTOR_RESTART_BOUNDS
+from cosmos_curator.next.inference.vllm import (
+    VllmProcessorConfig,
+    VllmStageMemory,
+    build_vllm_transform,
+)
 from cosmos_curator.next.recipes.robot_action_caption.config import (
     DEFAULT_MEDIA_FETCH_WORKERS,
     ResolvedRobotActionCaptionConfig,
@@ -36,6 +42,7 @@ from cosmos_curator.next.recipes.robot_action_caption.config import (
     RobotActionCaptionVideoConfig,
 )
 from cosmos_curator.next.recipes.robot_action_caption.contracts import (
+    CHAT_TEMPLATE_KWARGS,
     PREPARE_MULTIMODAL,
     VIDEO_ITEMS_PER_PROMPT,
 )
@@ -45,11 +52,6 @@ from cosmos_curator.next.recipes.robot_action_caption.datasource import (
     CaptionScanDatasource,
     CaptionScanPlan,
     PinnedScan,
-)
-from cosmos_curator.next.recipes.robot_action_caption.engine import (
-    ACTOR_RESTART_BOUNDS,
-    VllmProcessorConfig,
-    build_vllm_transform,
 )
 from cosmos_curator.next.recipes.robot_action_caption.media import ClipMediaFetch
 from cosmos_curator.next.recipes.robot_action_caption.prompt import PromptContextField
@@ -773,6 +775,10 @@ def processor_config(  # noqa: PLR0913 - phase-facing semantic and execution inp
         engine_kwargs["gpu_memory_utilization"] = execution.gpu_memory_utilization
 
     media_bytes_per_row = _media_bytes_per_row(video, execution.source_frame_pixels)
+    stage_memory = VllmStageMemory.for_decoded_media(
+        media_bytes_per_row=media_bytes_per_row,
+        batch_size=execution.inference_batch_size,
+    )
     resolved = VllmProcessorConfig(
         model=str(model.runtime_model_dir),
         max_model_len=generation.max_model_len,
@@ -788,7 +794,8 @@ def processor_config(  # noqa: PLR0913 - phase-facing semantic and execution inp
         batch_size=execution.inference_batch_size,
         max_concurrent_batches=execution.max_concurrent_batches,
         prepare_multimodal=PREPARE_MULTIMODAL,
-        media_bytes_per_row=media_bytes_per_row,
+        stage_memory=stage_memory,
+        chat_template_kwargs=dict(CHAT_TEMPLATE_KWARGS),
         engine_kwargs=engine_kwargs,
         runtime_env=ray_data_gpu_runtime_env(
             "default",
@@ -812,22 +819,18 @@ def processor_config(  # noqa: PLR0913 - phase-facing semantic and execution inp
     # and understating execution.source_frame_pixels has no symptom until one is
     # OOM-killed. Every part is given: an operator checks the per-row ceiling
     # against their own footage and each per-worker figure against node memory.
-    # The guard is not dead under a text-only variant of this recipe, where there
-    # is no reservation to report because no stage carries a payload.
-    reservations = resolved.stage_heap_reservations()
-    if reservations is not None:
-        # The in-flight factor is deliberately described rather than printed:
-        # it is a private constant of the engine module, and a number restated
-        # in prose beside the figures it produced is a second definition that
-        # no test can redden when the two drift apart.
-        logger.info(
-            f"Media-carrying stages reserve {reservations.preparation / _BYTES_PER_GIB:.2f} GiB per "
-            f"preparation worker and {reservations.forwarding / _BYTES_PER_GIB:.2f} GiB per forwarding "
-            f"worker, from a {media_bytes_per_row / _BYTES_PER_MIB:.1f} MiB per-row ceiling. Each figure "
-            "covers every batch Ray Data keeps in flight per actor, not just one, plus a fixed resident "
-            "cost that does not shrink with the batch - so halving execution.inference_batch_size does "
-            "not halve it."
-        )
+    # The in-flight factor is deliberately described rather than printed: it is a
+    # private constant of the shared vLLM module, and a number restated in prose
+    # beside the figures it produced is a second definition that no test can
+    # redden when the two drift apart.
+    logger.info(
+        f"Media-carrying stages reserve {stage_memory.preparation / _BYTES_PER_GIB:.2f} GiB per "
+        f"preparation worker and {stage_memory.forwarding / _BYTES_PER_GIB:.2f} GiB per forwarding "
+        f"worker, from a {media_bytes_per_row / _BYTES_PER_MIB:.1f} MiB per-row ceiling. Each figure "
+        "covers every batch Ray Data keeps in flight per actor, not just one, plus a fixed resident "
+        "cost that does not shrink with the batch - so halving execution.inference_batch_size does "
+        "not halve it."
+    )
     return resolved
 
 

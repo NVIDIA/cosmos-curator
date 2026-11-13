@@ -24,6 +24,10 @@ writes. For checkpointed appends to a producer-owned table, start with
 own the run sequence, checkpoint scopes, publication, and recovery proof, while each recipe's Ray processing graph
 remains explicit.
 
+For vLLM inference, use the [shared inference transform](inference/README.md).
+Recipes supply their model settings and request/result hooks while the shared
+builder owns Ray processor construction and compatibility handling.
+
 For media access, start with [`MediaObjectReader`](utils/media_reader.py): capped and verified byte reads,
 worker-local file staging, classified failures, retries, and transport statistics. Its module examples show both
 access paths; recipes keep their own terminal-result policy.

@@ -36,6 +36,9 @@ or measured performance, rather than every historical implementation choice.
 Scope extractions and adoptions to the task. Document shared assumptions and guarantees; extend the contract explicitly
 when semantics change, with tests for new and existing consumers.
 
+For vLLM inference, use the [shared transform](inference/README.md) rather than constructing a recipe-local Ray LLM
+processor. Keep model semantics, media fetching, result conversion, and publication in the recipe.
+
 For media access, reuse [`MediaObjectReader`](utils/media_reader.py). `read` handles capped byte reads and optional
 size/checksum validation; `local_path` borrows a local file or stages a remote source for one worker-local context.
 Only `MediaTransportError` is retried inside the reader. Recipes map `MediaObjectError` to their terminal outcomes

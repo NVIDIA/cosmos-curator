@@ -139,6 +139,23 @@ def test_eager_actor_autoscaling_removes_conservative_growth_limits(monkeypatch:
     assert autoscaling_config.actor_pool_max_upscaling_delta is None
 
 
+def test_the_actor_restart_bounds_are_finite_and_non_zero() -> None:
+    """Both bounds are pinned to literals, because every other assertion is self-comparing.
+
+    The tests that check the bounds reach a stage read the expected pair from
+    ``ACTOR_RESTART_BOUNDS`` itself, so widening the constant to Ray Data's own
+    unbounded defaults leaves them green while restoring the infinite restart
+    loop the constant exists to prevent. Literals are what turn that widening
+    red.
+
+    The lower bound matters as much as the upper one. Zero is what a reader
+    reaching for Ray's actor-restart warning about object-store constructor
+    arguments would try, and it silences that warning by disabling the in-place
+    restarts Ray Data's actor pool has no alternative to.
+    """
+    assert dict(ray_runtime.ACTOR_RESTART_BOUNDS) == {"max_restarts": 5, "max_task_retries": 5}
+
+
 def test_recipes_do_not_reach_into_the_deprecated_ray_data_package(repo_root: pathlib.Path) -> None:
     """``next`` must stay importable once ``pipelines.ray_data`` is deleted."""
     probe = (

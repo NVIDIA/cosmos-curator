@@ -1,16 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Configure the robot-action-caption vLLM inference transform.
+"""Build a shared Ray Data vLLM transform from recipe-owned configuration and row hooks.
 
-This module owns the recipe's engine-facing knobs, processor construction,
-horizontal replication, batching, and actor restart bounds. ``inference.py``
-supplies the row-shaped request and canonicalization hooks. Checkpoint identity
-and installation remain with the recipe datasource and Ray runtime.
+Recipes supply model settings, stage memory, and request/result hooks. This
+module constructs the processor, installs the pinned Ray/vLLM compatibility
+adapter, and bounds actor restarts. Exact engine batches are an explicit option.
+Media fetching, result semantics, checkpointing, and publication stay in recipes.
 
 ::
 
-  VllmProcessorConfig
+  VllmProcessorConfig (with VllmStageMemory for media)
         |
         v
   build_vllm_transform(config, preprocess, postprocess)
@@ -18,48 +18,24 @@ and installation remain with the recipe datasource and Ray runtime.
         +--> vLLMEngineProcessorConfig --> build_processor
         |                                       |
         |                                       v
-        +--> apply_restart_bounds(processor) --> every actor stage bounded
+        +--> _apply_restart_bounds(processor) --> every actor stage bounded
                                                 |
                                                 v
                                        Callable[[Dataset], Dataset]
 """
 
 import copy
+import math
 import time
-import types
 from collections.abc import Callable, Mapping
-from typing import Any, Final, Protocol
+from functools import wraps
+from typing import Any, Final, Protocol, Self
 
 import attrs
 from loguru import logger
 from ray.data import ActorPoolStrategy, Dataset
 
-from cosmos_curator.next.recipes.robot_action_caption.contracts import CHAT_TEMPLATE_KWARGS
-
-# Five restarts AFTER the initial actor - six lifetimes in total - and one task
-# retry per permitted lifetime. Ray Data's ActorPoolMapOperator defaults
-# ``max_restarts`` to -1 when a caller leaves it unset, which is an unbounded
-# loop: a deterministic failure (weights that do not fit the GPU, a corrupt
-# checkpoint) re-pays the whole model load forever while holding the allocation.
-# A bound turns that into a job failure an operator sees.
-#
-# Exported as ONE mapping because the two keys are one decision. Ray Data forces
-# ``max_task_retries`` to -1 whenever ``max_restarts`` is non-zero and that key
-# is absent, so bounding the restarts alone leaves a task retrying forever
-# against a pool with no replacements left to land on - a stage that neither
-# progresses nor raises while holding its whole reservation. Anything adding an
-# actor-backed stage spreads this mapping rather than picking a key from it.
-#
-# ``max_restarts`` must stay NON-ZERO, and zero is not available as a way to
-# silence Ray's actor-restart warning about constructor arguments in the object
-# store (https://github.com/ray-project/ray/issues/53727). That warning fires on
-# every actor-backed Ray Data stage: the operator hands each worker its
-# serialized transformer and DataContext as object references, so the condition
-# is met whatever a caller's own constructor arguments weigh. Zero would remove
-# the warning by removing in-place restarts, which Ray Data's actor pool assumes
-# it has - the pool asserts a live actor is either alive or restarting, and
-# recovers a dead worker no other way.
-ACTOR_RESTART_BOUNDS: Final[Mapping[str, Any]] = types.MappingProxyType({"max_restarts": 5, "max_task_retries": 5})
+from cosmos_curator.next.core.ray_runtime import ACTOR_RESTART_BOUNDS
 
 # Ray Data owns horizontal replication through ``concurrency``. Letting engine
 # data parallelism fan out beside it puts two schedulers on the same GPUs.
@@ -76,6 +52,7 @@ _DEFAULT_MAX_CONCURRENT_BATCHES: Final = 8
 # be built from. Named here because this module copies it from one to the other;
 # what goes IN it (frame budgets, decode backends) is owned by the recipe config.
 _MEDIA_IO_KWARGS: Final = "media_io_kwargs"
+_VLLM_ENGINE_STAGE_NAME: Final = "vLLMEngineStage"
 
 # Copies of ONE batch's media a stage holds at its peak. Two for a stage that
 # only forwards the payload: it holds the unpickled input while pickle builds
@@ -111,7 +88,7 @@ _ACTOR_RESIDENT_BYTES: Final = 3 * 1024 * 1024 * 1024
 
 # Rows one worker's hook completes between timing summaries. Chosen so a run
 # produces tens of lines per worker rather than one per row, which at the batch
-# sizes this recipe uses would be hundreds of thousands of lines.
+# sizes captioning recipes use would be hundreds of thousands of lines.
 _HOOK_REPORT_EVERY_ROWS: Final = 2000
 
 
@@ -129,6 +106,16 @@ def _copied_mapping(
 def _copied_engine_kwargs(value: object) -> dict[str, Any]:
     """Validate and copy engine keyword arguments."""
     return _copied_mapping(value, "engine_kwargs")
+
+
+def _copied_chat_template_kwargs(value: object) -> dict[str, Any]:
+    """Copy recipe-owned chat-template arguments."""
+    return _copied_mapping(value, "chat_template_kwargs")
+
+
+def _copied_prepare_model_config_kwargs(value: object) -> dict[str, Any]:
+    """Copy model overrides used by multimodal preparation."""
+    return _copied_mapping(value, "prepare_model_config_kwargs")
 
 
 def _optional_copied_runtime_env(value: object) -> dict[str, Any] | None:
@@ -150,17 +137,33 @@ def _validate_nonblank_string(
         raise ValueError(msg)
 
 
+def _require_strict_positive_int(name: str, value: object) -> None:
+    """Reject non-integer and non-positive values."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        msg = f"{name} must be an int, got {type(value).__name__}: {value!r}"
+        raise TypeError(msg)
+    if value < 1:
+        msg = f"{name} must be at least 1, got {value}"
+        raise ValueError(msg)
+
+
 def _validate_strict_positive_int(
     _instance: object,
     attribute: "attrs.Attribute[Any]",
     value: object,
 ) -> None:
     """Reject non-integer and non-positive field values."""
-    if not isinstance(value, int) or isinstance(value, bool):
-        msg = f"{attribute.name} must be an int, got {type(value).__name__}: {value!r}"
-        raise TypeError(msg)
-    if value < 1:
-        msg = f"{attribute.name} must be at least 1, got {value}"
+    _require_strict_positive_int(attribute.name, value)
+
+
+def _validate_positive_finite_float(
+    _instance: object,
+    attribute: "attrs.Attribute[Any]",
+    value: float,
+) -> None:
+    """Reject non-positive or non-finite reservations."""
+    if not math.isfinite(value) or value <= 0:
+        msg = f"{attribute.name} must be positive and finite, got {value!r}"
         raise ValueError(msg)
 
 
@@ -189,7 +192,7 @@ def _validate_concurrency(_instance: object, attribute: "attrs.Attribute[Any]", 
         raise ValueError(msg)
 
 
-class ProcessorStage(Protocol):
+class _ProcessorStage(Protocol):
     """One stage of a processor, seen only through its Ray scheduling knobs.
 
     Structural stand-in for the ``StatefulStage`` model that
@@ -202,7 +205,7 @@ class ProcessorStage(Protocol):
     map_batches_kwargs: dict[str, Any]
 
 
-class StagedProcessor(Protocol):
+class _StagedProcessor(Protocol):
     """A processor whose stages can be enumerated and re-configured by name.
 
     Structural stand-in for ``ray.data.llm.Processor`` as pinned at Ray 2.60.0.
@@ -214,44 +217,82 @@ class StagedProcessor(Protocol):
         """Return the stage names in execution order."""
         ...
 
-    def get_stage_by_name(self, name: str) -> ProcessorStage:
+    def get_stage_by_name(self, name: str) -> _ProcessorStage:
         """Return one stage by name."""
         ...
 
 
 @attrs.frozen
-class StageHeapReservations:
-    """Per-worker heap reservations for the media-carrying CPU stages.
+class VllmStageMemory:
+    """Per-actor heap reservations, in bytes, for the CPU stages that hold decoded media.
+
+    Ray's resolver copies batch size, concurrency, and runtime environment from
+    the processor into each stage, but not ``memory``, so every stage holding
+    the decoded batch must declare its own. Ray merges each stage's output into
+    the row it received, so the decoded payload rides from preparation through
+    chat templating and tokenization to the engine. Detokenization runs after
+    the engine has replaced the media with text and keeps Ray's default.
 
     Named fields rather than an ordered pair because the two are the same type
     and are told apart only by role. An ordered range validates its own order,
     so a transposition is loud; a role pair does not, and handing the
     preparation stage the smaller figure re-creates the under-declaration these
     reservations exist to prevent -- silently, and visible only as an OOM kill.
+    Ray treats both as placement reservations, not enforced limits, so a stage
+    exceeding one overcommits its node rather than raising.
 
     Attributes:
-        preparation: Bytes declared by the stage that decodes the media.
-        forwarding: Bytes declared by a stage that only carries the decoded
-            column onward, which holds fewer copies and so peaks below the
-            preparation stage.
+        preparation: Bytes declared by each media-preparation actor, which
+            decodes the media and so peaks highest.
+        forwarding: Bytes declared by each chat-template and tokenizer actor,
+            which only carry the decoded column onward.
 
     """
 
-    preparation: float
-    forwarding: float
+    preparation: float = attrs.field(validator=_validate_positive_finite_float)
+    forwarding: float = attrs.field(validator=_validate_positive_finite_float)
 
     def __attrs_post_init__(self) -> None:
         """Reject a pair whose preparation figure does not exceed forwarding."""
         # Equal or inverted figures mean both roles were derived from one copy
-        # count, which is the defect rather than a tuning choice: it either
-        # strands budget on the two cheap stages or overcommits the node on the
-        # expensive one. Raised here so no caller has to remember the ordering.
+        # count, or transposed, which is the defect rather than a tuning choice:
+        # it either strands budget on the two cheap stages or overcommits the
+        # node on the expensive one. Raised here so no caller has to remember
+        # the ordering.
         if self.preparation <= self.forwarding:
             msg = (
                 f"preparation must reserve more than forwarding, got "
                 f"preparation={self.preparation} forwarding={self.forwarding}"
             )
             raise ValueError(msg)
+
+    @classmethod
+    def for_decoded_media(cls, *, media_bytes_per_row: int, batch_size: int) -> Self:
+        """Derive both reservations from the largest decoded payload one row can carry.
+
+        Args:
+            media_bytes_per_row: Decoded media bytes in one row at its ceiling.
+                Pass a ceiling rather than an average: a reservation admitting
+                the mean row is exceeded by every row above it.
+            batch_size: Rows per processor batch, the same value the processor
+                config uses.
+
+        Returns:
+            Reservations covering every batch Ray Data keeps in flight per actor
+            plus a resident cost that does not shrink with the batch.
+
+        """
+        _require_strict_positive_int("media_bytes_per_row", media_bytes_per_row)
+        _require_strict_positive_int("batch_size", batch_size)
+        payload = batch_size * media_bytes_per_row
+
+        def reservation(copies_held: int) -> float:
+            return float(_ACTOR_RESIDENT_BYTES + _BATCHES_IN_FLIGHT_PER_ACTOR * copies_held * payload)
+
+        return cls(
+            preparation=reservation(_DECODED_MEDIA_COPIES),
+            forwarding=reservation(_FORWARDED_MEDIA_COPIES),
+        )
 
 
 @attrs.frozen
@@ -264,26 +305,32 @@ class VllmProcessorConfig:
 
     Attributes:
         model: Model source the engine loads (repository id or local directory).
-        max_model_len: Context length the engine is built with.
+        max_model_len: Context length the engine and preparation stage use, or
+            ``None`` to retain the model/backend default.
         tensor_parallel_size: Tensor-parallel factor within one engine replica.
         pipeline_parallel_size: Pipeline-parallel factor within one engine
             replica.
-        concurrency: Engine replicas Ray Data may run, as ``(initial, ceiling)``:
-            Ray starts at ``initial`` and autoscales up to ``ceiling``, so a
+        concurrency: Engine replicas Ray Data may run, as ``(floor, ceiling)``:
+            Ray starts at ``floor`` and autoscales up to ``ceiling``, so a
             cluster that gains capacity mid-run can still be used. Pass equal
-            values to pin the pool to a fixed size.
+            values to pin the pool to a fixed size. CPU stages inherit these
+            bounds from the processor as well.
         batch_size: Rows handed to the engine stage per call.
         max_concurrent_batches: In-flight Ray batch calls per replica, so a
             replica is never idle between calls. Costs host memory, not GPUs.
         prepare_multimodal: Whether to run the processor's media preparation
             stage. Any request whose message content references media rather than
             carrying a decoded payload needs it; a text-only request does not.
-        media_bytes_per_row: Largest decoded media payload one row can carry,
-            which sizes the heap reservations of the stages that carry it -- a
-            larger one where the stage also decodes than where it only forwards
-            the result. Required with ``prepare_multimodal``, and rejected
-            without it. Pass a ceiling rather than an average: a reservation
-            admitting the mean row is exceeded by every row above it.
+        stage_memory: Heap reservations for the stages that hold decoded media.
+            Required with ``prepare_multimodal`` and rejected without it; derive
+            it with ``VllmStageMemory.for_decoded_media`` or pass measured
+            figures.
+        chat_template_kwargs: Recipe/model-specific chat-template arguments.
+        prepare_model_config_kwargs: Additional model overrides for preparation;
+            model, media IO, and context length come from the shared config.
+            Nonempty overrides require ``prepare_multimodal=True``.
+        exact_batches: Repartition immediately before the engine so every
+            non-final input block has exactly ``batch_size`` rows.
         engine_kwargs: Additional engine arguments, validated at construction.
             Consumers take a copy through ``engine_kwargs_payload`` rather than
             reading this mapping directly.
@@ -293,7 +340,10 @@ class VllmProcessorConfig:
     """
 
     model: str = attrs.field(validator=_validate_nonblank_string)
-    max_model_len: int = attrs.field(validator=_validate_strict_positive_int)
+    max_model_len: int | None = attrs.field(
+        default=None,
+        validator=attrs.validators.optional(_validate_strict_positive_int),
+    )
     tensor_parallel_size: int = attrs.field(default=1, validator=_validate_strict_positive_int)
     pipeline_parallel_size: int = attrs.field(default=1, validator=_validate_strict_positive_int)
     concurrency: tuple[int, int] = attrs.field(default=(1, 1), validator=_validate_concurrency)
@@ -313,14 +363,19 @@ class VllmProcessorConfig:
     # omission.
     prepare_multimodal: bool = attrs.field(kw_only=True, validator=attrs.validators.instance_of(bool))
     # Paired with ``prepare_multimodal`` rather than defaulted, for that field's
-    # own reason: only the caller knows the frame budget and source resolution
-    # its rows decode to. A number invented here would be one corpus's
+    # own reason: only the caller knows the media geometry or the measured stage
+    # footprint its rows produce. A number invented here would be one corpus's
     # measurement applied to every later one, and since understating it is what
     # gets a node OOM-killed, there is no safe generic guess to fall back on.
-    media_bytes_per_row: int | None = attrs.field(
+    stage_memory: VllmStageMemory | None = attrs.field(
         default=None,
-        validator=attrs.validators.optional(_validate_strict_positive_int),
+        validator=attrs.validators.optional(attrs.validators.instance_of(VllmStageMemory)),
     )
+    chat_template_kwargs: dict[str, Any] = attrs.field(factory=dict, converter=_copied_chat_template_kwargs)
+    prepare_model_config_kwargs: dict[str, Any] = attrs.field(
+        factory=dict, converter=_copied_prepare_model_config_kwargs
+    )
+    exact_batches: bool = attrs.field(default=False, validator=attrs.validators.instance_of(bool))
     engine_kwargs: dict[str, Any] = attrs.field(
         factory=dict,
         converter=_copied_engine_kwargs,
@@ -331,10 +386,10 @@ class VllmProcessorConfig:
     )
 
     def __attrs_post_init__(self) -> None:
-        """Reject unusable media budgets and conflicting engine arguments.
+        """Reject unusable media settings and conflicting engine arguments.
 
         Raises:
-            ValueError: If the media budget and ``prepare_multimodal`` disagree,
+            ValueError: If stage memory or preparation overrides disagree with ``prepare_multimodal``,
                 if ``engine_kwargs`` names a typed field of this class, or if it
                 requests engine-side data parallelism.
 
@@ -344,18 +399,28 @@ class VllmProcessorConfig:
         # exists to correct. Present without media preparation, it is a number
         # that reads as tuned and reserves nothing, since no stage carries a
         # payload for it to describe.
-        if self.prepare_multimodal and self.media_bytes_per_row is None:
+        if self.prepare_multimodal and self.stage_memory is None:
             msg = (
-                "prepare_multimodal=True requires media_bytes_per_row: the stages between "
-                "preparation and the engine carry the decoded payload, and Ray would otherwise "
-                "schedule them on its text-sized default footprint"
+                "prepare_multimodal=True requires stage_memory: the stages between preparation and the "
+                "engine carry the decoded payload, and Ray would otherwise schedule them on its "
+                "text-sized default footprint"
             )
             raise ValueError(msg)
-        if not self.prepare_multimodal and self.media_bytes_per_row is not None:
+        if not self.prepare_multimodal and self.stage_memory is not None:
             msg = (
-                "media_bytes_per_row has no effect without prepare_multimodal=True, because no "
-                "stage then carries decoded media; drop it or enable media preparation"
+                "stage_memory has no effect without prepare_multimodal=True, because no stage then "
+                "carries decoded media; drop it or enable media preparation"
             )
+            raise ValueError(msg)
+        if not self.prepare_multimodal and self.prepare_model_config_kwargs:
+            msg = (
+                "prepare_model_config_kwargs requires prepare_multimodal=True; drop the overrides or enable preparation"
+            )
+            raise ValueError(msg)
+        shared_model_keys = {"model", "max_model_len", _MEDIA_IO_KWARGS}
+        shadowed_model_keys = sorted(shared_model_keys & self.prepare_model_config_kwargs.keys())
+        if shadowed_model_keys:
+            msg = f"prepare_model_config_kwargs must not override shared model settings {shadowed_model_keys}"
             raise ValueError(msg)
         # Derived from the class rather than a hand-kept list, so a new typed
         # field is reserved automatically. Two sources of truth for a value like
@@ -388,38 +453,64 @@ class VllmProcessorConfig:
         # layer would carry engine state into the next build from this config.
         return {
             **copy.deepcopy(self.engine_kwargs),
-            "max_model_len": self.max_model_len,
+            **({"max_model_len": self.max_model_len} if self.max_model_len is not None else {}),
             "tensor_parallel_size": self.tensor_parallel_size,
             "pipeline_parallel_size": self.pipeline_parallel_size,
         }
 
-    def stage_heap_reservations(self) -> StageHeapReservations | None:
-        """Return the per-worker heap reservations for the media-carrying stages.
 
-        Returns:
-            The figures each stage role declares to the scheduler, or ``None``
-            when no stage carries media and Ray's own default footprint applies
-            to all of them. Ray treats these as logical resources for placement,
-            not enforced caps, so exceeding one overcommits the node rather than
-            raising.
+class _ExactVLLMBatchProcessor:
+    """Run a public Ray LLM processor with exact row blocks at its GPU boundary.
 
-        """
-        # Reads the budget rather than the flag: construction already rejects the
-        # two disagreeing, so this stays a single source of truth.
-        if self.media_bytes_per_row is None:
-            return None
-        payload = self.batch_size * self.media_bytes_per_row
+    Ray Data's ordinary ``map_batches(batch_size=N)`` rebundler stops after it
+    accumulates *at least* ``N`` rows. It does not split the final input block,
+    so a 33-row bundle reaches the stage UDF as calls of 32 and 1. Multimodal
+    rows are byte-shaped into variable-size blocks, which makes those remainders
+    common rather than a single end-of-stream tail.
 
-        def reservation(copies_held: int) -> float:
-            return float(_ACTOR_RESIDENT_BYTES + _BATCHES_IN_FLIGHT_PER_ACTOR * copies_held * payload)
+    Ray's public Processor does not expose an operator insertion hook. Replay its
+    ``__call__`` from the public stage descriptions and insert a strict streaming
+    repartition directly before the vLLM stage so every non-final GPU task
+    contains an exact batch.
 
-        return StageHeapReservations(
-            preparation=reservation(_DECODED_MEDIA_COPIES),
-            forwarding=reservation(_FORWARDED_MEDIA_COPIES),
-        )
+    The replay must match the pinned ``Processor.__call__`` call for call. Ray
+    2.60 builds stages with ``map_batches_internal``; the public ``map_batches``
+    would send the engine's ``max_concurrency`` and the restart bounds through
+    its deprecated ``ray_remote_args`` path. A test compares the replay with
+    Ray's method, so an upgrade that changes the original fails there.
+    """
+
+    def __init__(self, processor: Any) -> None:  # noqa: ANN401 -- public Ray Processor facade
+        stage_names = processor.list_stage_names()
+        if stage_names.count(_VLLM_ENGINE_STAGE_NAME) != 1:
+            msg = f"Expected exactly one {_VLLM_ENGINE_STAGE_NAME}, found {stage_names}"
+            raise ValueError(msg)
+        self._processor = processor
+
+    def __call__(self, dataset: Dataset) -> Dataset:
+        """Build the processor DAG with exact batches immediately before vLLM."""
+        processor = self._processor
+        batch_size = processor.config.batch_size
+        if processor.preprocess is not None:
+            dataset = dataset.map(processor.preprocess, **processor.preprocess_map_kwargs)
+
+        for stage_name in processor.list_stage_names():
+            if stage_name == _VLLM_ENGINE_STAGE_NAME:
+                logger.info("Enforcing exact {}-row blocks at the vLLM boundary", batch_size)
+                dataset = dataset.repartition(target_num_rows_per_block=batch_size, strict=True)
+            stage = processor.get_stage_by_name(stage_name)
+            stage_kwargs = stage.get_dataset_map_batches_kwargs(
+                batch_size=batch_size,
+                data_column=processor.DATA_COLUMN,
+            )
+            dataset = dataset.map_batches_internal(stage.fn, **stage_kwargs)
+
+        if processor.postprocess is not None:
+            dataset = dataset.map(processor.postprocess, **processor.postprocess_map_kwargs)
+        return dataset
 
 
-def is_actor_backed(map_batches_kwargs: Mapping[str, Any]) -> bool:
+def _is_actor_backed(map_batches_kwargs: Mapping[str, Any]) -> bool:
     """Return whether a stage's ``map_batches`` kwargs schedule an actor pool.
 
     Args:
@@ -443,7 +534,7 @@ def _carries_restart_bound(map_batches_kwargs: Mapping[str, Any]) -> bool:
     return all(map_batches_kwargs.get(key) == value for key, value in ACTOR_RESTART_BOUNDS.items())
 
 
-def apply_restart_bounds(processor: StagedProcessor) -> tuple[str, ...]:
+def _apply_restart_bounds(processor: _StagedProcessor) -> tuple[str, ...]:
     """Bound actor restarts and task retries on every actor-backed stage.
 
     Bounds every stage rather than only the engine: a decoded-frame OOM lands in
@@ -464,7 +555,7 @@ def apply_restart_bounds(processor: StagedProcessor) -> tuple[str, ...]:
     stage_names = processor.list_stage_names()
     for name in stage_names:
         stage = processor.get_stage_by_name(name)
-        if not is_actor_backed(stage.map_batches_kwargs):
+        if not _is_actor_backed(stage.map_batches_kwargs):
             continue
         stage.map_batches_kwargs = {**stage.map_batches_kwargs, **ACTOR_RESTART_BOUNDS}
 
@@ -476,7 +567,7 @@ def apply_restart_bounds(processor: StagedProcessor) -> tuple[str, ...]:
     unbounded = []
     for name in stage_names:
         kwargs = processor.get_stage_by_name(name).map_batches_kwargs
-        if not is_actor_backed(kwargs):
+        if not _is_actor_backed(kwargs):
             continue
         if _carries_restart_bound(kwargs):
             bounded.append(name)
@@ -499,7 +590,7 @@ def _timed_hook(
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Wrap a row hook so its cumulative cost is reported periodically.
 
-    These two hooks are the ONLY seam this recipe owns inside the processor's
+    These two hooks are the seam a recipe owns inside the processor's
     stage graph: every other stage is Ray's, runs in its own actor, and emits no
     timing. Without this, a phase that spends its time in request construction
     or result canonicalization is indistinguishable from one that spends it in
@@ -515,6 +606,7 @@ def _timed_hook(
     """
     state = {"rows": 0, "seconds": 0.0}
 
+    @wraps(hook)
     def timed(row: dict[str, Any]) -> dict[str, Any]:
         started = time.monotonic()
         try:
@@ -553,12 +645,8 @@ def build_vllm_transform(
         A callable applicable to a ``Dataset``.
 
     """
-    # Kept inside the function: ``ray.data.llm`` re-exports
-    # ``vLLMEngineProcessorConfig`` from the PEP 562-lazy
-    # ``ray.llm._internal.batch.processor``, and that re-export is the attribute
-    # access that loads ``processor/vllm_engine_proc.py``, whose top-level
-    # ``import transformers`` would otherwise land on every CLI and config layer
-    # that merely builds a ``VllmProcessorConfig``.
+    # Keep processor construction and its dependencies outside recipe config
+    # and CLI import paths.
     from ray.data.llm import (  # noqa: PLC0415 - heavyweight engine stack
         ChatTemplateStageConfig,
         PrepareMultimodalStageConfig,
@@ -570,12 +658,8 @@ def build_vllm_transform(
     from cosmos_curator.next.core.ray_llm_compat import install_prepare_multimodal_shim  # noqa: PLC0415
 
     engine_kwargs = config.engine_kwargs_payload()
-    # Two figures, not one. The preparation stage decodes and so peaks above the
-    # two that only carry the decoded column onward; giving all three the larger
-    # figure would strand budget on the cheap stages, and all three the smaller
-    # would overcommit the node on the expensive one. None throughout under a
-    # text-only config, which leaves every stage on Ray's own footprint.
-    reservations = config.stage_heap_reservations()
+    # None only for text-only configurations, which keep Ray's default footprint.
+    stage_memory = config.stage_memory
     processor_config = vLLMEngineProcessorConfig(
         model_source=config.model,
         batch_size=config.batch_size,
@@ -593,8 +677,9 @@ def build_vllm_transform(
         prepare_multimodal_stage=(
             PrepareMultimodalStageConfig(
                 enabled=True,
-                memory=reservations.preparation if reservations else None,
+                memory=stage_memory.preparation if stage_memory else None,
                 model_config_kwargs={
+                    **copy.deepcopy(config.prepare_model_config_kwargs),
                     _MEDIA_IO_KWARGS: copy.deepcopy(engine_kwargs.get(_MEDIA_IO_KWARGS, {})),
                     # Passed so the preparation stage budgets against the SAME
                     # context length the engine admits. Left out, it builds its
@@ -603,7 +688,7 @@ def build_vllm_transform(
                     # 32,768 - so the two halves of one request disagree about
                     # the window they are sizing for, and only the engine's
                     # limit is ever enforced.
-                    "max_model_len": config.max_model_len,
+                    **({"max_model_len": config.max_model_len} if config.max_model_len is not None else {}),
                 },
             )
             if config.prepare_multimodal
@@ -620,12 +705,12 @@ def build_vllm_transform(
         # are text-sized and Ray's default footprint is the right one.
         chat_template_stage=ChatTemplateStageConfig(
             enabled=True,
-            memory=reservations.forwarding if reservations else None,
-            chat_template_kwargs=dict(CHAT_TEMPLATE_KWARGS),
+            memory=stage_memory.forwarding if stage_memory else None,
+            chat_template_kwargs=copy.deepcopy(config.chat_template_kwargs),
         ),
         tokenize_stage=TokenizerStageConfig(
             enabled=True,
-            memory=reservations.forwarding if reservations else None,
+            memory=stage_memory.forwarding if stage_memory else None,
         ),
         engine_kwargs=engine_kwargs,
         # Passed explicitly even though it matches the pinned default: True makes
@@ -649,7 +734,7 @@ def build_vllm_transform(
         postprocess=_timed_hook(postprocess, "postprocess"),
     )
     install_prepare_multimodal_shim(processor)
-    bounded = apply_restart_bounds(processor)
+    bounded = _apply_restart_bounds(processor)
     # ``min_size`` is a FLOOR, not a starting point: Ray Data never scales an
     # actor pool below it, so those GPUs are reserved for the whole run whether
     # or not work ever reaches them. Spelled out in GPU terms because that is the
@@ -664,4 +749,6 @@ def build_vllm_transform(
         f"{floor * gpus_per_replica} GPU(s) for the run's duration. Bounded restarts on "
         f"stage(s) {list(bounded)}",
     )
+    if config.exact_batches:
+        return _ExactVLLMBatchProcessor(processor)
     return processor

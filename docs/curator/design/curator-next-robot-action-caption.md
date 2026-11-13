@@ -8,16 +8,17 @@
 only clips whose final Curate verdict is `curate_selection_reason = 'selected'`;
 `input.selected_only: false` explicitly broadens the attempt to every otherwise
 pending clip. It generates one natural-language description with a globally
-registered model through the recipe-private vLLM executor and fills five nullable
+registered model through the shared vLLM transform and fills five nullable
 caption columns on the rows it read. `model.variant` names a key in
 `cosmos_curator/configs/all_models.json`; the registry pins artifact identity,
 while the real vLLM construction decides runtime compatibility.
 
-The executor stays inside this recipe while Curator Next recipe designs incubate
-independently. `engine.py` owns processor construction, batching, horizontal
-replication, and restart bounds; `datasource.py` and `inference.py` own staged-row
-identity and checkpoint composition. The recipe also owns the prompt, media
-binding, five output columns, publication policy, and recovery identity.
+The [shared vLLM transform](../../../cosmos_curator/next/inference/README.md)
+owns processor construction, batching, horizontal replication, and restart
+bounds. `datasource.py` and `inference.py` own staged-row identity and checkpoint
+composition. The recipe supplies engine settings, media memory budgets, and
+request/result hooks; it also owns the prompt, media binding, five output
+columns, publication policy, and recovery identity.
 
 Execution is two-phase, for one reason: generation is **stochastic and unseeded**,
 so re-running a clip does not reproduce its caption — it produces a different one.
@@ -2250,7 +2251,7 @@ chat template, and tokenize — and each declares a heap reservation to Ray's
 scheduler. `memory` is a **placement hint Ray never enforces**, so a stage that
 under-declares is not throttled; it is simply admitted at a density its working
 set does not fit, and the node is OOM-killed rather than raising.
-[`VllmProcessorConfig.stage_heap_reservations`](../../../cosmos_curator/next/recipes/robot_action_caption/engine.py)
+[`VllmStageMemory.for_decoded_media`](../../../cosmos_curator/next/inference/vllm.py)
 derives two figures from three terms:
 
 ```text
@@ -2738,7 +2739,7 @@ diagnosable from them alone, without reconstructing any of it from source.
   trades a real recovery path for a quieter log — Ray Data's actor pool assumes
   in-place restarts and recovers a dead worker no other way. The bound stays
   finite and non-zero for that reason; see
-  [`ACTOR_RESTART_BOUNDS`](../../../cosmos_curator/next/recipes/robot_action_caption/engine.py).
+  [`ACTOR_RESTART_BOUNDS`](../../../cosmos_curator/next/core/ray_runtime.py).
 
 ### What the run log says while the phase executes
 

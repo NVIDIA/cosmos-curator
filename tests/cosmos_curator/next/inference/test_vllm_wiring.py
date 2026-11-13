@@ -28,11 +28,15 @@ from ray.data import ActorPoolStrategy
 from ray.llm._internal.batch.stages import prepare_multimodal_stage
 
 from cosmos_curator.next.core import ray_llm_compat
-from cosmos_curator.next.recipes.robot_action_caption.engine import (
-    ACTOR_RESTART_BOUNDS,
+from cosmos_curator.next.core.ray_runtime import ACTOR_RESTART_BOUNDS
+from cosmos_curator.next.inference.vllm import (
     VllmProcessorConfig,
+    VllmStageMemory,
     build_vllm_transform,
 )
+
+# Any valid pair, for tests about something other than the reservation figures.
+_MEDIA_STAGE_MEMORY = VllmStageMemory(preparation=8192, forwarding=4096)
 
 
 @attrs.define
@@ -194,7 +198,7 @@ def test_transform_enables_the_media_preparation_stage_when_media_is_requested(
     populates the media payload, so a request would arrive as text carrying
     vision placeholder tokens and generate text describing nothing.
     """
-    recorded = build_transform(make_config(prepare_multimodal=True, media_bytes_per_row=11 * 1024 * 1024))
+    recorded = build_transform(make_config(prepare_multimodal=True, stage_memory=_MEDIA_STAGE_MEMORY))
 
     stage = recorded.engine_config.kwargs["prepare_multimodal_stage"]
     assert isinstance(stage, _RecordedPrepareMultimodalConfig)
@@ -206,7 +210,7 @@ def test_transform_runs_media_preparation_through_the_vllm_compat_udf(
     build_transform: TransformBuilder,
 ) -> None:
     """Ray's own preparation UDF cannot import the pinned vLLM's chat parser."""
-    recorded = build_transform(make_config(prepare_multimodal=True, media_bytes_per_row=11 * 1024 * 1024))
+    recorded = build_transform(make_config(prepare_multimodal=True, stage_memory=_MEDIA_STAGE_MEMORY))
 
     assert recorded.processor.get_stage_by_name("PrepareMultimodalStage").fn is ray_llm_compat.PrepareMultimodalUDF
 
@@ -238,7 +242,7 @@ def test_transform_copies_media_io_kwargs_into_the_preparation_stage_config(
     recorded = build_transform(
         make_config(
             prepare_multimodal=True,
-            media_bytes_per_row=11 * 1024 * 1024,
+            stage_memory=_MEDIA_STAGE_MEMORY,
             engine_kwargs={"media_io_kwargs": media_io_kwargs},
         ),
     )
@@ -270,7 +274,7 @@ def test_the_preparation_stage_is_built_with_the_engines_own_context_length(
         make_config(
             prepare_multimodal=True,
             max_model_len=configured_context,
-            media_bytes_per_row=11 * 1024 * 1024,
+            stage_memory=_MEDIA_STAGE_MEMORY,
         ),
     )
 
@@ -291,15 +295,63 @@ def test_transform_pins_an_engine_side_failure_as_fatal_to_the_run(
     assert recorded.engine_config.kwargs["should_continue_on_error"] is False
 
 
-def test_transform_disables_thinking_in_the_chat_template(
+def test_transform_passes_recipe_chat_template_arguments(
     make_config: Callable[..., VllmProcessorConfig],
     build_transform: TransformBuilder,
 ) -> None:
-    """Keep reasoning traces out of the generated caption text."""
-    recorded = build_transform(make_config())
+    """Model-specific template policy belongs to the caller."""
+    recorded = build_transform(make_config(chat_template_kwargs={"enable_thinking": False}))
 
     stage = recorded.engine_config.kwargs["chat_template_stage"]
     assert stage.chat_template_kwargs == {"enable_thinking": False}
+
+
+def test_transform_leaves_chat_template_policy_to_the_model_by_default(
+    make_config: Callable[..., VllmProcessorConfig],
+    build_transform: TransformBuilder,
+) -> None:
+    """A shared builder must not impose one recipe's thinking policy on another model."""
+    recorded = build_transform(make_config())
+
+    assert recorded.engine_config.kwargs["chat_template_stage"].chat_template_kwargs == {}
+
+
+def test_transform_preserves_model_context_default_when_unset(
+    make_config: Callable[..., VllmProcessorConfig],
+    build_transform: TransformBuilder,
+) -> None:
+    """An omitted context limit must reach neither vLLM consumer as a null override."""
+    recorded = build_transform(
+        make_config(max_model_len=None, prepare_multimodal=True, stage_memory=_MEDIA_STAGE_MEMORY)
+    )
+
+    assert "max_model_len" not in recorded.engine_config.kwargs["engine_kwargs"]
+    assert "max_model_len" not in recorded.engine_config.kwargs["prepare_multimodal_stage"].model_config_kwargs
+
+
+def test_transform_copies_model_specific_preparation_and_template_settings(
+    make_config: Callable[..., VllmProcessorConfig],
+    build_transform: TransformBuilder,
+) -> None:
+    """Model overrides reach preparation, with no alias back into reusable config."""
+    config = make_config(
+        prepare_multimodal=True,
+        stage_memory=_MEDIA_STAGE_MEMORY,
+        prepare_model_config_kwargs={"hf_overrides": {"architectures": ["Cosmos3ForConditionalGeneration"]}},
+        chat_template_kwargs={"template_options": {"thinking": False}},
+    )
+    first = build_transform(config).engine_config.kwargs
+    second = build_transform(config).engine_config.kwargs
+
+    first["prepare_multimodal_stage"].model_config_kwargs["hf_overrides"]["architectures"][0] = "mutated"
+    first["chat_template_stage"].chat_template_kwargs["template_options"]["thinking"] = True
+
+    assert second["prepare_multimodal_stage"].model_config_kwargs["hf_overrides"] == {
+        "architectures": ["Cosmos3ForConditionalGeneration"]
+    }
+    assert config.prepare_model_config_kwargs["hf_overrides"] == {"architectures": ["Cosmos3ForConditionalGeneration"]}
+    assert second["chat_template_stage"].chat_template_kwargs == {"template_options": {"thinking": False}}
+    assert config.chat_template_kwargs == {"template_options": {"thinking": False}}
 
 
 def test_media_reservation_reaches_every_stage_that_carries_the_payload(
@@ -313,19 +365,17 @@ def test_media_reservation_reaches_every_stage_that_carries_the_payload(
     silently keeps Ray's generic per-actor footprint and is packed as though it
     held a prompt string rather than a batch of decoded video.
     """
-    config = make_config(prepare_multimodal=True, batch_size=7, media_bytes_per_row=11 * 1024 * 1024)
-    reservations = config.stage_heap_reservations()
-    assert reservations is not None, "fixture must request media, or this test asserts nothing"
+    stage_memory = VllmStageMemory(preparation=24 * 1024**3, forwarding=16 * 1024**3)
 
-    kwargs = build_transform(config).engine_config.kwargs
+    kwargs = build_transform(make_config(prepare_multimodal=True, stage_memory=stage_memory)).engine_config.kwargs
 
     # Asserted per stage rather than against one shared figure: the preparation
     # stage decodes and the other two only carry the result, so a build handing
     # any of them the wrong one of the two is the defect this pins. The carrier
     # guarantees the two figures differ, so a swap cannot pass silently.
-    assert kwargs["prepare_multimodal_stage"].memory == reservations.preparation
-    assert kwargs["chat_template_stage"].memory == reservations.forwarding
-    assert kwargs["tokenize_stage"].memory == reservations.forwarding
+    assert kwargs["prepare_multimodal_stage"].memory == 24 * 1024**3
+    assert kwargs["chat_template_stage"].memory == 16 * 1024**3
+    assert kwargs["tokenize_stage"].memory == 16 * 1024**3
 
 
 def test_text_only_rows_leave_the_carrying_stages_on_rays_own_footprint(
@@ -338,52 +388,31 @@ def test_text_only_rows_leave_the_carrying_stages_on_rays_own_footprint(
     implementation that reserved unconditionally would inflate every text-only
     stage and land fewer actors per node for nothing.
     """
-    config = make_config(prepare_multimodal=False, batch_size=7)
-    assert config.stage_heap_reservations() is None
-
-    kwargs = build_transform(config).engine_config.kwargs
+    kwargs = build_transform(make_config(prepare_multimodal=False, batch_size=7)).engine_config.kwargs
 
     assert kwargs["chat_template_stage"].memory is None
     assert kwargs["tokenize_stage"].memory is None
 
 
-def test_requesting_media_without_a_budget_is_rejected(
+def test_requesting_media_without_stage_memory_is_rejected(
     make_config: Callable[..., VllmProcessorConfig],
 ) -> None:
-    """Media preparation without a budget would leave the carrying stages unsized.
+    """Media preparation without stage memory would leave the carrying stages unsized.
 
     The omission has no symptom at build time and no error at runtime; it simply
     packs actors on a text-sized footprint, so construction is the only place it
     can be caught.
     """
-    with pytest.raises(ValueError, match="requires media_bytes_per_row"):
+    with pytest.raises(ValueError, match="requires stage_memory"):
         make_config(prepare_multimodal=True)
 
 
-def test_a_budget_without_media_preparation_is_rejected(
+def test_stage_memory_without_media_preparation_is_rejected(
     make_config: Callable[..., VllmProcessorConfig],
 ) -> None:
-    """A budget no stage can use reads as tuned while reserving nothing."""
+    """A reservation no stage can use reads as tuned while reserving nothing."""
     with pytest.raises(ValueError, match="no effect without prepare_multimodal"):
-        make_config(prepare_multimodal=False, media_bytes_per_row=11 * 1024 * 1024)
-
-
-def test_the_restart_bounds_are_finite_and_non_zero() -> None:
-    """Both bounds are pinned to literals, because every other assertion is self-comparing.
-
-    The tests that check the bounds reach a stage read the expected pair from
-    ``ACTOR_RESTART_BOUNDS`` itself, so widening the constant to Ray Data's own
-    unbounded defaults leaves them green while restoring the infinite restart
-    loop the constant exists to prevent. Literals are what turn that widening
-    red.
-
-    The lower bound matters as much as the upper one. Zero is what a reader
-    reaching for Ray's actor-restart warning about object-store constructor
-    arguments would try, and it silences that warning by disabling the in-place
-    restarts Ray Data's actor pool has no alternative to.
-    """
-    assert ACTOR_RESTART_BOUNDS["max_restarts"] == 5
-    assert ACTOR_RESTART_BOUNDS["max_task_retries"] == 5
+        make_config(prepare_multimodal=False, stage_memory=_MEDIA_STAGE_MEMORY)
 
 
 def test_transform_bounds_actor_restarts_on_every_stage_the_processor_created(
@@ -395,7 +424,7 @@ def test_transform_bounds_actor_restarts_on_every_stage_the_processor_created(
     Reads the expected pair from the module rather than restating it, so the
     values stay owned by the layer that injects them.
     """
-    recorded = build_transform(make_config(prepare_multimodal=True, media_bytes_per_row=11 * 1024 * 1024))
+    recorded = build_transform(make_config(prepare_multimodal=True, stage_memory=_MEDIA_STAGE_MEMORY))
 
     for name in recorded.processor.list_stage_names():
         kwargs = recorded.processor.get_stage_by_name(name).map_batches_kwargs

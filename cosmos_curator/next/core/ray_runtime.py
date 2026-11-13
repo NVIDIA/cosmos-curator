@@ -16,11 +16,13 @@
 """Shared Ray Data runtime configuration for Curator Next recipes.
 
 Progress, stability, and autoscaling settings affect the process-global
-``ray.data.DataContext`` and every dataset built afterward. Scoped checkpoint
+``ray.data.DataContext`` and every dataset built afterward. ``ACTOR_RESTART_BOUNDS``
+is the per-stage restart policy for actor-backed map stages. Scoped checkpoint
 ownership lives in ``ray_checkpoints``.
 """
 
 import os
+import types
 from collections.abc import Mapping
 from typing import Any, Final
 
@@ -28,6 +30,31 @@ import ray
 from loguru import logger
 
 from cosmos_curator.core.utils import environment
+
+# Five restarts AFTER the initial actor - six lifetimes in total - and one task
+# retry per permitted lifetime. Ray Data's ActorPoolMapOperator defaults
+# ``max_restarts`` to -1 when a caller leaves it unset, which is an unbounded
+# loop: a deterministic failure (weights that do not fit the GPU, a corrupt
+# checkpoint) re-pays the whole model load forever while holding the allocation.
+# A bound turns that into a job failure an operator sees.
+#
+# Exported as ONE mapping because the two keys are one decision. Ray Data forces
+# ``max_task_retries`` to -1 whenever ``max_restarts`` is non-zero and that key
+# is absent, so bounding the restarts alone leaves a task retrying forever
+# against a pool with no replacements left to land on - a stage that neither
+# progresses nor raises while holding its whole reservation. Anything adding an
+# actor-backed stage spreads this mapping rather than picking a key from it.
+#
+# ``max_restarts`` must stay NON-ZERO, and zero is not available as a way to
+# silence Ray's actor-restart warning about constructor arguments in the object
+# store (https://github.com/ray-project/ray/issues/53727). That warning fires on
+# every actor-backed Ray Data stage: the operator hands each worker its
+# serialized transformer and DataContext as object references, so the condition
+# is met whatever a caller's own constructor arguments weigh. Zero would remove
+# the warning by removing in-place restarts, which Ray Data's actor pool assumes
+# it has - the pool asserts a live actor is either alive or restarting, and
+# recovers a dead worker no other way.
+ACTOR_RESTART_BOUNDS: Final[Mapping[str, Any]] = types.MappingProxyType({"max_restarts": 5, "max_task_retries": 5})
 
 # Substring patterns matched against ``"ClassName: message"`` (via
 # ``ray._common.retry.format_exception``) to decide whether a map function

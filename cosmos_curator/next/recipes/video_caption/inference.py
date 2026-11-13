@@ -23,6 +23,7 @@ from loguru import logger
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
+from cosmos_curator.next.inference.vllm import VllmProcessorConfig, VllmStageMemory, build_vllm_transform
 from cosmos_curator.next.recipes.video_caption.contracts import (
     DEFAULT_PROMPT,
     VIDEO_NUM_FRAMES,
@@ -32,10 +33,11 @@ from cosmos_curator.next.recipes.video_caption.contracts import (
 )
 from cosmos_curator.next.utils.media_reader import MediaObjectError, MediaObjectReader
 
-_VLLM_ENGINE_STAGE_NAME = "vLLMEngineStage"
 _BYTES_PER_GIB = 1024**3
+# Per-actor reservations for the stages that hold decoded video: preparation
+# decodes it, and the chat-template and tokenizer stages forward it to vLLM.
 _PREPARE_MULTIMODAL_MEMORY_BYTES = 24 * _BYTES_PER_GIB
-_CHAT_TEMPLATE_MEMORY_BYTES = 16 * _BYTES_PER_GIB
+_FORWARDED_MEDIA_MEMORY_BYTES = 16 * _BYTES_PER_GIB
 _MEDIA_FETCH_RESOURCES = {environment.CURATOR_IO_RESOURCE_NAME: 1.0}
 
 
@@ -151,58 +153,6 @@ class CaptionRequest:
     inference: CaptionInferenceBindings = field(default_factory=CaptionInferenceBindings)
     context_stage: ContextStage | None = None
     carried_result_columns: tuple[str, ...] = ()
-
-
-class _ExactVLLMBatchProcessor:
-    """Run a public Ray LLM processor with exact row blocks at its GPU boundary.
-
-    Ray Data's ordinary ``map_batches(batch_size=N)`` rebundler stops after it
-    accumulates *at least* ``N`` rows. It does not split the final input block,
-    so a 33-row bundle reaches the stage UDF as calls of 32 and 1. Multimodal
-    rows are byte-shaped into variable-size blocks, which makes those remainders
-    common rather than a single end-of-stream tail.
-
-    Ray's public Processor does not expose an operator insertion hook. Replay its
-    public stage descriptions and insert a strict streaming repartition directly
-    before the vLLM stage so every non-final GPU task contains an exact batch.
-    """
-
-    def __init__(self, processor: Any, *, batch_size: int) -> None:  # noqa: ANN401 -- public Ray Processor facade
-        if batch_size < 1:
-            msg = f"Exact vLLM batch size must be positive, got {batch_size}"
-            raise ValueError(msg)
-        stage_names = processor.list_stage_names()
-        if stage_names.count(_VLLM_ENGINE_STAGE_NAME) != 1:
-            msg = f"Expected exactly one {_VLLM_ENGINE_STAGE_NAME}, found {stage_names}"
-            raise ValueError(msg)
-        if processor.config.batch_size != batch_size:
-            msg = (
-                f"Exact vLLM batch size {batch_size} does not match processor batch size {processor.config.batch_size}"
-            )
-            raise ValueError(msg)
-        self._processor = processor
-        self._batch_size = batch_size
-
-    def __call__(self, dataset: ray.data.Dataset) -> ray.data.Dataset:
-        """Build the processor DAG with exact batches immediately before vLLM."""
-        processor = self._processor
-        if processor.preprocess is not None:
-            dataset = dataset.map(processor.preprocess, **processor.preprocess_map_kwargs)
-
-        for stage_name in processor.list_stage_names():
-            if stage_name == _VLLM_ENGINE_STAGE_NAME:
-                logger.info("Enforcing exact {}-row blocks at the caption vLLM boundary", self._batch_size)
-                dataset = dataset.repartition(target_num_rows_per_block=self._batch_size, strict=True)
-            stage = processor.get_stage_by_name(stage_name)
-            stage_kwargs = stage.get_dataset_map_batches_kwargs(
-                batch_size=processor.config.batch_size,
-                data_column=processor.DATA_COLUMN,
-            )
-            dataset = dataset.map_batches(stage.fn, **stage_kwargs)
-
-        if processor.postprocess is not None:
-            dataset = dataset.map(processor.postprocess, **processor.postprocess_map_kwargs)
-        return dataset
 
 
 class ItemMediaError(RuntimeError):
@@ -491,69 +441,42 @@ def _build_llm_processor(  # noqa: PLR0913 -- construction inputs map to indepen
     initial_inference_workers: int,
     inference_worker_ceiling: int,
 ) -> Callable[[ray.data.Dataset], ray.data.Dataset]:
-    """Build Ray 2.58's vLLM processor against the pre-staged local directory."""
-    from ray.data.llm import (  # noqa: PLC0415 -- keep CLI/config import layers light
-        ChatTemplateStageConfig,
-        DetokenizeStageConfig,
-        PrepareMultimodalStageConfig,
-        TokenizerStageConfig,
-        build_processor,
-        vLLMEngineProcessorConfig,
-    )
+    """Adapt this recipe's model bindings and tuning to the shared vLLM transform.
 
-    from cosmos_curator.next.core.ray_llm_compat import install_prepare_multimodal_shim  # noqa: PLC0415
-
-    if not 1 <= initial_inference_workers <= inference_worker_ceiling:
-        msg = (
-            "initial_inference_workers must be between one and inference_worker_ceiling, got "
-            f"{initial_inference_workers} and {inference_worker_ceiling}"
-        )
-        raise ValueError(msg)
+    The shared config validates the replica range, rejects typed fields in
+    ``engine_kwargs``, and keeps preparation overrides off its shared model
+    settings. The one conflict it cannot see is a binding's own media IO
+    arguments, which this recipe's frame policy would silently replace.
+    """
     bindings = inference_bindings or CaptionInferenceBindings()
     sampling_params = resolved_sampling_params(bindings)
-    reserved_engine_keys = {"tensor_parallel_size", "pipeline_parallel_size", "media_io_kwargs"}
-    conflicting_engine_keys = sorted(reserved_engine_keys & set(bindings.engine_kwargs))
-    if conflicting_engine_keys:
-        msg = f"Model inference bindings cannot override shared engine setting(s): {', '.join(conflicting_engine_keys)}"
+    if "media_io_kwargs" in bindings.engine_kwargs:
+        msg = "Model inference bindings cannot override shared engine setting: media_io_kwargs"
         raise ValueError(msg)
-    if "media_io_kwargs" in bindings.prepare_model_config_kwargs:
-        msg = "Model inference bindings cannot override shared preparation setting: media_io_kwargs"
-        raise ValueError(msg)
-    cpu_stage_concurrency = (initial_inference_workers, inference_worker_ceiling)
-    video_media_io_kwargs = {"video": {"num_frames": VIDEO_NUM_FRAMES, "fps": bindings.video_fps}}
-    engine_kwargs = {
-        "tensor_parallel_size": config.tensor_parallel_size,
-        "pipeline_parallel_size": config.pipeline_parallel_size,
-        "media_io_kwargs": copy.deepcopy(video_media_io_kwargs),
-        **copy.deepcopy(dict(bindings.engine_kwargs)),
-    }
+    engine_kwargs = dict(bindings.engine_kwargs)
+    # A binding's context limit moves to the typed field, where an explicit
+    # execution setting wins over it.
+    max_model_len = engine_kwargs.pop("max_model_len", None)
     if config.max_model_len is not None:
-        # An explicit execution setting wins over the model binding's own.
-        engine_kwargs["max_model_len"] = config.max_model_len
-    processor_config = vLLMEngineProcessorConfig(
-        model_source=str(model_dir),
+        max_model_len = config.max_model_len
+    engine_kwargs["media_io_kwargs"] = {"video": {"num_frames": VIDEO_NUM_FRAMES, "fps": bindings.video_fps}}
+    processor_config = VllmProcessorConfig(
+        model=str(model_dir),
+        max_model_len=max_model_len,
+        tensor_parallel_size=config.tensor_parallel_size,
+        pipeline_parallel_size=config.pipeline_parallel_size,
         batch_size=config.inference_batch_size,
         concurrency=(initial_inference_workers, inference_worker_ceiling),
         max_concurrent_batches=config.max_concurrent_batches,
-        should_continue_on_error=False,
         runtime_env=ray_data_gpu_runtime_env("default"),
-        prepare_multimodal_stage=PrepareMultimodalStageConfig(
-            enabled=True,
-            concurrency=cpu_stage_concurrency,
-            memory=_PREPARE_MULTIMODAL_MEMORY_BYTES,
-            model_config_kwargs={
-                "media_io_kwargs": copy.deepcopy(video_media_io_kwargs),
-                **copy.deepcopy(dict(bindings.prepare_model_config_kwargs)),
-            },
+        prepare_multimodal=True,
+        stage_memory=VllmStageMemory(
+            preparation=_PREPARE_MULTIMODAL_MEMORY_BYTES,
+            forwarding=_FORWARDED_MEDIA_MEMORY_BYTES,
         ),
-        chat_template_stage=ChatTemplateStageConfig(
-            enabled=True,
-            concurrency=cpu_stage_concurrency,
-            memory=_CHAT_TEMPLATE_MEMORY_BYTES,
-            chat_template_kwargs=dict(bindings.chat_template_kwargs),
-        ),
-        tokenize_stage=TokenizerStageConfig(enabled=True, concurrency=cpu_stage_concurrency),
-        detokenize_stage=DetokenizeStageConfig(enabled=True, concurrency=cpu_stage_concurrency),
+        prepare_model_config_kwargs=dict(bindings.prepare_model_config_kwargs),
+        chat_template_kwargs=dict(bindings.chat_template_kwargs),
+        exact_batches=True,
         engine_kwargs=engine_kwargs,
     )
     preprocess = partial(
@@ -563,7 +486,7 @@ def _build_llm_processor(  # noqa: PLR0913 -- construction inputs map to indepen
         request_mm_processor_kwargs=bindings.request_mm_processor_kwargs,
         sampling_params=sampling_params,
     )
-    processor = build_processor(
+    return build_vllm_transform(
         processor_config,
         preprocess=preprocess,
         postprocess=partial(
@@ -572,8 +495,6 @@ def _build_llm_processor(  # noqa: PLR0913 -- construction inputs map to indepen
             carried_result_columns=carried_result_columns,
         ),
     )
-    install_prepare_multimodal_shim(processor)
-    return _ExactVLLMBatchProcessor(processor, batch_size=config.inference_batch_size)
 
 
 @lru_cache(maxsize=8)

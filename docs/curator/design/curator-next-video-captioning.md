@@ -183,10 +183,13 @@ task `execution.lance_read_batch_size` clips, independent of the fragment count 
 clips a resume leaves after checkpoint filtering. Fetch tasks download the exact
 `clip_uri`, validate its byte length against `clip_size_bytes`, and encode the MP4 as a data URL that can cross the
 Ray object store. The top-level data URL is removed once it has been moved into the OpenAI message, and multimodal
-preparation replaces that message with decoded inputs. Large media values therefore do not travel through
-tokenization, inference output, or staged results.
+preparation replaces that message with decoded inputs. The chat-template and tokenizer stages carry those decoded
+inputs to vLLM. The result hook keeps only identity, caption text, and small declared values, so media never reaches
+inference output or staged results.
 
-The plan uses Ray Data LLM's public processor surface and built-in multimodal preparation. Immediately before vLLM, a
+The plan uses the [shared vLLM transform](../../../cosmos_curator/next/inference/README.md), which builds Ray Data LLM's
+public processor with built-in multimodal preparation. All processor actor stages have bounded restart and task-retry
+budgets, and an explicit context limit reaches both preparation and inference. Immediately before vLLM, a
 strict repartition creates exact `inference_batch_size` blocks. This compensates for the ordinary `map_batches`
 rebundler, which may pass a 33-row multimodal block as 32 rows followed by a recurring one-row engine call. Only the
 final global block may be smaller.
@@ -209,7 +212,7 @@ The reference settings are execution choices, not result-contract inputs:
 | Media-fetch block | 256 rows | `lance_read_batch_size`, the scanner batch and fetch-task size; fixed blocks spread fetches across the cluster whatever the read parallelism. |
 | Media fetch | 4 clips, 0.25 CPU, one `curator_io` slot | Bounds simultaneous downloads and active encoded MP4s per node. |
 | Multimodal preparation | 24 GiB scheduling reservation per actor | Covers measured batch-32 heap peaks without host overcommit. |
-| Chat-template stage | 16 GiB scheduling reservation per actor | Bounds CPU actor growth on large nodes. |
+| Chat-template and tokenizer stages | 16 GiB scheduling reservation per actor | Both carry the decoded batch to vLLM; bounds CPU actor growth on large nodes. |
 | vLLM | Batch 32, 8 concurrent batch calls | Matches the benchmarked legacy Ray Data captioning baseline. |
 | vLLM context length | Unset, the model's own maximum | `execution.max_model_len` caps prompt plus generated tokens per request. vLLM refuses to start unless one request of that length fits in the KV cache, so lowering it lets the model load on GPUs with less memory beyond the weights; a clip over the limit fails the run. A set limit is part of the caption contract and digest; null leaves both unchanged. |
 | Checkpoint group | 1,000 rows | The shared default; bounds the in-flight results that replay after an interruption. |
@@ -287,5 +290,5 @@ The v1 design does not:
 | `bindings.py` | The shared enrichment spec: clip input, owned caption fields, result contract, and validators. |
 | `config.py` | Strict config validation, derived storage locations, and execution tuning. |
 | `contracts.py` | Model resolution, field schemas, normalized contract digest, and terminal-value rules. |
-| `inference.py` | The shared caption plan: media fetch, Ray Data LLM processor, and terminal rows. |
+| `inference.py` | The caption plan: media fetch, configuration of the shared vLLM transform, and terminal rows. |
 | `pipeline.py` | Ray setup, the checkpointed processing plan, and the `run_enrichment` entry point. |

@@ -1,23 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the shared caption plan: media fetch, vLLM processor construction, and terminal rows."""
+"""Tests for the shared caption plan: media fetch, vLLM transform configuration, and terminal rows."""
 
 import base64
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pyarrow as pa
 import pytest
-import ray.data.llm as ray_data_llm
 import tenacity
 from botocore.exceptions import ClientError
-from ray.llm._internal.batch.stages import prepare_multimodal_stage
 
-from cosmos_curator.next.core import ray_llm_compat
+from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.next.core.lance_datasource import ROW_ADDRESS_FIELDS
+from cosmos_curator.next.inference.vllm import VllmProcessorConfig, VllmStageMemory
 from cosmos_curator.next.recipes.video_caption import inference
 from cosmos_curator.next.recipes.video_caption.config import resolve_config_data
 from cosmos_curator.next.recipes.video_caption.contracts import (
@@ -50,9 +50,35 @@ _WORK_SCHEMA = pa.schema(
 )
 
 
-def _annotate_batch_size(batch: pa.Table) -> pa.Table:
-    """Expose the batch size seen by a test stage on every output row."""
-    return batch.append_column("observed_batch_size", pa.array([batch.num_rows] * batch.num_rows, type=pa.int64()))
+@dataclass(frozen=True)
+class _RecordedTransform:
+    """The config and row hooks this recipe handed the shared vLLM builder."""
+
+    config: VllmProcessorConfig
+    preprocess: Any
+    postprocess: Any
+
+
+@pytest.fixture
+def recorded_transforms(monkeypatch: pytest.MonkeyPatch) -> list[_RecordedTransform]:
+    """Intercept the shared builder so tests assert what this recipe decides.
+
+    Processor construction, the compatibility shim, restart bounds, and exact
+    batching belong to the shared builder and are tested in ``next/inference``.
+    """
+    recorded: list[_RecordedTransform] = []
+
+    def record(
+        config: VllmProcessorConfig,
+        *,
+        preprocess: Any,  # noqa: ANN401 -- the recipe's hook partials
+        postprocess: Any,  # noqa: ANN401 -- the recipe's hook partials
+    ) -> Callable[[Any], Any]:
+        recorded.append(_RecordedTransform(config, preprocess, postprocess))
+        return lambda dataset: dataset
+
+    monkeypatch.setattr(inference, "build_vllm_transform", record)
+    return recorded
 
 
 def _s3_client_error(code: str, status: int) -> ClientError:
@@ -336,12 +362,12 @@ def test_download_error_preserves_identity_through_terminal_adapter(
     assert terminal[caption_spec.metadata_field_name]["status"] == "error"
 
 
-def test_llm_processor_uses_public_builtin_multimodal_stage(
+def test_llm_processor_configures_the_shared_transform(
     tmp_path: Path,
     caption_spec: CaptionModelSpec,
-    monkeypatch: pytest.MonkeyPatch,
+    recorded_transforms: list[_RecordedTransform],
 ) -> None:
-    """Processor construction leaves Ray's configured public multimodal stage intact."""
+    """The recipe hands the shared builder its measured reservations, exact batches, and caption hooks."""
     config = resolve_config_data(
         {
             "schema_version": 1,
@@ -355,27 +381,7 @@ def test_llm_processor_uses_public_builtin_multimodal_stage(
         }
     )
 
-    class _BuiltProcessor:
-        def __init__(self, processor_config: object) -> None:
-            self.config = processor_config
-
-        def list_stage_names(self) -> list[str]:
-            return ["vLLMEngineStage"]
-
-    captured: dict[str, object] = {}
-
-    def build_processor(
-        processor_config: object,
-        *,
-        preprocess: object,
-        postprocess: object,
-    ) -> object:
-        captured.update(config=processor_config, preprocess=preprocess, postprocess=postprocess)
-        return _BuiltProcessor(processor_config)
-
-    monkeypatch.setattr(ray_data_llm, "build_processor", build_processor)
-
-    processor = inference._build_llm_processor(
+    inference._build_llm_processor(
         config.execution,
         caption_spec.runtime_model_dir,
         ("clip_id",),
@@ -383,10 +389,21 @@ def test_llm_processor_uses_public_builtin_multimodal_stage(
         inference_worker_ceiling=4,
     )
 
-    assert isinstance(processor, inference._ExactVLLMBatchProcessor)
-    preprocess = cast("Any", captured["preprocess"])
-    assert preprocess.func is caption_llm_preprocess
-    assert preprocess.keywords == {
+    (recorded,) = recorded_transforms
+    assert recorded.config == VllmProcessorConfig(
+        model=str(caption_spec.runtime_model_dir),
+        batch_size=32,
+        concurrency=(3, 4),
+        max_concurrent_batches=8,
+        runtime_env=ray_data_gpu_runtime_env("default"),
+        prepare_multimodal=True,
+        stage_memory=VllmStageMemory(preparation=24 * 1024**3, forwarding=16 * 1024**3),
+        chat_template_kwargs={"enable_thinking": False},
+        exact_batches=True,
+        engine_kwargs={"media_io_kwargs": {"video": {"num_frames": -1, "fps": 2}}},
+    )
+    assert recorded.preprocess.func is caption_llm_preprocess
+    assert recorded.preprocess.keywords == {
         "assistant_prefill": None,
         "prompt_template": DEFAULT_PROMPT,
         "request_mm_processor_kwargs": {"do_sample_frames": False},
@@ -400,81 +417,16 @@ def test_llm_processor_uses_public_builtin_multimodal_stage(
             "max_tokens": 2_048,
         },
     }
-    assert cast("Any", captured["postprocess"]).func is caption_llm_postprocess
-    processor_config = captured["config"]
-    assert isinstance(processor_config, ray_data_llm.vLLMEngineProcessorConfig)
-    assert processor_config.batch_size == 32
-    assert processor_config.concurrency == (3, 4)
-    assert processor_config.max_concurrent_batches == 8
-    assert processor_config.max_tasks_in_flight_per_actor is None
-    assert processor_config.should_continue_on_error is False
-    multimodal_config = processor_config.prepare_multimodal_stage
-    assert isinstance(multimodal_config, ray_data_llm.PrepareMultimodalStageConfig)
-    assert multimodal_config.enabled is True
-    assert multimodal_config.concurrency == (3, 4)
-    assert multimodal_config.memory == 24 * 1024**3
-    expected_media_io_kwargs = {"media_io_kwargs": {"video": {"num_frames": -1, "fps": 2}}}
-    assert multimodal_config.model_config_kwargs == expected_media_io_kwargs
-    chat_template_config = processor_config.chat_template_stage
-    assert isinstance(chat_template_config, ray_data_llm.ChatTemplateStageConfig)
-    assert chat_template_config.concurrency == (3, 4)
-    assert chat_template_config.memory == 16 * 1024**3
-    assert processor_config.engine_kwargs["media_io_kwargs"] == expected_media_io_kwargs["media_io_kwargs"]
-
-
-def test_llm_processor_runs_media_preparation_through_the_vllm_compat_udf(
-    tmp_path: Path,
-    caption_spec: CaptionModelSpec,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Ray's own preparation UDF cannot import the pinned vLLM's chat parser."""
-    config = resolve_config_data(
-        {
-            "schema_version": 1,
-            "kind": "video-caption",
-            "input": {
-                "media_root": str(tmp_path / "media"),
-                "clips_lance_uri": str(tmp_path / "clips.lance"),
-            },
-            "model": {"variant": caption_spec.variant},
-            "output": {"staging_root_uri": str(tmp_path / "staging")},
-        }
-    )
-    stage = prepare_multimodal_stage.PrepareMultimodalStage(fn_constructor_kwargs={}, map_batches_kwargs={})
-
-    class _BuiltProcessor:
-        def __init__(self, processor_config: object) -> None:
-            self.config = processor_config
-
-        def list_stage_names(self) -> list[str]:
-            return [ray_llm_compat.PREPARE_MULTIMODAL_STAGE, "vLLMEngineStage"]
-
-        def get_stage_by_name(self, name: str) -> object:
-            assert name == ray_llm_compat.PREPARE_MULTIMODAL_STAGE
-            return stage
-
-    def build_processor(processor_config: object, **_: object) -> object:
-        return _BuiltProcessor(processor_config)
-
-    monkeypatch.setattr(ray_data_llm, "build_processor", build_processor)
-
-    inference._build_llm_processor(
-        config.execution,
-        caption_spec.runtime_model_dir,
-        ("clip_id",),
-        initial_inference_workers=1,
-        inference_worker_ceiling=1,
-    )
-
-    assert stage.fn is ray_llm_compat.PrepareMultimodalUDF
+    assert recorded.postprocess.func is caption_llm_postprocess
+    assert recorded.postprocess.keywords == {"staged_binding_columns": ("clip_id",), "carried_result_columns": ()}
 
 
 def test_llm_processor_applies_model_runtime_bindings(
     tmp_path: Path,
     caption_spec: CaptionModelSpec,
-    monkeypatch: pytest.MonkeyPatch,
+    recorded_transforms: list[_RecordedTransform],
 ) -> None:
-    """Static model bindings reach Ray's chat and vLLM stages without changing execution sizing."""
+    """Static model bindings reach the shared config and hooks without changing execution sizing."""
     config = resolve_config_data(
         {
             "schema_version": 1,
@@ -487,26 +439,6 @@ def test_llm_processor_applies_model_runtime_bindings(
             "output": {"staging_root_uri": str(tmp_path / "staging")},
         }
     )
-
-    class _BuiltProcessor:
-        def __init__(self, processor_config: object) -> None:
-            self.config = processor_config
-
-        def list_stage_names(self) -> list[str]:
-            return ["vLLMEngineStage"]
-
-    captured: dict[str, object] = {}
-
-    def build_processor(
-        processor_config: object,
-        *,
-        preprocess: object,
-        postprocess: object,
-    ) -> object:
-        captured.update(config=processor_config, preprocess=preprocess, postprocess=postprocess)
-        return _BuiltProcessor(processor_config)
-
-    monkeypatch.setattr(ray_data_llm, "build_processor", build_processor)
     bindings = CaptionInferenceBindings(
         assistant_prefill="<think></think>",
         chat_template_kwargs={},
@@ -525,9 +457,9 @@ def test_llm_processor_applies_model_runtime_bindings(
         inference_worker_ceiling=1,
     )
 
-    preprocess = cast("Any", captured["preprocess"])
-    assert preprocess.func is caption_llm_preprocess
-    assert preprocess.keywords == {
+    (recorded,) = recorded_transforms
+    assert recorded.preprocess.func is caption_llm_preprocess
+    assert recorded.preprocess.keywords == {
         "assistant_prefill": "<think></think>",
         "prompt_template": DEFAULT_PROMPT,
         "request_mm_processor_kwargs": {},
@@ -541,15 +473,14 @@ def test_llm_processor_applies_model_runtime_bindings(
             "max_tokens": 2_048,
         },
     }
-    processor_config = captured["config"]
-    assert isinstance(processor_config, ray_data_llm.vLLMEngineProcessorConfig)
-    assert processor_config.chat_template_stage.chat_template_kwargs == {}
-    assert processor_config.prepare_multimodal_stage.model_config_kwargs == {
-        "media_io_kwargs": {"video": {"num_frames": -1, "fps": 4}},
+    assert recorded.config.chat_template_kwargs == {}
+    assert recorded.config.prepare_model_config_kwargs == {
         "hf_overrides": {"architectures": ["Cosmos3ForConditionalGeneration"]},
     }
-    assert processor_config.engine_kwargs["media_io_kwargs"] == {"video": {"num_frames": -1, "fps": 4}}
-    assert processor_config.engine_kwargs["mm_encoder_tp_mode"] == "data"
+    assert recorded.config.engine_kwargs == {
+        "media_io_kwargs": {"video": {"num_frames": -1, "fps": 4}},
+        "mm_encoder_tp_mode": "data",
+    }
 
 
 @pytest.mark.parametrize(
@@ -564,7 +495,7 @@ def test_llm_processor_applies_model_runtime_bindings(
 def test_llm_processor_max_model_len_resolution(
     tmp_path: Path,
     caption_spec: CaptionModelSpec,
-    monkeypatch: pytest.MonkeyPatch,
+    recorded_transforms: list[_RecordedTransform],
     execution: dict[str, object],
     binding_engine_kwargs: dict[str, object],
     expected: int | None,
@@ -583,20 +514,6 @@ def test_llm_processor_max_model_len_resolution(
             "execution": execution,
         }
     )
-    captured_configs: list[object] = []
-
-    class _BuiltProcessor:
-        def __init__(self, processor_config: object) -> None:
-            self.config = processor_config
-
-        def list_stage_names(self) -> list[str]:
-            return ["vLLMEngineStage"]
-
-    def build_processor(processor_config: object, **_: object) -> object:
-        captured_configs.append(processor_config)
-        return _BuiltProcessor(processor_config)
-
-    monkeypatch.setattr(ray_data_llm, "build_processor", build_processor)
 
     inference._build_llm_processor(
         config.execution,
@@ -607,14 +524,15 @@ def test_llm_processor_max_model_len_resolution(
         inference_worker_ceiling=1,
     )
 
-    (processor_config,) = (cast("Any", captured) for captured in captured_configs)
-    assert processor_config.engine_kwargs.get("max_model_len") == expected
+    (recorded,) = recorded_transforms
+    assert recorded.config.max_model_len == expected
+    assert "max_model_len" not in recorded.config.engine_kwargs
 
 
 def test_llm_processor_deep_copies_model_engine_kwargs(
     tmp_path: Path,
     caption_spec: CaptionModelSpec,
-    monkeypatch: pytest.MonkeyPatch,
+    recorded_transforms: list[_RecordedTransform],
 ) -> None:
     """Each processor build receives fresh nested model engine settings."""
     config = resolve_config_data(
@@ -629,20 +547,6 @@ def test_llm_processor_deep_copies_model_engine_kwargs(
             "output": {"staging_root_uri": str(tmp_path / "staging")},
         }
     )
-    captured_configs: list[object] = []
-
-    class _BuiltProcessor:
-        def __init__(self, processor_config: object) -> None:
-            self.config = processor_config
-
-        def list_stage_names(self) -> list[str]:
-            return ["vLLMEngineStage"]
-
-    def build_processor(processor_config: object, **_: object) -> object:
-        captured_configs.append(processor_config)
-        return _BuiltProcessor(processor_config)
-
-    monkeypatch.setattr(ray_data_llm, "build_processor", build_processor)
     bindings = CaptionInferenceBindings(
         prepare_model_config_kwargs={"hf_overrides": {"architectures": ["Cosmos3ForConditionalGeneration"]}},
         engine_kwargs={"limit_mm_per_prompt": {"images": 0, "video": 1}},
@@ -658,14 +562,12 @@ def test_llm_processor_deep_copies_model_engine_kwargs(
             inference_worker_ceiling=1,
         )
 
-    first, second = (cast("Any", processor_config) for processor_config in captured_configs)
+    first, second = (recorded.config for recorded in recorded_transforms)
     first.engine_kwargs["limit_mm_per_prompt"]["video"] = 9
-    first.prepare_multimodal_stage.model_config_kwargs["hf_overrides"]["architectures"][0] = "other"
+    first.prepare_model_config_kwargs["hf_overrides"]["architectures"][0] = "other"
 
     assert second.engine_kwargs["limit_mm_per_prompt"] == {"images": 0, "video": 1}
-    assert second.prepare_multimodal_stage.model_config_kwargs["hf_overrides"] == {
-        "architectures": ["Cosmos3ForConditionalGeneration"]
-    }
+    assert second.prepare_model_config_kwargs["hf_overrides"] == {"architectures": ["Cosmos3ForConditionalGeneration"]}
     assert bindings.prepare_model_config_kwargs["hf_overrides"] == {
         "architectures": ["Cosmos3ForConditionalGeneration"]
     }
@@ -673,13 +575,18 @@ def test_llm_processor_deep_copies_model_engine_kwargs(
 
 
 @pytest.mark.parametrize(
-    "reserved_key",
-    ["tensor_parallel_size", "pipeline_parallel_size", "media_io_kwargs"],
+    ("reserved_key", "message"),
+    [
+        ("tensor_parallel_size", r"must not duplicate typed VllmProcessorConfig fields \['tensor_parallel_size'\]"),
+        ("pipeline_parallel_size", r"must not duplicate typed VllmProcessorConfig fields \['pipeline_parallel_size'\]"),
+        ("media_io_kwargs", "cannot override shared engine setting: media_io_kwargs"),
+    ],
 )
 def test_llm_processor_rejects_model_overrides_of_shared_engine_settings(
     tmp_path: Path,
     caption_spec: CaptionModelSpec,
     reserved_key: str,
+    message: str,
 ) -> None:
     """A model binding cannot retune parallelism or frame decode behind the shared builder."""
     config = resolve_config_data(
@@ -696,7 +603,7 @@ def test_llm_processor_rejects_model_overrides_of_shared_engine_settings(
     )
     bindings = CaptionInferenceBindings(engine_kwargs={reserved_key: "ignored"})
 
-    with pytest.raises(ValueError, match=rf"cannot override shared engine setting\(s\): {reserved_key}"):
+    with pytest.raises(ValueError, match=message):
         inference._build_llm_processor(
             config.execution,
             caption_spec.runtime_model_dir,
@@ -725,7 +632,7 @@ def test_llm_processor_rejects_model_override_of_shared_preparation_setting(
         }
     )
 
-    with pytest.raises(ValueError, match="cannot override shared preparation setting: media_io_kwargs"):
+    with pytest.raises(ValueError, match=r"must not override shared model settings \['media_io_kwargs'\]"):
         inference._build_llm_processor(
             config.execution,
             caption_spec.runtime_model_dir,
@@ -734,62 +641,6 @@ def test_llm_processor_rejects_model_override_of_shared_preparation_setting(
             initial_inference_workers=1,
             inference_worker_ceiling=1,
         )
-
-
-def test_exact_vllm_batch_processor_inserts_strict_repartition() -> None:
-    """The processor plan places an exact-row repartition immediately before vLLM."""
-
-    class _Stage:
-        fn = staticmethod(_annotate_batch_size)
-
-        def get_dataset_map_batches_kwargs(self, *, batch_size: int, data_column: str) -> dict[str, object]:
-            assert data_column == "__data"
-            return {"batch_size": batch_size, "batch_format": "pyarrow", "zero_copy_batch": True}
-
-    class _Processor:
-        DATA_COLUMN = "__data"
-        config = SimpleNamespace(batch_size=32)
-
-        def __init__(self) -> None:
-            self.preprocess = None
-            self.postprocess = None
-            self.preprocess_map_kwargs: dict[str, object] = {}
-            self.postprocess_map_kwargs: dict[str, object] = {}
-            self.stage = _Stage()
-
-        def list_stage_names(self) -> list[str]:
-            return ["vLLMEngineStage"]
-
-        def get_stage_by_name(self, name: str) -> _Stage:
-            assert name == "vLLMEngineStage"
-            return self.stage
-
-    class _DatasetPlan:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, object]] = []
-
-        def repartition(self, *, target_num_rows_per_block: int, strict: bool) -> "_DatasetPlan":
-            self.calls.append(
-                (
-                    "repartition",
-                    {"target_num_rows_per_block": target_num_rows_per_block, "strict": strict},
-                )
-            )
-            return self
-
-        def map_batches(self, function: object, **kwargs: object) -> "_DatasetPlan":
-            self.calls.append(("map_batches", (function, kwargs)))
-            return self
-
-    source = _DatasetPlan()
-    result = inference._ExactVLLMBatchProcessor(_Processor(), batch_size=32)(source)  # type: ignore[arg-type]
-
-    assert result is source
-    assert source.calls[0] == ("repartition", {"target_num_rows_per_block": 32, "strict": True})
-    assert source.calls[1][0] == "map_batches"
-    function, kwargs = source.calls[1][1]
-    assert function is _annotate_batch_size
-    assert kwargs == {"batch_size": 32, "batch_format": "pyarrow", "zero_copy_batch": True}
 
 
 @pytest.mark.parametrize(
