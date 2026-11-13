@@ -15,11 +15,8 @@
 
 """Stateless location and byte helpers for Curator Next recipes.
 
-Every helper here is single-shot: it names or normalizes a URI, or moves the
-complete bytes of one object, and lets a backend failure reach the caller
-unchanged. Reading a per-row media object under a size ceiling, with retries and
-a classified verdict on failure, is a stateful job that lives next door in
-:mod:`cosmos_curator.next.utils.media_reader`.
+Location, stream, listing, and payload operations resolve storage backends here.
+`MediaObjectReader` adds whole-object byte ceilings, retries, and transport metrics.
 
 Importing this module costs a cloud SDK (``botocore``, and ``azure.identity``
 transitively), which a client-only install does not have. Pure URI parsing
@@ -28,24 +25,32 @@ normalization in :mod:`cosmos_curator.next.utils.uris`. Config and CLI callers
 must import those modules directly rather than this one.
 """
 
+import contextlib
+import io
 import os
 import shutil
 import tempfile
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
+from typing import BinaryIO, cast
 from uuid import uuid4
 
+import botocore.exceptions
+import smart_open
 import tenacity
 from botocore.exceptions import ClientError
 from loguru import logger
 from s3transfer.utils import MAX_SINGLE_UPLOAD_SIZE, ReadFileChunk
 
 from cosmos_curator.core.utils.storage.s3_client import S3Client, S3Prefix, get_s3_client_config, is_s3path
-from cosmos_curator.core.utils.storage.storage_client import UPLOAD_CHUNK_SIZE_BYTES
+from cosmos_curator.core.utils.storage.storage_client import UPLOAD_CHUNK_SIZE_BYTES, StorageClient
 from cosmos_curator.core.utils.storage.storage_utils import (
+    get_smart_open_client_params,
     get_storage_client,
     is_missing_object_error,
     is_remote_path,
+    list_child_directories,
     path_to_prefix,
 )
 from cosmos_curator.next.utils.local_uri import (
@@ -101,10 +106,13 @@ def upload_bytes(payload: bytes, destination_uri: str, *, storage_profile: str) 
         write_media(destination_uri, payload, storage_profile=storage_profile)
 
 
-def write_media(location: str, data: bytes, *, storage_profile: str = "default") -> None:
+def write_media(
+    location: str, data: bytes, *, storage_profile: str = "default", client: StorageClient | None = None
+) -> None:
     """Atomically replace a deterministic local/S3 media object with complete bytes."""
     if is_s3path(location):
-        client = get_storage_client(location, profile_name=storage_profile, can_overwrite=True)
+        if client is None:
+            client = get_storage_client(location, profile_name=storage_profile, can_overwrite=True)
         if client is None:
             msg = f"Could not create an S3 client for {location}"
             raise RuntimeError(msg)
@@ -273,34 +281,28 @@ def remove_object(uri: str, *, storage_profile: str = "default") -> None:
     logger.info(f"Removed local object {uri}.")
 
 
-def write_if_absent(uri: str, data: bytes | Path, *, storage_profile: str = "default") -> bool:
-    """Create one object exactly once, reporting whether this call created it.
-
-    The create is atomic against a concurrent caller, which is what makes it
-    usable as the claim on a shared durable namespace: two workers racing to
-    initialize the same manifest cannot both believe they won, and the loser
-    reads the winner's bytes instead of overwriting them.
+def write_if_absent(
+    uri: str, data: bytes | Path, *, storage_profile: str = "default", client: StorageClient | None = None
+) -> bool:
+    """Atomically create an object without overwriting an existing object.
 
     Args:
         uri: Local path, ``file://`` URI, or ``s3://`` object URI.
         data: Complete object bytes or an immutable local file to stream.
         storage_profile: Credential profile for the remote write.
+        client: Reusable S3 client; omitted clients are resolved from the profile.
 
     Returns:
         ``True`` when this call created the object, ``False`` when it already
         existed and was left untouched.
 
     Raises:
-        ValueError: If the URI scheme has no atomic create-if-absent primitive,
-            or if a local target already exists and is not a regular file, so
-            no create there could ever produce the object.
-        ClientError: If a remote conditional write keeps losing to a concurrent
-            one until the bounded retries are spent, leaving it unknown whether
-            the object exists.
+        ValueError: If the URI scheme is unsupported or an existing local target is not a regular file.
+        ClientError: If conditional-write conflicts exhaust retries; whether the object exists is then unknown.
 
     """
     if is_s3path(uri):
-        return _write_s3_if_absent(uri, data, storage_profile=storage_profile)
+        return _write_s3_if_absent(uri, data, storage_profile=storage_profile, client=client)
     scheme = uri_scheme(uri)
     if scheme in LOCAL_SCHEMES:
         return _write_local_if_absent(local_media_path(uri), data)
@@ -417,9 +419,12 @@ def _upload_s3_file_parts(client: S3Client, prefix: S3Prefix, source: Path, file
         raise
 
 
-def _write_s3_if_absent(location: str, data: bytes | Path, *, storage_profile: str) -> bool:
+def _write_s3_if_absent(
+    location: str, data: bytes | Path, *, storage_profile: str, client: StorageClient | None = None
+) -> bool:
     prefix = S3Prefix(location)
-    client = get_storage_client(location, profile_name=storage_profile)
+    if client is None:
+        client = get_storage_client(location, profile_name=storage_profile)
     if not isinstance(client, S3Client):
         msg = f"Could not create an S3 client for {location}"
         raise TypeError(msg)
@@ -441,3 +446,108 @@ def _fsync_directory(directory: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def list_child_names(location: str, *, profile_name: str = "default") -> list[str]:
+    """List immediate child directory/prefix names without walking their contents."""
+    client = get_storage_client(location, profile_name=profile_name)
+    if client is None:
+        # Bare paths can contain colons; validate only explicit URI forms.
+        path = local_media_path(location) if "://" in location else Path(location)
+        return list_child_directories(path.expanduser())
+    if isinstance(client, S3Client):
+        return client.list_child_prefixes(path_to_prefix(location))
+    msg = f"Immediate-child listing is unavailable for {location}"
+    raise NotImplementedError(msg)
+
+
+def storage_root(location: str) -> str:
+    """Return root text for slash-delimited child joins, preserving local symlink names."""
+    if is_remote_path(location):
+        return str(path_to_prefix(location)).removesuffix("/")
+    return os.path.abspath(local_path(location).expanduser()).removesuffix("/")  # noqa: PTH100
+
+
+@contextlib.contextmanager
+def open_reader(
+    location: str,
+    *,
+    storage_profile: str = "default",
+    read_buffer_bytes: int | None = None,
+    client: StorageClient | None = None,
+) -> Iterator[io.BufferedIOBase]:
+    """Open a seekable binary stream with configured credentials; close it on context exit."""
+    if client is None:
+        client = get_storage_client(location, profile_name=storage_profile)
+    if client is None:
+        path = local_media_path(location) if "://" in location else Path(location)
+        with path.expanduser().open("rb") as stream:
+            yield stream
+        return
+    params = get_smart_open_client_params(client)["transport_params"]
+    if isinstance(client, S3Client) and read_buffer_bytes is not None:
+        params["buffer_size"] = read_buffer_bytes
+    with smart_open.open(location, "rb", transport_params=params) as stream:
+        yield cast("io.BufferedIOBase", stream)
+
+
+def is_transient_storage_error(error: BaseException) -> bool:
+    """Recognize transport failures and transient S3 responses, excluding permanent storage errors."""
+    if isinstance(
+        error,
+        (
+            ConnectionError,
+            TimeoutError,
+            botocore.exceptions.ConnectionClosedError,
+            botocore.exceptions.ConnectTimeoutError,
+            botocore.exceptions.EndpointConnectionError,
+            botocore.exceptions.IncompleteReadError,
+            botocore.exceptions.ReadTimeoutError,
+            botocore.exceptions.ResponseStreamingError,
+        ),
+    ):
+        return True
+    if isinstance(error, botocore.exceptions.ClientError):
+        return error.response.get("ResponseMetadata", {}).get("HTTPStatusCode") in {429, 500, 502, 503, 504}
+    # shortcut: Lance exposes this as OSError; replace message matching when typed transport errors are available.
+    return isinstance(error, OSError) and "S3 error" in str(error) and "error sending request" in str(error)
+
+
+def byte_range_source(uri: str, *, client: StorageClient | None) -> tuple[int, Callable[[int, int], BinaryIO]]:
+    """Return source size and an opener for caller-bounded [start, end) reads.
+
+    The caller closes every returned stream. S3 response bounds and lengths are validated.
+    """
+    if client is None:
+        client = get_storage_client(uri)
+    if isinstance(client, S3Client):
+        prefix = S3Prefix(uri)
+        file_size = client.stat(prefix).size_bytes
+        if file_size is None:
+            msg = f"Cannot determine object size: {uri}"
+            raise ValueError(msg)
+
+        def open_range(start: int, end: int) -> BinaryIO:
+            response = client.s3.get_object(Bucket=prefix.bucket, Key=prefix.prefix, Range=f"bytes={start}-{end - 1}")
+            body = response["Body"]
+            if (
+                response.get("ContentRange") != f"bytes {start}-{end - 1}/{file_size}"
+                or response.get("ContentLength") != end - start
+            ):
+                body.close()
+                msg = f"Range response disagrees with the requested bounds: {uri}"
+                raise ValueError(msg)
+            return cast("BinaryIO", body)
+    elif client is None:
+        path = local_media_path(uri) if "://" in uri else Path(uri)
+        file_size = path.stat().st_size
+
+        def open_range(start: int, end: int) -> BinaryIO:
+            del end
+            source = path.open("rb")
+            source.seek(start)
+            return source
+    else:
+        msg = f"Range reads require local storage or S3: {uri}"
+        raise TypeError(msg)
+    return file_size, open_range

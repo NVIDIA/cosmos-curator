@@ -28,6 +28,7 @@ from loguru import logger
 from cosmos_curator.core.sensors.data.mp4 import UnsupportedEditListError
 from cosmos_curator.core.utils.storage import s3_client, storage_utils
 from cosmos_curator.core.utils.storage.s3_client import S3Client, S3Prefix
+from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.next.recipes.mp4_index import index_lookup
 from cosmos_curator.next.recipes.mp4_index.contracts import (
     RECORD_SCHEMA_VERSION,
@@ -298,6 +299,68 @@ def test_required_video_lookup_reads_an_s3_sidecar_with_the_requested_profile(
     assert [call.args for call in factory.call_args_list] == [(video,), (moov_location,)]
     assert all(call.kwargs == {"profile_name": "video-profile"} for call in factory.call_args_list)
     client.download_object_as_bytes.assert_called_once_with(S3Prefix(moov_location))
+
+
+@pytest.mark.parametrize("moov_location", ["s3://index-bucket/front.moov", "az://index-container/front.moov"])
+@pytest.mark.parametrize("observed_size", [None, INDEXED_SIZE_BYTES])
+def test_supplied_source_client_is_not_used_for_a_sidecar_on_another_backend(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, moov_location: str, observed_size: int | None
+) -> None:
+    """Remote sidecars outside the source backend resolve their own profile client."""
+    video = "s3://bucket/front.mp4"
+    lookup = Mp4IndexLookup.open_required(
+        _write_manifest(tmp_path, [_manifest_row(video, moov_location=moov_location)])
+    )
+    source_client = Mock(spec=S3Client)
+    source_client.stat.return_value.size_bytes = INDEXED_SIZE_BYTES
+    source_client.download_object_as_bytes.return_value = b"wrong-client"
+    moov_client = Mock(spec=StorageClient)
+    moov_client.download_object_as_bytes.return_value = b"moov-bytes"
+    factory = Mock(return_value=moov_client)
+    monkeypatch.setattr(index_lookup, "get_storage_client", factory)
+
+    indexed = lookup.require_indexed_video_for(
+        video, storage_profile="selected", client=source_client, media_size_bytes=observed_size
+    )
+
+    assert indexed.moov_bytes == b"moov-bytes"
+    factory.assert_called_once_with(moov_location, profile_name="selected")
+    moov_client.download_object_as_bytes.assert_called_once_with(storage_utils.path_to_prefix(moov_location))
+    source_client.download_object_as_bytes.assert_not_called()
+    if observed_size is None:
+        source_client.stat.assert_called_once_with(S3Prefix(video))
+    else:
+        source_client.stat.assert_not_called()
+
+
+@pytest.mark.parametrize("observed_size", [INDEXED_SIZE_BYTES, INDEXED_SIZE_BYTES + 1])
+def test_required_video_lookup_reuses_client_and_checks_the_open_stream_size(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], observed_size: int
+) -> None:
+    """An observed size avoids a second HEAD without accepting stale index rows."""
+    video, moov_location = "s3://bucket/front.mp4", "s3://bucket/front.moov"
+    lookup = Mp4IndexLookup.open_required(
+        _write_manifest(tmp_path, [_manifest_row(video, moov_location=moov_location)])
+    )
+    client = Mock(spec=S3Client)
+    client.download_object_as_bytes.return_value = b"moov-bytes"
+    factory = Mock(side_effect=AssertionError("created a second client"))
+    monkeypatch.setattr(index_lookup, "get_storage_client", factory)
+    if observed_size == INDEXED_SIZE_BYTES:
+        indexed = lookup.require_indexed_video_for(
+            video, storage_profile="selected", client=client, media_size_bytes=observed_size
+        )
+        assert indexed.moov_bytes == b"moov-bytes"
+        client.download_object_as_bytes.assert_called_once_with(S3Prefix(moov_location))
+    else:
+        with pytest.raises(ValueError, match="size is stale"):
+            lookup.require_indexed_video_for(
+                video, storage_profile="selected", client=client, media_size_bytes=observed_size
+            )
+        client.download_object_as_bytes.assert_not_called()
+        assert "index is stale" in capfd.readouterr().err
+    client.stat.assert_not_called()
+    factory.assert_not_called()
 
 
 def test_lookup_serves_the_frame_index_for_an_indexed_video(tmp_path: pathlib.Path) -> None:

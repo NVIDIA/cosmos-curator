@@ -27,4 +27,4 @@ execution:
   storage_profile: default
   span_planner:
     num_cpus: 0.125
-  split_session: {}
+  create_episode: {}

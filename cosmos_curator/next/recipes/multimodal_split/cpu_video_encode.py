@@ -34,7 +34,10 @@ that batches its decode to bound peak memory would lose that bound if this
 materialized the clip.
 """
 
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import Generator, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
 from fractions import Fraction
 from pathlib import Path
 from typing import cast
@@ -60,26 +63,19 @@ def encode_frames_to_path(  # noqa: PLR0913 -- the encode settings are one flat 
     bitrate: str,
     gop_size: int,
     faststart: bool,
+    decode_pool: ThreadPoolExecutor | None = None,
 ) -> int:
-    """Encode ``frames`` to ``path`` as an MP4 and return how many were written.
-
-    Geometry is taken from the first frame and every later frame must match it,
-    because a stream's dimensions are fixed once its header is written. A
-    mismatch means the caller mixed sources, which is a defect rather than a
-    resize request.
-
-    Writing nothing is an error. A clip with no frames is not a shorter clip, it
-    is a caller that should have stopped earlier, and leaving a zero-frame MP4
-    behind would let it look like output.
+    """Encode nonempty RGB frames as an MP4.
 
     Args:
         frames: RGB frames of identical shape ``(H, W, 3)`` and ``uint8`` dtype.
-        path: destination file, which is left absent if nothing is written.
+        path: Destination file, removed if encoding fails.
         fps: whole frames per second of the written timeline.
         encoder: FFmpeg video encoder name.
         bitrate: FFmpeg target video bitrate, such as ``4M``.
         gop_size: frames between keyframes.
         faststart: write the MP4 index ahead of the media rather than after it.
+        decode_pool: Single-thread executor for two-frame prefetch; requires frames with independent storage.
 
     Returns:
         The number of frames written.
@@ -89,24 +85,27 @@ def encode_frames_to_path(  # noqa: PLR0913 -- the encode settings are one flat 
             not match the first one.
 
     """
-    iterator = iter(frames)
-    first = next(iterator, None)
-    if first is None:
-        msg = f"Refusing to write {path}: no frames were supplied"
-        raise ValueError(msg)
-    _validate_frame(first, expected_shape=None)
-
     try:
-        return _encode(
-            _chain(first, iterator),
-            path,
-            fps=fps,
-            encoder=encoder,
-            bitrate=bitrate,
-            gop_size=gop_size,
-            faststart=faststart,
-            shape=first.shape,
-        )
+        with (
+            nullcontext(iter(frames))
+            if decode_pool is None
+            else _prefetched_frames(iter(frames), decode_pool=decode_pool)
+        ) as iterator:
+            first = next(iterator, None)
+            if first is None:
+                msg = f"Refusing to write {path}: no frames were supplied"
+                raise ValueError(msg)  # noqa: TRY301 -- remove any incomplete output on every failure
+            _validate_frame(first, expected_shape=None)
+            return _encode(
+                _chain(first, iterator),
+                path,
+                fps=fps,
+                encoder=encoder,
+                bitrate=bitrate,
+                gop_size=gop_size,
+                faststart=faststart,
+                shape=first.shape,
+            )
     except BaseException:
         # A half-written MP4 is indistinguishable from a finished one to whatever
         # reads the output tree next, so a clip that fails leaves nothing behind.
@@ -158,6 +157,35 @@ def _encode(  # noqa: PLR0913
         for packet in stream.encode(None):
             container.mux(packet)
     return written
+
+
+@contextmanager
+def _prefetched_frames(
+    frames: Iterator[npt.NDArray[np.uint8]], *, decode_pool: ThreadPoolExecutor
+) -> Iterator[Iterator[npt.NDArray[np.uint8]]]:
+    """Decode on one thread with at most two prefetched frames; join before closing the source."""
+    pool = decode_pool
+    pending = deque(pool.submit(next, frames, None) for _ in range(2))
+
+    def consume() -> Generator[npt.NDArray[np.uint8]]:
+        while pending:
+            frame = pending.popleft().result()
+            if frame is None:
+                return
+            pending.append(pool.submit(next, frames, None))
+            yield frame
+
+    iterator = consume()
+    try:
+        yield iterator
+    finally:
+        iterator.close()
+        for future in pending:
+            future.cancel()
+        wait(pending)
+        pending.clear()
+        if isinstance(frames, Generator):
+            frames.close()
 
 
 def _chain(first: npt.NDArray[np.uint8], rest: Iterable[npt.NDArray[np.uint8]]) -> Iterable[npt.NDArray[np.uint8]]:

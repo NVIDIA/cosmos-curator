@@ -15,20 +15,14 @@
 
 """Tests for reading a ``multimodal-split`` session's artifacts."""
 
-import io
-from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from cosmos_curator.core.utils.storage.s3_client import S3Client, S3Prefix
-from cosmos_curator.next.recipes.multimodal_split import pipeline
 from cosmos_curator.next.recipes.multimodal_split import storage as storage_module
-from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
-from cosmos_curator.next.recipes.multimodal_split.reports import failure, write_plan_errors
-from cosmos_curator.next.recipes.multimodal_split.uris import slashed
 
 _S = 1_000_000_000
 _SOURCE_FPS = 30
@@ -36,105 +30,84 @@ _SOURCE_FPS = 30
 _EPOCH = 1_700_000_000 * _S
 
 
-def test_a_remote_camera_is_opened_with_the_configured_storage_profile(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reads must use the credentials the writes already use, or a run half-works.
-
-    The recipe never inspects the scheme: ``get_storage_client`` returns ``None``
-    for a local path and a client for a remote one, and that is the only thing
-    that decides whether transport params are supplied.
-    """
-    opened: dict[str, Any] = {}
-
-    class _FakeS3Client(S3Client):
-        def __init__(self) -> None:
-            """Skip the real constructor: this pins wiring, not credential loading."""
-            self.s3 = "boto3-client-sentinel"
-
-    def fake_get_storage_client(target_path: str, *, profile_name: str) -> object | None:
-        opened["target_path"] = target_path
-        opened["profile_name"] = profile_name
-        return _FakeS3Client()
-
-    def fake_open(uri: str, mode: str, *, transport_params: dict[str, Any]) -> io.BytesIO:
-        opened["uri"] = uri
-        opened["mode"] = mode
-        opened["transport_params"] = transport_params
-        return io.BytesIO(b"")
-
-    monkeypatch.setattr(storage_module, "get_storage_client", fake_get_storage_client)
-    monkeypatch.setattr(storage_module.smart_open, "open", fake_open)
-
-    with storage_module.open_sensor_source("s3://bucket/session-000/camera/front.mp4", storage_profile="hyperion"):
-        pass
-
-    assert opened["profile_name"] == "hyperion"
-    assert opened["uri"] == "s3://bucket/session-000/camera/front.mp4"
-    assert opened["mode"] == "rb"
-    assert opened["transport_params"] == {"client": "boto3-client-sentinel"}
-
-
-class _FakeS3Client(S3Client):
-    """A client that carries a sentinel instead of credentials.
-
-    These tests pin which transport params reach smart_open, not how a session
-    is authenticated.
-    """
-
-    def __init__(self) -> None:
-        self.s3 = "boto3-client-sentinel"
-
-
-def _remote_client(target_path: str, *, profile_name: str) -> object:
-    """Stand in for a URI the storage layer recognizes as remote."""
-    del target_path, profile_name
-    return _FakeS3Client()
-
-
-def _local_path(target_path: str, *, profile_name: str) -> object | None:
-    """Stand in for a URI the storage layer recognizes as local."""
-    del target_path, profile_name
-    return None
-
-
-def test_a_remote_session_is_listed_relative_to_itself(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One listing serves the whole rig, so it has to come back keyed the way a pattern is written.
-
-    Patterns are session-relative -- ``camera/front.mp4`` -- while a listing
-    answers in absolute keys. Returning those unchanged would match nothing and
-    fail the rig as a missing sensor rather than as a listing bug.
-    """
-    listed: dict[str, object] = {}
-
-    class _ListingClient(_FakeS3Client):
-        def list_recursive_directory(self, uri: object, limit: int = 0) -> list[object]:
-            listed["prefix"] = uri.path  # type: ignore[attr-defined]
-            listed["limit"] = limit
-            return [S3Prefix(f"{uri.path}{name}") for name in ("camera/front.mp4", "camera/left.mp4")]  # type: ignore[attr-defined]
-
-    monkeypatch.setattr(storage_module, "get_storage_client", lambda *_a, **_k: _ListingClient())
-
-    paths = storage_module.list_session_paths("s3://bucket/sessions/session-000", storage_profile="hyperion")
-
-    assert paths == ["camera/front.mp4", "camera/left.mp4"]
-    # Slashed, or listing session-000 would also answer for session-0001.
-    assert listed["prefix"] == "s3://bucket/sessions/session-000/"
-
-
-def test_a_remote_session_with_no_client_says_so_instead_of_walking_a_local_path(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "location",
+    [
+        "s3://bucket/sessions/session-000",
+        "s3://bucket/a%2Fb//session-000",
+        "s3://bucket/sessions/session-000///",
+    ],
+)
+def test_file_listing_preserves_prefix_boundaries_and_credentials(
+    monkeypatch: pytest.MonkeyPatch, location: str
 ) -> None:
-    """An s3 URI with no usable client is a storage failure, not an empty session.
+    """Recursive listings use the selected profile and return session-relative names."""
+    prefix = location.rstrip("/") + "/"
+    client = Mock(spec=S3Client)
+    client.list_recursive_directory.return_value = [
+        S3Prefix(f"{prefix}{name}") for name in ("camera/front.mp4", "camera/left.mp4")
+    ] + [S3Prefix(f"{location.rstrip('/')}1/camera/other.mp4")]
+    factory = Mock(return_value=client)
+    monkeypatch.setattr("cosmos_curator.core.utils.storage.s3_client.create_s3_client", factory)
 
-    ``get_storage_client`` answers ``None`` for a local path and for a remote one
-    it could not build a client for, so the scheme is what tells those apart.
-    Without the check the listing walks a filesystem path that was never local,
-    finds nothing, and reports a rig missing every sensor -- naming the
-    recording rather than the credentials.
-    """
-    monkeypatch.setattr(storage_module, "get_storage_client", lambda *_a, **_k: None)
+    assert storage_module.list_relative_files(location, profile_name="selected") == [
+        "camera/front.mp4",
+        "camera/left.mp4",
+    ]
+    factory.assert_called_once_with(location, "selected", can_overwrite=False, can_delete=False)
+    client.list_recursive_directory.assert_called_once_with(S3Prefix(prefix), 0)
 
-    with pytest.raises(NotImplementedError, match="hyperion"):
-        storage_module.list_session_paths("s3://bucket/sessions/session-000", storage_profile="hyperion")
+
+@pytest.mark.parametrize("location_kind", ["absolute", "relative", "file_uri", "symlink", "symlink_uri"])
+def test_file_listing_preserves_local_names_and_relative_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location_kind: str
+) -> None:
+    """Path preparation preserves literal names and produces the same relative file list."""
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "recordings:one %20"
+    (root / "camera").mkdir(parents=True)
+    (root / "camera/front.mp4").write_bytes(b"video")
+    (root / "imu.mcap").write_bytes(b"sensor")
+    link = tmp_path / "worker-mount"
+    link.symlink_to(root, target_is_directory=True)
+    locations = {
+        "absolute": str(root),
+        "relative": root.name,
+        "file_uri": root.as_uri(),
+        "symlink": str(link),
+        "symlink_uri": link.as_uri(),
+    }
+
+    assert storage_module.list_relative_files(locations[location_kind]) == ["camera/front.mp4", "imu.mcap"]
+
+
+@pytest.mark.parametrize("location", ["/", "file:///", "file://localhost/"])
+def test_file_listing_preserves_the_filesystem_root(monkeypatch: pytest.MonkeyPatch, location: str) -> None:
+    """Preparing a root location must not turn it into the worker's current directory."""
+    listing = Mock(return_value=[])
+    monkeypatch.setattr(storage_module, "get_files_relative", listing)
+
+    assert storage_module.list_relative_files(location) == []
+    listing.assert_called_once_with("/", client=None)
+
+
+@pytest.mark.parametrize(
+    ("location", "config_factory"),
+    [
+        ("s3://bucket/session-000", "cosmos_curator.core.utils.storage.s3_client.get_s3_client_config"),
+        ("az://container/session-000", "cosmos_curator.core.utils.storage.azure_client.get_azure_client_config"),
+    ],
+)
+def test_remote_profile_failure_propagates_without_local_fallback(
+    monkeypatch: pytest.MonkeyPatch, location: str, config_factory: str
+) -> None:
+    """The real client factory raises when profile configuration cannot be resolved."""
+    error = ValueError("Profile selected not found")
+    monkeypatch.setattr(config_factory, Mock(side_effect=error))
+
+    with pytest.raises(ValueError, match="Profile selected not found") as caught:
+        storage_module.list_relative_files(location, profile_name="selected")
+    assert caught.value is error
 
 
 @pytest.mark.parametrize("authority", ["", "localhost"])
@@ -149,78 +122,6 @@ def test_file_uri_error_reports_are_listed(tmp_path: Path, authority: str) -> No
     reports = storage_module.list_error_reports(location)
 
     assert reports == [f"{location}/errors/session-000/span_planner.json"]
-
-
-@pytest.mark.parametrize("authority", ["", "localhost"])
-@pytest.mark.integration
-@pytest.mark.usefixtures("ray_local")
-def test_file_uri_error_reports_survive_completion_readback(
-    tmp_path: Path,
-    authority: str,
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-) -> None:
-    """Verify completion counts failure reports through supported local file URIs."""
-    output_path = tmp_path / "media"
-    location = output_path.as_uri() if not authority else f"file://{authority}{output_path}"
-    write_plan_errors(
-        "session-000",
-        [failure("session-000", None, None, "span_planner", FileNotFoundError("missing front camera"))],
-        output_path=location,
-        storage_profile="default",
-    )
-    config = make_config(tmp_path / "recordings", location)
-
-    summary = pipeline.read_failures(config)
-
-    assert summary.total == 1
-    assert summary.by_category == {"FileNotFoundError": 1}
-    assert summary.examples[0]["message"] == "missing front camera"
-
-
-def test_a_read_buffer_reaches_s3_and_never_a_local_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``buffer_size`` is an S3 transport param, and the builtin open rejects it.
-
-    A local path goes through the builtin ``open``, which buffers by block and
-    takes no such argument, so passing it there is a TypeError at the first read
-    rather than a slower one.
-    """
-    seen: list[dict[str, Any]] = []
-
-    def fake_open(uri: str, mode: str, *, transport_params: dict[str, Any]) -> io.BytesIO:
-        del uri, mode
-        seen.append(transport_params)
-        return io.BytesIO(b"")
-
-    monkeypatch.setattr(storage_module.smart_open, "open", fake_open)
-
-    monkeypatch.setattr(storage_module, "get_storage_client", _remote_client)
-    with storage_module.open_sensor_source("s3://bucket/front.mp4", read_buffer_bytes=1 << 22):
-        pass
-
-    monkeypatch.setattr(storage_module, "get_storage_client", _local_path)
-    with storage_module.open_sensor_source("/local/front.mp4", read_buffer_bytes=1 << 22):
-        pass
-
-    assert seen[0]["buffer_size"] == 1 << 22
-    assert seen[1] == {}
-
-
-def test_an_unset_read_buffer_leaves_smart_open_its_own_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unset means unset: 128 KiB is smart_open's choice, not one this recipe restates."""
-    seen: list[dict[str, Any]] = []
-
-    def fake_open(uri: str, mode: str, *, transport_params: dict[str, Any]) -> io.BytesIO:
-        del uri, mode
-        seen.append(transport_params)
-        return io.BytesIO(b"")
-
-    monkeypatch.setattr(storage_module, "get_storage_client", _remote_client)
-    monkeypatch.setattr(storage_module.smart_open, "open", fake_open)
-
-    with storage_module.open_sensor_source("s3://bucket/front.mp4"):
-        pass
-
-    assert "buffer_size" not in seen[0]
 
 
 @pytest.mark.parametrize(
@@ -252,23 +153,3 @@ def test_a_wildcard_spans_one_path_segment_on_either_backend(path: str, pattern:
         globbed = [str(found.relative_to(root)) for found in root.glob(pattern) if found.is_file()]
 
     assert (path in globbed) is expected
-
-
-@pytest.mark.parametrize(
-    ("location", "expected"),
-    [
-        ("s3://bucket/sessions/foo", "s3://bucket/sessions/foo/"),
-        ("s3://bucket/sessions/foo/", "s3://bucket/sessions/foo/"),
-        ("/data/sessions/foo", "/data/sessions/foo/"),
-    ],
-)
-def test_a_prefix_is_slashed_so_a_listing_cannot_reach_a_sibling(location: str, expected: str) -> None:
-    """Object storage matches a prefix as a raw string, so the slash is what bounds it.
-
-    Without it, listing ``sessions/foo`` also finds ``sessions/foo-bar/...`` --
-    a prefix holding nothing answers with a sibling's contents. Both the session
-    listing and the preflight read probe depend on this, which is why there is
-    one of it.
-    """
-    assert slashed(location) == expected
-    assert not "sessions/foo-bar/cam.mp4".startswith(slashed("sessions/foo"))

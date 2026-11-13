@@ -15,13 +15,94 @@ from unittest.mock import Mock
 
 import lance
 import numpy as np
+import pyarrow as pa
 import pytest
+import tenacity
 
 from cosmos_curator.core.utils.storage.s3_client import S3Client
 from cosmos_curator.next.recipes.mp4_index.lance_sink import open_or_create_manifest_table
 from cosmos_curator.next.recipes.multimodal_split import output_index, storage
+from cosmos_curator.next.utils import storage as storage_utils
 
 from .conftest import DEVICE_ORIGIN_NS
+
+
+def _publish(local: Path, **fields: Any) -> dict[str, Any]:  # noqa: ANN401 -- fixture receipt fields
+    """Prepare and publish the compressed payloads passed between production actors."""
+    table, moov = output_index.prepare_output_index(local, **fields)
+    return output_index.publish_prepared_output_index(
+        table, media=local.read_bytes(), moov=moov.read_bytes(), storage_profile=fields["storage_profile"]
+    )
+
+
+def test_receipt_fingerprint_uses_values_not_null_buffer_contents(
+    output_candidate: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lance may normalize unused bytes without changing a receipt's values."""
+    original = output_index.result_table
+    candidates = []
+
+    def noncanonical_null(*args: Any, **kwargs: Any) -> pa.Table:  # noqa: ANN401 -- same table-builder signature
+        table = original(*args, **kwargs)
+        column = pa.Array.from_buffers(
+            pa.large_string(),
+            1,
+            [pa.py_buffer(b"\x00"), pa.py_buffer(np.array([0, 5], dtype=np.int64)), pa.py_buffer(b"unused")],
+        )
+        table = table.set_column(table.schema.get_field_index("moof_table_location"), "moof_table_location", column)
+        candidates.append(table.select(output_index.OUTPUT_INDEX_SCHEMA.names).cast(output_index.OUTPUT_INDEX_SCHEMA))
+        return table
+
+    monkeypatch.setattr(output_index, "result_table", noncanonical_null)
+    local, fields = output_candidate
+    descriptor = _publish(local, **fields)
+    committed = output_index.find_output_index(fields["destination"], uri=fields["uri"], storage_profile="default")
+    assert committed is not None
+    assert committed.equals(candidates[0])
+    assert output_index._digest(committed) == output_index._digest(candidates[0])
+    assert output_index._digest(committed) == output_index._digest(pa.concat_tables([committed.slice(0, 0), committed]))
+    assert descriptor == output_index.index_descriptor(committed, uri=fields["uri"])
+
+
+def test_successful_camera_commit_does_not_require_readback(
+    output_candidate: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An acknowledged commit remains successful when a fresh lookup cannot see it yet."""
+    local, fields = output_candidate
+    readback = Mock(side_effect=AssertionError("successful commit must not read its receipt back"))
+    monkeypatch.setattr(output_index, "find_output_index", readback)
+    descriptor = _publish(local, **fields)
+    readback.assert_not_called()
+    committed = lance.dataset(fields["uri"]).to_table()
+    assert descriptor == output_index.index_descriptor(committed, uri=fields["uri"])
+
+
+def test_ambiguous_commit_retries_missing_readback_without_republishing(
+    output_candidate: tuple[Path, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Only the exceptional acknowledgement path waits for a missing receipt."""
+    local, fields = output_candidate
+    commit = lance.LanceDataset.commit
+    lookup = output_index.find_output_index
+
+    def lost_response(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401 -- native commit boundary
+        commit(*args, **kwargs)
+        msg = "lost commit response"
+        raise OSError(msg)
+
+    readback = Mock()
+    readback.side_effect = lambda *args, **kwargs: None if readback.call_count == 1 else lookup(*args, **kwargs)
+    commit_attempt = Mock(side_effect=lost_response)
+    monkeypatch.setattr(lance.LanceDataset, "commit", commit_attempt)
+    monkeypatch.setattr(output_index, "find_output_index", readback)
+    monkeypatch.setattr(storage, "_STORAGE_RETRY_WAIT", tenacity.wait_none())
+    descriptor = _publish(local, **fields)
+    assert readback.call_count == 2
+    assert commit_attempt.call_count == 1
+    assert descriptor == output_index.index_descriptor(lance.dataset(fields["uri"]).to_table(), uri=fields["uri"])
+    assert "not yet visible" in capfd.readouterr().err
 
 
 def test_retry_checksum_streams_s3_through_a_bounded_read_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -40,7 +121,7 @@ def test_retry_checksum_streams_s3_through_a_bounded_read_buffer(monkeypatch: py
         "ContentLength": len(payload),
         "ResponseMetadata": {"HTTPStatusCode": 200, "RetryAttempts": 0},
     }
-    monkeypatch.setattr(storage, "get_storage_client", lambda *_a, **_k: client)
+    monkeypatch.setattr(storage_utils, "get_storage_client", lambda *_a, **_k: client)
     assert output_index._payload_sha256("s3://bucket/clip.mp4", "default") == hashlib.sha256(payload).hexdigest()
     client.s3.get_object.assert_called_once()
 
@@ -88,7 +169,7 @@ def test_overlapping_output_index_publications_keep_one_receipt(
         encoded.parent.mkdir()
         shutil.copyfile(local, encoded)
         overrides = {"split_contract_digest": "different-contract"} if conflicting and index else {}
-        return output_index.publish_output_index(encoded, **(fields | overrides))
+        return _publish(encoded, **(fields | overrides))
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(publish, index) for index in range(2)]
@@ -121,7 +202,7 @@ def test_empty_index_from_the_old_writer_fails_without_overwriting(
     local, fields = output_candidate
     open_or_create_manifest_table(uri=fields["uri"], storage_profile="default", schema=output_index.OUTPUT_INDEX_SCHEMA)
     with pytest.raises(ValueError, match=r"empty.*fresh output"):
-        output_index.publish_output_index(local, **fields)
+        _publish(local, **fields)
     dataset = lance.dataset(fields["uri"])
     assert dataset.count_rows() == 0
     assert dataset.version == 1
@@ -140,7 +221,7 @@ def test_lost_index_commit_response_reuses_the_complete_receipt(
         raise OSError(msg)
 
     monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(lost_response))
-    descriptor = output_index.publish_output_index(local, **fields)
+    descriptor = _publish(local, **fields)
     dataset = lance.dataset(fields["uri"])
     assert dataset.count_rows() == 1
     assert dataset.version == 1

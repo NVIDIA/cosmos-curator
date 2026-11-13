@@ -9,6 +9,7 @@ and source recordings must remain immutable. Incomplete attempts can be replayed
 """
 
 import hashlib
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,6 +29,7 @@ from cosmos_curator.core.sensors.utils.video import (
     execute_streaming_decode_plan,
     make_streaming_decode_plan,
 )
+from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.core.utils.storage.storage_utils import get_lance_storage_options
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import (
@@ -38,10 +40,10 @@ from cosmos_curator.next.recipes.mp4_index.contracts import (
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from cosmos_curator.next.recipes.mp4_index.processing import process_one_video, result_table
 from cosmos_curator.next.recipes.multimodal_split.records import resolve_camera_media
-from cosmos_curator.next.recipes.multimodal_split.storage import open_sensor_source
+from cosmos_curator.next.recipes.multimodal_split.storage import retry_storage
 from cosmos_curator.next.utils.lance_fragment_recovery import sql_string_literal, validate_table
 from cosmos_curator.next.utils.lance_utils import LANCE_DATA_STORAGE_VERSION, open_dataset
-from cosmos_curator.next.utils.storage import write_if_absent
+from cosmos_curator.next.utils.storage import open_reader, write_if_absent
 from cosmos_curator.next.utils.uris import normalize_location
 
 OUTPUT_INDEX_SCHEMA = pa.schema(
@@ -64,14 +66,19 @@ def output_index_uri(media_location: str) -> str:
 
 
 def _digest(table: pa.Table) -> str:
-    buffer = pa.BufferOutputStream()
-    with pa.ipc.new_stream(buffer, OUTPUT_INDEX_SCHEMA) as writer:
-        writer.write_table(table.select(OUTPUT_INDEX_SCHEMA.names).cast(OUTPUT_INDEX_SCHEMA).combine_chunks())
-    return hashlib.sha256(buffer.getvalue()).hexdigest()
+    values = json.dumps(
+        table.select(OUTPUT_INDEX_SCHEMA.names).to_pylist(),
+        default=bytes.hex,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hashlib.sha256(values.encode("utf-8")).hexdigest()
 
 
-def _payload_sha256(location: str, storage_profile: str) -> str:
-    with open_sensor_source(location, storage_profile=storage_profile, read_buffer_bytes=1024 * 1024) as source:
+def _payload_sha256(location: str, storage_profile: str, *, client: StorageClient | None = None) -> str:
+    with open_reader(location, storage_profile=storage_profile, read_buffer_bytes=1024 * 1024, client=client) as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
@@ -100,7 +107,9 @@ def index_descriptor(table: pa.Table, *, uri: str) -> dict[str, Any]:
     }
 
 
-def validate_output_index(table: pa.Table, *, uri: str, storage_profile: str) -> None:
+def validate_output_index(
+    table: pa.Table, *, uri: str, storage_profile: str, client: StorageClient | None = None
+) -> None:
     """Reject incomplete payloads and timing before a receipt is reused or read."""
     row = table.to_pylist()[0]
     count = row["metadata"]["frame_count"]
@@ -112,11 +121,11 @@ def validate_output_index(table: pa.Table, *, uri: str, storage_profile: str) ->
     require_strictly_increasing("alignment_timestamps_ns", alignment)
     require_nondecreasing("source_timestamps_ns", source)
     Mp4IndexLookup.open_required(uri, storage_profile=storage_profile).require_indexed_video_for(
-        row["media_location"], storage_profile=storage_profile
+        row["media_location"], storage_profile=storage_profile, client=client
     )
 
 
-def publish_output_index(  # noqa: PLR0913 -- one encoded output and its two clocks/identity
+def prepare_output_index(  # noqa: PLR0913 -- one encoded output and its two clocks/identity
     local: Path,
     *,
     destination: str,
@@ -127,8 +136,11 @@ def publish_output_index(  # noqa: PLR0913 -- one encoded output and its two clo
     source_timestamps_ns: npt.NDArray[np.int64],
     split_contract_digest: str,
     storage_profile: str,
-) -> dict[str, Any]:
-    """Index the newly encoded file, then commit media, moov, and the canonical receipt."""
+) -> tuple[pa.Table, Path]:
+    """Index a local MP4 and return its receipt and local moov without remote writes."""
+    if uri != output_index_uri(destination):
+        msg = "Camera receipt URI must match its media location"
+        raise ValueError(msg)
     config = ResolvedMp4IndexConfig.model_validate(
         {
             "schema_version": 1,
@@ -167,36 +179,58 @@ def publish_output_index(  # noqa: PLR0913 -- one encoded output and its two clo
         raise ValueError(msg)
     require_strictly_increasing("alignment_timestamps_ns", alignment_timestamps_ns)
     require_nondecreasing("source_timestamps_ns", source_timestamps_ns)
-    existing = find_output_index(destination, uri=uri, storage_profile=storage_profile)
-    if existing is not None and _digest(existing) != _digest(table):
-        msg = f"Output index conflicts with the committed receipt for {destination}"
+    return table.select(OUTPUT_INDEX_SCHEMA.names).cast(OUTPUT_INDEX_SCHEMA), moov
+
+
+def publish_prepared_output_index(
+    table: pa.Table,
+    *,
+    media: bytes | Path,
+    moov: bytes | Path,
+    storage_profile: str,
+    client: StorageClient | None = None,
+) -> dict[str, Any]:
+    """Create immutable payloads and their receipt, checking competing or ambiguous commits."""
+    if len(table) != 1 or not table.schema.equals(OUTPUT_INDEX_SCHEMA):
+        msg = "Camera publication requires exactly one output-index record"
         raise ValueError(msg)
+    row = table.to_pylist()[0]
+    destination = row["media_location"]
+    uri = output_index_uri(destination)
     for target, payload, expected_sha256 in (
-        (moov_location, moov, moov_sha256),
-        (destination, local, media_sha256),
+        (row["moov_location"], moov, row["moov_sha256"]),
+        (destination, media, row["media_sha256"]),
     ):
+        actual_sha256 = (
+            _payload_sha256(str(payload), storage_profile)
+            if isinstance(payload, Path)
+            else hashlib.sha256(payload).hexdigest()
+        )
+        if actual_sha256 != expected_sha256:
+            msg = f"Output payload differs from its prepared receipt: {target}"
+            raise ValueError(msg)
         if (
-            not write_if_absent(target, payload, storage_profile=storage_profile)
-            and _payload_sha256(target, storage_profile) != expected_sha256
+            not write_if_absent(target, payload, storage_profile=storage_profile, client=client)
+            and _payload_sha256(target, storage_profile, client=client) != expected_sha256
         ):
             msg = f"Output payload already exists with different bytes: {target}"
             raise ValueError(msg)
     storage_options = get_lance_storage_options(uri, profile_name=storage_profile)
+    # Overwrite only stages fragment files; the version-zero commit below is create-only.
+    fragments = write_fragments(
+        table.select(OUTPUT_INDEX_SCHEMA.names).cast(OUTPUT_INDEX_SCHEMA),
+        uri,
+        schema=OUTPUT_INDEX_SCHEMA,
+        mode="overwrite",
+        data_storage_version=LANCE_DATA_STORAGE_VERSION,
+        storage_options=storage_options,
+    )
+    transaction = lance.Transaction(
+        read_version=0,
+        operation=lance.LanceOperation.Overwrite(OUTPUT_INDEX_SCHEMA, fragments),
+        transaction_properties={"kind": "multimodal-split", "operation": "publish-camera-index"},
+    )
     try:
-        # This only stages data files; publication below is create-only.
-        fragments = write_fragments(
-            table.select(OUTPUT_INDEX_SCHEMA.names).cast(OUTPUT_INDEX_SCHEMA),
-            uri,
-            schema=OUTPUT_INDEX_SCHEMA,
-            mode="create",
-            data_storage_version=LANCE_DATA_STORAGE_VERSION,
-            storage_options=storage_options,
-        )
-        transaction = lance.Transaction(
-            read_version=0,
-            operation=lance.LanceOperation.Overwrite(OUTPUT_INDEX_SCHEMA, fragments),
-            transaction_properties={"kind": "multimodal-split", "operation": "publish-camera-index"},
-        )
         # Never rebase this create-only transaction over another publisher's receipt.
         lance.LanceDataset.commit(
             uri,
@@ -207,17 +241,23 @@ def publish_output_index(  # noqa: PLR0913 -- one encoded output and its two clo
         )
     except OSError:
         # A competing create or a lost commit response may have published the receipt.
-        dataset = open_dataset(uri, storage_options=storage_options)
-        if dataset is None:
-            raise
-        if dataset.count_rows() == 0:
-            msg = f"Output index {uri} is empty from an older writer; use a fresh output directory"
+        def read_committed() -> pa.Table:
+            dataset = open_dataset(uri, storage_options=storage_options)
+            if dataset is not None and dataset.count_rows() == 0:
+                msg = f"Output index {uri} is empty from an older writer; use a fresh output directory"
+                raise ValueError(msg)
+            committed = find_output_index(destination, uri=uri, storage_profile=storage_profile)
+            if committed is None:
+                msg = f"Output index commit is not yet visible for {destination}"
+                raise ConnectionError(msg)
+            return committed
+
+        committed = retry_storage(read_committed)
+        if not committed.select(OUTPUT_INDEX_SCHEMA.names).equals(table):
+            msg = f"Output index conflicts with the committed receipt for {destination}"
             raise ValueError(msg) from None
-    committed = find_output_index(destination, uri=uri, storage_profile=storage_profile)
-    if committed is None or _digest(committed) != _digest(table):
-        msg = f"Output index conflicts with the committed receipt for {destination}"
-        raise ValueError(msg)
-    return index_descriptor(committed, uri=uri)
+        return index_descriptor(committed, uri=uri)
+    return index_descriptor(table, uri=uri)
 
 
 def require_episode_index(episode: dict[str, Any], camera_key: str, *, storage_profile: str = "default") -> pa.Table:
@@ -261,7 +301,7 @@ def open_episode_camera(
     indexed = Mp4IndexLookup.open_required(uri, storage_profile=storage_profile).require_indexed_video_for(
         camera["media_location"], storage_profile=storage_profile
     )
-    with open_sensor_source(camera["media_location"], storage_profile=storage_profile) as stream:
+    with open_reader(camera["media_location"], storage_profile=storage_profile) as stream:
         decoder = StreamingVideoDecoder(stream, indexed.metadata, indexed.frame_index, moov_bytes=indexed.moov_bytes)
         plan = make_streaming_decode_plan(indexed.frame_index, np.arange(len(alignment), dtype=np.int64))
         frames = execute_streaming_decode_plan(decoder, plan)

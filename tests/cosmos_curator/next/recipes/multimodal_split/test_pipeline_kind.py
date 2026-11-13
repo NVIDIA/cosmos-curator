@@ -87,6 +87,8 @@ def test_the_rendered_template_matches_the_models_own_dump() -> None:
 
     expected = ResolvedMultimodalSplitConfig.model_validate(rendered).model_dump(mode="json", exclude_none=True)
     assert rendered == expected
+    assert rendered["execution"]["create_episode"] == {"num_cpus": 1.0}
+    assert "split_session" not in rendered["execution"]
 
 
 def test_the_template_preamble_names_the_settings_that_exclude_none_drops() -> None:
@@ -283,6 +285,7 @@ def test_a_run_splits_the_sessions_it_discovers(
     assert output.json_payload["failures"] == 0
     assert output.json_payload["episodes_lance_uri"] == str(tmp_path / "media" / "episodes.lance")
     assert "published 6 new episode(s)" in output.message
+    assert "dropped 0 incomplete episode(s)" in output.message
     assert "episodes.lance at Lance v" in output.message
     assert "6 camera clip(s)" in output.message
 

@@ -76,7 +76,7 @@ def test_no_setting_changes_the_clip_id(
 
     def clip_ids(**overrides: object) -> list[str]:
         config = make_config(root, tmp_path / "media", **overrides)
-        return [str(entry["clip_id"]) for row in span_planner(item, config=config) for entry in row["spans"]]
+        return [str(entry["clip_id"]) for row in span_planner(item, config=config) for entry in [row["episode"]]]
 
     baseline = clip_ids()
     assert baseline, "the fixture session has to plan at least one clip for this to assert anything"
@@ -85,6 +85,7 @@ def test_no_setting_changes_the_clip_id(
         ("gop_size", 30),
         ("max_delta_s", 0.02),
         ("memory_gb", 8.0),
+        ("creator_num_cpus", 0.5),
         ("read_buffer_bytes", 1 << 20),
     ):
         assert clip_ids(**{field: value}) == baseline, f"{field} reached the clip id"
@@ -156,9 +157,9 @@ def test_episode_and_materialization_digest_fixtures(
 
     assert source_id == "e0f6ba3e1fd54cf7adc3e4491d1caca4e5337e9f86cbc2c5f0bf0175abd081d5"
     assert episode_id == "7bc8dd600c888cd42eb331f95b841438d9cc2db59e5468609956e61543d3c490"
-    assert split_clip_id == "1f03756437498fbb1aa8043900ce985b94c4f893c5bdb1311a32616a967a69ac"
+    assert split_clip_id == "a7923227eb2c6d741b9ed7614886e86c55dd9305dce69a1b5824fced48c0f361"
     # The manifest participates in the contract, so pin its location independently of tmp_path.
-    assert split_digest == "4af38609460ffe012b6cf5a3c9b30d23e47412e65829211528103c30bb12b042"
+    assert split_digest == "b68f57850065b42a82a8d616af18eff73362ccb2c9ab633d2d7e9420fdfbd98d"
     assert (
         make_materialization_digest(
             episode_id=episode_id,
@@ -168,7 +169,7 @@ def test_episode_and_materialization_digest_fixtures(
             row_count=30,
             camera_media=camera_media,
         )
-        == "27b62640ff1ecc6e96dffd387ec59a058745d467536249613e0b2e59fc1fb0c9"
+        == "1b901421454102e6aacb24e9ab8991274831d9a0dada475b4e5af5b73f12f9e5"
     )
 
 

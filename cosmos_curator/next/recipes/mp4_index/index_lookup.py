@@ -37,7 +37,9 @@ from loguru import logger
 
 from cosmos_curator.core.sensors.data.mp4 import IndexedVideo, Mp4FrameIndex, Mp4Metadata
 from cosmos_curator.core.utils.storage.s3_client import S3Client, S3Prefix
+from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.core.utils.storage.storage_utils import (
+    backend_key,
     get_lance_storage_options,
     get_storage_client,
     is_remote_path,
@@ -133,20 +135,41 @@ class Mp4IndexLookup:
         record = self._require_index_record_for(source, storage_profile=storage_profile)
         return record.frame_index, record.metadata
 
-    def require_indexed_video_for(self, source: str, *, storage_profile: str) -> IndexedVideo:
+    def require_indexed_video_for(
+        self,
+        source: str,
+        *,
+        storage_profile: str,
+        client: StorageClient | None = None,
+        media_size_bytes: int | None = None,
+    ) -> IndexedVideo:
         """Require a matching indexed record, as :meth:`require_index_for` does, and read its ``moov`` sidecar.
 
-        The sidecar is read with *storage_profile*; a missing or unreadable sidecar raises.
+        The sidecar reuses the supplied client only for the same backend and authority;
+        otherwise it uses *storage_profile*. A supplied size must describe the opened
+        source; otherwise the source is statted.
+        Missing, stale, or unreadable inputs raise.
         """
-        record = self._require_index_record_for(source, storage_profile=storage_profile)
-        client = get_storage_client(record.moov_location, profile_name=storage_profile)
-        return IndexedVideo(record.frame_index, record.metadata, read_bytes(record.moov_location, client))
+        record = (
+            self._require_index_record_for(source, storage_profile=storage_profile, client=client)
+            if media_size_bytes is None
+            else self._index_record_for(source, media_size_bytes=media_size_bytes, required=True)
+        )
+        moov_client = None
+        if is_remote_path(record.moov_location):
+            moov_client = client
+            if moov_client is None or backend_key(source) != backend_key(record.moov_location):
+                moov_client = get_storage_client(record.moov_location, profile_name=storage_profile)
+        return IndexedVideo(record.frame_index, record.metadata, read_bytes(record.moov_location, moov_client))
 
-    def _require_index_record_for(self, source: str, *, storage_profile: str) -> _IndexRecord:
+    def _require_index_record_for(
+        self, source: str, *, storage_profile: str, client: StorageClient | None = None
+    ) -> _IndexRecord:
         """Read the source's current size and require a matching indexed record."""
         location = normalize_location(source)
         if is_remote_path(location):
-            client = get_storage_client(location, profile_name=storage_profile)
+            if client is None:
+                client = get_storage_client(location, profile_name=storage_profile)
             if not isinstance(client, S3Client):
                 msg = f"Cannot check the indexed source size for {source}"
                 raise ValueError(msg)

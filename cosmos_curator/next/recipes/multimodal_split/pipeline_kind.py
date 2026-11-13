@@ -13,15 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Config-backed pipeline-kind surface for the ``multimodal-split`` recipe.
-
-A run discovers candidate sessions and splits each one into clips: one MP4 per
-configured camera, resampled onto the clip's grid, and one MCAP per configured
-non-camera sensor. A non-camera sensor is either copied at the rate it was
-recorded, where resampling would discard signal, or placed on the clip's grid,
-where the grid is denser than the source. It then publishes one canonical Lance
-row per clip that every configured sensor could serve.
-"""
+"""Lazy CLI registration, config resolution, and execution for ``multimodal-split``."""
 
 from collections.abc import Sequence
 from pathlib import Path
@@ -41,7 +33,7 @@ def _template_payload() -> dict[str, Any]:
 
     return {
         "kind": "multimodal-split",
-        "description": "Split AV recording sessions beneath a storage prefix into per-sensor clips.",
+        "description": "Plan AV sessions and independently create complete multimodal episodes.",
         "required_fields": [
             {"path": "schema_version", "example": 1},
             {"path": "kind", "example": "multimodal-split"},
@@ -112,7 +104,8 @@ def _prepare_run(
         return PipelineRunOutput(
             json_payload=summary,
             message=(
-                f"multimodal-split: published {summary['episodes_newly_published']} new episode(s) and wrote "
+                f"multimodal-split: published {summary['episodes_newly_published']} new episode(s), "
+                f"dropped {summary['episodes_dropped']} incomplete episode(s), and wrote "
                 f"{summary['camera_clips_written']} camera clip(s) and "
                 f"{summary['sensor_clips_written']} sensor clip(s) from {summary['sessions']} session(s) to "
                 f"{summary['episodes_lance_uri']} at Lance v{summary['episodes_lance_version']}, with "

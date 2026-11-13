@@ -16,13 +16,17 @@
 """Tests for writing decoded frames to an MP4."""
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, get_ident
+from typing import Any
 
 import av
 import numpy as np
 import numpy.typing as npt
 import pytest
 
+from cosmos_curator.next.recipes.multimodal_split import cpu_video_encode
 from cosmos_curator.next.recipes.multimodal_split.cpu_video_encode import _parse_bitrate, encode_frames_to_path
 
 _WIDTH = 32
@@ -30,6 +34,82 @@ _HEIGHT = 16
 _ENCODER = "libopenh264"
 _BITRATE = "400K"
 _GOP = 10
+
+
+def test_decode_prefetch_is_bounded_and_encoder_failure_closes_the_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The encoder can overlap decoding without retaining a clip or abandoning a producer."""
+    three_ready = Event()
+    closed = Event()
+    produced: list[int] = []
+    producer_threads: set[int] = set()
+
+    def frames() -> Iterator[npt.NDArray[np.uint8]]:
+        try:
+            for value in range(20):
+                producer_threads.add(get_ident())
+                produced.append(value)
+                if len(produced) == 3:
+                    three_ready.set()
+                yield _frame(value)
+        finally:
+            closed.set()
+
+    def fail_encoder(frames: Iterator[npt.NDArray[np.uint8]], *_args: Any, **_kwargs: Any) -> int:  # noqa: ANN401 -- encoder spy
+        assert int(next(frames)[0, 0, 0]) == 0
+        assert three_ready.wait(timeout=3)
+        assert produced == [0, 1, 2]
+        assert producer_threads != {get_ident()}
+        message = "controlled encoder failure"
+        raise ValueError(message)
+
+    monkeypatch.setattr(cpu_video_encode, "_encode", fail_encoder)
+    path = tmp_path / "clip.mp4"
+    with ThreadPoolExecutor(max_workers=1) as decode_pool:
+        with pytest.raises(ValueError, match="controlled encoder failure"):
+            encode_frames_to_path(
+                frames(),
+                path,
+                fps=30,
+                encoder=_ENCODER,
+                bitrate=_BITRATE,
+                gop_size=_GOP,
+                faststart=False,
+                decode_pool=decode_pool,
+            )
+        assert closed.is_set()
+        assert decode_pool.submit(lambda: 1).result(timeout=3) == 1
+    assert not path.exists()
+
+
+def test_prefetch_propagates_decode_failure_and_joins_the_decoder(tmp_path: Path) -> None:
+    """A decoder exception reaches the caller and leaves no partial MP4 or active producer."""
+    closed = Event()
+
+    def frames() -> Iterator[npt.NDArray[np.uint8]]:
+        try:
+            yield _frame(0)
+            message = "controlled decoder failure"
+            raise ValueError(message)
+        finally:
+            closed.set()
+
+    path = tmp_path / "clip.mp4"
+    with ThreadPoolExecutor(max_workers=1) as decode_pool:
+        with pytest.raises(ValueError, match="controlled decoder failure"):
+            encode_frames_to_path(
+                frames(),
+                path,
+                fps=30,
+                encoder=_ENCODER,
+                bitrate=_BITRATE,
+                gop_size=_GOP,
+                faststart=False,
+                decode_pool=decode_pool,
+            )
+        assert decode_pool.submit(closed.is_set).result(timeout=3)
+    assert not path.exists()
 
 
 def _frame(value: int) -> npt.NDArray[np.uint8]:

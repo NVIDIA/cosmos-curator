@@ -295,6 +295,22 @@ Instead, `pts_stream` and `kf_pts_stream` are preserved verbatim from the contai
 index and flow through `sample_closest_indices` → `make_decode_plan` →
 `decode_closest_frames` without ever being converted back.
 
+## Indexed Input Views
+
+The `multimodal-split` recipe supplies a seekable byte proxy, an in-memory frame-index slice covering the planned
+packet window, and metadata with matching frame and keyframe counts. The slice begins at the preceding keyframe
+and retains source byte offsets, timestamps, codec parameters, and the original `moov`. The existing sensor API
+samples that view; packet iteration reaches the index end and flushes pending codec frames normally.
+
+The full input index remains authoritative for planning, source validation, and receipt reuse. Only the decoder's
+input view is narrowed. Missing interior ranges, invalid byte claims, and short packet reads remain errors.
+B-frame and threaded-decoding tests verify the sliced input produces the same pixels and clocks as the full index.
+
+Byte-range planning and coalescing live in the recipe's `camera_source.py`. A seekable source opens planned local or
+S3 ranges through a bounded Python buffer. One merged range can use one GET even when it is larger than the buffer;
+backward seeks can reopen a planned range. See [episode publication](multimodal-av-episode-publication.md) for worker
+ownership and retries.
+
 ## Memory and I/O Characteristics
 
 | Property | Value |

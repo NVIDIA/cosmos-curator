@@ -26,7 +26,6 @@ from cosmos_curator.core.utils.storage.storage_utils import path_exists, read_by
 from cosmos_curator.next.recipes.multimodal_split.config import MultimodalSplitInputConfig
 from cosmos_curator.next.recipes.multimodal_split.discovery import (
     CANDIDATE_SESSION_SCHEMA,
-    _file_uri_to_path,
     _validate_session_id,
     discover_candidate_sessions,
 )
@@ -197,8 +196,36 @@ def test_missing_session_id_list_fails_before_ray_starts(tmp_path: Path) -> None
         session_id_list_path=str(tmp_path / "missing.txt"),
     )
 
-    with pytest.raises(FileNotFoundError, match="Session ID list does not exist"):
+    with pytest.raises(FileNotFoundError) as caught:
         discover_candidate_sessions(config)
+    assert caught.value.__notes__ == [f"Cannot read session ID list: {config.session_id_list_path}"]
+
+
+@pytest.mark.parametrize("location_kind", ["path", "file_uri", "home_relative", "symlink", "symlink_uri"])
+def test_session_list_reads_preserve_supported_local_forms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location_kind: str
+) -> None:
+    """List-file preparation handles local spellings without changing session identities."""
+    listing = tmp_path / "sessions %20.txt"
+    listing.write_text("session-a\n", encoding="utf-8")
+    link = tmp_path / "current.txt"
+    link.symlink_to(listing)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    locations = {
+        "path": str(listing),
+        "file_uri": listing.as_uri(),
+        "home_relative": "~/sessions %20.txt",
+        "symlink": str(link),
+        "symlink_uri": link.as_uri(),
+    }
+    config = MultimodalSplitInputConfig(
+        mp4_index_uri="/index.lance", input_path_prefix=str(tmp_path), session_id_list_path=locations[location_kind]
+    )
+
+    table = discover_candidate_sessions(config)
+
+    assert table.to_pylist() == [{"source_session_id": "session-a", "session_uri": str(tmp_path / "session-a")}]
+    assert config.session_id_list_path == locations[location_kind]
 
 
 @pytest.mark.parametrize("session_id", ["../escape", "nested/child", ".", ".."])
@@ -511,15 +538,3 @@ def test_an_empty_session_id_is_rejected_rather_than_naming_the_prefix() -> None
     """An empty ID would join to a bare separator that names the prefix, not a session."""
     with pytest.raises(ValueError, match="immediate child"):
         _validate_session_id("")
-
-
-@pytest.mark.parametrize("uri", ["file:///data/my#dir", "file:///data/my?dir"])
-def test_a_file_uri_with_an_unencoded_delimiter_fails_instead_of_truncating(uri: str) -> None:
-    """The config rejects these, but the conversion itself must not truncate silently.
-
-    ``urlsplit`` drops everything from the first '#' or '?' out of ``path``, so
-    without this guard ``file:///data/my#dir`` would resolve to ``/data/my`` for
-    any caller that reaches discovery by another route.
-    """
-    with pytest.raises(ValueError, match="unencoded"):
-        _file_uri_to_path(uri)

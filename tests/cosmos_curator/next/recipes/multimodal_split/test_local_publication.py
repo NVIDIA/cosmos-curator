@@ -31,9 +31,10 @@ from cosmos_curator.next.recipes.multimodal_split.lance_sink import (
     append_episode_fragment,
     open_or_create_episode_table,
 )
-from cosmos_curator.next.recipes.multimodal_split.plan import CAMERA_PLAN, MCAP_PLAN, span_planner_batch
-from cosmos_curator.next.recipes.multimodal_split.publication import assemble_episode_group, stage_episode_batch
-from cosmos_curator.next.recipes.multimodal_split.split import split_camera_batch, split_mcap_batch
+from cosmos_curator.next.recipes.multimodal_split.plan import plan_episodes_batch
+from cosmos_curator.next.recipes.multimodal_split.publication import stage_episode_batch
+
+from .conftest import LocalPipeline
 
 
 @pytest.fixture(autouse=True)
@@ -47,28 +48,11 @@ def forbid_ray_startup(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _assemble_and_publish(config: ResolvedMultimodalSplitConfig) -> pa.Table:
-    """Compose real batch stages locally and publish only complete episode groups.
-
-    This tests the batch and storage contracts. Ray routing and aggregation are
-    covered separately by the pipeline integration smoke test.
-    """
+    """Compose production stages locally and publish only complete episodes."""
     profile = config.execution.storage_profile
     sessions = discover_candidate_sessions(config.input, storage_profile=profile)
-    plans = span_planner_batch(sessions, config=config, storage_profile=profile)
-    camera_plans = plans.filter(pc.equal(plans["result_kind"], CAMERA_PLAN))
-    sensor_plans = plans.filter(pc.equal(plans["result_kind"], MCAP_PLAN))
-    outcomes = pa.concat_tables(
-        [
-            split_camera_batch(camera_plans, config=config, storage_profile=profile),
-            split_mcap_batch(sensor_plans, config=config, storage_profile=profile),
-        ]
-    )
-    assembled = pa.concat_tables(
-        [
-            assemble_episode_group(outcomes.filter(pc.equal(outcomes["split_clip_id"], clip_id)))
-            for clip_id in pc.unique(outcomes["split_clip_id"]).to_pylist()
-        ]
-    )
+    plans = plan_episodes_batch(sessions, config=config, storage_profile=profile)
+    assembled = LocalPipeline(config=config)(plans)
     uri = config.output.episodes_lance_uri
     open_or_create_episode_table(uri=uri, storage_profile=profile)
     complete = assembled.filter(pc.equal(assembled["assembly_status"], "complete"))
@@ -142,6 +126,7 @@ def test_a_trajectory_that_fails_to_cut_drops_the_episode_rather_than_publishing
     make_session: Callable[..., Path],
     make_ego_mcap: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     """A planned trajectory that produced no clip costs the episode its video too.
 
@@ -165,3 +150,4 @@ def test_a_trajectory_that_fails_to_cut_drops_the_episode_rather_than_publishing
     assert all(len(episode["sensor_media"]) == 1 for episode in episodes)
     dropped = assembled.filter(pc.equal(assembled["assembly_status"], "dropped"))["episode_id"].to_pylist()
     assert not set(dropped) & {episode["episode_id"] for episode in episodes}
+    assert "Failed session" in capfd.readouterr().err

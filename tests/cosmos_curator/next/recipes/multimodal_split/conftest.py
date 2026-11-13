@@ -15,6 +15,7 @@
 
 """Fixtures for ``multimodal-split`` processing tests."""
 
+from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -30,10 +31,16 @@ from mcap.writer import Writer as McapWriter
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import VIDEO_MANIFEST_SCHEMA, make_video_id
 from cosmos_curator.next.recipes.mp4_index.processing import process_one_video, result_table
+from cosmos_curator.next.recipes.multimodal_split import processing
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
+from cosmos_curator.next.recipes.multimodal_split.contracts import SENSOR_OUTCOME_SCHEMA
 from cosmos_curator.next.recipes.multimodal_split.output_index import find_output_index
-from cosmos_curator.next.recipes.multimodal_split.plan import span_planner
-from cosmos_curator.next.recipes.multimodal_split.split import split_session
+from cosmos_curator.next.recipes.multimodal_split.plan import PLANNING_RESULT_SCHEMA, group_episode_plans, span_planner
+from cosmos_curator.next.recipes.multimodal_split.publication import (
+    ASSEMBLY_RESULT_SCHEMA,
+    assemble_sensor_outcomes,
+    write_episode_reports,
+)
 
 _NS_PER_SECOND = 1_000_000_000
 _WIDTH = 32
@@ -95,12 +102,15 @@ def make_session() -> Callable[..., Path]:
         step: int = 2,
         origin_ns: int = DEVICE_ORIGIN_NS,
         sensor_timestamps: bool = True,
+        gop_size: int | None = None,
     ) -> Path:
         path = root / session_id / uri_pattern
         path.parent.mkdir(parents=True, exist_ok=True)
         with av.open(str(path), mode="w") as container:
             stream = container.add_stream("libopenh264", rate=fps)
             stream.width, stream.height, stream.pix_fmt = _WIDTH, _HEIGHT, "yuv420p"
+            if gop_size is not None:
+                stream.gop_size = gop_size
             for index in range(frames):
                 image = np.full((_HEIGHT, _WIDTH, 3), (index * step) % 256, dtype=np.uint8)
                 for packet in stream.encode(av.VideoFrame.from_ndarray(image, format="rgb24")):
@@ -443,24 +453,93 @@ def gps_source_fixes(
     }
 
 
+class LocalPipeline(processing.EpisodeSplitter):
+    """Collect the production actor's streaming outputs for direct-call assertions."""
+
+    def process(self, groups: pa.Table) -> pa.Table:
+        """Return local sensor outcomes for targeted fault injection."""
+        return pa.Table.from_pylist(
+            [row for group in groups.to_pylist() for row in self._process_group(group)],
+            schema=SENSOR_OUTCOME_SCHEMA,
+        )
+
+    def __call__(self, groups: pa.Table) -> pa.Table:
+        """Collect the actor's assembled episode results."""
+        batches = list(super().__call__(groups))
+        return pa.concat_tables(batches) if batches else ASSEMBLY_RESULT_SCHEMA.empty_table()
+
+
+def split_sensor(plan: dict[str, Any], *, config: ResolvedMultimodalSplitConfig) -> list[dict[str, Any]]:
+    """Run one fixture sensor's spans through the production splitter."""
+    plans = pa.Table.from_pylist(
+        [
+            {
+                "source_session_id": entry["source_session_id"],
+                "episode_id": entry["episode_id"],
+                "episode": entry,
+                "sources": [plan],
+            }
+            for entry in plan["spans"]
+        ],
+        schema=PLANNING_RESULT_SCHEMA,
+    )
+    actor = processing.EpisodeSplitter(config=config)
+    return [
+        outcome
+        for group in group_episode_plans(plans).to_pylist()
+        for outcome in actor._read({**group, "source": plan})
+    ]
+
+
+def assemble_outcomes(outcomes: pa.Table) -> pa.Table:
+    """Supply an expectation when testing assembly from fixture sensor outcomes."""
+    rows = outcomes.to_pylist()
+    if not rows:
+        return ASSEMBLY_RESULT_SCHEMA.empty_table()
+    if any(row["sensor_type"] == "expectation" for row in rows):
+        return assemble_sensor_outcomes(outcomes)
+    expected = {**rows[0], "sensor_type": "expectation", "sensor_key": "", "status": "expected", "failures_json": None}
+    return assemble_sensor_outcomes(pa.Table.from_pylist([expected, *rows], schema=SENSOR_OUTCOME_SCHEMA))
+
+
+def sensor_plans(
+    item: dict[str, Any],
+    *,
+    config: ResolvedMultimodalSplitConfig,
+    storage_profile: str = "default",
+) -> list[dict[str, Any]]:
+    """Collect fixture spans by sensor for targeted fault injection."""
+    grouped: dict[str, dict[str, Any]] = {}
+    plans = pa.Table.from_pylist(
+        span_planner(item, config=config, storage_profile=storage_profile), schema=PLANNING_RESULT_SCHEMA
+    )
+    for plan in plans.to_pylist():
+        for source in plan["sources"]:
+            key = source["sensor_key"]
+            if key not in grouped:
+                grouped[key] = {
+                    **source,
+                    "source_session_id": item["source_session_id"],
+                    "spans": [],
+                    "result_kind": "camera_plan" if source["sensor_type"] == "camera" else "mcap_plan",
+                }
+            grouped[key]["spans"].append(plan["episode"])
+    return list(grouped.values())
+
+
 def split_all(
     item: dict[str, Any],
     *,
     config: ResolvedMultimodalSplitConfig,
     storage_profile: str = "default",
 ) -> list[dict[str, Any]]:
-    """Plan one session and split every camera it planned, as the pipeline does.
-
-    Splitting takes a planned camera now, not a session, so a test that wants a
-    session's clips runs both stages -- which is also what keeps them honest
-    about the row the planner actually hands over.
-    """
-    outcomes = [
-        outcome
-        for plan in span_planner(item, config=config, storage_profile=storage_profile)
-        if plan["result_kind"] == "camera_plan"
-        for outcome in split_session(plan, config=config, storage_profile=storage_profile)
-    ]
+    """Run production stages locally and return successful camera descriptors."""
+    plans = pa.Table.from_pylist(
+        span_planner(item, config=config, storage_profile=storage_profile), schema=PLANNING_RESULT_SCHEMA
+    )
+    outcomes = LocalPipeline(config=config).process(group_episode_plans(plans)).to_pylist()
+    persist_outcomes(outcomes, config=config)
+    outcomes = [row for row in outcomes if row["sensor_type"] == "camera"]
     return [
         {
             **outcome,
@@ -472,6 +551,20 @@ def split_all(
         for outcome in outcomes
         if outcome["status"] == "success"
     ]
+
+
+def persist_outcomes(outcomes: list[dict[str, Any]], *, config: ResolvedMultimodalSplitConfig) -> list[dict[str, Any]]:
+    """Persist direct-call diagnostics through the same assembly/publication path as the recipe."""
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for outcome in outcomes:
+        grouped[outcome["episode_id"]].append(outcome)
+    for rows in grouped.values():
+        write_episode_reports(
+            assemble_outcomes(pa.Table.from_pylist(rows, schema=SENSOR_OUTCOME_SCHEMA)),
+            output_path=config.output.path,
+            storage_profile=config.execution.storage_profile,
+        )
+    return outcomes
 
 
 @pytest.fixture
@@ -508,6 +601,7 @@ def make_config() -> Callable[..., ResolvedMultimodalSplitConfig]:
         storage_profile: str = "default",
         memory_gb: float | None = None,
         planner_num_cpus: float = 0.125,
+        creator_num_cpus: float = 1.0,
         read_buffer_bytes: int | None = None,
         whole_session: bool = False,
     ) -> ResolvedMultimodalSplitConfig:
@@ -574,7 +668,7 @@ def make_config() -> Callable[..., ResolvedMultimodalSplitConfig]:
                 "execution": {
                     "progress": progress,
                     "storage_profile": storage_profile,
-                    "split_session": {"memory_gb": memory_gb},
+                    "create_episode": {"memory_gb": memory_gb, "num_cpus": creator_num_cpus},
                     "span_planner": {"num_cpus": planner_num_cpus},
                     "read_buffer_bytes": read_buffer_bytes,
                 },

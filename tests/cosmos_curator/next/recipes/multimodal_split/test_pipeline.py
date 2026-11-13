@@ -15,20 +15,20 @@
 
 """End-to-end tests for the ``multimodal-split`` run path."""
 
+import copy
 import hashlib
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import lance
 import numpy as np
 import pyarrow as pa
 import pytest
-import ray
 
-from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split import pipeline
-from cosmos_curator.next.recipes.multimodal_split import split as split_module
 from cosmos_curator.next.recipes.multimodal_split.config import (
     MultimodalSplitExecutionConfig,
     ResolvedMultimodalSplitConfig,
@@ -38,8 +38,6 @@ from cosmos_curator.next.recipes.multimodal_split.plan import plan_common_spans
 from cosmos_curator.next.recipes.multimodal_split.reports import (
     failure,
     plan_error_uri,
-    sensor_error_uri,
-    write_sensor_errors,
 )
 
 from .conftest import DEVICE_ORIGIN_NS, extend_source_index
@@ -47,28 +45,12 @@ from .conftest import DEVICE_ORIGIN_NS, extend_source_index
 
 def test_episode_accounting_rejects_a_missing_terminal_outcome() -> None:
     """The independently planned count must equal the three terminal states."""
-    with pytest.raises(RuntimeError, match=r"planned=1.*already_canonical=0.*newly_published=0.*dropped=0"):
+    with pytest.raises(RuntimeError, match=r"planned=1.*newly_published=0.*dropped=0"):
         pipeline.validate_episode_accounting(
             episodes_planned=1,
-            episodes_already_canonical=0,
             episodes_newly_published=0,
             episodes_dropped=0,
         )
-
-
-@pytest.mark.integration
-@pytest.mark.usefixtures("ray_local")
-def test_episode_id_count_is_global_across_ray_blocks() -> None:
-    """Real Ray blocks are the only way to prove the count is block-layout independent."""
-    episode_ids = ray.data.from_arrow(
-        [
-            pa.table({"split_clip_id": ["a", "b"]}),
-            pa.table({"split_clip_id": ["a", "b"]}),
-        ]
-    )
-
-    assert episode_ids.num_blocks() == 2
-    assert pipeline._count_unique_episode_ids(episode_ids) == 2
 
 
 @pytest.mark.integration
@@ -89,7 +71,6 @@ def test_a_run_writes_one_clip_per_span_across_every_session(
     assert summary["sessions"] == 2
     assert summary["camera_clips_written"] == 6
     assert summary["episodes_planned"] == 6
-    assert summary["episodes_already_canonical"] == 0
     assert summary["episodes_newly_published"] == 6
     assert summary["episodes_dropped"] == 0
     assert summary["failures"] == 0
@@ -126,7 +107,6 @@ def test_whole_session_mode_publishes_one_episode_covering_the_full_session(
     assert summary["sessions"] == 1
     assert summary["camera_clips_written"] == 1
     assert summary["episodes_planned"] == 1
-    assert summary["episodes_already_canonical"] == 0
     assert summary["episodes_newly_published"] == 1
     assert summary["episodes_dropped"] == 0
     assert summary["failures"] == 0
@@ -171,35 +151,12 @@ def test_one_unusable_session_does_not_end_the_run(
 
 @pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
-def test_a_fully_reconciled_rerun_is_a_zero_encode_noop(
-    tmp_path: Path,
-    make_session: Callable[..., Path],
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-) -> None:
-    """Canonical rows remove their camera work before any stable artifact path is touched."""
-    root = tmp_path / "recordings"
-    make_session(root, "session-000")
-    config = make_config(root, tmp_path / "media")
-    first = run_config(config)
-
-    second = run_config(config)
-
-    assert second["episodes_planned"] == first["episodes_planned"] == 3
-    assert second["episodes_already_canonical"] == 3
-    assert second["episodes_newly_published"] == 0
-    assert second["episodes_dropped"] == 0
-    assert second["camera_clips_written"] == 0
-    assert second["episodes_lance_version"] == first["episodes_lance_version"]
-    assert lance.dataset(config.output.episodes_lance_uri).count_rows() == 3
-
-
-@pytest.mark.integration
-@pytest.mark.usefixtures("ray_local")
 def test_a_post_planning_camera_failure_drops_only_the_incomplete_episodes(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     """Successful sibling artifacts survive while no partial episode row is published."""
     root = tmp_path / "recordings"
@@ -211,60 +168,26 @@ def test_a_post_planning_camera_failure_drops_only_the_incomplete_episodes(
         media,
         cameras={"front": "camera/front.mp4", "left": "camera/left.mp4"},
     )
-    real_split = split_module.split_session
 
-    def fail_left_camera(
-        item: dict[str, Any],
-        *,
-        config: ResolvedMultimodalSplitConfig,
-        storage_profile: str = "default",
-    ) -> list[dict[str, Any]]:
-        if item["sensor_key"] != "left":
-            return real_split(item, config=config, storage_profile=storage_profile)
-        failures = [
-            failure(
-                str(item["source_session_id"]),
-                "left",
-                Span(start_ns=int(span["start_ns"]), end_ns=int(span["exclusive_end_ns"])),
-                "sample_and_encode",
-                OSError("controlled post-planning camera failure"),
-                str(span["clip_id"]),
-            )
-            for span in item["spans"]
-        ]
-        write_sensor_errors(
-            str(item["source_session_id"]),
-            "left",
-            failures,
-            output_path=config.output.path,
-            storage_profile=storage_profile,
-        )
-        return [split_module._sensor_outcome(item, span, None) for span in item["spans"]]
+    class FailingSplitter(pipeline.EpisodeSplitter):
+        def _encode_camera(self, window: Any, entry: dict[str, Any], source_spec: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401 -- same encoder boundary
+            if source_spec["sensor_key"] == "left":
+                message = "controlled post-planning camera failure"
+                raise OSError(message)
+            return super()._encode_camera(window, entry, source_spec)
 
-    def fail_left_batch(
-        plans: pa.Table,
-        *,
-        config: ResolvedMultimodalSplitConfig,
-        storage_profile: str = "default",
-    ) -> pa.Table:
-        outcomes = [
-            outcome
-            for item in plans.to_pylist()
-            for outcome in fail_left_camera(item, config=config, storage_profile=storage_profile)
-        ]
-        return pa.Table.from_pylist(outcomes, schema=split_module.SENSOR_OUTCOME_SCHEMA)
-
-    monkeypatch.setattr(pipeline, "split_camera_batch", fail_left_batch)
+    monkeypatch.setattr(pipeline, "EpisodeSplitter", FailingSplitter)
 
     summary = run_config(config)
 
+    assert "controlled post-planning camera failure" in capfd.readouterr().err
     assert summary["episodes_planned"] == 3
     assert summary["episodes_newly_published"] == 0
     assert summary["episodes_dropped"] == 3
     assert summary["camera_clips_written"] == 3
     assert lance.dataset(config.output.episodes_lance_uri).count_rows() == 0
     assert len(list(media.rglob("front.mp4"))) == 3
-    assert Path(sensor_error_uri(str(media), "session-000", "left")).is_file()
+    assert len(list(media.glob("errors/session-000/*/create_episode.left.json"))) == 3
 
 
 def test_a_run_that_finds_no_sessions_is_refused(
@@ -360,6 +283,14 @@ def _split_stage_kwargs(
     seen: dict[str, object] = {}
 
     class _FakeDataset:
+        context = copy.deepcopy(pipeline.ray.data.DataContext.get_current())
+
+        def groupby(self, *_args: object) -> object:
+            return self
+
+        def map_groups(self, *_args: object, **_kwargs: object) -> object:
+            return self
+
         def filter(self, **_kwargs: object) -> object:
             return self
 
@@ -370,7 +301,7 @@ def _split_stage_kwargs(
             seen[getattr(fn, "__name__", str(fn))] = dict(kwargs)
             return self
 
-        def union(self, *_others: object) -> object:
+        def repartition(self, **_kwargs: object) -> object:
             return self
 
     monkeypatch.setattr(pipeline.ray.data, "from_arrow", lambda *_a, **_k: _FakeDataset())
@@ -387,6 +318,14 @@ def _stage_kwargs(
     calls: list[dict[str, object]] = []
 
     class _FakeDataset:
+        context = copy.deepcopy(pipeline.ray.data.DataContext.get_current())
+
+        def groupby(self, *_args: object) -> object:
+            return self
+
+        def map_groups(self, *_args: object, **_kwargs: object) -> object:
+            return self
+
         def filter(self, **_kwargs: object) -> object:
             return self
 
@@ -394,7 +333,7 @@ def _stage_kwargs(
             calls.append(dict(kwargs))
             return self
 
-        def union(self, *_others: object) -> object:
+        def repartition(self, **_kwargs: object) -> object:
             return self
 
     monkeypatch.setattr(pipeline.ray.data, "from_arrow", lambda *_a, **_k: _FakeDataset())
@@ -424,31 +363,23 @@ def test_the_planner_is_scheduled_on_the_cpu_the_config_states(
     assert planner["num_cpus"] == num_cpus
 
 
-def test_a_declared_session_heap_is_what_ray_reserves(
+@pytest.mark.parametrize("creator_num_cpus", [0.5, 1.0])
+def test_declared_episode_resources_reach_ray(
     tmp_path: Path,
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     monkeypatch: pytest.MonkeyPatch,
+    creator_num_cpus: float,
 ) -> None:
-    """Ray schedules on declared memory, so an undeclared task gets a number invented for it.
-
-    Ray Data fills in 2.4 GiB per CPU for any map task that does not say, which
-    on a 75 GiB node stops the run at 31 concurrent sessions however high the
-    session cap is set. The number is a hyperscaler rule of thumb, not a
-    measurement of this recipe, and it is nowhere near what a streamed session
-    actually holds.
-    """
-    config = make_config(tmp_path / "recordings", tmp_path / "media", memory_gb=1.5)
+    """Episode creation actors reserve the configured CPU and memory."""
+    config = make_config(tmp_path / "recordings", tmp_path / "media", memory_gb=1.5, creator_num_cpus=creator_num_cpus)
 
     seen = _split_stage_kwargs(monkeypatch, config)
 
-    # The camera stage specifically. The two split stages are scheduled apart so
-    # the copied sensor is not priced at the decoder's rate, which only holds if
-    # the reservation lands on the stage the setting names.
-    assert seen["split_camera_batch"]["memory"] == int(1.5 * 1024**3)
-    assert "memory" not in seen["split_mcap_batch"]
+    assert seen["EpisodeSplitter"]["memory"] == int(1.5 * 1024**3)
+    assert seen["EpisodeSplitter"]["num_cpus"] == creator_num_cpus
 
 
-def test_an_undeclared_session_heap_leaves_ray_to_its_own_default(
+def test_an_undeclared_episode_heap_leaves_ray_to_its_own_default(
     tmp_path: Path,
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     monkeypatch: pytest.MonkeyPatch,
@@ -458,7 +389,7 @@ def test_an_undeclared_session_heap_leaves_ray_to_its_own_default(
 
     seen = _split_stage_kwargs(monkeypatch, config)
 
-    assert seen["split_camera_batch"]["memory"] is None
+    assert seen["EpisodeSplitter"]["memory"] is None
 
 
 @pytest.mark.integration
@@ -482,67 +413,46 @@ def test_a_flood_of_failures_is_counted_without_being_collected(
     config = make_config(root, tmp_path / "media")
 
     summary = run_config(config)
-    failures = pipeline.read_failures(config)
 
     assert summary["failures"] == 8
     assert summary["failures_by_category"] == {"FileNotFoundError": 8}
-    assert failures.total == 8
-    # Named examples are capped; the count carries the rest.
-    assert len(failures.examples) == 5
 
 
 @pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
-def test_a_damaged_plan_report_is_named_rather_than_counted_as_a_clean_session(
+def test_failure_summary_does_not_depend_on_preexisting_or_readable_reports(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
 ) -> None:
-    """An unreadable report and an absent one mean opposite things, so they cannot share a return.
-
-    A session that plans cleanly writes no report, so absence is the ordinary
-    case and says nothing. A report that exists but will not parse is a session
-    whose recorded failures are sitting on disk and missing from the total: the
-    summary under-reports, and the warning is the only thing that says so.
-    Returning None for both is what makes the log line load-bearing.
-    """
+    """Old or unreadable report objects cannot change current-run accounting."""
     root = tmp_path / "recordings"
     make_session(root, "session-000")
-    for index in (1, 2):
-        (root / f"session-{index:03d}").mkdir(parents=True)
     config = make_config(root, tmp_path / "media")
-    run_config(config)
-
-    damaged = Path(plan_error_uri(config.output.path, "session-001"))
-    assert damaged.is_file(), "the planner must have written the report this test then damages"
+    damaged = Path(plan_error_uri(config.output.path, "previous-attempt"))
+    damaged.parent.mkdir(parents=True)
     damaged.write_text('{"failures": [', encoding="utf-8")
+    summary = run_config(config)
+    assert summary["failures"] == 0
+    assert summary["episodes_newly_published"] == 3
+    assert damaged.read_text() == '{"failures": ['
 
-    failures = pipeline.read_failures(config)
 
-    # The intact report still counts; the damaged one is short by its own.
-    assert failures.total == 1
-
-
-def test_an_unreadable_report_is_logged_where_an_absent_one_is_not(
-    tmp_path: Path,
-    loguru_records: list[dict[str, Any]],
-) -> None:
-    """Both return nothing, so the log line is the only thing that tells them apart.
-
-    The count alone cannot: a session short by its own failures looks exactly
-    like a session that had none. Whoever is reconciling a total against the
-    errors tree gets the path and the parse error, or gets nothing at all.
-    """
-    damaged = tmp_path / "span_planner.json"
-    damaged.write_text('{"failures": [', encoding="utf-8")
-
-    assert pipeline._read_json(str(damaged), storage_profile="default") is None
-    assert pipeline._read_json(str(tmp_path / "absent.json"), storage_profile="default") is None
-
-    (warning,) = [record for record in loguru_records if "Could not read" in record["message"]]
-    assert warning["level"].name == "WARNING"
-    assert str(damaged) in warning["message"]
-    assert "JSONDecodeError" in warning["message"]
+def test_failure_summary_counts_outcomes_and_bounds_examples() -> None:
+    """Planning and sensor diagnostics are counted without reading report objects."""
+    errors = [failure("session", "front", None, "upload_sensor", ValueError(str(i))) for i in range(8)]
+    assembled = Mock()
+    assembled.select_columns.return_value.iter_rows.return_value = iter(
+        [
+            {"failures_json": json.dumps(errors[:3])},
+            {"failures_json": None},
+            {"failures_json": json.dumps(errors[3:])},
+        ]
+    )
+    summary = pipeline.summarize_failures(assembled)
+    assert summary.total == 8
+    assert summary.by_category == {"ValueError": 8}
+    assert list(summary.examples) == errors[:5]
 
 
 @pytest.mark.integration

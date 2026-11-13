@@ -116,12 +116,9 @@ ALIGNED_SENSOR_TYPES: frozenset[str] = frozenset({"gps"})
 
 
 class MultimodalSplitInputConfig(BaseModel):
-    """Candidate session selection resolved on the driver before Ray starts.
+    """Select session IDs from immediate prefix children or a session ID list file.
 
-    Two discovery modes are expressed by this config. With ``input_path_prefix``
-    alone, the immediate children of the prefix are the candidate sessions. When
-    ``session_id_list_path`` is also set, the session IDs come from that file and
-    are joined to the prefix instead.
+    List-file IDs are joined to ``input_path_prefix``. Selection runs on the driver.
     """
 
     model_config = _MODEL_CONFIG
@@ -162,26 +159,10 @@ class MultimodalSplitInputConfig(BaseModel):
 
 
 class MultimodalSplitClipConfig(BaseModel):
-    """The episode timeline: how long a clip is, and at what rate it is sampled.
+    """Configure episode duration and the shared camera/GPS sampling grid.
 
-    Both belong to the clip because both are what every sensor obeys once it is
-    placed on the grid at all -- a camera selects the nearest frame to each grid
-    timestamp, a GPS interpolates onto them. So the rate is not a camera setting
-    that the video happens to inherit; it is the grid, and the video inherits it.
-
-    Not every sensor is placed on it. A copied sensor (``COPIED_SENSOR_TYPES``,
-    e.g. egotrajectory, imu) is cut at the rate it was recorded and carries no
-    relationship to this grid at all -- deriving a value against it, an IMU's
-    preintegrated pose delta included, is deferred to whatever consumer needs
-    that later, against whatever grid it needs it on.
-
-    ``sampling_fps`` names what it is. The grid is built with it as
-    ``sample_rate_hz``, and a clip plays at that rate as a consequence of having
-    been sampled at it -- the old ``output_fps`` named the consequence.
-
-    Clips are contiguous and non-overlapping: there is no stride setting, so the
-    stride is the clip duration. A trailing span shorter than ``duration_s`` is
-    dropped rather than kept short, because the runtime generates full spans only.
+    Fixed-duration episodes are contiguous and non-overlapping; shorter tails are
+    dropped. Copied MCAP sensors retain their recorded sampling rate.
     """
 
     model_config = _MODEL_CONFIG
@@ -205,24 +186,10 @@ class MultimodalSplitClipConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_clip_geometry(self) -> Self:
-        """Check that a clip's duration is a whole number of sampled frames.
-
-        A clip is a whole number of frames or it is not a valid clip, and 0.333 s
-        at 30 fps is 9.99 of them. Refusing that config preserves the requested
-        duration instead of silently dropping a partial frame at runtime. The
-        delivered half-open grid remains authoritative for row count after the
-        duration is normalized to integer nanoseconds.
-
-        Every arithmetic check here goes through ``Decimal`` rather than float.
-        The two diverge on ordinary durations -- ``65.693362 * 1e9`` is
-        ``65693361999.99999`` in binary floating point -- which would make a
-        remainder test reject a clip that is exact.
-
-        A whole-session clip has no tiling for ``duration_s`` to be a stride of,
-        so this geometry rule does not apply to it.
+        """Reject fractional frame counts unless whole-session mode is enabled.
 
         Raises:
-            ValueError: If the duration is not a whole number of sampled frames.
+            ValueError: If ``duration_s * sampling_fps`` is not an integer.
 
         """
         if self.whole_session:
@@ -239,23 +206,9 @@ class MultimodalSplitClipConfig(BaseModel):
 
 
 class EncoderOpenH264Config(BaseModel):
-    """Everything ``libopenh264`` needs to encode this recipe's clips.
+    """Configure bitrate-controlled H.264 encoding without audio.
 
-    Settings live on the encoder rather than on a shared section because they are
-    not shared. ``video_encoder`` is the discriminator: a second target -- NVENC
-    is the expected one -- becomes another class beside this one, selected by that
-    field, carrying whatever settings it actually has. NVENC has no bitrate-only
-    rate control and this has no ``preset``, so a common section would be a
-    section of fields half of which do not apply.
-
-    There is no quality setting, and that is a limit of the encoder rather than a
-    decision. ``libopenh264`` implements no constant-quality rate control:
-    ``crf``, a bare ``qp``, and ``rc_mode=quality`` are all accepted and then
-    silently ignored, encoding byte-identical output at every value. Bitrate is
-    the only lever it honours, and a quality target needs a different encoder.
-
-    There is no ``audio_mode``. Audio is a deferred capability for this pipeline,
-    so there is no stream to copy or re-encode.
+    ``libopenh264`` does not support constant-quality rate control.
     """
 
     model_config = _MODEL_CONFIG
@@ -281,17 +234,7 @@ class EncoderOpenH264Config(BaseModel):
     @field_validator("video_bitrate", mode="before")
     @classmethod
     def _canonicalize_bitrate(cls, value: object) -> object:
-        """Fold the spellings of one bitrate together before the pattern sees them.
-
-        ``4M``, ``4.0M`` and ``4m`` all name the same rate, and a setting that
-        reaches a stage in three spellings is three different strings to compare,
-        log, or hash into an output identity. Canonicalizing here means the
-        resolved config holds one of them.
-
-        Anything this cannot parse is returned untouched, so the field pattern
-        reports the bad value the operator actually wrote rather than some
-        half-normalized rewrite of it.
-        """
+        """Normalize valid bitrate spellings; leave invalid input for field validation."""
         if not isinstance(value, str):
             return value
         magnitude, suffix = value[:-1], value[-1:]
@@ -305,21 +248,9 @@ class EncoderOpenH264Config(BaseModel):
 
 
 class MultimodalSplitVideoConfig(BaseModel):
-    """How a camera becomes the video inside a clip.
+    """Configure camera encoding and the rig-wide nearest-frame tolerance.
 
-    Camera-specific, which is what separates these from the episode timeline in
-    ``clip``. The rate a clip is sampled at is shared by every modality; how far
-    a *frame* may sit from a sample point is not -- the design document gives an
-    IMU its own support-gap threshold and a GPS its own policy. ``max_delta_s``
-    belongs to the rig rather than to a camera in it. It decides how far a
-    source frame may sit from a grid timestamp and still be taken as that
-    moment, which is to say it defines what "the same moment" means for a clip.
-    Per-camera tolerances would let views disagree about simultaneity inside one
-    multiview clip, which is not a thing a clip can be.
-
-    Stated in the seconds every other duration on this surface uses, and
-    converted once to the nanoseconds the sampling policy takes, so the unit an
-    operator writes and the unit the sensor library works in never have to agree.
+    ``max_delta_s`` bounds each selected frame's distance from its grid timestamp.
     """
 
     model_config = _MODEL_CONFIG
@@ -334,37 +265,16 @@ class MultimodalSplitVideoConfig(BaseModel):
 
     @property
     def max_delta_ns(self) -> int:
-        """Return the tolerance in the nanoseconds the sampling policy expects.
-
-        Rounded rather than truncated. The tolerance is a bound, and flooring a
-        sub-nanosecond remainder would make it quietly tighter than what was
-        configured.
-        """
+        """Return the frame-alignment tolerance rounded to integer nanoseconds."""
         return round(self.max_delta_s * _NS_PER_SECOND)
 
 
 class MultimodalSplitSensorConfig(BaseModel):
-    """One sensor inside a session, whatever kind it is.
+    """Configure one camera, GPS, IMU, or egotrajectory source within a session.
 
-    Sensors are one flat map rather than a block per kind. Grouping them by kind
-    means every kind after the first is defined by not being a camera, which is a
-    leftovers drawer rather than a taxonomy -- and it cannot express two IMUs, or
-    a sensor whose artifact the recipe reads the same way but means something
-    different by.
-
-    ``sensor_type`` is declared rather than inferred. A file's suffix names its
-    container, so it can say an artifact is an MCAP but never whether that MCAP
-    holds IMU or GPS. Only the types this recipe can actually process are
-    accepted, so a config naming one it cannot is refused at load rather than at
-    the end of a discovery pass.
-
-    ``uri_pattern`` is relative to a session URI, because discovery stops at the
-    session boundary and this is the only place that knows a session has sensors
-    in it. Anything absolute or upward-reaching would resolve outside the session
-    it was joined to, so both are rejected rather than normalized.
-
-    A whole path segment may be ``*``, so a config can name a sensor without
-    knowing which recorder a rig put it on.
+    ``uri_pattern`` must be relative, contain no ``..`` segments, and use ``*``
+    only as a whole path segment. Sampling policies apply only to GPS; topics
+    apply only to MCAP sensors.
     """
 
     model_config = _MODEL_CONFIG
@@ -420,27 +330,17 @@ class MultimodalSplitSensorConfig(BaseModel):
 
     @property
     def max_delta_ns(self) -> int:
-        """Return the nearest-neighbour tolerance in the units the policy takes.
-
-        Rounded rather than truncated, for the reason the video tolerance is:
-        flooring a sub-nanosecond remainder makes the bound quietly tighter than
-        what was configured.
-        """
+        """Return the nearest-neighbor tolerance rounded to integer nanoseconds."""
         return round((self.max_delta_ms if self.max_delta_ms is not None else _DEFAULT_MAX_DELTA_MS) * 1_000_000)
 
     @property
     def max_gap_ns(self) -> int:
-        """Return the interpolation bracket bound in the units the policy takes, rounded."""
+        """Return the interpolation gap bound rounded to integer nanoseconds."""
         return round((self.max_gap_ms if self.max_gap_ms is not None else _DEFAULT_MAX_GAP_MS) * 1_000_000)
 
     @property
     def sampling_bound_ns(self) -> int | None:
-        """Return the bound the configured policy actually applies, or None if none does.
-
-        One number rather than both, because only one is ever consulted. Carrying
-        the unused one into an identity would let a setting that changes nothing
-        about the output change what the output is called.
-        """
+        """Return the active sampling policy's bound in nanoseconds, or None."""
         if self.sampling == "nearest_neighbor":
             return self.max_delta_ns
         if self.sampling == "interpolate":
@@ -449,15 +349,7 @@ class MultimodalSplitSensorConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_sampling_applies(self) -> Self:
-        """Require a policy where there is a choice, and refuse one where there is not.
-
-        A copied sensor is not placed on the grid at all, so naming a policy for
-        it describes work the run will not do. An aligned sensor has no defensible
-        default: ``nearest_neighbor`` reports only measurements that happened and
-        ``interpolate`` reports values no instrument did, and which is right
-        depends on the source's accuracy and on the consumer. Choosing silently
-        would bake that into the artifact without anyone deciding.
-        """
+        """Require GPS sampling and reject policies or bounds that do not apply."""
         aligned = self.sensor_type in ALIGNED_SENSOR_TYPES
         if aligned and self.sampling is None:
             msg = f"sensor_type {self.sensor_type!r} is placed on the clip grid, so sampling must be set"
@@ -479,12 +371,7 @@ class MultimodalSplitSensorConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_topic_applies(self) -> Self:
-        """Reject a topic on a sensor that has none, rather than ignoring it.
-
-        Only an MCAP carries topics. Accepting the field on a camera and reading
-        it nowhere lets a config say something the run does not do, and the
-        config is the only place an operator can see what was asked for.
-        """
+        """Reject configured topics on non-MCAP sensors."""
         if self.topic is not None and self.sensor_type not in MCAP_SENSOR_TYPES:
             msg = f"sensor_type {self.sensor_type!r} carries no topics, so topic cannot be set"
             raise ValueError(msg)
@@ -556,20 +443,7 @@ class MultimodalSplitOutputConfig(BaseModel):
 
 
 class SpanPlannerResources(BaseModel):
-    """What one planning task reserves.
-
-    Planning reads a listing and one timeline per sensor and does almost nothing
-    with a CPU while it waits. Measured, a task keeps 0.13 of a core busy over
-    S3 and 0.29 over a local disk -- which is why this is a setting rather than
-    a constant: the right figure is a property of the storage a run reads from,
-    not of the code.
-
-    It also sets memory, since Ray Data scales its default reservation by the
-    CPU a task asks for. Declaring a whole CPU reserves 2.4 GiB for a task that
-    holds twelve small arrays, and it is the memory rather than the cores that
-    then binds: on a node with sixty-four cores and 124 GB of RAM that caps the
-    run near thirty tasks, and on the same cores with far more RAM it would not.
-    """
+    """Configure the CPU reservation per session-planning task."""
 
     model_config = _MODEL_CONFIG
 
@@ -581,44 +455,23 @@ class SpanPlannerResources(BaseModel):
     )
 
 
-class SplitSessionResources(BaseModel):
-    """What one splitting task reserves.
-
-    A task decodes one sensor of one session, which is where a run's memory
-    actually goes. Left unset, Ray Data invents a flat 2.4 GiB per CPU -- a
-    hyperscaler rule of thumb that describes nothing here -- and caps
-    concurrency by it however much headroom there is.
-
-    Unset by default because a guess of ours would be worth no more than Ray's:
-    peak depends on the footage, and the figure should come from measuring it.
-    """
+class CreateEpisodeResources(BaseModel):
+    """CPU and heap reserved by one processing actor."""
 
     model_config = _MODEL_CONFIG
 
+    num_cpus: float = Field(default=1.0, gt=0.0, description="CPU reserved by one processing actor.")
     memory_gb: float | None = Field(
         default=None,
         gt=0.0,
-        description="Heap one splitting task reserves, in GiB, or null to accept Ray's own default.",
+        description="Heap reserved per actor in GiB, or null for Ray's default; this is not a memory cap.",
     )
 
 
 class MultimodalSplitExecutionConfig(BaseModel):
-    """Settings that decide how a run is carried out, never what it produces.
+    """Configure resources, storage access, and progress reporting.
 
-    Deliberately separate from everything a clip's identity hashes. Nothing here
-    changes a written byte, so retuning any of it must not relocate media that is
-    already correct -- which is exactly what would happen if these lived beside
-    the settings that do decide the output.
-
-    ``progress`` and ``storage_profile`` mirror ``video_split`` and
-    ``data_integrity``, which carry the same two, so one vocabulary covers the
-    recipes an operator moves between.
-
-    Resources are stated per stage, under the name the stage has in the code.
-    What a task reserves is a property of the work it does: planning waits on
-    storage and holds twelve small arrays, splitting decodes 4K video. One
-    figure for both would be wrong for whichever it was not measured against.
-
+    Execution settings are excluded from output identities and contract digests.
     """
 
     model_config = _MODEL_CONFIG
@@ -635,23 +488,17 @@ class MultimodalSplitExecutionConfig(BaseModel):
     read_buffer_bytes: int | None = Field(
         default=None,
         ge=1,
-        description="Bytes smart_open buffers per read from an S3 object, or null for its own 128 KiB default.",
+        description="Read buffer bytes; null uses 8 MiB for planned camera ranges and smart_open's 128 KiB for MCAP.",
     )
     span_planner: SpanPlannerResources = Field(default_factory=SpanPlannerResources)
-    split_session: SplitSessionResources = Field(default_factory=SplitSessionResources)
+    create_episode: CreateEpisodeResources = Field(default_factory=CreateEpisodeResources)
 
 
 class ResolvedMultimodalSplitConfig(BaseModel):
-    """Canonical execution contract for Curator Next ``multimodal-split``.
+    """Validate and resolve a versioned ``multimodal-split`` configuration.
 
-    ``input`` selects the candidate sessions, ``sensors`` names the artifacts to
-    read from each one, ``clip`` says how long a clip is, ``video`` describes how
-    a camera becomes a clip's media, and ``output`` says where it is written.
-
-    ``clip``, ``video`` and ``execution`` are fully defaulted, so a config written
-    before any of them existed still resolves. ``sensors`` and ``output`` are not:
-    there is no defensible default for which artifact inside a session holds the
-    video, or for where a run should write. Both are required.
+    Requires input, sensors, and output. Clip, video, and execution settings have
+    defaults. At least one camera is required.
     """
 
     model_config = _MODEL_CONFIG
@@ -666,17 +513,7 @@ class ResolvedMultimodalSplitConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_a_camera_is_configured(self) -> Self:
-        """Refuse a rig with no camera, which cannot produce an episode.
-
-        ``min_length`` on ``sensors`` carried this while a camera was the only
-        kind of sensor there was. It no longer does: a config naming only a
-        trajectory satisfies it, then fails per session in planning, so a run
-        exits successfully having written nothing but error reports.
-
-        The cameras define the episode's timeline -- its span, its grid, and its
-        row count all come from them -- so a clip without one is not a clip with
-        a modality missing, it is nothing to hang the other modalities on.
-        """
+        """Reject configurations without a camera."""
         if not self.cameras:
             kinds = ", ".join(sorted({sensor.sensor_type for sensor in self.sensors.values()})) or "none"
             msg = f"sensors must include at least one camera, which defines the episode timeline; got {kinds}"
@@ -685,14 +522,7 @@ class ResolvedMultimodalSplitConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_whole_session_is_a_single_camera(self) -> Self:
-        """Refuse a whole-session clip with more than one sensor.
-
-        A whole-session span still runs through ``partition_by_coverage``, but
-        with one camera that check no longer arbitrates disagreement between
-        views -- it only confirms the one camera can serve its own sampling
-        grid. It also loses the window an mcap sensor would narrow. Neither is
-        meaningful outside a rig of exactly one camera and nothing else.
-        """
+        """Require exactly one camera and no other sensors in whole-session mode."""
         if not self.clip.whole_session:
             return self
         if len(self.cameras) != 1 or self.mcap_sensors:
@@ -710,23 +540,12 @@ class ResolvedMultimodalSplitConfig(BaseModel):
 
     @property
     def cameras(self) -> dict[str, MultimodalSplitSensorConfig]:
-        """Return the sensors this recipe reads as video, keyed as configured.
-
-        The camera/not-camera split is real inside the pipeline -- cameras define
-        the grid every other sensor is cut against -- so it is derived here from
-        what each sensor says it is, rather than being a shape an operator has to
-        express by choosing which block to write a sensor in.
-        """
+        """Return camera configurations keyed by sensor name."""
         return {key: sensor for key, sensor in self.sensors.items() if sensor.sensor_type == SENSOR_TYPE_CAMERA}
 
     @property
     def mcap_sensors(self) -> dict[str, MultimodalSplitSensorConfig]:
-        """Return the sensors whose source is an MCAP, however their clip is written.
-
-        Planning takes their bounds from a topic rather than a camera index,
-        which is all this set decides. ``COPIED_SENSOR_TYPES`` and
-        ``ALIGNED_SENSOR_TYPES`` partition it by how the clip is produced.
-        """
+        """Return MCAP sensor configurations keyed by sensor name."""
         return {key: sensor for key, sensor in self.sensors.items() if sensor.sensor_type in MCAP_SENSOR_TYPES}
 
     @field_validator("sensors")
@@ -762,6 +581,7 @@ _TEMPLATE_PREAMBLE = """\
 # These default to null, so they are omitted above and are named here instead:
 #   input.session_id_list_path  read session IDs from a file instead of listing the prefix
 #   input.limit                 cap how many sessions are kept
+#   execution.create_episode.memory_gb  heap reserved per episode creation actor, in GiB
 #   sensors.<key>.topic         which topic to cut from an MCAP carrying more than one
 #   sensors.<key>.sampling      nearest_neighbor or interpolate; required for a gps sensor
 #   sensors.<key>.max_delta_ms  how stale a nearest_neighbor row may be
@@ -770,20 +590,7 @@ _TEMPLATE_PREAMBLE = """\
 
 
 def config_template() -> dict[str, Any]:
-    """Return an editable config template carrying every non-null default.
-
-    Derived from the model rather than hand-written, so a section added to
-    ``ResolvedMultimodalSplitConfig`` reaches ``cosmos-curator pipeline template``
-    with no edit here and cannot disagree with what the model accepts.
-
-    Built per call rather than as a module constant for two reasons. The
-    validators it runs are defined below this point in the module, so an
-    import-time constant here raises ``NameError``. Moving it past them would fix
-    that but would make every import of this module validate the example ``s3://``
-    prefix, which pulls in boto3 -- the cost ``_validate_s3_location`` defers its
-    import to avoid. A fresh mapping per call is also what callers may edit in
-    place.
-    """
+    """Return a fresh editable config template containing all non-null defaults."""
     return ResolvedMultimodalSplitConfig.model_validate(_TEMPLATE_BASE).model_dump(mode="json", exclude_none=True)
 
 
@@ -801,19 +608,10 @@ def resolve_config(
     config_path: str | Path,
     overrides: tuple[str, ...] | list[str] = (),
 ) -> ResolvedMultimodalSplitConfig:
-    """Load a config file and apply ``--set`` overrides before validation.
+    """Load YAML or JSON, apply dotted overrides, and validate the configuration.
 
-    Overrides go through the shared dotted-override helper every Curator Next
-    recipe uses, so ``--set`` behaves identically across kinds. Each has the form
-    ``"path.to.key=value"``, where the value is parsed with ``yaml.safe_load`` so
-    numeric, boolean, and null literals become native types instead of strings.
-    That matters here because the config is strict: a quoted ``"5"`` would be
-    rejected for ``input.limit``. A bare ``key=`` assigns the empty string; null
-    stays reachable through YAML's own ``null`` and ``~`` spellings.
-
-    Example::
-
-        resolve_config("config.yaml", overrides=["input.limit=10"])
+    Overrides use ``path.to.key=value`` with YAML scalar parsing. An empty value
+    assigns an empty string; ``null`` or ``~`` assigns None.
     """
     path = Path(config_path)
     if not path.exists():

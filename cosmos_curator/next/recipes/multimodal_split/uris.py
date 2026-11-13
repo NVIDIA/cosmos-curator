@@ -51,12 +51,5 @@ def clip_media_uri(clip_dir: str, sensor_key: str, suffix: str = ".mp4") -> str:
 
 
 def clip_dir_uri(output_path: str, session_id: str, clip_id: str) -> str:
-    """Return the directory holding one clip's artifacts.
-
-    Built from the configured output path rather than from a written clip's
-    recorded URI: the row carries that one normalized to a ``file://`` URI for
-    local runs, and a writer given it would treat the scheme as a directory
-    name. Shared with the split stage so a caption cannot land beside a clip
-    that is somewhere else.
-    """
+    """Return the directory holding one clip's artifacts."""
     return f"{output_path.rstrip('/')}/{SESSIONS_PREFIX}/{session_id}/{clip_id}"

@@ -15,6 +15,7 @@
 
 """Choose and validate indexed camera timelines for multimodal splitting."""
 
+import hashlib
 from collections.abc import Sequence
 
 import numpy as np
@@ -50,3 +51,8 @@ def validate_timeline(timeline: npt.NDArray[np.int64], *, frame_count: int) -> N
     if len(timeline) != frame_count:
         msg = f"camera timeline has {len(timeline)} timestamps for {frame_count} indexed frames"
         raise ValueError(msg)
+
+
+def timeline_sha256(timeline: npt.NDArray[np.int64]) -> str:
+    """Return the SHA-256 of the timeline's little-endian int64 bytes."""
+    return hashlib.sha256(timeline.astype("<i8", copy=False).tobytes()).hexdigest()

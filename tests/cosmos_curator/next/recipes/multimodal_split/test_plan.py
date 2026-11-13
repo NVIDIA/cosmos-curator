@@ -26,15 +26,10 @@ import pytest
 
 from cosmos_curator.next.recipes.multimodal_split import plan as plan_module
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
-from cosmos_curator.next.recipes.multimodal_split.identities import make_source_id
 from cosmos_curator.next.recipes.multimodal_split.plan import (
-    ALREADY_CANONICAL,
-    CAMERA_PLAN,
-    MCAP_PLAN,
     PLANNING_RESULT_SCHEMA,
     first_uncovered,
     plan_common_spans,
-    remaining_episode_ids_batch,
     span_planner,
 )
 from cosmos_curator.next.recipes.multimodal_split.reports import plan_error_uri
@@ -76,105 +71,20 @@ def test_the_tolerance_is_inclusive_at_its_boundary(offset_ns: int, *, covered: 
         assert missing == ("front", offset_ns)
 
 
-def _existing_row(
-    entry: dict[str, object],
-    source_media_location: str,
-    sensor_media_location: str | None = None,
-) -> dict[str, object]:
-    return {
-        "record_schema_version": entry["record_schema_version"],
-        "media_contract_version": entry["media_contract_version"],
-        "episode_id": entry["episode_id"],
-        "source_id": entry["source_id"],
-        "sampling_fps": entry["sampling_fps"],
-        "timestamp_source": entry["timestamp_source"],
-        "split_contract_digest": entry["split_contract_digest"],
-        "camera_media": [{"camera_key": "front", "source_media_location": source_media_location}],
-        "sensor_media": (
-            []
-            if sensor_media_location is None
-            else [{"sensor_key": "ego", "source_media_location": sensor_media_location}]
-        ),
-    }
-
-
-def test_exact_canonical_episodes_skip_before_manifest_writes(
-    tmp_path: Path,
-    make_session: Callable[..., Path],
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The inert reconciliation map removes exact episodes before any artifact writer."""
-    root = tmp_path / "recordings"
-    session = make_session(root, "session-000")
-    item = {"source_session_id": "session-000", "session_uri": str(session)}
-    config = make_config(root, tmp_path / "first")
-    first = span_planner(item, config=config)
-    camera_plan = first[0]
-    source_id = make_source_id(str(session))
-    existing = {
-        str(entry["episode_id"]): _existing_row(entry, str(camera_plan["sensor_uri"])) for entry in camera_plan["spans"]
-    }
-    monkeypatch.setattr(
-        plan_module,
-        "write_clip_manifest",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("manifest rewritten")),
-    )
-
-    reconciled = span_planner(
-        item,
-        config=make_config(root, tmp_path / "second"),
-        reconciliation={source_id: existing},
-    )
-
-    assert len(reconciled) == len(existing)
-    assert {row["result_kind"] for row in reconciled} == {ALREADY_CANONICAL}
-    assert len({row["episode_id"] for row in reconciled}) == len(existing)
-
-
-def test_remaining_episode_projection_deduplicates_multicamera_spans(
+def test_multicamera_plans_count_each_episode_once(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
 ) -> None:
-    """One planned episode is counted once even though every camera carries its span."""
+    """Camera count does not duplicate episode rows or facts."""
     root = tmp_path / "recordings"
     session = make_session(root, "session-000")
-    camera_plan = span_planner(
-        {"source_session_id": "session-000", "session_uri": str(session)},
-        config=make_config(root, tmp_path / "media"),
-    )[0]
-    second_camera = {**camera_plan, "sensor_key": "left"}
-    plans = pa.Table.from_pylist([camera_plan, second_camera], schema=PLANNING_RESULT_SCHEMA)
-
-    episode_ids = remaining_episode_ids_batch(plans)["split_clip_id"].to_pylist()
-
-    assert episode_ids == sorted(span["clip_id"] for span in camera_plan["spans"])
-
-
-def test_changed_camera_source_conflicts_before_manifest_writes(
-    tmp_path: Path,
-    make_session: Callable[..., Path],
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A logical retry cannot replace bytes sourced from a different camera object."""
-    root = tmp_path / "recordings"
-    session = make_session(root, "session-000")
-    item = {"source_session_id": "session-000", "session_uri": str(session)}
-    config = make_config(root, tmp_path / "first")
-    camera_plan = span_planner(item, config=config)[0]
-    entry = camera_plan["spans"][0]
-    source_id = make_source_id(str(session))
-    existing = _existing_row(entry, "/different/front.mp4")
-    monkeypatch.setattr(
-        plan_module,
-        "write_clip_manifest",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("manifest rewritten")),
-    )
-
-    with pytest.raises(ValueError, match="conflicts"):
-        span_planner(item, config=config, reconciliation={source_id: {str(entry["episode_id"]): existing}})
+    make_session(root, "session-000", uri_pattern="camera/left.mp4")
+    config = make_config(root, tmp_path / "media", cameras={"front": "camera/front.mp4", "left": "camera/left.mp4"})
+    plans = span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config)
+    table = pa.Table.from_pylist(plans, schema=PLANNING_RESULT_SCHEMA)
+    assert table.num_rows == len({row["episode_id"] for row in plans}) == 3
+    assert all(len(row["sources"]) == 2 for row in plans)
 
 
 def test_a_missing_required_camera_refuses_the_whole_session(
@@ -220,8 +130,9 @@ def test_a_missing_optional_camera_leaves_the_session_planning(
 
     results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
 
-    assert [row["sensor_key"] for row in results] == ["front"]
-    assert all(span["planned_camera_keys"] == ["front"] for span in results[0]["spans"])
+    assert len(results) == 3
+    assert all([source["sensor_key"] for source in row["sources"]] == ["front"] for row in results)
+    assert all(row["episode"]["planned_camera_keys"] == ["front"] for row in results)
     assert not Path(plan_error_uri(config.output.path, "session-000")).exists()
 
 
@@ -254,10 +165,10 @@ def test_a_camera_missing_its_timeline_falls_back_to_container_pts_when_allowed(
 
     results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
 
+    assert len(results) == 2
     assert not Path(plan_error_uri(config.output.path, "session-000")).exists()
-    assert [row["sensor_key"] for row in results] == ["front"]
-    assert results[0]["spans"]
-    assert all(span["timestamp_source"] == "container_pts" for span in results[0]["spans"])
+    assert all([source["sensor_key"] for source in row["sources"]] == ["front"] for row in results)
+    assert all(row["episode"]["timestamp_source"] == "container_pts" for row in results)
 
 
 @pytest.mark.parametrize("fields", [["pts_ns", "eof_ns"], ["sof_ns", "moe_ns", "pts_ns"]])
@@ -274,10 +185,10 @@ def test_explicit_indexed_pts_precedes_a_sensor_clock(
 
     results = span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config)
 
-    assert len(results) == 1
-    assert results[0]["camera_alignment_field"] == "pts_ns"
-    assert results[0]["timeline_ns"][0] == 0
-    assert all(span["timestamp_source"] == "container_pts" for span in results[0]["spans"])
+    assert len(results) == 2
+    assert results[0]["sources"][0]["camera_alignment_field"] == "pts_ns"
+    assert results[0]["episode"]["start_ns"] == 0
+    assert all(row["episode"]["timestamp_source"] == "container_pts" for row in results)
 
 
 def test_a_camera_whose_container_pts_also_fails_is_an_open_sensor_failure(
@@ -344,10 +255,9 @@ def test_a_mixed_session_marks_the_whole_episode_container_pts(
     )
 
     assert not Path(plan_error_uri(config.output.path, "session-000")).exists()
-    assert sorted(row["sensor_key"] for row in results) == ["front", "left"]
-    for row in results:
-        assert row["spans"]
-        assert all(span["timestamp_source"] == "container_pts" for span in row["spans"])
+    assert len(results) == 2
+    assert all([source["sensor_key"] for source in row["sources"]] == ["front", "left"] for row in results)
+    assert all(row["episode"]["timestamp_source"] == "container_pts" for row in results)
 
 
 def test_every_camera_optional_and_absent_still_records_a_reason(
@@ -394,7 +304,7 @@ def test_an_mcap_sensor_narrows_the_planned_window(
 
     results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
 
-    spans = next(row for row in results if row["sensor_key"] == "front")["spans"]
+    spans = [row["episode"] for row in results]
     assert [span["start_ns"] - DEVICE_ORIGIN_NS for span in spans] == [0, _SECOND]
 
 
@@ -417,18 +327,19 @@ def test_an_mcap_sensor_is_planned_without_its_messages(
 
     results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
 
-    ego_plans = [row for row in results if row["result_kind"] == MCAP_PLAN]
-    assert len(ego_plans) == 1
-    assert ego_plans[0]["sensor_key"] == "ego"
-    assert ego_plans[0]["sensor_uri"] == str(ego)
-    assert ego_plans[0]["sensor_type"] == "egotrajectory"
-    assert ego_plans[0]["timeline_ns"] is None
+    for row in results:
+        ego_plans = [source for source in row["sources"] if source["sensor_key"] == "ego"]
+        assert len(ego_plans) == 1
+        assert ego_plans[0]["sensor_key"] == "ego"
+        assert ego_plans[0]["sensor_uri"] == str(ego)
+        assert ego_plans[0]["sensor_type"] == "egotrajectory"
+        assert "timeline_ns" not in ego_plans[0]
     # By value against the bounds themselves, not against the camera plan's span
     # list -- the planner hands both sensors the same list object, so comparing
     # the two is ``x == x`` and passes however the spans were built.
     assert [
         (span["start_ns"] - DEVICE_ORIGIN_NS, span["exclusive_end_ns"] - DEVICE_ORIGIN_NS)
-        for span in ego_plans[0]["spans"]
+        for span in [row["episode"] for row in results]
     ] == [
         (0, _SECOND),
         (_SECOND, 2 * _SECOND),
@@ -463,12 +374,14 @@ def test_an_imu_sensor_plans_alongside_egotrajectory(
 
     results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
 
-    mcap_plans = {row["sensor_key"]: row for row in results if row["result_kind"] == MCAP_PLAN}
-    assert set(mcap_plans) == {"ego", "imu"}
-    assert mcap_plans["ego"]["sensor_type"] == "egotrajectory"
-    assert mcap_plans["ego"]["sensor_uri"] == str(ego)
-    assert mcap_plans["imu"]["sensor_type"] == "imu"
-    assert mcap_plans["imu"]["sensor_uri"] == str(imu)
+    assert len(results) == 3
+    for row in results:
+        mcap_plans = {source["sensor_key"]: source for source in row["sources"] if source["sensor_type"] != "camera"}
+        assert set(mcap_plans) == {"ego", "imu"}
+        assert mcap_plans["ego"]["sensor_type"] == "egotrajectory"
+        assert mcap_plans["ego"]["sensor_uri"] == str(ego)
+        assert mcap_plans["imu"]["sensor_type"] == "imu"
+        assert mcap_plans["imu"]["sensor_uri"] == str(imu)
 
 
 def test_a_missing_required_mcap_sensor_refuses_the_session(
@@ -505,8 +418,8 @@ def test_a_missing_optional_mcap_sensor_leaves_the_cameras_planning(
 
     results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
 
-    assert [row["result_kind"] for row in results] == [CAMERA_PLAN]
-    assert len(results[0]["spans"]) == 3
+    assert len(results) == 3
+    assert all(row["episode"]["planned_sensor_keys"] == [] for row in results)
     assert not Path(plan_error_uri(config.output.path, "session-000")).exists()
 
 
@@ -530,7 +443,7 @@ def test_an_mcap_sensor_starting_late_moves_the_first_clip(
 
     results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
 
-    spans = next(row for row in results if row["sensor_key"] == "front")["spans"]
+    spans = [row["episode"] for row in results]
     assert [span["start_ns"] - DEVICE_ORIGIN_NS for span in spans] == [_SECOND // 2, _SECOND + _SECOND // 2]
 
 
@@ -632,9 +545,9 @@ def test_an_optional_sensor_that_is_present_is_planned_like_any_other(
 
     results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
 
-    assert [row["sensor_key"] for row in results if row["result_kind"] == MCAP_PLAN] == ["ego"]
+    assert all(row["episode"]["planned_sensor_keys"] == ["ego"] for row in results)
     # Still narrows the window, exactly as a required one does.
-    assert len(next(row for row in results if row["result_kind"] == CAMERA_PLAN)["spans"]) == 2
+    assert len(results) == 2
 
 
 def test_a_present_camera_that_cannot_be_read_refuses_the_session_even_when_optional(
@@ -680,38 +593,3 @@ def test_an_exact_pattern_reports_absence_as_absence(tmp_path: Path) -> None:
     resolved = resolve_sensor_pattern(str(tmp_path), "camera/front.mp4", session_paths=["camera/front.mp4"])
 
     assert resolved == f"{tmp_path}/camera/front.mp4"
-
-
-def test_a_changed_trajectory_source_conflicts_like_a_changed_camera(
-    tmp_path: Path,
-    make_session: Callable[..., Path],
-    make_ego_mcap: Callable[..., Path],
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-) -> None:
-    """A published episode is not canonical if its trajectory came from another file.
-
-    A wildcard resolves against the session's listing, so the same key and topic
-    can name a different artifact between runs. Reconciling on the cameras alone
-    would keep the trajectory cut from the old one under a canonical identity,
-    and nothing downstream could tell -- the episode id is geometry, and the
-    split contract digest covers the config rather than what it resolved to.
-    """
-    root = tmp_path / "recordings"
-    session = make_session(root, "session-000")
-    ego = make_ego_mcap(session)
-    config = make_config(root, tmp_path / "media", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
-    item = {"source_session_id": "session-000", "session_uri": str(session)}
-    plans = span_planner(item, config=config)
-    camera_plan = next(row for row in plans if row["result_kind"] == CAMERA_PLAN)
-    entry = camera_plan["spans"][0]
-    source_id = make_source_id(str(session))
-
-    # Same cameras, same geometry, same contract -- only the trajectory moved.
-    stale = _existing_row(entry, str(camera_plan["sensor_uri"]), "/elsewhere/egotrajectory.mcap")
-    with pytest.raises(ValueError, match="conflicts"):
-        span_planner(item, config=config, reconciliation={source_id: {str(entry["episode_id"]): stale}})
-
-    # And the unchanged one still reconciles, so the check is not simply refusing.
-    current = _existing_row(entry, str(camera_plan["sensor_uri"]), str(ego))
-    reconciled = span_planner(item, config=config, reconciliation={source_id: {str(entry["episode_id"]): current}})
-    assert any(row["result_kind"] == ALREADY_CANONICAL for row in reconciled)

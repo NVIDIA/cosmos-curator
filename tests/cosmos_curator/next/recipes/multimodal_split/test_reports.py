@@ -55,18 +55,24 @@ def test_write_plan_errors_names_the_stage_and_carries_every_failure(tmp_path: P
 
 def test_write_sensor_errors_writes_nothing_for_a_healthy_sensor(tmp_path: Path) -> None:
     """A sensor with no encode failures leaves no report behind to be listed."""
-    write_sensor_errors("session-000", "front", [], output_path=str(tmp_path), storage_profile="default")
+    write_sensor_errors(
+        "session-000", "front", [], clip_id="clip-a", output_path=str(tmp_path), storage_profile="default"
+    )
 
-    assert not Path(sensor_error_uri(str(tmp_path), "session-000", "front")).exists()
+    assert not Path(sensor_error_uri(str(tmp_path), "session-000", "front", "clip-a")).exists()
 
 
 def test_write_sensor_errors_names_the_sensor_that_failed(tmp_path: Path) -> None:
     """A sensor's report is written under its own name and carries its own failures."""
     failures = [failure("session-000", "left", None, "sample_and_encode", RuntimeError("encoder gave up"))]
 
-    write_sensor_errors("session-000", "left", failures, output_path=str(tmp_path), storage_profile="default")
+    write_sensor_errors(
+        "session-000", "left", failures, clip_id="clip-a", output_path=str(tmp_path), storage_profile="default"
+    )
 
-    written = json.loads(Path(sensor_error_uri(str(tmp_path), "session-000", "left")).read_text(encoding="utf-8"))
+    written = json.loads(
+        Path(sensor_error_uri(str(tmp_path), "session-000", "left", "clip-a")).read_text(encoding="utf-8")
+    )
     assert written["sensor_key"] == "left"
     assert written["failures"] == failures
 

@@ -16,14 +16,18 @@
 """Tests for S3 candidate session discovery against a recording fake client."""
 
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
+import tenacity
 from botocore.exceptions import ClientError
 
 from cosmos_curator.core.utils.storage.s3_client import S3Client
-from cosmos_curator.next.recipes.multimodal_split import discovery
+from cosmos_curator.next.recipes.multimodal_split import discovery as discovery_module
+from cosmos_curator.next.recipes.multimodal_split import storage as recipe_storage
 from cosmos_curator.next.recipes.multimodal_split.config import MultimodalSplitInputConfig
 from cosmos_curator.next.recipes.multimodal_split.discovery import discover_candidate_sessions
+from cosmos_curator.next.utils import storage as storage_utils
 
 # Keys under s3://example-bucket/recordings/. Sessions are the immediate child
 # prefixes; the loose manifest object and the deeper artifacts must be ignored.
@@ -95,6 +99,9 @@ class _FakeS3Client(S3Client):
 
     def download_object_as_bytes(self, uri: Any, chunk_size_bytes: int = 0) -> bytes:  # noqa: ANN401, ARG002
         self.downloaded.append(str(uri))
+        if str(uri) not in self.payloads:
+            error = _client_error("NoSuchKey", 404)
+            raise error
         return self.payloads[str(uri)]
 
 
@@ -102,7 +109,9 @@ class _FakeS3Client(S3Client):
 def fake_s3(monkeypatch: pytest.MonkeyPatch) -> _FakeS3Client:
     """Install a fake S3 client for every storage lookup discovery performs."""
     client = _FakeS3Client()
-    monkeypatch.setattr(discovery, "get_storage_client", lambda *_args, **_kwargs: client)
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(storage_utils, "get_storage_client", factory)
+    monkeypatch.setattr(discovery_module, "get_storage_client", factory)
     return client
 
 
@@ -181,7 +190,7 @@ def test_s3_session_id_list_is_read_and_joined_to_the_prefix(fake_s3: _FakeS3Cli
         "s3://example-bucket/recordings/session-c",
     ]
     assert fake_s3.paginate_calls == []
-    assert fake_s3.existence_checks == ["s3://example-bucket/sessions.txt"]
+    assert fake_s3.existence_checks == []
 
 
 @pytest.mark.usefixtures("fake_s3")
@@ -198,15 +207,17 @@ def test_s3_limit_is_applied_after_sorting() -> None:
     assert table.column("source_session_id").to_pylist() == ["session-a", "session-b"]
 
 
-def test_an_unavailable_s3_client_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Discovery never silently returns an empty selection when S3 is unreachable."""
-    monkeypatch.setattr(discovery, "get_storage_client", lambda *_args, **_kwargs: None)
+def test_s3_profile_failure_stops_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unusable profile fails discovery through the real client factory."""
+    error = ValueError("Profile selected not found")
+    monkeypatch.setattr("cosmos_curator.core.utils.storage.s3_client.get_s3_client_config", Mock(side_effect=error))
     config = MultimodalSplitInputConfig(
         mp4_index_uri="/index.lance", input_path_prefix="s3://example-bucket/recordings"
     )
 
-    with pytest.raises(TypeError, match="S3 client"):
+    with pytest.raises(ValueError, match="Profile selected not found") as caught:
         discover_candidate_sessions(config)
+    assert caught.value is error
 
 
 def test_s3_session_id_list_tolerates_a_utf8_byte_order_mark(fake_s3: _FakeS3Client) -> None:
@@ -231,10 +242,12 @@ def test_missing_s3_session_id_list_fails_fast_like_a_missing_local_one(fake_s3:
         session_id_list_path="s3://example-bucket/missing.txt",
     )
 
-    with pytest.raises(FileNotFoundError, match="Session ID list does not exist"):
+    with pytest.raises(ClientError, match="NoSuchKey") as caught:
         discover_candidate_sessions(config)
 
-    assert fake_s3.downloaded == []
+    assert fake_s3.downloaded == [config.session_id_list_path]
+    assert fake_s3.existence_checks == []
+    assert caught.value.__notes__ == [f"Cannot read session ID list: {config.session_id_list_path}"]
 
 
 def test_missing_s3_prefix_fails_instead_of_curating_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -244,7 +257,7 @@ def test_missing_s3_prefix_fails_instead_of_curating_nothing(monkeypatch: pytest
     from an empty result, and the run exits successfully having produced nothing.
     """
     client = _FakeS3Client()
-    monkeypatch.setattr(discovery, "get_storage_client", lambda *_args, **_kwargs: client)
+    monkeypatch.setattr(storage_utils, "get_storage_client", lambda *_args, **_kwargs: client)
     config = MultimodalSplitInputConfig(
         mp4_index_uri="/index.lance", input_path_prefix="s3://example-bucket/recordigns"
     )
@@ -256,7 +269,7 @@ def test_missing_s3_prefix_fails_instead_of_curating_nothing(monkeypatch: pytest
 def test_a_prefix_holding_only_loose_objects_is_an_empty_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     """A prefix that exists but has no child prefixes is empty, not missing."""
     client = _FakeS3Client(keys=("recordings/manifest.json",))
-    monkeypatch.setattr(discovery, "get_storage_client", lambda *_args, **_kwargs: client)
+    monkeypatch.setattr(storage_utils, "get_storage_client", lambda *_args, **_kwargs: client)
     config = MultimodalSplitInputConfig(
         mp4_index_uri="/index.lance", input_path_prefix="s3://example-bucket/recordings"
     )
@@ -269,7 +282,7 @@ def test_a_prefix_holding_only_loose_objects_is_an_empty_selection(monkeypatch: 
 def test_double_slash_keys_do_not_produce_an_empty_session_id(monkeypatch: pytest.MonkeyPatch) -> None:
     """A key with a doubled separator yields a blank child that must be dropped."""
     client = _FakeS3Client(keys=("recordings//stray.mp4", "recordings/session-a/imu.mcap"))
-    monkeypatch.setattr(discovery, "get_storage_client", lambda *_args, **_kwargs: client)
+    monkeypatch.setattr(storage_utils, "get_storage_client", lambda *_args, **_kwargs: client)
     config = MultimodalSplitInputConfig(
         mp4_index_uri="/index.lance", input_path_prefix="s3://example-bucket/recordings"
     )
@@ -282,19 +295,19 @@ def test_double_slash_keys_do_not_produce_an_empty_session_id(monkeypatch: pytes
 def _client_error(code: str, status: int) -> ClientError:
     return ClientError(
         {"Error": {"Code": code, "Message": "denied"}, "ResponseMetadata": {"HTTPStatusCode": status}},
-        "HeadObject",
+        "GetObject",
     )
 
 
 class _RefusingS3Client(_FakeS3Client):
-    """An S3 client whose HEAD on the session ID list is refused by the store."""
+    """An S3 client whose session-list read fails with a native store error."""
 
     def __init__(self, error: ClientError) -> None:
         super().__init__()
         self._error = error
 
-    def object_exists(self, dest: Any) -> bool:  # noqa: ANN401
-        self.existence_checks.append(str(dest))
+    def download_object_as_bytes(self, uri: Any, chunk_size_bytes: int = 0) -> bytes:  # noqa: ANN401, ARG002
+        self.downloaded.append(str(uri))
         raise self._error
 
 
@@ -310,48 +323,100 @@ def _list_config() -> MultimodalSplitInputConfig:
     ("code", "status"),
     [("404", 404), ("NotFound", 404), ("NoSuchKey", 200)],
 )
-def test_a_store_reporting_a_missing_list_by_key_code_is_a_missing_list(
+def test_missing_list_codes_propagate_without_retry(
     monkeypatch: pytest.MonkeyPatch,
     code: str,
     status: int,
 ) -> None:
-    """S3Client.object_exists maps only the literal "404", so key-level codes reach us raw.
+    """Missing-object responses retain their native type and list-file context."""
+    error = _client_error(code, status)
+    client = _RefusingS3Client(error)
+    monkeypatch.setattr(discovery_module, "get_storage_client", lambda *_args, **_kwargs: client)
 
-    An S3-compatible store answering NoSuchKey to a HEAD must still produce the
-    intended message rather than a bare ClientError.
-    """
-    client = _RefusingS3Client(_client_error(code, status))
-    monkeypatch.setattr(discovery, "get_storage_client", lambda *_args, **_kwargs: client)
-
-    with pytest.raises(FileNotFoundError, match="Session ID list does not exist"):
+    with pytest.raises(ClientError) as caught:
         discover_candidate_sessions(_list_config())
+    assert caught.value is error
+    assert caught.value.__notes__ == [f"Cannot read session ID list: {_list_config().session_id_list_path}"]
+    assert client.downloaded == [_list_config().session_id_list_path]
+    assert client.existence_checks == []
 
 
 @pytest.mark.parametrize(("code", "status"), [("403", 403), ("AccessDenied", 403)])
-def test_a_forbidden_list_reports_permissions_and_the_listbucket_ambiguity(
+def test_forbidden_list_read_preserves_native_error(
     monkeypatch: pytest.MonkeyPatch,
     code: str,
     status: int,
 ) -> None:
     """Without s3:ListBucket, AWS answers 403 for an object that merely does not exist."""
-    client = _RefusingS3Client(_client_error(code, status))
-    monkeypatch.setattr(discovery, "get_storage_client", lambda *_args, **_kwargs: client)
-
-    with pytest.raises(PermissionError, match="s3:ListBucket") as caught:
-        discover_candidate_sessions(_list_config())
-
-    assert "s3:GetObject" in str(caught.value)
-
-
-def test_an_unexpected_store_error_is_not_disguised_as_a_missing_list(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Only missing and forbidden are translated; everything else propagates unchanged."""
-    error = _client_error("InternalError", 500)
+    error = _client_error(code, status)
     client = _RefusingS3Client(error)
-    monkeypatch.setattr(discovery, "get_storage_client", lambda *_args, **_kwargs: client)
+    monkeypatch.setattr(discovery_module, "get_storage_client", lambda *_args, **_kwargs: client)
 
     with pytest.raises(ClientError) as caught:
         discover_candidate_sessions(_list_config())
 
     assert caught.value is error
+    assert caught.value.__notes__ == [f"Cannot read session ID list: {_list_config().session_id_list_path}"]
+    assert client.downloaded == [_list_config().session_id_list_path]
+    assert client.existence_checks == []
+
+
+def test_exhausted_list_read_preserves_native_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Temporary outages exhaust three attempts and retain their original exception."""
+    error = _client_error("InternalError", 500)
+    client = _RefusingS3Client(error)
+    monkeypatch.setattr(discovery_module, "get_storage_client", lambda *_args, **_kwargs: client)
+    monkeypatch.setattr(recipe_storage, "_STORAGE_RETRY_WAIT", tenacity.wait_none())
+
+    with pytest.raises(ClientError) as caught:
+        discover_candidate_sessions(_list_config())
+
+    assert caught.value is error
+    assert caught.value.__notes__ == [f"Cannot read session ID list: {_list_config().session_id_list_path}"]
+    assert client.downloaded == [_list_config().session_id_list_path] * 3
+    assert client.existence_checks == []
+    assert capfd.readouterr().err.count("Storage operation failed; retrying") == 2
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "s3://example-bucket/sessions.txt",
+        "s3://example-bucket/a%2Fb//sessions.txt",
+        "s3://example-bucket/sessions.txt//",
+    ],
+)
+def test_list_read_uses_selected_profile_without_existence_probe(
+    fake_s3: _FakeS3Client, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    """A successful read preserves literal object names and the configured profile."""
+    fake_s3.payloads[location] = b"session-a\n"
+    factory = Mock(return_value=fake_s3)
+    monkeypatch.setattr(discovery_module, "get_storage_client", factory)
+    config = _list_config().model_copy(update={"session_id_list_path": location})
+
+    table = discover_candidate_sessions(config, storage_profile="selected")
+
+    assert table.column("source_session_id").to_pylist() == ["session-a"]
+    assert fake_s3.downloaded == [location]
+    assert fake_s3.existence_checks == []
+    factory.assert_called_once_with(location, profile_name="selected")
+
+
+def test_temporary_list_read_failures_retry_then_succeed(
+    fake_s3: _FakeS3Client, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """The recipe retries transient reads without nesting the storage helper's retries."""
+    read = Mock(side_effect=[_client_error("InternalError", 500)] * 2 + [b"session-a\n"])
+    monkeypatch.setattr(fake_s3, "download_object_as_bytes", read)
+    monkeypatch.setattr(recipe_storage, "_STORAGE_RETRY_WAIT", tenacity.wait_none())
+
+    table = discover_candidate_sessions(_list_config())
+
+    assert table.column("source_session_id").to_pylist() == ["session-a"]
+    assert read.call_count == 3
+    assert fake_s3.existence_checks == []
+    assert capfd.readouterr().err.count("Storage operation failed; retrying") == 2

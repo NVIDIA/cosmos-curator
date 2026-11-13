@@ -214,10 +214,14 @@ curator_launch -- pixi run --as-is -e default python -m cosmos_curator.next.reci
   /config/multimodal-multicamera-split.yaml
 ```
 
+The split requires an absent or empty episode table. Use a fresh output path after canonical episodes have been
+published; session and episode reconciliation are deferred to CVC-1504.
+
 ## Inspect the split
 
 The split prints a JSON summary and fails if its episode accounting does not balance. Check `episodes_dropped`,
-`failures`, and `failures_by_category`; inspect detailed reports under `<output.path>/errors/`.
+`failures`, and `failures_by_category`. Episode creation reports are under
+`<output.path>/errors/<session_id>/<split_clip_id>/create_episode.<sensor_key>.json`; planning reports remain per session.
 Those reports are diagnostic history; interpret them alongside the current accounting and published rows.
 Record actual episode counts and source exclusions.
 

@@ -23,6 +23,7 @@ Usage::
 import argparse
 import json
 from collections import Counter
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from typing import Any, NamedTuple, cast
@@ -34,6 +35,7 @@ from ray.data.aggregate import Sum
 from ray.data.expressions import col
 
 from cosmos_curator.next.core.ray_runtime import (
+    configure_ray_data_eager_actor_autoscaling,
     configure_ray_data_progress,
     configure_ray_data_stability,
     ensure_ray_initialized,
@@ -41,38 +43,25 @@ from cosmos_curator.next.core.ray_runtime import (
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig, resolve_config
 from cosmos_curator.next.recipes.multimodal_split.discovery import discover_candidate_sessions
-from cosmos_curator.next.recipes.multimodal_split.identities import make_source_id
 from cosmos_curator.next.recipes.multimodal_split.lance_sink import (
     append_episode_fragment,
-    open_episode_table,
     open_or_create_episode_table,
 )
-from cosmos_curator.next.recipes.multimodal_split.plan import (
-    ALREADY_CANONICAL,
-    CAMERA_PLAN,
-    MCAP_PLAN,
-    remaining_episode_ids_batch,
-    span_planner_batch,
-)
+from cosmos_curator.next.recipes.multimodal_split.plan import plan_episodes_batch
 from cosmos_curator.next.recipes.multimodal_split.preflight import check_readable, check_writable
+from cosmos_curator.next.recipes.multimodal_split.processing import EpisodeSplitter
 from cosmos_curator.next.recipes.multimodal_split.publication import (
     PublicationSummary,
-    assemble_episode_group,
     stage_episode_batch,
+    write_episode_reports,
 )
-from cosmos_curator.next.recipes.multimodal_split.recovery import ReconciliationMap, read_reconciliation
-from cosmos_curator.next.recipes.multimodal_split.split import split_camera_batch, split_mcap_batch
-from cosmos_curator.next.recipes.multimodal_split.storage import list_error_reports, open_sensor_source
+from cosmos_curator.next.recipes.multimodal_split.storage import (
+    retry_storage,
+)
 
 
 def run_config(config: ResolvedMultimodalSplitConfig) -> dict[str, Any]:
-    """Plan every discovered session into clips, write them, and report what happened.
-
-    Discovery names the sessions, planning decides which spans every camera can
-    serve, and splitting walks each camera once to write them. The rows are
-    counted rather than collected: a driver that pulls every clip row back holds
-    the whole run in one process, and nothing here needs more than the count.
-    """
+    """Plan sessions, create complete episodes independently, and publish canonical rows."""
     started_at = monotonic()
     Mp4IndexLookup.open_required(config.input.mp4_index_uri, storage_profile=config.execution.storage_profile)
     sessions = discover_candidate_sessions(config.input, storage_profile=config.execution.storage_profile)
@@ -101,40 +90,21 @@ def run_config(config: ResolvedMultimodalSplitConfig) -> dict[str, Any]:
         uri=config.output.episodes_lance_uri,
         storage_profile=config.execution.storage_profile,
     )
-    source_ids = [make_source_id(str(location)) for location in sessions["session_uri"].to_pylist()]
-    # Read existing episode facts from one driver-pinned snapshot so planner
-    # workers do not open Lance.
-    reconciliation = read_reconciliation(episode_dataset, source_ids)
+    if episode_dataset.count_rows():
+        msg = f"Episode table {config.output.episodes_lance_uri} is populated; use a fresh output path"
+        raise ValueError(msg)
 
     ensure_ray_initialized()
     configure_ray_data_progress(progress=config.execution.progress)
+    configure_ray_data_eager_actor_autoscaling()
     configure_ray_data_stability(disable_high_memory_detector=True)
 
-    # Planning fans a session out to one row per camera; splitting turns each of
-    # those into that camera's clips. One lineage, and the driver is not part of
-    # it: the rows are counted in the same pass that sums their bytes, so a run
-    # of ten thousand sessions never assembles its clips in one process.
-    # Planning writes manifests for absent work, so materialize it before the
-    # tagged stream is consumed twice for encoding and skip accounting.
-    plans = plan_dataset(sessions, config, reconciliation=reconciliation).materialize()
-    already_canonical_plans = plans.filter(expr=col("result_kind") == ALREADY_CANONICAL)
-    camera_plans = plans.filter(expr=col("result_kind") == CAMERA_PLAN)
-    already_canonical = already_canonical_plans.count()
-    # Camera rows repeat each planned episode ID. De-duplicate within each
-    # block first to discard the large repeated plan payload, then globally
-    # group the projected IDs so Ray block shaping cannot inflate the count.
-    remaining_episode_ids = camera_plans.map_batches(
-        cast("Any", remaining_episode_ids_batch),
-        batch_format="pyarrow",
-        batch_size=None,
-    )
-    episodes_remaining = _count_unique_episode_ids(remaining_episode_ids)
-    episodes_planned = already_canonical + episodes_remaining
-    if episodes_remaining:
-        outcomes = clip_dataset(plans, config)
-        # Cache assembled results so publication's later consumers cannot replay
-        # splitting's media writes.
-        assembled = assembly_dataset(outcomes).materialize()
+    plans = plan_dataset(sessions, config)
+    # One streaming execution lets creation backpressure planning. Materialize only
+    # terminal results so accounting and publication cannot replay artifact writes.
+    assembled = clip_dataset(plans, config).materialize()
+    episodes_planned = assembled.filter(expr=col("assembly_status") != "planning_failure").count()
+    if assembled.count():
         publication = publish_assembled_episodes(assembled, config=config)
     else:
         publication = PublicationSummary(
@@ -142,28 +112,25 @@ def run_config(config: ResolvedMultimodalSplitConfig) -> dict[str, Any]:
             episodes_dropped=0,
             camera_clips_written=0,
             clip_bytes=0,
+            episodes_lance_version=int(episode_dataset.version),
         )
     validate_episode_accounting(
         episodes_planned=episodes_planned,
-        episodes_already_canonical=already_canonical,
         episodes_newly_published=publication.episodes_newly_published,
         episodes_dropped=publication.episodes_dropped,
     )
-    final_episode_dataset = open_episode_table(
-        uri=config.output.episodes_lance_uri,
-        storage_profile=config.execution.storage_profile,
-    )
-    final_lance_version = int(final_episode_dataset.version)
+    final_lance_version = publication.episodes_lance_version or int(episode_dataset.version)
 
-    failures = read_failures(config)
+    failures = summarize_failures(assembled)
     # A sample, not the set. One warning per failure buries the shape of a bad
     # run: a thousand lines say nothing about whether they are one cause or
     # twenty, and a run where every span was refused would print one line per
     # span. The counts say it; a few examples make it actionable.
     for entry in failures.examples:
         logger.warning(
-            "Failed for {} sensor {} at {}: {} ({})",
+            "Failed for {} episode {} sensor {} at {}: {} ({})",
             entry["source_session_id"],
+            entry.get("clip_id"),
             entry["sensor_key"],
             entry["start_ns"],
             entry["message"],
@@ -179,7 +146,6 @@ def run_config(config: ResolvedMultimodalSplitConfig) -> dict[str, Any]:
         "sensor_clips_written": publication.sensor_clips_written,
         "sensor_clip_bytes": publication.sensor_clip_bytes,
         "episodes_planned": episodes_planned,
-        "episodes_already_canonical": already_canonical,
         "episodes_newly_published": publication.episodes_newly_published,
         "episodes_dropped": publication.episodes_dropped,
         "failures": failures.total,
@@ -206,11 +172,10 @@ def run_config(config: ResolvedMultimodalSplitConfig) -> dict[str, Any]:
             ", ".join(f"{category}={count}" for category, count in sorted(errors_by_category.items())),
         )
     logger.info(
-        "Canonical episodes at {} v{}: planned={}, already_canonical={}, newly_published={}, dropped={}",
+        "Canonical episodes at {} v{}: planned={}, newly_published={}, dropped={}",
         config.output.episodes_lance_uri,
         final_lance_version,
         episodes_planned,
-        already_canonical,
         publication.episodes_newly_published,
         publication.episodes_dropped,
     )
@@ -245,27 +210,17 @@ def _format_bytes(total: int) -> str:
 def validate_episode_accounting(
     *,
     episodes_planned: int,
-    episodes_already_canonical: int,
     episodes_newly_published: int,
     episodes_dropped: int,
 ) -> None:
     """Require every independently planned episode to reach one terminal state."""
-    accounted = episodes_already_canonical + episodes_newly_published + episodes_dropped
+    accounted = episodes_newly_published + episodes_dropped
     if episodes_planned != accounted:
         msg = (
             f"Episode accounting mismatch: planned={episodes_planned}, "
-            f"already_canonical={episodes_already_canonical}, "
             f"newly_published={episodes_newly_published}, dropped={episodes_dropped}"
         )
         raise RuntimeError(msg)
-
-
-def _count_unique_episode_ids(episode_ids: ray.data.Dataset) -> int:
-    """Count episode IDs globally, independent of Ray block layout."""
-    # Exact by construction. Use distributed key grouping rather than
-    # CountDistinct's global unique-set accumulator because this value gates a
-    # hard post-publication accounting failure.
-    return int(episode_ids.groupby("split_clip_id").count().count())
 
 
 # Bytes per gibibyte, so the config's ``memory_gb`` maps to Ray's
@@ -280,24 +235,16 @@ _FAILURE_EXAMPLES = 5
 def plan_dataset(
     session_table: pa.Table,
     config: ResolvedMultimodalSplitConfig,
-    *,
-    reconciliation: ReconciliationMap | None = None,
 ) -> ray.data.Dataset:
-    """Fan sessions out to one planning task each, emitting a row per camera.
-
-    Takes the table discovery built rather than a list of dicts: from_arrow keeps
-    the sessions in Arrow the whole way, where from_items would materialize a
-    dict per session on the driver first.
-    """
+    """Return a lazy Ray Data plan with one planning task per session."""
     sessions: ray.data.Dataset = ray.data.from_arrow(session_table, override_num_blocks=session_table.num_rows)
     return sessions.map_batches(
-        cast("Any", span_planner_batch),
+        cast("Any", plan_episodes_batch),
         batch_format="pyarrow",
         batch_size=None,
         fn_kwargs={
             "config": config,
             "storage_profile": config.execution.storage_profile,
-            "reconciliation": reconciliation or {},
         },
         # Measured over S3: a planning task keeps 0.13 of a core busy, spending
         # 96% of its wall clock waiting on storage -- 0.29 on a local disk, which
@@ -309,52 +256,18 @@ def plan_dataset(
 
 
 def clip_dataset(plans: ray.data.Dataset, config: ResolvedMultimodalSplitConfig) -> ray.data.Dataset:
-    """Turn each planned camera into fixed-schema terminal outcomes.
-
-    A camera, not a session: a task now holds one decode rather than a whole
-    rig's twelve, which is a truer figure to declare. It is not more
-    parallelism, though: ``map_batches`` dispatches one task per block, and the
-    planner's per-camera rows stay inside their session's block, so a rig's
-    cameras are split one after another in the same task. Concurrency is the
-    session count either way.
-    ``execution.split_session.memory_gb`` is what Ray schedules on; unset,
-    Ray Data invents 2.4 GiB per CPU -- a number no one measured -- and caps the
-    run by that instead.
-    """
-    memory_gb = config.execution.split_session.memory_gb
-    fn_kwargs = {"config": config, "storage_profile": config.execution.storage_profile}
-    camera_clips = plans.filter(expr=col("result_kind") == CAMERA_PLAN).map_batches(
-        cast("Any", split_camera_batch),
+    """Stream four-episode groups into actors that return assembled metadata."""
+    resources = config.execution.create_episode
+    return plans.repartition(target_num_rows_per_block=1, strict=True).map_batches(
+        EpisodeSplitter,
         batch_format="pyarrow",
-        batch_size=None,
-        fn_kwargs=fn_kwargs,
-        memory=(None if memory_gb is None else int(memory_gb * _BYTES_PER_GIB)),
-    )
-    # Two stages rather than one branching on sensor type, because their costs
-    # have nothing in common: a camera decodes and re-encodes video, while an
-    # MCAP is copied or aligned from a handful of fixes. Scheduling both under
-    # the camera's memory reservation would
-    # price the cheap one at the expensive one's rate.
-    mcap_clips = plans.filter(expr=col("result_kind") == MCAP_PLAN).map_batches(
-        cast("Any", split_mcap_batch),
-        batch_format="pyarrow",
-        batch_size=None,
-        fn_kwargs=fn_kwargs,
-    )
-    # One terminal stream, because an episode is assembled from every artifact in
-    # it at once: grouping by clip has to see a clip's video and its trajectory
-    # in the same group or completeness cannot be decided.
-    return camera_clips.union(mcap_clips)
-
-
-def assembly_dataset(outcomes: ray.data.Dataset) -> ray.data.Dataset:
-    """Group current-run sensor outcomes into one terminal episode result."""
-    # Completeness belongs to the full planned camera set, so this episode-level
-    # shuffle is required; publishing camera outcomes directly could publish partial episodes.
-    return outcomes.groupby("split_clip_id").map_groups(
-        cast("Any", assemble_episode_group),
-        batch_format="pyarrow",
-        zero_copy_batch=True,
+        batch_size=1,
+        fn_constructor_kwargs={"config": config},
+        compute=ray.data.ActorPoolStrategy(
+            min_size=1, max_tasks_in_flight_per_actor=1, max_concurrent_calls_per_actor=1
+        ),
+        num_cpus=resources.num_cpus,
+        memory=(None if resources.memory_gb is None else int(resources.memory_gb * _BYTES_PER_GIB)),
     )
 
 
@@ -370,6 +283,12 @@ def publish_assembled_episodes(
     config: ResolvedMultimodalSplitConfig,
 ) -> PublicationSummary:
     """Stage complete rows on workers, commit serially, and total terminal accounting."""
+    assembled = assembled.map_batches(
+        cast("Any", write_episode_reports),
+        batch_format="pyarrow",
+        batch_size=64,
+        fn_kwargs={"output_path": config.output.path, "storage_profile": config.execution.storage_profile},
+    ).materialize()
     totals = assembled.aggregate(
         Sum("camera_clips_written"),
         Sum("camera_clip_bytes"),
@@ -397,103 +316,50 @@ def publish_assembled_episodes(
         },
     )
     published = 0
+    version = 0
     for batch in staged.iter_batches(prefetch_batches=0, batch_size=None, batch_format="pyarrow"):
         for result in cast("pa.Table", batch).to_pylist():
-            append_episode_fragment(
-                str(result["candidate_json"]),
-                uri=config.output.episodes_lance_uri,
-                storage_profile=config.execution.storage_profile,
-                attempts=_APPEND_ATTEMPTS,
+            version = retry_storage(
+                partial(
+                    append_episode_fragment,
+                    str(result["candidate_json"]),
+                    uri=config.output.episodes_lance_uri,
+                    storage_profile=config.execution.storage_profile,
+                    attempts=_APPEND_ATTEMPTS,
+                ),
+                attempts=None,
             )
             published += int(result["episode_count"])
     return PublicationSummary(
-        published, dropped, camera_clips_written, clip_bytes, sensor_clips_written, sensor_clip_bytes
+        published, dropped, camera_clips_written, clip_bytes, sensor_clips_written, sensor_clip_bytes, version
     )
 
 
 class FailureSummary(NamedTuple):
-    """What a run's planning failures amount to, without holding them all.
-
-    A count and a histogram are what a summary needs; the examples are what
-    makes them actionable. Collecting every failure row instead would put the
-    whole set in the driver, and the set is bounded by spans refused, not by
-    anything this process chose.
-    """
+    """Failure count, category counts, and a bounded sample of diagnostic records."""
 
     total: int
     by_category: dict[str, int]
     examples: tuple[dict[str, Any], ...]
 
 
-def read_failures(config: ResolvedMultimodalSplitConfig) -> FailureSummary:
-    """Total up every failure a run recorded, streaming them as they arrive.
-
-    Read back rather than carried on the row stream: the summary wants every
-    session's outcome, and a driver that drains the stream to get it is a second
-    consumer of the dataset the next stage reads.
-
-    Listed, then read. Reports are written only where something failed, so
-    asking each session for one is a request per session that misses whenever
-    the session was fine -- a million of them on a million-session run, to count
-    something usually zero. One listing of the errors tree names every report
-    there is, and only those are opened. It also means splitting's reports are
-    counted with planning's, since both live in that tree: a run that lost clips
-    to a bad camera no longer summarises as clean.
-    """
-    storage_profile = config.execution.storage_profile
-    reports = list_error_reports(config.output.path, storage_profile=storage_profile)
-    if not reports:
-        return FailureSummary(total=0, by_category={}, examples=())
-    read = ray.data.from_items([{"uri": uri} for uri in reports]).flat_map(
-        cast("Any", _read_report_failures),
-        fn_kwargs={"storage_profile": storage_profile},
-    )
+def summarize_failures(assembled: ray.data.Dataset) -> FailureSummary:
+    """Count current-run diagnostics from materialized outcomes, retaining five examples."""
     counted: Counter[str] = Counter()
     examples: list[dict[str, Any]] = []
     total = 0
-    # iter_rows streams block by block; take_all would assemble the lot first.
-    for row in read.iter_rows():
-        total += 1
-        counted[str(row["category"])] += 1
-        if len(examples) < _FAILURE_EXAMPLES:
-            examples.append(dict(row))
+    for row in assembled.select_columns(["failures_json"]).iter_rows():
+        for entry in json.loads(row["failures_json"] or "[]"):
+            total += 1
+            counted[str(entry["category"])] += 1
+            if len(examples) < _FAILURE_EXAMPLES:
+                examples.append(entry)
     return FailureSummary(total=total, by_category=dict(counted), examples=tuple(examples))
-
-
-def _read_report_failures(row: dict[str, Any], *, storage_profile: str) -> list[dict[str, Any]]:
-    """Read one report the listing found, and hand back the failures it holds.
-
-    Listed rather than guessed, so a read that finds nothing means the report
-    was removed between the listing and this call rather than that the session
-    was fine.
-    """
-    report = _read_json(str(row["uri"]), storage_profile=storage_profile)
-    if report is None:
-        return []
-    failures: list[dict[str, Any]] = report.get("failures", [])
-    return failures
-
-
-def _read_json(uri: str, *, storage_profile: str) -> dict[str, Any] | None:
-    """Read one JSON artifact, or nothing when it was never written."""
-    try:
-        with open_sensor_source(uri, storage_profile=storage_profile) as stream:
-            loaded: dict[str, Any] = json.loads(stream.read().decode("utf-8"))
-    except FileNotFoundError:
-        return None
-    except Exception as error:  # noqa: BLE001 -- a bad read is not an absent file, and must not read as one
-        # Absence is the ordinary case and says nothing. Anything else means a
-        # session's recorded failures are missing from the summary while the
-        # file that holds them is still on disk, so the count under-reports and
-        # only this line says why.
-        logger.warning("Could not read {}: {!r}; its failures are absent from this summary", uri, error)
-        return None
-    return loaded
 
 
 def main() -> None:
     """Run ``multimodal-split`` from a config file."""
-    parser = argparse.ArgumentParser(description="Split AV recording sessions into per-camera clips.")
+    parser = argparse.ArgumentParser(description="Plan AV sessions and create complete multimodal episodes.")
     parser.add_argument("config", type=Path, help="Path to a multimodal-split config YAML file.")
     parser.add_argument("--set", dest="overrides", action="append", default=[], help="Dotted config override.")
     args = parser.parse_args()

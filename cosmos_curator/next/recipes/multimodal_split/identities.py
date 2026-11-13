@@ -13,12 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stable identities for the ``multimodal-split`` recipe.
-
-What a clip is addressed by, and therefore what a rerun overwrites rather than
-duplicates. Separate from the stage that writes it so that changing how a clip
-is produced cannot quietly change where it lands.
-"""
+"""Stable source, clip, episode, and materialization identifiers."""
 
 from typing import Any
 
@@ -28,7 +23,7 @@ from cosmos_curator.next.recipes.multimodal_split.grids import clip_duration_ns
 from cosmos_curator.next.utils.identity import canonical_digest
 
 # Bump when output media semantics or layout change, so incompatible artifacts get new clip IDs.
-MEDIA_CONTRACT_VERSION = 4
+MEDIA_CONTRACT_VERSION = 5
 
 # Bump when logical episode identity rules change, so incompatible identities stay distinct.
 EPISODE_IDENTITY_VERSION = 1
@@ -49,10 +44,6 @@ EPISODE_IDENTITY_VERSION = 1
 # from cameras alone, so it cannot be said to satisfy a config that also asks for
 # a trajectory.
 #
-# Reconciliation refuses such a clip rather than re-planning it: an episode whose
-# identity matches but whose contract does not is a conflict, and
-# ``reconcile_planned_episode`` raises. So adding a sensor to a config that has
-# already published needs a new output path, not a rerun into the old one.
 # 6: ordered camera timestamp preferences replace the PTS fallback switch.
 SPLIT_CONTRACT_DIGEST_VERSION = 6
 
@@ -61,53 +52,15 @@ MATERIALIZATION_DIGEST_VERSION = 4
 
 
 def make_source_id(session_uri: str) -> str:
-    """Identify a session by where it is, not by what its directory is called.
-
-    A session ID is one directory name under the input prefix, so two datasets
-    can each hold a ``session-000`` and, named alone, would key the same clips
-    into the same place. The URI is what tells them apart, and matching
-    ``robot_action_split``, which digests a dataset root for the same reason,
-    keeps one convention across the recipes rather than three.
-
-    The cost is the contract's: a session that moves is a different source, so
-    copying a dataset to another prefix re-keys every clip it holds.
-    """
+    """Hash the session URI with trailing slashes removed; moving it changes its source ID."""
     return canonical_digest(session_uri.rstrip("/"))
 
 
 def make_clip_id(source_id: str, span: Span) -> str:
-    """Identify one aligned clip independently of run order, so a retry addresses the same object.
+    """Hash the source ID, span bounds, and media contract version.
 
-    Takes the session's ``source_id`` rather than its name, so the same
-    directory name under two input prefixes does not name the same clip; see
-    :func:`make_source_id`.
-
-    A clip is one session and one span of it, and its sensors are files inside it
-    rather than clips of their own. So the identity carries no sensor key: it
-    names the directory every sensor writes into, and the file name tells two
-    views apart. That is ``robot_action_split``'s ``span_group_id`` -- the moment,
-    shared across views -- and like it, this carries geometry alone.
-
-    Settings are deliberately absent. The rate a clip was sampled at, the encoder
-    it was written with, which cameras a rig had: all of them change the bytes,
-    and none of them change *which moment* this is. Folding them in meant
-    re-keying every clip in a dataset to change a bitrate, scattering two
-    encodings of one moment under two names.
-
-    What that gave up is a side effect the identity was never the right place to
-    provide: while settings were in the key, a rerun under new ones could not
-    land on the old media because it addressed a different object. It can now,
-    and the recipe has no overwrite contract to replace it -- ``output`` carries
-    a path and nothing else, and ``write_media`` replaces an object in place. So
-    rerunning into a populated path rewrites what it produces and leaves behind
-    whatever it no longer produces, such as a camera dropped from the config.
-    Making that safe is an overwrite-and-cleanup contract on ``output``, not a
-    property to recover by putting settings back in the key.
-
-    ``MEDIA_CONTRACT_VERSION`` is the lever for when the meaning of a clip
-    changes rather than its settings -- a fix to which frame a timestamp selects,
-    say. Bumping it re-keys every clip, so corrected media lands beside the old
-    rather than overwriting it in place.
+    All sensors in the interval share this clip ID. Encoding and sampling
+    settings are excluded.
     """
     return canonical_digest(
         {
@@ -133,7 +86,7 @@ def make_episode_id(source_id: str, span: Span) -> str:
 
 
 def make_split_contract_digest(config: ResolvedMultimodalSplitConfig) -> str:
-    """Bind the settings that define the camera-media transformation."""
+    """Hash result-defining camera, sensor, sampling, and encoding settings."""
     return canonical_digest(
         {
             "kind": "multimodal-av-split-contract",

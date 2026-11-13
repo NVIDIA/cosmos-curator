@@ -40,9 +40,24 @@ from botocore.exceptions import ClientError
 from s3transfer.utils import MAX_SINGLE_UPLOAD_SIZE
 
 from cosmos_curator.core.utils.storage.azure_client import AzurePrefix
-from cosmos_curator.core.utils.storage.s3_client import S3Client
+from cosmos_curator.core.utils.storage.s3_client import S3Client, S3Prefix
 from cosmos_curator.core.utils.storage.storage_client import UPLOAD_CHUNK_SIZE_BYTES, StoragePrefix
 from cosmos_curator.next.utils import storage
+
+
+def test_writes_reuse_supplied_clients_without_changing_conditional_creation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Injected clients preserve upload and conditional-create behavior."""
+    client = Mock(spec=S3Client)
+    client.s3 = Mock()
+    factory = Mock(side_effect=AssertionError("created another storage client"))
+    monkeypatch.setattr(storage, "get_storage_client", factory)
+
+    storage.write_media("s3://bucket/manifest.json", b"manifest", client=client)
+    assert storage.write_if_absent("s3://bucket/clip.mp4", b"video", client=client)
+
+    factory.assert_not_called()
+    client.upload_bytes.assert_called_once_with(S3Prefix("s3://bucket/manifest.json"), b"manifest")
+    client.s3.put_object.assert_called_once_with(Bucket="bucket", Key="clip.mp4", Body=b"video", IfNoneMatch="*")
 
 
 class _FakeDeleteClient:

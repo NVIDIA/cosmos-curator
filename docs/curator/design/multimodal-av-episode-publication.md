@@ -12,19 +12,75 @@ and prevents different views of the same interval from receiving inconsistent ep
 
 ## Background and use cases
 
-Configured sensors may be stored under different recorder paths. Planning resolves the sensors present in each
-session; an optional missing sensor is not part of its episodes. For each non-canonical span, `multimodal-split` emits
-one terminal outcome per planned camera or non-camera sensor.
+Driver discovery finds sessions and rejects a populated episode table before starting Ray. Ray Data runs two
+streaming stages, then publishes terminal metadata:
 
-Sensor outcomes do not append base rows independently. Publication groups them by `split_clip_id` and writes one
-episode row only when every planned camera and planned non-camera sensor has a successful outcome:
-
-```text
-independent sensor outcomes
-  front_left camera ──┐
-  front_wide camera ──┼──> assemble complete artifact set ──> one episodes.lance row
-  ego MCAP         ──┘
+```mermaid
+flowchart LR
+    D[Discover sessions] --> P["plan_episodes_batch"]
+    P -->|"Fan out: groups of up to 4 adjacent episodes"| S["EpisodeSplitter actor pool"]
+    S -->|"Complete / dropped episode metadata"| L[Publish Lance]
 ```
+
+1. **Plan.** Resolve participating sensors and indexed camera timelines, calculate common coverage, and pack up to
+   four adjacent episodes with identical sources together. Planning reads metadata, not camera packets. Plans are
+   transient, not recovery checkpoints. There is no global planning barrier: ready groups can start splitting while
+   another session is still planning.
+2. **Split.** One `EpisodeSplitter` owns all modalities for a group, including reads, splitting, uploads, and local
+   episode assembly. It reuses storage clients, a lazily pinned input manifest, and an LRU camera cache capped at the
+   configured camera count. Observed source size and planned timeline fingerprints are checked; failed setup is not
+   cached. Compatible camera receipts bypass encoding. Each camera shares a decoder pass across adjacent episodes.
+   GPS is aligned to the episode grid; IMU and egotrajectory retain source messages and the preceding boundary sample.
+   Assembly requires every planned sensor to succeed, plus the episode's `clip.json` manifest. An incomplete episode
+   is dropped, with successful sibling artifacts and failure details retained.
+
+The recipe's `camera_source.make_video_read_plan` includes keyframe preroll and decode dependencies and merges
+ranges separated by up to 64 KiB. The recipe's `camera_source.RangeReader` serves those ranges through a
+buffered file-like source in original file coordinates. Shared storage supplies the source size and byte-range
+opener, handling local/S3 access and response validation. The recipe closes each response and hands the proxy to
+the existing sensor API. A frame-index slice bounds the decoder's packet window, preserving original offsets and
+clocks, and flushes delayed B-frames at its end. Invalid later packet claims fall back to individual episode reads
+so a readable prefix survives. Input/decode failures reset the shared pass; transient storage failures retry up to three times for the
+affected clip without repeating successful siblings.
+
+A decoder thread feeds the encoding thread through two prefetched frames. Each encoded MP4 stays in a temporary
+local file through publication: the actor writes MP4/moov artifacts, then the create-only camera receipt. Upload
+retries reuse that file without re-encoding. Competing or ambiguous commits are checked; an acknowledged receipt
+commit needs no immediate read-back. Receipt comparison uses Arrow values rather than undefined null-buffer contents.
+Other modalities retain their existing MCAP write contract. Producer work is joined before closing its generator,
+including on encoder or decoder failure.
+
+Ray transports plans and terminal episode metadata. Compressed camera bytes, decoded frames, and encoded payloads
+stay inside the splitter; there is no sensor handoff or episode assembly shuffle. Complete and dropped results are
+materialized once, then complete episodes are staged in bounded Lance fragments and appended through the existing
+serial commit boundary.
+
+`execution.read_buffer_bytes` controls buffered camera reads, defaulting to 8 MiB. A two-frame queue adds roughly
+50 MiB for two 4K RGB frames, excluding frames currently consumed and codec-internal buffers. GPS, IMU, and
+egotrajectory still buffer one full MCAP source per group, with a 2 GiB input limit. Indexes, moov bytes, and codec
+state use additional memory; resource reservations and Ray backpressure are not process memory caps.
+
+Discovery, ordinary stream reads, client reuse, and transport-error classification
+also use shared storage helpers. Session selection, sensor matching, MP4 packet planning, and retry policy remain
+recipe-owned. The supported locations remain local paths, file URIs, and S3 URIs.
+
+Resource tuning is separate from output identity:
+
+- `execution.span_planner.num_cpus` reserves each session planner, defaulting to 0.125.
+- `execution.create_episode.num_cpus` defaults to 1.0 and `memory_gb` to null, reserving CPU and heap per splitter.
+  Ray grows the actor pool from current resources and backlog, with one in-flight call per actor and no fixed maximum.
+  CPU/heap admission bounds concurrent readers as part of the combined actor; it consumes no separate `curator_io` slot.
+
+Optional missing sensors are omitted from the planned set. Successful sibling artifacts remain available after an
+incomplete episode. Failure details travel with terminal outcomes; diagnostic error reports are persisted during
+publication with episode-specific paths. Reports are not completion checkpoints. Canonical publication retries
+transient storage failures and writes complete metadata without reopening every remote camera artifact.
+
+This version requires an absent or empty `episodes.lance`. Populated tables are rejected before media work and
+require a fresh output path. Session/episode reconciliation and Rong's checkpoint/recovery framework remain deferred
+to [CVC-1504](https://nvidia.atlassian.net/browse/CVC-1504). Compatible camera reuse before canonical publication does
+not establish cross-run completion. Sensor-specific MCAP indexing, range reads, and caching remain deferred; LiDAR
+is the driver for that future work.
 
 The published row has three complementary shapes:
 
@@ -152,16 +208,16 @@ inputs and are not another durable table.
 
 Each re-encoded MP4 is indexed from its own bytes. Its MP4 and decoder `moov` payload are published with
 conditional writes before `<camera>.mp4.index.lance` is atomically created with its complete single row.
-Overlapping attempts verify the winning receipt instead of appending rows. That committed index row is the
-per-camera completion receipt. The episode row becomes
-visible only after every planned camera has a complete index and every planned non-camera sensor has a complete
-receipt. Staging an episode verifies index bindings, media size, decoder-header availability, and the alignment grid.
+A successful Lance commit acknowledges publication without a receipt read-back. Competing creates and ambiguous
+commit responses resolve the winning receipt with bounded read-back retries instead of appending rows. That committed
+index row is the per-camera completion receipt. Episode assembly requires a consistent planning expectation and
+successful terminal descriptors for every planned camera and non-camera sensor. It validates those descriptors
+without reopening remote artifacts.
 
-Publication hashes the encoded local files incrementally and passes file paths to the shared conditional writer.
-Local copies and S3 uploads stream the payload. S3 files up to 5 GiB use one conditional PUT; larger files use
-multipart upload with 100 MiB parts and conditional completion, increasing part size to respect the part-count limit.
-Failed multipart attempts are aborted; conditional-write conflicts restart the upload. Payload buffers stay bounded
-even for `whole_session`; frame-index and timestamp metadata still scale with frame count.
+The splitter finalizes each encoded MP4 on local disk and publishes that file and its prepared output index directly.
+Decoded frames stay within the splitting process, and uploads stream from the local file with bounded memory,
+including in `whole_session` mode. Payload publication uses conditional writes and verifies existing bytes only on a
+collision.
 
 Each camera has a one-row manifest, avoiding a shared index-table commit bottleneck. Its schema extends
 `VIDEO_MANIFEST_SCHEMA` with non-null `alignment_timestamps_ns` and
@@ -170,7 +226,10 @@ Each camera has a one-row manifest, avoiding a shared index-table commit bottlen
 the source recording. The original source timestamps may repeat; the alignment grid must strictly increase.
 The manifest's `source_session_id` retains the original source session ID.
 Its `video_id` identifies the individual output MP4.
-`index_sha256` hashes the complete single-row index using an uncompressed Arrow IPC stream with the output schema.
+`index_sha256` hashes the complete single-row index as compact, sorted UTF-8 JSON with binary values encoded
+as hexadecimal strings and non-finite numbers rejected. Logical values determine the hash; Arrow chunking, null
+buffers, and Lance serialization do not. Media contract version 5 introduces this fingerprint and requires a fresh
+output root for older artifacts.
 
 A restart validates and reuses completed receipts without re-encoding. An attempt interrupted before index commit
 can replay media/header writes and index publication. Existing payloads are checked with a streaming SHA-256 comparison;
@@ -351,7 +410,7 @@ the bytes. It gives a consumer one compact binding to the complete published art
 published MP4, index record, or non-camera sensor MCAP changes.
 
 Canonical row presence alone does not prove that external objects remain intact. Byte verification requires reading
-the selected artifacts and comparing their stored hashes. Routine reads, staging, and reconciliation do not rehash
+the selected artifacts and comparing their stored hashes. Routine reads and staging do not rehash
 already-canonical media, so this contract enables detection, not automatic repair: a normal retry will not repair a
 damaged already-canonical artifact. Repair requires an explicit verification-and-repair workflow.
 
@@ -367,12 +426,12 @@ sidecars with indexed episode timing. Input camera indexes are required; timesta
 sidecars are not read or written.
 
 Split contract version 6 includes the ordered preferences. It replaces the former
-`allow_pts_fallback` setting and rejects reconciliation with outputs from earlier
+`allow_pts_fallback` setting and is incompatible with outputs from earlier
 split contracts; use a fresh output root.
 
 There is no in-place migration from the previous record or media contract. An existing
 `episodes.lance` table written under an older record schema fails schema validation, and older media
-contracts also conflict during reconciliation. Run this version against a fresh output root.
+contracts are also incompatible with current output indexes. Run this version against a fresh output root.
 
 ```text
 step_ns = 1_000_000_000.0 / sampling_fps
@@ -404,30 +463,22 @@ Ego clock and continues to support canonical `container_pts` episodes.
 
 ## Publication and recovery
 
-After non-empty discovery and storage preflight, the driver creates an absent table with zero rows or validates the
-existing table. It pins that finite Lance version and reads only reconciliation fields for the discovered source IDs.
-Workers receive an inert source-keyed mapping; planning workers do not open Lance.
+After non-empty discovery and storage preflight, the driver creates an absent table with zero rows or validates an
+existing table. A nonzero row count is rejected before Ray starts. There is no canonical-episode read, completion
+lookup, or skip path in planning or creation. Session and episode reconciliation belong to CVC-1504.
 
-For each planned logical episode:
+Source artifacts and indexed records must remain immutable during execution. Corrected inputs must use a new session
+location, and therefore a new source identity.
 
-1. An absent `episode_id` proceeds to manifest and planned sensor writes.
-2. An existing episode must match the record/media versions, split contract, sampling rate, timestamp source, and exact
-   sorted camera and non-camera sensor source mappings. A match emits one `already_canonical` accounting record and
-   touches no artifact path.
-3. An incompatible match fails before a manifest, MP4, or sensor MCAP is rewritten.
-
-Reconciliation assumes the required `input.mp4_index_uri` refers to immutable indexed records
-and resolved source artifacts remain immutable in place. Canonical reuse does not rehash those inputs.
-Corrected inputs must use a new session location, and therefore a new source identity.
-
-Each non-reconciled sensor emits exactly one current-run outcome per planned span. Both successes and failures carry the
+Each planned sensor emits exactly one current-run outcome per planned span. Both successes and failures carry the
 complete shared episode facts and expected row count. Successes additionally carry all artifact descriptors that apply
 to that sensor kind; a non-camera sensor has no MP4 index, so those descriptors are null for it. Durable
 error JSON supplies detailed failure category and message but does not veto a later successful current-run outcome.
 
-Assembly groups small outcomes by `split_clip_id`, compares the complete shared facts once, and requires exactly one
-outcome for every planned camera and every planned non-camera sensor. Duplicate, unexpected, or conflicting input is an
-internal contract error. A missing or failed sensor of either kind drops the episode without publishing a partial row.
+The splitter assembles outcomes locally for each episode. Assembly compares shared facts with the planning
+expectation and requires one logical outcome for every planned sensor. Identical replayed rows collapse; unexpected
+sensors or conflicting duplicates are internal contract errors. A missing or failed sensor of either kind drops the
+episode without publishing a partial row.
 Successful sibling artifacts remain available for diagnosis or retry. The splitter refuses an encode whose written row
 count differs from the planned grid before it emits a successful outcome.
 
@@ -436,14 +487,13 @@ idempotent by `episode_id`: an ambiguous response is resolved by reopening the t
 committed, retrying when none are present, and failing on partial presence. Earlier committed fragments survive a later
 fragment failure.
 
-The supported consistency model has one `multimodal-split` base-row publisher. A fully reconciled rerun stages no rows,
-writes no artifacts, and does not advance the Lance version. The materialized plan independently counts one skip row
-per canonical episode and the unique remaining `split_clip_id` values projected from camera plans. After publication,
-the pipeline verifies:
+The supported consistency model has one `multimodal-split` base-row publisher. Reruns against a populated episode
+table are rejected. Creation enforces exactly one matching complete or dropped result for every planned episode.
+Terminal results are materialized once for accounting and publication, so neither consumer re-executes planning or
+artifact writes. After publication, the pipeline verifies:
 
 ```text
-episodes_planned =
-  episodes_already_canonical + episodes_newly_published + episodes_dropped
+episodes_planned = episodes_newly_published + episodes_dropped
 ```
 
 ## Downstream extension seam
@@ -484,6 +534,12 @@ Lance result update. Captions are not required for video embedding. The
 
 ## Configuration and boundaries
 
+Terminal failures are logged when their stage produces them. Planning failures, including sessions that produce no
+episodes, also travel through the processing graph as diagnostic control rows. Completion counts current-run failures
+from materialized outcomes; it does not list or reread newly written reports. Error JSON remains available for
+diagnosis. The final table version comes from the acknowledged episode commit or the original empty table when
+nothing was appended.
+
 Canonical publication does not bump the configuration schema. It is an unconditional completion step of version 1:
 existing configs remain valid, always use `<output.path>/episodes.lance`, and have no publication setting or opt-out.
 
@@ -502,16 +558,15 @@ Local input and output locations may be written as bare filesystem paths,
 `file:///...` URIs, or `file://localhost/...` URIs. Storage preflight resolves
 those forms through the shared local-URI boundary before checking the input
 directory or creating the temporary output probe; diagnostics retain the
-original configured location. Completion reporting uses the same boundary when
-it lists and opens persisted failure reports, so a `file://` output cannot be
-summarized as clean merely because its URI text is not a filesystem path. The
+original configured location. Persisted diagnostic objects use the same boundary. The
 open boundary resolves `file://localhost/...` itself rather than relying on a
 dependency that only handles the empty-authority form. A `file://` URI with any
 other authority is refused because it does not name a path on the local machine.
 
 The Lance URI is always `<output.path>/episodes.lance`; there is no location override or publication tuning surface.
 The invocation succeeds only after canonical publication succeeds. Artifacts committed before a publication failure
-remain available for retry and diagnosis.
+remain available for diagnosis. If any canonical rows were committed, a subsequent run requires a fresh output path;
+automatic reconciliation is deferred to CVC-1504.
 
 The contract does not migrate incompatible base schemas or artifacts from earlier record or media contracts, coordinate
 concurrent base publishers, proactively detect out-of-band artifact replacement without a reader verifying the stored
@@ -520,8 +575,8 @@ canonical row.
 
 ## Implementation ownership
 
-`multimodal_split.plan` owns synchronized span facts and pre-write reconciliation decisions. `split` retains the
-sensor-per-task processing while emitting complete terminal receipts. `output_index` owns output MP4 indexing,
+`multimodal_split.plan` owns synchronized span facts and resolved source references. `split` retains the
+per-sensor processing within one group worker and emits a locally validated result for every episode. `output_index` owns output MP4 indexing,
 conditional payload publication, index receipts, and downstream frame/timestamp reads.
 `records` owns the episode schema, construction invariants, and exact camera resolver. `publication` owns
 engine-neutral complete-artifact-set assembly and fragment staging; the `pipeline` driver owns bounded Ray batching,

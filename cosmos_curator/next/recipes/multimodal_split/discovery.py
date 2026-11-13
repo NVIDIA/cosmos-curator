@@ -33,21 +33,15 @@ so the splitting stage can join artifact patterns onto them without converting
 anything first.
 """
 
-import os
-from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from functools import partial
 
 import pyarrow as pa
 import pyarrow.compute as pc
-from botocore.exceptions import ClientError
 
-from cosmos_curator.core.utils.storage.s3_client import S3Client, S3Prefix, is_s3path
-from cosmos_curator.core.utils.storage.storage_utils import (
-    get_storage_client,
-    list_child_directories,
-    read_text,
-)
+from cosmos_curator.core.utils.storage.storage_utils import get_storage_client, read_text
 from cosmos_curator.next.recipes.multimodal_split.config import MultimodalSplitInputConfig
+from cosmos_curator.next.recipes.multimodal_split.storage import retry_storage
+from cosmos_curator.next.utils.storage import artifact_uri, list_child_names, storage_root
 
 CANDIDATE_SESSION_SCHEMA = pa.schema(
     [
@@ -59,14 +53,6 @@ CANDIDATE_SESSION_SCHEMA = pa.schema(
 _RESERVED_SESSION_IDS = frozenset({".", ".."})
 _UTF8_BOM = "\ufeff"
 _URI_SEPARATOR = pa.scalar("/", type=pa.large_string())
-
-# ``head_object`` reports a missing key as the bare status code because a HEAD
-# response carries no body to parse a code from; S3-compatible stores are less
-# consistent, so the documented key-level codes are accepted too.
-_MISSING_OBJECT_CODES = frozenset({"404", "NotFound", "NoSuchKey"})
-_FORBIDDEN_OBJECT_CODES = frozenset({"403", "AccessDenied", "AllAccessDisabled"})
-_HTTP_NOT_FOUND = 404
-_HTTP_FORBIDDEN = 403
 
 
 def discover_candidate_sessions(
@@ -90,7 +76,7 @@ def discover_candidate_sessions(
 
     A candidate is not guaranteed to be a distinct recording. Local listing
     follows symlinks, so a ``latest -> session-a`` convention produces two
-    candidates for one recording; see ``_list_local_child_session_ids``. A caller
+    candidates for one recording; see ``storage_utils.list_child_directories``. A caller
     that must not process a recording twice should deduplicate by resolved target
     rather than assuming session IDs are one-to-one with recordings.
 
@@ -107,7 +93,7 @@ def discover_candidate_sessions(
 
     Raises:
         FileNotFoundError: If a listed local prefix does not exist, a listed S3
-            prefix holds no objects, or the session ID list does not exist.
+            prefix holds no objects, or a local session ID list does not exist.
         NotADirectoryError: If a local prefix names a file instead of a directory.
         ValueError: If a session ID is not a single immediate child name or is not
             valid UTF-8.
@@ -126,34 +112,10 @@ def discover_candidate_sessions(
 
 def _build_candidate_session_table(session_ids: list[str], input_path_prefix: str) -> pa.Table:
     """Join canonical session IDs onto the prefix without a Python object per session."""
-    base = pa.scalar(_session_uri_base(input_path_prefix), type=pa.large_string())
+    base = pa.scalar(storage_root(input_path_prefix), type=pa.large_string())
     ids = pa.array(session_ids, type=pa.large_string())
     uris = pc.binary_join_element_wise(base, ids, _URI_SEPARATOR)
     return pa.Table.from_arrays([ids, uris], schema=CANDIDATE_SESSION_SCHEMA)
-
-
-def _session_uri_base(input_path_prefix: str) -> str:
-    """Return the location that session IDs are appended to.
-
-    Local prefixes stay filesystem paths rather than becoming ``file://`` URIs so
-    that a ``session_uri`` can be handed straight to the sensor library, which
-    parses no URI scheme; emitting one would turn a forgotten conversion
-    downstream into a decode failure on media that is present on disk. They are
-    resolved to absolute paths because Ray workers do not share the driver's
-    working directory.
-
-    Trailing slashes are dropped so the join adds exactly one separator. Both a
-    bucket root (``s3://bucket/``) and a filesystem root (``/``) reduce correctly.
-    """
-    if is_s3path(input_path_prefix):
-        base = S3Prefix(input_path_prefix).path
-    else:
-        # ``abspath`` rather than ``resolve``: absolute is required because Ray
-        # workers do not share the driver's working directory, but resolving
-        # symlinks is not. A recording root is frequently a symlink or autofs
-        # mount, and the workers know it by that name, not by its target.
-        base = os.path.abspath(_local_path(input_path_prefix))  # noqa: PTH100
-    return base.removesuffix("/")
 
 
 def _validate_session_id(session_id: str) -> str:
@@ -178,113 +140,25 @@ def _validate_session_id(session_id: str) -> str:
 
 
 def _list_child_session_ids(input_path_prefix: str, *, storage_profile: str) -> list[str]:
-    """List the immediate children of the prefix, without descending into them."""
-    if is_s3path(input_path_prefix):
-        return _list_s3_child_session_ids(input_path_prefix, storage_profile=storage_profile)
-    return _list_local_child_session_ids(input_path_prefix)
-
-
-def _list_local_child_session_ids(input_path_prefix: str) -> list[str]:
-    """List the immediate child directories of a local prefix.
-
-    The listing itself, including its symlink semantics, is
-    :func:`list_child_directories`. This wrapper only restates its errors in
-    terms of the config field the prefix came from.
-    """
+    """List immediate session names without inspecting their artifacts."""
     try:
-        return list_child_directories(_local_path(input_path_prefix))
-    except FileNotFoundError as exc:
-        msg = f"Input path prefix does not exist: {input_path_prefix}"
-        raise FileNotFoundError(msg) from exc
-    except NotADirectoryError as exc:
-        msg = f"Input path prefix is not a directory: {input_path_prefix}"
-        raise NotADirectoryError(msg) from exc
-
-
-def _list_s3_child_session_ids(input_path_prefix: str, *, storage_profile: str) -> list[str]:
-    """List the immediate child prefixes of an S3 prefix.
-
-    The delimited listing itself, including why a prefix holding no keys is an
-    error rather than an empty result, is
-    :meth:`S3Client.list_child_prefixes`. This wrapper only restates that error
-    in terms of the config field the prefix came from.
-    """
-    prefix = S3Prefix(input_path_prefix)
-    client = _require_s3_client(prefix.path, storage_profile=storage_profile)
-    try:
-        return client.list_child_prefixes(prefix)
-    except FileNotFoundError as exc:
+        return list_child_names(input_path_prefix, profile_name=storage_profile)
+    except FileNotFoundError as error:
         msg = f"Input path prefix does not exist or contains no objects: {input_path_prefix}"
-        raise FileNotFoundError(msg) from exc
-
-
-def _remote_object_exists(client: S3Client, prefix: S3Prefix, location: str) -> bool:
-    """Probe an object, translating the store's refusals into a usable error.
-
-    ``S3Client.object_exists`` maps only the literal code ``"404"`` to ``False``
-    and re-raises everything else, so a permissions problem or an S3-compatible
-    store that answers ``NoSuchKey`` to a HEAD would surface as a raw
-    ``ClientError`` instead of the intended "list does not exist" message.
-
-    A 403 is reported as a permissions error rather than a missing object, but
-    the message says both: without ``s3:ListBucket`` on the bucket, AWS answers
-    403 for an object that merely does not exist, so the two are genuinely
-    indistinguishable from the caller's side.
-    """
-    try:
-        return client.object_exists(prefix)
-    except ClientError as exc:
-        error = exc.response.get("Error", {})
-        code = str(error.get("Code", ""))
-        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        if code in _MISSING_OBJECT_CODES or status == _HTTP_NOT_FOUND:
-            return False
-        if code in _FORBIDDEN_OBJECT_CODES or status == _HTTP_FORBIDDEN:
-            msg = (
-                f"Access denied reading {location}. The credentials may lack s3:GetObject on it, "
-                f"or it may not exist and the credentials lack s3:ListBucket on the bucket, which "
-                f"makes a missing object indistinguishable from a forbidden one."
-            )
-            raise PermissionError(msg) from exc
-        raise
-
-
-def _require_s3_client(location: str, *, storage_profile: str) -> S3Client:
-    """Return the client for a location the caller has already read as remote.
-
-    Callers check the scheme before reaching this, and that order matters:
-    ``get_storage_client`` answers ``None`` both for a local path and for a
-    remote one it could not build a client for. Dispatching on the client alone
-    would collapse those, turning an unreachable bucket into a walk of a
-    directory that was never local -- which finds nothing, and reports a
-    recording that is absent rather than a credential that is.
-    """
-    client = get_storage_client(location, profile_name=storage_profile)
-    if not isinstance(client, S3Client):
-        msg = f"Could not create an S3 client for {location}"
-        raise TypeError(msg)
-    return client
+        raise FileNotFoundError(msg) from error
+    except NotADirectoryError as error:
+        msg = f"Input path prefix is not a directory: {input_path_prefix}"
+        raise NotADirectoryError(msg) from error
 
 
 def _read_session_id_list(session_id_list_path: str, *, storage_profile: str) -> list[str]:
-    """Read a newline-delimited UTF-8 file of session IDs."""
-    if is_s3path(session_id_list_path):
-        prefix = S3Prefix(session_id_list_path)
-        client = _require_s3_client(prefix.path, storage_profile=storage_profile)
-        # ``read_text`` retries with backoff, which is right for a transient read
-        # fault but turns a mistyped list path into a multi-minute stall. A single
-        # HEAD keeps that failure as fast and as clear as the local one.
-        if not _remote_object_exists(client, prefix, session_id_list_path):
-            msg = f"Session ID list does not exist: {session_id_list_path}"
-            raise FileNotFoundError(msg)
-        return _parse_session_id_list(read_text(prefix, client=client))
-
-    path = _local_path(session_id_list_path)
+    """Read newline-delimited session IDs without probing session artifacts."""
     try:
-        contents = path.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
-        msg = f"Session ID list does not exist: {session_id_list_path}"
-        raise FileNotFoundError(msg) from exc
+        client = get_storage_client(session_id_list_path, profile_name=storage_profile)
+        contents = retry_storage(partial(read_text, artifact_uri(session_id_list_path), client=client, max_attempts=1))
+    except Exception as error:
+        error.add_note(f"Cannot read session ID list: {session_id_list_path}")
+        raise
     return _parse_session_id_list(contents)
 
 
@@ -302,25 +176,3 @@ def _parse_session_id_list(contents: str) -> list[str]:
     into two that match nothing. Trailing ``\r`` is removed by the strip below.
     """
     return [stripped for line in contents.removeprefix(_UTF8_BOM).split("\n") if (stripped := line.strip())]
-
-
-def _local_path(location: str) -> Path:
-    """Return the filesystem path for a local path or ``file://`` URI."""
-    if location.startswith("file://"):
-        return _file_uri_to_path(location)
-    return Path(location).expanduser()
-
-
-def _file_uri_to_path(uri: str) -> Path:
-    parsed = urlsplit(uri)
-    if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"} or not parsed.path:
-        msg = f"Unsupported local file URI: {uri}"
-        raise ValueError(msg)
-    if parsed.query or parsed.fragment:
-        # The config validator rejects these, but only for what it was handed.
-        # Without the check here, an unencoded '#' or '?' reaching this function by
-        # any other route silently truncates the path -- ``file:///data/my#dir``
-        # would list ``/data/my`` -- rather than failing.
-        msg = f"Local file URI {uri} contains an unencoded '?' or '#'; percent-encode them as %3F and %23"
-        raise ValueError(msg)
-    return Path(unquote(parsed.path))

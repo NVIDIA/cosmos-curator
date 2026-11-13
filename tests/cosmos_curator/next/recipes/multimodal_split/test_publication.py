@@ -15,11 +15,25 @@
 
 """Tests for complete-camera episode assembly."""
 
+from pathlib import Path
+from typing import Any
+
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.next.recipes.multimodal_split.publication import assemble_episode_group, stage_episode_batch
-from cosmos_curator.next.recipes.multimodal_split.split import SENSOR_OUTCOME_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split import output_index
+from cosmos_curator.next.recipes.multimodal_split.contracts import SENSOR_OUTCOME_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.lance_sink import (
+    append_episode_fragment,
+    open_or_create_episode_table,
+)
+from cosmos_curator.next.recipes.multimodal_split.publication import (
+    ASSEMBLY_RESULT_SCHEMA,
+    assemble_sensor_outcomes,
+    stage_episode_batch,
+)
+
+from .conftest import assemble_outcomes
 
 
 def _outcome(
@@ -71,7 +85,22 @@ def _outcome(
 
 def _assemble(rows: list[dict[str, object]]) -> dict[str, object]:
     table = pa.Table.from_pylist(rows, schema=SENSOR_OUTCOME_SCHEMA)
-    return assemble_episode_group(table).to_pylist()[0]
+    return assemble_outcomes(table).to_pylist()[0]
+
+
+@pytest.mark.parametrize("defect", ["missing", "conflicting", "nonterminal"])
+def test_assembly_requires_a_consistent_planning_expectation(defect: str) -> None:
+    """Sensor outcomes cannot invent or replace the episode's planned artifact set."""
+    rows = [_outcome("front"), _outcome("left")]
+    expectation = {**rows[0], "sensor_type": "expectation", "sensor_key": "", "status": "expected"}
+    expected_error = "consistent planning expectation"
+    if defect == "conflicting":
+        rows += [expectation, {**expectation, "planned_camera_keys": ["front"]}]
+    elif defect == "nonterminal":
+        rows.append({**expectation, "status": "success"})
+        expected_error = "Invalid episode expectation status"
+    with pytest.raises(ValueError, match=expected_error):
+        assemble_sensor_outcomes(pa.Table.from_pylist(rows, schema=SENSOR_OUTCOME_SCHEMA))
 
 
 def test_receipt_order_does_not_change_the_canonical_episode() -> None:
@@ -106,13 +135,13 @@ def test_malformed_camera_groups_fail_instead_of_being_reconciled(defect: str) -
     """Only an exact, internally consistent planned camera set is accepted."""
     rows = [_outcome("front"), _outcome("left")]
     if defect == "duplicate":
-        rows[1] = _outcome("front")
+        rows[1] = {**_outcome("front"), "media_sha256": "b" * 64}
     elif defect == "unexpected":
         rows[1]["sensor_key"] = "rear"
     else:
         rows[1]["source_session_location"] = "/different/session"
 
-    expected = {"duplicate": "duplicate", "unexpected": "unexpected", "conflicting": "conflicting"}[defect]
+    expected = {"duplicate": "Conflicting outcomes", "unexpected": "Unexpected", "conflicting": "conflict"}[defect]
     with pytest.raises(ValueError, match=expected):
         _assemble(rows)
 
@@ -143,6 +172,34 @@ def test_staging_rejects_mixed_assembly_states_before_writing() -> None:
 
     with pytest.raises(ValueError, match=r"assembly states.*complete.*dropped"):
         stage_episode_batch(batch, uri="/unused", storage_profile="default")
+
+
+def test_large_publication_batch_does_not_reopen_camera_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Packing 372 verified episodes writes metadata without 4,464 remote artifact checks."""
+    camera_keys = [f"camera-{index:02}" for index in range(12)]
+    episodes = []
+    for index in range(372):
+        rows = [_outcome(key) for key in camera_keys]
+        for row in rows:
+            row.update(episode_id=f"episode-{index}", split_clip_id=f"clip-{index}", planned_camera_keys=camera_keys)
+        episodes.append(_assemble(rows))
+
+    def unexpected_read(*_args: Any, **_kwargs: Any) -> None:  # noqa: ANN401 -- refuse any artifact lookup
+        pytest.fail("Publication must use the verified creation result without reopening artifacts")
+
+    monkeypatch.setattr(output_index, "find_output_index", unexpected_read)
+    uri = str(tmp_path / "episodes.lance")
+    table = open_or_create_episode_table(uri=uri, storage_profile="default")
+    staged = stage_episode_batch(
+        pa.Table.from_pylist(episodes, schema=ASSEMBLY_RESULT_SCHEMA), uri=uri, storage_profile="default"
+    ).to_pylist()
+    assert len(staged) == 1
+    assert staged[0]["episode_count"] == 372
+    assert table.count_rows() == 0
+    append_episode_fragment(staged[0]["candidate_json"], uri=uri, storage_profile="default", attempts=3)
+    assert open_or_create_episode_table(uri=uri, storage_profile="default").count_rows() == 372
 
 
 def _sensor_rows(*, planned: list[str], received: list[str]) -> list[dict[str, object]]:
@@ -188,16 +245,14 @@ def test_a_failed_sensor_outcome_drops_the_episode() -> None:
 
 @pytest.mark.parametrize("defect", ["duplicate", "unexpected"])
 def test_malformed_sensor_groups_fail_instead_of_being_reconciled(defect: str) -> None:
-    """A sensor set that is not the planned one is a broken stream, not an outcome.
-
-    Short is ordinary and drops the episode. A key nobody planned, or one
-    delivered twice, means the outcome stream itself is wrong, and publishing
-    from it would put an artifact on an episode that never asked for it.
-    """
+    """Unexpected sensors and conflicting replays cannot enter a canonical episode."""
     received = ["ego", "ego"] if defect == "duplicate" else ["rear"]
 
-    with pytest.raises(ValueError, match=defect):
-        _assemble(_sensor_rows(planned=["ego"], received=received))
+    rows = _sensor_rows(planned=["ego"], received=received)
+    if defect == "duplicate":
+        rows[-1]["media_sha256"] = "b" * 64
+    with pytest.raises(ValueError, match="Conflicting outcomes" if defect == "duplicate" else "Unexpected"):
+        _assemble(rows)
 
 
 def test_a_non_canonical_planned_sensor_set_is_refused() -> None:

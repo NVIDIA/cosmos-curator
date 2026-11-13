@@ -15,7 +15,6 @@
 
 """Consume real mp4-index output without a Ray cluster or a second video index."""
 
-import json
 import struct
 from collections.abc import Callable
 from pathlib import Path
@@ -33,15 +32,20 @@ from cosmos_curator.core.sensors.sensors import streaming_camera_sensor
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import VIDEO_MANIFEST_SCHEMA, make_video_id
 from cosmos_curator.next.recipes.mp4_index.processing import process_one_video, result_table
-from cosmos_curator.next.recipes.multimodal_split import plan, split
+from cosmos_curator.next.recipes.multimodal_split import plan, processing
 from cosmos_curator.next.recipes.multimodal_split.config import (
     MultimodalSplitInputConfig,
     ResolvedMultimodalSplitConfig,
 )
 from cosmos_curator.next.recipes.multimodal_split.identities import make_split_contract_digest
-from cosmos_curator.next.recipes.multimodal_split.split import split_session
+from cosmos_curator.next.recipes.multimodal_split.index_input import timeline_sha256
 
-from .conftest import DEVICE_ORIGIN_NS, selected_source_timestamps
+from .conftest import (
+    DEVICE_ORIGIN_NS,
+    selected_source_timestamps,
+    sensor_plans,
+    split_sensor,
+)
 
 
 @pytest.fixture
@@ -86,7 +90,7 @@ def _config(
 
 
 def _plan(session: Path, config: ResolvedMultimodalSplitConfig) -> list[dict[str, Any]]:
-    return plan.span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config)
+    return sensor_plans({"source_session_id": session.name, "session_uri": str(session)}, config=config)
 
 
 def _forbid_direct_index(*_args: object, **_kwargs: object) -> None:
@@ -132,9 +136,9 @@ def test_indexed_eof_drives_planning_and_playable_clips(
     config = _config(make_config, session, manifest)
     plans = _plan(session, config)
     assert len(plans) == 1
-    assert plans[0]["timeline_ns"] == times
+    assert plans[0]["timeline_sha256"] == timeline_sha256(np.asarray(times, dtype=np.int64))
     assert plans[0]["spans"][0]["timestamp_source"] == "sensor"
-    outcomes = split_session(plans[0], config=config)
+    outcomes = split_sensor(plans[0], config=config)
     assert len(outcomes) == 2
     assert all(item["status"] == "success" for item in outcomes)
     for item in outcomes:
@@ -167,7 +171,7 @@ def test_selected_camera_clock_drives_planning_decoding_and_provenance(
         whole_session=True,
     )
 
-    plans = pa.Table.from_pylist(_plan(session, config), schema=plan.PLANNING_RESULT_SCHEMA).to_pylist()
+    plans = _plan(session, config)
 
     assert len(plans) == 1
     assert plans[0]["camera_alignment_field"] == field
@@ -176,8 +180,8 @@ def test_selected_camera_clock_drives_planning_decoding_and_provenance(
         start_ns = (
             ticks_per_frame * 1_000_000_000 * row["metadata"]["time_base_num"] // row["metadata"]["time_base_den"]
         )
-    assert plans[0]["timeline_ns"][0] == start_ns
-    outcomes = split_session(plans[0], config=config)
+    assert plans[0]["spans"][0]["start_ns"] == start_ns
+    outcomes = split_sensor(plans[0], config=config)
     assert len(outcomes) == 1
     assert all(outcome["status"] == "success" for outcome in outcomes)
     for outcome in outcomes:
@@ -185,8 +189,6 @@ def test_selected_camera_clock_drives_planning_decoding_and_provenance(
             assert len(list(container.decode(video=0))) == 60
         selected = np.asarray(selected_source_timestamps(outcome))
         assert selected[0] == outcome["start_ns"]
-        clip_manifest = json.loads((Path(outcome["media_location"]).parent / "clip.json").read_text())
-        assert clip_manifest["camera_alignment_fields"] == {"front": field}
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -209,8 +211,8 @@ def test_camera_clock_fallback_skips_an_unavailable_column_for_the_entire_video(
     planned = _plan(session, config)[0]
 
     assert planned["camera_alignment_field"] == "sof_ns"
-    assert planned["timeline_ns"] == times
-    outcomes = split_session(planned, config=config)
+    assert planned["timeline_sha256"] == timeline_sha256(np.asarray(times, dtype=np.int64))
+    outcomes = split_sensor(planned, config=config)
     assert all(outcome["status"] == "success" for outcome in outcomes)
     assert selected_source_timestamps(outcomes[0]) == times[:30]
 
@@ -234,6 +236,7 @@ def test_indexed_windows_continue_after_a_partial_encode_failure(
     indexed_camera: tuple[Path, dict[str, Any], Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     """Indexed clips share one decode pass and preserve the next window after an encoder failure."""
     session, row, manifest = indexed_camera
@@ -243,7 +246,7 @@ def test_indexed_windows_continue_after_a_partial_encode_failure(
     _write_manifest(row, manifest)
     config = _config(make_config, session, manifest)
     planned = _plan(session, config)[0]
-    real_encode = split.encode_frames_to_path
+    real_encode = processing.encode_frames_to_path
     encode_calls = 0
 
     def fail_first_clip(frames: object, path: Path, **kwargs: object) -> int:
@@ -260,14 +263,15 @@ def test_indexed_windows_continue_after_a_partial_encode_failure(
     decoder = Mock(wraps=streaming_camera_sensor.StreamingVideoDecoder)
     monkeypatch.setattr(streaming_camera_sensor, "StreamingVideoDecoder", decoder)
     monkeypatch.setattr(streaming_camera_sensor, "index_video", _forbid_direct_index)
-    monkeypatch.setattr(split, "encode_frames_to_path", fail_first_clip)
+    monkeypatch.setattr(processing, "encode_frames_to_path", fail_first_clip)
 
-    outcomes = split_session(planned, config=config)
+    outcomes = split_sensor(planned, config=config)
 
     assert [outcome["status"] for outcome in outcomes] == ["failure", "success"]
     assert selected_source_timestamps(outcomes[1]) == times[30:]
-    decoder.assert_called_once()
+    assert decoder.call_count == 2
     assert encode_calls == 2
+    assert "Failed session" in capfd.readouterr().err
 
 
 def test_index_without_eof_refuses_deprecated_sidecar(
@@ -299,7 +303,7 @@ def test_pts_fallback_uses_index_only_when_allowed(
     )
     assert bool(plans) == allow_pts
     if plans:
-        assert plans[0]["timeline_ns"][0] == 0
+        assert plans[0]["spans"][0]["start_ns"] == 0
         assert plans[0]["spans"][0]["timestamp_source"] == "container_pts"
 
 
@@ -344,7 +348,7 @@ def test_pts_fallback_ignores_deprecated_sidecar(
     (session / "camera/front.mp4.timestamps.npy").write_bytes(b"obsolete timestamp file")
     _write_manifest(row, manifest)
     plans = _plan(session, _config(make_config, session, manifest, alignment_fields=["eof_ns", "edited_pts_ns"]))
-    assert plans[0]["timeline_ns"][0] == 0
+    assert plans[0]["spans"][0]["start_ns"] == 0
     assert plans[0]["spans"][0]["timestamp_source"] == "container_pts"
 
 
@@ -379,7 +383,10 @@ def test_indexed_timeline_follows_presentation_order(
     )
     plans = _plan(session, config)
     assert len(plans) == 1
-    times = plans[0]["timeline_ns"]
+    times = plan.open_cameras(
+        session.name, str(session), ["camera/front.mp4"], config=config, storage_profile="default"
+    )[1]["front"]
+    assert plans[0]["timeline_sha256"] == timeline_sha256(times)
     assert np.all(np.diff(times) > 0)
     if clock == "eof":
         assert times[0] == DEVICE_ORIGIN_NS
@@ -402,8 +409,8 @@ def test_local_uri_matches_the_producers_normalized_media_location(
     data["input"]["input_path_prefix"] = session.parent.as_uri()
     data["input"]["mp4_index_uri"] = manifest.as_uri()
     config = ResolvedMultimodalSplitConfig.model_validate(data)
-    plans = plan.span_planner({"source_session_id": session.name, "session_uri": session.as_uri()}, config=config)
-    assert plans[0]["timeline_ns"][0] == DEVICE_ORIGIN_NS
+    plans = sensor_plans({"source_session_id": session.name, "session_uri": session.as_uri()}, config=config)
+    assert plans[0]["spans"][0]["start_ns"] == DEVICE_ORIGIN_NS
 
 
 def test_missing_configured_manifest_fails_before_ray_or_output_writes(
@@ -464,5 +471,5 @@ def test_eof_input_requires_supported_playback_edits(
         assert plans == []
         assert list((Path(config.output.path) / "errors").rglob("*.json"))
         return
-    assert plans[0]["timeline_ns"][0] == DEVICE_ORIGIN_NS
+    assert plans[0]["spans"][0]["start_ns"] == DEVICE_ORIGIN_NS
     assert plans[0]["spans"][0]["timestamp_source"] == "sensor"

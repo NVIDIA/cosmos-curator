@@ -13,88 +13,46 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reading a session's artifacts, whatever backend holds them.
-
-The sensor library accepts no URIs and imports no cloud client by design, so
-resolving one to an open stream is this recipe's job. Local URI text is resolved
-through the shared boundary before stream reads or directory listings; S3
-retains its configured client and URI.
-"""
+"""Recipe artifact listing, sensor matching, MCAP bounds, and storage retries."""
 
 import fnmatch
-import io
-from collections.abc import Iterator
-from contextlib import contextmanager
-from typing import Any, cast
+from collections.abc import Callable
 
-import smart_open
+import tenacity
+from loguru import logger
 
-from cosmos_curator.core.utils.storage.s3_client import S3Client
-from cosmos_curator.core.utils.storage.storage_utils import (
-    get_files_relative,
-    get_storage_client,
-    is_remote_path,
-)
+from cosmos_curator.core.utils.storage.storage_utils import get_files_relative, get_storage_client
 from cosmos_curator.next.recipes.multimodal_split.mcap_streams import read_bounds
 from cosmos_curator.next.recipes.multimodal_split.reports import errors_prefix
-from cosmos_curator.next.recipes.multimodal_split.uris import resolve_sensor_uri, slashed
-from cosmos_curator.next.utils.local_uri import local_path
+from cosmos_curator.next.recipes.multimodal_split.uris import resolve_sensor_uri
+from cosmos_curator.next.utils.storage import is_transient_storage_error, open_reader, storage_root
+
+_STORAGE_RETRY_WAIT = tenacity.wait_random_exponential(multiplier=1, max=8)
 
 
-@contextmanager
-def open_sensor_source(
-    sensor_uri: str, *, storage_profile: str = "default", read_buffer_bytes: int | None = None
-) -> Iterator[io.BufferedIOBase]:
-    """Open a camera artifact as the seekable stream the sensor library takes.
+def list_relative_files(location: str, *, profile_name: str = "default") -> list[str]:
+    """List files relative to a validated recipe root using its configured profile."""
+    client = get_storage_client(location, profile_name=profile_name)
+    return get_files_relative(f"{storage_root(location).rstrip('/')}/", client=client)
 
-    The sensor library accepts no URIs and imports no cloud client by design, so
-    resolving one to bytes is this caller's job. Local ``file://`` forms are
-    normalized to the filesystem path they name before ``smart_open`` sees them;
-    this includes the supported ``localhost`` authority, which ``smart_open``
-    does not resolve itself. S3 retains its URI and configured client.
 
-    The stream is handed over as the ``io.BufferedIOBase`` arm of ``DataSource``
-    even for a local path, rather than as a ``Path``. That arm is caller-owned:
-    the library positions the stream but neither closes it nor restores its
-    position, so the caller must hold it open for as long as it samples and close
-    it afterwards. Passing a stream throughout also means this recipe survives the
-    ``Path`` arm being removed.
+def retry_storage[T](operation: Callable[[], T], *, attempts: int | None = 3) -> T:
+    """Retry transient storage failures; None waits until storage recovers or the caller is cancelled."""
+    return tenacity.Retrying(
+        retry=tenacity.retry_if_exception(is_transient_storage_error),
+        stop=tenacity.stop_never if attempts is None else tenacity.stop_after_attempt(attempts),
+        wait=_STORAGE_RETRY_WAIT,
+        before_sleep=_log_storage_retry,
+        reraise=True,
+    )(operation)
 
-    Credentials come from the same storage profile the written clips use, so a
-    run cannot read with one identity and write with another.
-    """
-    client = get_storage_client(sensor_uri, profile_name=storage_profile)
-    source = sensor_uri
-    # ``None`` means either a local location or a remote one for which no client
-    # was built. Resolve accepted local URI spellings because smart_open does not
-    # handle localhost authority; preserve a remote URI so a client failure is
-    # not silently reinterpreted as a filesystem path.
-    if client is None:
-        transport_params: dict[str, Any] = {}
-        if not is_remote_path(sensor_uri):
-            source = str(local_path(sensor_uri))
-    elif isinstance(client, S3Client):
-        transport_params = {"client": client.s3}
-        # S3 only. A local path goes through the builtin open, which takes no
-        # such parameter and buffers by block. This is not the size of a request:
-        # ``range_chunk_size`` is what would split the object into ranged GETs and
-        # it defaults to None, so smart_open issues one GET and streams the body
-        # through a buffer this size. What it bounds is memory held per open
-        # stream, of which a rig has one per sensor, and how far a forward seek
-        # can reach without reopening the body.
-        if read_buffer_bytes is not None:
-            transport_params["buffer_size"] = read_buffer_bytes
-    else:
-        # The config restricts locations to s3 and file, so nothing else can
-        # arrive here today. Naming it beats an AttributeError on some other
-        # client's internals if that ever widens.
-        msg = f"multimodal-split can read a camera over S3 or a local path, not {type(client).__name__}"
-        raise NotImplementedError(msg)
 
-    with smart_open.open(source, "rb", transport_params=transport_params) as stream:
-        # smart_open types its return as BinaryIO; every backend reachable here
-        # yields a seekable buffered reader, which is DataSource's third arm.
-        yield cast("io.BufferedIOBase", stream)
+def _log_storage_retry(state: tenacity.RetryCallState) -> None:
+    assert state.next_action is not None
+    assert state.outcome is not None
+    logger.warning(
+        "Storage operation failed; retrying in {:.1f}s: {}", state.next_action.sleep, state.outcome.exception()
+    )
 
 
 def load_mcap_bounds(
@@ -105,7 +63,7 @@ def load_mcap_bounds(
     All planning needs from an MCAP, and two indexed seeks rather than the whole
     topic: a three-hour recording costs about what a twenty-second one does.
     """
-    with open_sensor_source(sensor_uri, storage_profile=storage_profile, read_buffer_bytes=read_buffer_bytes) as stream:
+    with open_reader(sensor_uri, storage_profile=storage_profile, read_buffer_bytes=read_buffer_bytes) as stream:
         return read_bounds(stream, topic)
 
 
@@ -151,7 +109,7 @@ def resolve_sensor_pattern(
 
     """
     listing = (
-        session_paths if session_paths is not None else list_session_paths(session_uri, storage_profile=storage_profile)
+        session_paths if session_paths is not None else list_relative_files(session_uri, profile_name=storage_profile)
     )
     if "*" not in uri_pattern:
         # Checked against the listing rather than joined unchecked. The listing is
@@ -191,37 +149,10 @@ def list_error_reports(output_path: str, *, storage_profile: str = "default") ->
     """
     prefix = errors_prefix(output_path)
     try:
-        names = list_session_paths(prefix, storage_profile=storage_profile)
+        names = list_relative_files(prefix, profile_name=storage_profile)
     except (FileNotFoundError, NotADirectoryError):
         return []
     return [f"{prefix.rstrip('/')}/{name}" for name in names if name.endswith(".json")]
-
-
-def list_session_paths(session_uri: str, *, storage_profile: str = "default") -> list[str]:
-    """Return every session-relative file path, whatever backend holds the session.
-
-    One listing serves every camera in the rig. Resolving twelve wildcard
-    patterns by listing twelve times is twelve recursive listings of the same
-    session, which at a thousand concurrent sessions is the difference between
-    one request and twelve.
-    """
-    # The listing itself is backend-agnostic; only the identity it reads under is
-    # not. ``get_storage_client`` answers ``None`` for a local path and for a
-    # remote one it could not build a client for, so the scheme is what says
-    # which of those this is -- and a remote path with no client has to say so,
-    # or the walk finds nothing and a rig reads as missing every sensor.
-    client = None
-    if is_remote_path(session_uri):
-        client = get_storage_client(session_uri, profile_name=storage_profile)
-        if client is None:
-            msg = f"Could not create a storage client for {session_uri} under profile {storage_profile!r}"
-            raise NotImplementedError(msg)
-    # Passed explicitly rather than resolved inside: left to itself it builds one
-    # on the default profile, and a run must not read with one identity and write
-    # with another.
-    if client is not None:
-        return get_files_relative(slashed(session_uri), client)
-    return get_files_relative(str(local_path(session_uri)))
 
 
 def match_session_paths(paths: list[str], uri_pattern: str) -> list[str]:
