@@ -9,7 +9,6 @@ from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
-from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -18,7 +17,8 @@ from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.next.append.config import AppendExecutionConfig
 from cosmos_curator.next.core.config import apply_dotted_overrides
 from cosmos_curator.next.media.spans import seconds_to_nanoseconds
-from cosmos_curator.next.utils.uris import normalize_s3_uri
+from cosmos_curator.next.utils.local_uri import uri_scheme
+from cosmos_curator.next.utils.uris import normalize_location, normalize_s3_uri
 
 
 class _Config(BaseModel):
@@ -26,11 +26,15 @@ class _Config(BaseModel):
 
 
 class InputConfig(_Config):
-    """Exactly one explicit immutable source set or recursive S3 root."""
+    """Exactly one explicit immutable source set or recursive S3/local root."""
 
-    uris: tuple[str, ...] | None = Field(default=None, min_length=1, description="Explicit S3 MP4 object URIs.")
+    uris: tuple[str, ...] | None = Field(
+        default=None, min_length=1, description="Explicit MP4 sources: S3 URIs, local paths, or file:// URIs."
+    )
     root_uri: str | None = Field(
-        default=None, min_length=1, description="S3 prefix whose MP4 descendants are discovered recursively."
+        default=None,
+        min_length=1,
+        description="S3 prefix or local directory (path or file:// URI) searched recursively for MP4 files.",
     )
 
     @field_validator("uris", mode="before")
@@ -43,16 +47,18 @@ class InputConfig(_Config):
     def _sources(cls, values: tuple[str, ...] | None) -> tuple[str, ...] | None:
         if values is None:
             return None
-        normalized = {normalize_s3_uri(value) for value in values}
-        if any(not urlsplit(value).path.lower().endswith(".mp4") for value in normalized):
-            msg = "video-cut inputs must be S3 MP4 object URIs"
+        normalized = {
+            normalize_s3_uri(value) if uri_scheme(value) == "s3" else normalize_location(value) for value in values
+        }
+        if any(not value.lower().endswith(".mp4") for value in normalized):
+            msg = "video-cut inputs must be MP4 sources (S3 URIs, local paths, or file:// URIs)"
             raise ValueError(msg)
         return tuple(sorted(normalized))
 
     @field_validator("root_uri")
     @classmethod
     def _root(cls, value: str | None) -> str | None:
-        return None if value is None else normalize_s3_uri(value).rstrip("/")
+        return None if value is None else normalize_location(value)
 
     @model_validator(mode="after")
     def _exactly_one_input(self) -> Self:
@@ -231,7 +237,7 @@ class ExecutionConfig(AppendExecutionConfig):
     source_max_bytes: int = Field(
         default=8 * 1024**3,
         ge=1,
-        description="Maximum source download size (8 GiB by default). Exceeding it fails the attempt; raise to resume.",
+        description="Maximum full source read/download size (8 GiB). Exceeding it fails the attempt; raise to resume.",
     )
     fixed_stride: FixedStrideExecutionConfig = Field(default_factory=FixedStrideExecutionConfig)
     transnetv2: TransNetV2ExecutionConfig = Field(default_factory=TransNetV2ExecutionConfig)
@@ -306,6 +312,8 @@ def config_template_yaml() -> str:
     preamble = (
         "# Default cutting and execution settings are shown. Unchanged settings may be removed.\n"
         "# To discover a prefix recursively, replace `uris` with `root_uri: s3://example-bucket/raw/`.\n"
+        "# Local inputs also accept paths or file:// URIs: `uris: [/data/video.mp4]` or `root_uri: /data/videos`.\n"
+        "# Local paths resolve from the working directory and must be accessible at the same path on all workers.\n"
         "# Optional output overrides are derived from `media_root` when omitted:\n"
         "#   spans_lance_uri: <media_root>/lance\n"
         "#   staging_root_uri: <media_root>/staging/video-cut\n"

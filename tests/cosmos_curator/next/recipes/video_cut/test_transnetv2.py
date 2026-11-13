@@ -86,6 +86,28 @@ def test_decode_retains_native_pts_and_resizes(video_path: Path) -> None:
     np.testing.assert_array_equal(timestamps, [0, 40_000_000, 120_000_000, 240_000_000])
 
 
+def test_local_selection_reads_and_decodes_without_remote_storage(
+    config: ResolvedVideoCutConfig, video_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local config and discovery feed the existing source reader and CPU decode stage."""
+    settings = config.model_dump(mode="json")
+    settings["input"] = {"uris": [str(video_path), video_path.as_uri()]}
+    settings["split"] = {"method": "transnetv2"}
+    config = resolve_config_data(settings)
+    monkeypatch.setattr(
+        media_reader, "get_storage_client", lambda *_a, **_k: pytest.fail("local source must not access remote storage")
+    )
+    source = discover_items(config).to_pylist()
+    assert source == [{"source_id": make_source_id(str(video_path)), "source_uri": str(video_path)}]
+    downloaded = transnetv2.SourceDownloader(execution=config.execution)(source[0])
+    assert downloaded["video_bytes"] == video_path.read_bytes()
+    decoded = transnetv2.decode_sources(pa.Table.from_pylist([downloaded]), execution=config.execution).to_pylist()[0]
+    assert decoded["source_id"] == source[0]["source_id"]
+    assert decoded["error_stage"] is None
+    assert decoded["source_size_bytes"] == video_path.stat().st_size
+    assert decoded["timestamps_ns"] == [0, 40_000_000, 120_000_000, 240_000_000]
+
+
 def test_decode_transport_preserves_frames_and_drops_encoded_bytes(video_path: Path) -> None:
     """Mixed success/error batches carry only small RGB frames and exact PTS across Arrow."""
     execution = ExecutionConfig()

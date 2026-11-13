@@ -1,13 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Discover identified source work items before Ray execution or output creation."""
+"""Discover identified S3 or local source work items before selection and Ray execution."""
+
+from pathlib import Path
+from typing import NoReturn
 
 import pyarrow as pa
 
 from cosmos_curator.core.utils.storage.s3_client import S3Prefix
 from cosmos_curator.next.recipes.video_cut.config import InputConfig, ResolvedVideoCutConfig
 from cosmos_curator.next.recipes.video_cut.contracts import INPUT_SCHEMA, make_source_id
+from cosmos_curator.next.utils.local_uri import uri_scheme
 from cosmos_curator.next.utils.storage import s3_client
 from cosmos_curator.next.utils.uris import normalize_s3_uri
 
@@ -21,12 +25,14 @@ def discover_items(config: ResolvedVideoCutConfig) -> pa.Table:
 
 
 def _resolve_input_uris(config: InputConfig, *, storage_profile: str) -> tuple[str, ...]:
-    """Select explicit objects or all MP4 descendants of a directory-like S3 root."""
+    """Select explicit sources or all MP4 descendants of an S3 prefix or local directory."""
     if config.uris is not None:
         return config.uris
     if config.root_uri is None:  # Guarded by config validation.
         msg = "input must set uris or root_uri"
         raise ValueError(msg)
+    if uri_scheme(config.root_uri) != "s3":
+        return _local_input_uris(Path(config.root_uri))
     root = S3Prefix(config.root_uri)
     # A directory boundary prevents root 'raw' from also selecting 'raw-old'.
     prefix = f"{root.prefix}/" if root.prefix else ""
@@ -41,4 +47,19 @@ def _resolve_input_uris(config: InputConfig, *, storage_profile: str) -> tuple[s
             msg = f"S3 discovery returned an object outside {listing_root.path}: {source.path}"
             raise ValueError(msg)
         uris.add(normalize_s3_uri(source.path))
+    return tuple(sorted(uris))
+
+
+def _local_input_uris(root: Path) -> tuple[str, ...]:
+    """List regular MP4 files without hiding directory errors or following directory symlinks."""
+
+    def raise_listing_error(error: OSError) -> NoReturn:
+        raise error
+
+    uris = set()
+    for directory, _, filenames in root.walk(on_error=raise_listing_error):
+        for filename in filenames:
+            path = (directory / filename).resolve()
+            if path.suffix.lower() == ".mp4" and path.is_file():
+                uris.add(str(path))
     return tuple(sorted(uris))

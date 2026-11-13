@@ -50,6 +50,19 @@ def test_normalization_and_contract_scope(config: ResolvedVideoCutConfig) -> Non
     assert make_span_id(make_source_id(literal), 0, 10) != make_span_id(make_source_id(literal), 0, 11)
 
 
+def test_local_sources_normalize_without_reading_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Paths and file URIs share identities, preserve literal filenames, and can mix with S3."""
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "videos" / "a ?#%2F.MP4"
+    remote = "s3://test-bucket/a%2Fb//c.mp4"
+    selected = InputConfig(uris=("videos/a ?#%2F.MP4", str(path), path.as_uri(), remote))
+    assert selected.uris == tuple(sorted((str(path), remote)))
+    assert not path.exists()
+    assert InputConfig(root_uri="videos/").root_uri == str(path.parent)
+    assert InputConfig(root_uri=path.parent.as_uri() + "/").root_uri == str(path.parent)
+    assert InputConfig(root_uri="/").root_uri == "/"
+
+
 @pytest.mark.parametrize(
     "raw",
     [
@@ -58,6 +71,19 @@ def test_normalization_and_contract_scope(config: ResolvedVideoCutConfig) -> Non
         {"uris": ["s3://test-bucket/a.mp4"], "root_uri": "s3://test-bucket/raw"},
         {"root_uri": "https://test-bucket/raw"},
         {"root_uri": "s3://test-bucket/raw?signature=secret"},
+        {"root_uri": "file://remote-host/videos"},
+        {"root_uri": "file:/videos"},
+        {"root_uri": "file:///videos?query=1"},
+        {"root_uri": "file:///videos#fragment"},
+        {"root_uri": "   "},
+        {"uris": [""]},
+        {"uris": ["/videos/a.mkv"]},
+        {"uris": ["file:///videos/a.mkv"]},
+        {"uris": ["file://remote-host/videos/a.mp4"]},
+        {"uris": ["file:/videos/a.mp4"]},
+        {"uris": ["file:///videos/a.mp4?query=1"]},
+        {"uris": ["file:///videos/a.mp4#fragment"]},
+        {"uris": [" /videos/a.mp4"]},
     ],
 )
 def test_input_requires_one_source_selection(raw: dict[str, object]) -> None:
@@ -85,15 +111,17 @@ def test_media_root_derives_outputs_and_preserves_overrides(tmp_path: Path) -> N
         OutputConfig(media_root=str(tmp_path), staging_root_uri=str(tmp_path / "lance" / "staging"))
 
 
-def test_root_config_renders_without_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """CLI validation/rendering needs no S3 access and resolves defaults after overrides."""
+@pytest.mark.parametrize("root_uri", ["S3://test-bucket/raw/", "videos/", "file:///data/videos/"])
+def test_root_config_renders_without_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_uri: str) -> None:
+    """CLI validation/rendering needs no source access and resolves defaults after overrides."""
     from cosmos_curator.client.cli import cosmos_curator  # noqa: PLC0415 - deployment CLI dependencies are dev-only
 
     monkeypatch.setattr(pipeline, "discover_items", lambda *_args, **_kwargs: pytest.fail("unexpected discovery"))
+    monkeypatch.chdir(tmp_path)
     raw = {
         "schema_version": 1,
         "kind": "video-cut",
-        "input": {"root_uri": "S3://test-bucket/raw/"},
+        "input": {"root_uri": root_uri},
         "output": {"media_root": "s3://test-bucket/output"},
     }
     path = tmp_path / "root.yaml"
@@ -106,7 +134,12 @@ def test_root_config_renders_without_discovery(tmp_path: Path, monkeypatch: pyte
     )
     assert rendered.exit_code == 0, rendered.output
     resolved = json.loads(rendered.stdout)
-    assert resolved["input"] == {"uris": None, "root_uri": "s3://test-bucket/raw"}
+    expected_root = {
+        "S3://test-bucket/raw/": "s3://test-bucket/raw",
+        "videos/": str(tmp_path / "videos"),
+        "file:///data/videos/": "/data/videos",
+    }[root_uri]
+    assert resolved["input"] == {"uris": None, "root_uri": expected_root}
     assert resolved["output"]["spans_lance_uri"] == "s3://test-bucket/other/lance"
     assert resolved["output"]["staging_root_uri"] == "s3://test-bucket/other/staging/video-cut"
     explicit = resolve_config_data(raw | {"input": {"uris": ["s3://test-bucket/raw/a.mp4"]}})
@@ -155,6 +188,7 @@ def test_cli_template_render_schema_and_dispatch(
     assert template.exit_code == 0, template.output
     assert yaml.safe_load(template.stdout) == config_template()
     assert "replace `uris` with `root_uri:" in template.stdout
+    assert "Local inputs also accept paths or file:// URIs" in template.stdout
     assert "derived from `media_root`" in template.stdout
     assert "root_uri" not in config_template()["input"]
     assert config_template()["execution"]["fixed_stride"] == {"probe_cpus": 0.25}

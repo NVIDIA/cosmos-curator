@@ -28,12 +28,23 @@ its terminal-error policy, and span expansion.
 
 ## Input, identity, and output contract
 
-Inputs are explicit S3 MP4 URIs or a recursive S3 root. `discovery.discover_items(config)` normalizes, sorts, and
-deduplicates selected URIs, preserves literal S3 keys, and returns identified work items in `INPUT_SCHEMA`. Production
-and the conformance suite use this same entry point. The invocation opens the target table and reconciles saved work
+Inputs are explicit MP4 sources (`input.uris`) or a recursive root (`input.root_uri`). Explicit sources can mix S3
+URIs, local paths, and `file://` URIs. A root is an S3 prefix or a local directory, also accepting `file://`.
+`discovery.discover_items(config)` normalizes, sorts, and deduplicates selected URIs, preserves literal S3 keys,
+and returns identified work items in `INPUT_SCHEMA`. Production and the conformance suite use this same entry point.
+The invocation opens the target table and reconciles saved work
 before discovery. An unfinished selection resumes without listing. For new work, listing failures propagate before
 selection or Ray starts; an empty target table may already have been created. A successful empty listing selects no
 work and starts no Ray.
+
+Local paths expand `~` and resolve relative to the process working directory, including symlinks, into absolute paths.
+Equivalent paths and `file://` URIs have the same source ID. Local discovery includes regular files whose resolved
+paths have a case-insensitive `.mp4` suffix, matching explicit input validation. It recurses through directories without
+following directory symlinks and propagates missing-root and directory access errors. Config validation and rendering
+normalize paths without requiring files to exist. The driver and every worker that reads a local source must see the
+same immutable file at its resolved path;
+for containers or multi-node runs, mount the input directory at that path. Subsequent `video-transcode` runs also need
+access to these paths. Inputs are referenced in place, so keep them available for downstream processing.
 
 Each URI must identify immutable content. Each output is bound to one cutting contract, but its source set can grow.
 Root inputs are listed when selecting new work. Sources already published are skipped before probing, including recorded
@@ -81,18 +92,19 @@ owns its execution graph and uses the shared media reader in
 [`media_reader.py`](../../../cosmos_curator/next/utils/media_reader.py):
 
 ```text
-fixed-stride: one task per source: remote probe -> local download/probe if needed -> plan
+fixed-stride: one task per source: local probe or S3 probe with download/probe fallback -> plan
 transnetv2:   download -> probe + decode (CPU, or NVDEC on the GPU actor) -> inference + plan
 ```
 
-Fixed-stride needs only metadata and normally finishes through remote probing. An inconclusive remote probe streams
-the source to a temporary file and probes it there within the same task. Source bytes never enter Ray, and the task's
+Fixed-stride needs only metadata and probes local inputs in place. S3 inputs normally finish through remote probing.
+An inconclusive remote probe streams the source to a temporary file and probes it there within the same task.
+Source bytes never enter Ray, and the task's
 CPU reservation bounds concurrency, including rare fallback downloads. It needs no `curator_io` resources or actor
 pool. If many sources require fallback, increase `execution.fixed_stride.probe_cpus` to reduce concurrent disk and
 network use.
 
-TransNetV2 needs every source's frames, so its download actors pass encoded bytes through Ray to decoding. Each actor
-reserves one `curator_io` slot and defaults to 0.25 CPU, following the
+TransNetV2 needs every source's frames, so its download actors read local files or S3 objects and pass encoded bytes
+through Ray to decoding. Each actor reserves one `curator_io` slot and defaults to 0.25 CPU, following the
 [large-download guidance](ray-data.md#large-source-downloads-and-curator_io). The pool autoscales and accepts late
 workers without a startup-derived maximum.
 
@@ -227,24 +239,28 @@ resized frames on the GPU are follow-up performance experiments; visual checks o
 
 ## Media access and failure policy
 
-Fixed-stride always starts by letting FFprobe read a presigned S3 URL, using HTTP ranges where possible. A source the
-remote probe cannot settle is downloaded in full and probed locally in the same task, which decides whether it is
+Fixed-stride probes local files directly without copying or deleting them. For S3, it starts by letting FFprobe read
+a presigned URL, using HTTP ranges where possible. A source the remote probe cannot settle is downloaded in full
+and probed locally in the same task, which decides whether it is
 unusable. There is no probe-mode setting. The task reserves `execution.fixed_stride.probe_cpus` (0.25 by default)
 through probing, any fallback download, and planning. The selection read reserves the same CPUs and sets no other
 remote args, so Ray runs each source's read and probe as one task.
 `execution.probe_timeout_s` is shared by both cutters. Signed URLs are never persisted, and avoiding a full-object
 transfer is not guaranteed.
 
-Both methods use [`MediaObjectReader`](../../../cosmos_curator/next/utils/media_reader.py) for full downloads.
-Fixed-stride borrows a temporary local file; TransNetV2 reads encoded bytes. Specialized remote probes use the
-reader's shared error classifier. `execution.media_attempts` defaults to three attempts for transient download
-failures. `execution.source_max_bytes` defaults to 8 GiB to bound accepted full-source downloads, which previously
-had no limit. This is an operational guard, not a benchmark-derived memory budget: tune it alongside IO concurrency
-and available worker memory/disk. Exceeding it fails the attempt without a terminal source row; raise it to resume.
-Successful remote probes need no full download and are unaffected by that limit. Input storage is assumed immutable.
+Both methods use [`MediaObjectReader`](../../../cosmos_curator/next/utils/media_reader.py) for local access and full
+downloads. Fixed-stride borrows the original local file or a temporary download; TransNetV2 reads encoded bytes.
+Specialized remote probes use the reader's shared error classifier. `execution.media_attempts` defaults to three
+attempts for transient download
+failures. `execution.source_max_bytes` defaults to 8 GiB to bound accepted full-source reads/downloads, including
+TransNetV2's local reads. This is an operational guard, not a benchmark-derived memory budget: tune it alongside IO
+concurrency and available worker memory/disk. Exceeding it fails the attempt without a terminal source row; raise it to resume.
+Fixed-stride's local probes and successful remote probes need no full download and are unaffected by that limit.
+Input storage is assumed immutable.
 
-- **Terminal errors:** missing or archived objects (`NoSuchKey`, `NoSuchObject`, `InvalidObjectState`, or a bare 404 whose bucket
-  exists), unsupported media after a successful download, local FFprobe failures explicitly reporting
+- **Terminal errors:** missing/empty local files, local paths that are not regular files, missing or archived objects
+  (`NoSuchKey`, `NoSuchObject`, `InvalidObjectState`, or a bare 404 whose bucket exists), unsupported media after a
+  successful read, local FFprobe failures explicitly reporting
   `AVERROR_INVALIDDATA`, and for TransNetV2, recognized invalid decoded media. These are checkpointed and skipped on
   later runs; retrying them requires a fresh output. A nonzero probe exit alone does not establish a terminal media
   problem.
@@ -287,6 +303,18 @@ output:
 ```
 
 For recursive discovery, replace `input.uris` with `input.root_uri: s3://example-bucket/raw/`.
+For local inputs and outputs, use:
+
+```yaml
+schema_version: 1
+kind: video-cut
+input:
+  root_uri: /data/videos
+  # Or: uris: [/data/videos/example.mp4, file:///data/videos/another.mp4]
+output:
+  media_root: /data/curated/video-cut
+```
+
 Output paths default to `<media_root>/lance` and `<media_root>/staging/video-cut`, with overrides through
 `output.spans_lance_uri` and `output.staging_root_uri`.
 

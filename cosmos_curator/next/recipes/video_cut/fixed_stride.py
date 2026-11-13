@@ -3,11 +3,12 @@
 
 """Fixed-stride cutting: probe each source's duration and tile it into spans.
 
-Each task first probes a presigned URL with FFprobe, using HTTP ranges where
-possible. If that is inconclusive, the same task streams the source to a
-temporary file and probes it locally before planning. The CPU reservation
-bounds task concurrency; source bytes stay out of Ray and no download actor
-pool is needed. Spans depend only on the duration.
+For S3, each task first probes a presigned URL with FFprobe, using HTTP ranges
+where possible. If that is inconclusive, the same task streams the source to a
+temporary file and probes it locally before planning. Local sources are probed
+in place without copying. The CPU reservation bounds task concurrency; source
+bytes stay out of Ray and no download actor pool is needed. Spans depend only
+on the duration.
 """
 
 from collections.abc import Mapping
@@ -28,6 +29,7 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
     media_fields,
     source_result,
 )
+from cosmos_curator.next.utils.local_uri import uri_scheme
 from cosmos_curator.next.utils.media_reader import (
     MediaObjectError,
     MediaObjectReader,
@@ -38,26 +40,28 @@ from cosmos_curator.next.utils.storage import s3_client
 
 
 def probe_source(uri: str, *, execution: ExecutionConfig) -> tuple[VideoMetadata, int]:
-    """Probe remotely first, confirming inconclusive results against a complete local download."""
-    client = s3_client(execution.storage_profile)
-    prefix = S3Prefix(uri)
+    """Probe local files in place, or S3 remotely with a full-download fallback."""
     timeout = execution.probe_timeout_s
-    try:
-        size = int(client.s3.head_object(Bucket=prefix.bucket, Key=prefix.prefix)["ContentLength"])
-    except (BotoCoreError, ClientError, OSError) as exc:
-        raise classify_media_error(uri, exc, storage_profile=execution.storage_profile) from exc
-    signed = client.s3.generate_presigned_url(
-        "get_object",
-        Params={"Bucket": prefix.bucket, "Key": prefix.prefix},
-        ExpiresIn=max(900, timeout * 2),
-    )
-    try:
-        return probe_video_source(signed, timeout_s=timeout), size
-    except (MediaError, ProbeError):
-        # A remote failure cannot establish whether the source itself is bad.
-        pass
+    remote = uri_scheme(uri) == "s3"
+    if remote:
+        client = s3_client(execution.storage_profile)
+        prefix = S3Prefix(uri)
+        try:
+            size = int(client.s3.head_object(Bucket=prefix.bucket, Key=prefix.prefix)["ContentLength"])
+        except (BotoCoreError, ClientError, OSError) as exc:
+            raise classify_media_error(uri, exc, storage_profile=execution.storage_profile) from exc
+        signed = client.s3.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": prefix.bucket, "Key": prefix.prefix},
+            ExpiresIn=max(900, timeout * 2),
+        )
+        try:
+            return probe_video_source(signed, timeout_s=timeout), size
+        except (MediaError, ProbeError):
+            # A remote failure cannot establish whether the source itself is bad.
+            pass
     reader = MediaObjectReader(storage_profile=execution.storage_profile, max_attempts=execution.media_attempts)
-    with reader.local_path(uri, max_bytes=execution.source_max_bytes) as path:
+    with reader.local_path(uri, max_bytes=execution.source_max_bytes if remote else None) as path:
         return probe_video_path(path, timeout_s=timeout), path.stat().st_size
 
 

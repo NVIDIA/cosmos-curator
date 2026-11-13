@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fixed-stride tasks: remote probing, in-place download fallback, and failure classes."""
+"""Fixed-stride tasks: local/remote probing, download fallback, and failure classes."""
 
 import subprocess
 from pathlib import Path
@@ -27,8 +27,8 @@ _SIGNED = "https://private.invalid/source.mp4?signature=secret"
 _METADATA = VideoMetadata(5_000_000_000, 64, 48, 30.0, None, "h264")
 
 
-def _input() -> pa.Table:
-    return pa.Table.from_pylist([{"source_id": make_source_id(_URI), "source_uri": _URI}], schema=INPUT_SCHEMA)
+def _input(uri: str = _URI) -> pa.Table:
+    return pa.Table.from_pylist([{"source_id": make_source_id(uri), "source_uri": uri}], schema=INPUT_SCHEMA)
 
 
 @pytest.fixture
@@ -53,11 +53,50 @@ def downloads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     return downloaded
 
 
-def _cut(config: ResolvedVideoCutConfig) -> dict[str, Any]:
+def _cut(config: ResolvedVideoCutConfig, uri: str = _URI) -> dict[str, Any]:
     """Run one source through the fixed-stride task without Ray."""
-    planned = fixed_stride.plan_sources(_input(), split=config.split, execution=config.execution)
+    planned = fixed_stride.plan_sources(_input(uri), split=config.split, execution=config.execution)
     assert "video_bytes" not in planned.column_names
     return planned.to_pylist()[0]
+
+
+@pytest.mark.parametrize("file_uri", [False, True])
+def test_local_probe_borrows_source_without_a_download_limit(
+    config: ResolvedVideoCutConfig, video_path: Path, monkeypatch: pytest.MonkeyPatch, *, file_uri: bool
+) -> None:
+    """Local metadata probes need no credentials, copying, or full-source transfer budget."""
+    monkeypatch.setattr(fixed_stride, "s3_client", lambda _: pytest.fail("local probe must not access S3"))
+    probe = Mock(wraps=ffmpeg.probe_video_path)
+    monkeypatch.setattr(fixed_stride, "probe_video_path", probe)
+    execution = config.execution.model_copy(update={"source_max_bytes": 1, "probe_timeout_s": 30})
+    metadata, size = fixed_stride.probe_source(
+        video_path.as_uri() if file_uri else str(video_path), execution=execution
+    )
+    probe.assert_called_once_with(video_path, timeout_s=30)
+    assert metadata == ffmpeg.probe_video_path(video_path)
+    assert size == video_path.stat().st_size > 1
+    assert video_path.is_file()
+
+
+@pytest.mark.parametrize("source_kind", ["missing", "empty", "directory", "invalid"])
+def test_local_source_failures_become_terminal_outcomes(
+    config: ResolvedVideoCutConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
+) -> None:
+    """Unusable local files use the existing read/probe outcome policy without accessing S3."""
+    monkeypatch.setattr(fixed_stride, "s3_client", lambda _: pytest.fail("local probe must not access S3"))
+    path = tmp_path / "source.mp4"
+    if source_kind == "empty":
+        path.touch()
+    elif source_kind == "directory":
+        path.mkdir()
+    elif source_kind == "invalid":
+        path.write_bytes(b"not an MP4")
+    row = _cut(config, str(path))
+    assert row["source_id"] == make_source_id(str(path))
+    assert row["error_stage"] == ("source-probe" if source_kind == "invalid" else "source-read")
+    assert row["error_message"]
+    assert row["spans"] == []
+    assert path.exists() == (source_kind != "missing")
 
 
 def test_remote_metadata_avoids_download(
