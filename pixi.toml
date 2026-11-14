@@ -72,7 +72,7 @@ google-genai = ">=1.59.0" # conda-forge package is too old
 grpcio-reflection = "*" # vLLM metrics import ray.serve, which requires gRPC reflection in Ray 2.60
 msgpack = ">=1.2.3" # CVE remediation: 1.2.3 fixes CVE-2026-114613 (no conda-forge build; pypi-only dep)
 ngcsdk = "*" # not available on conda-forge
-pillow = ">=12.2.0"  # CVE-2026-40192: patched in Pillow 12.2.0+ (core PyPI dep)
+pillow = ">=13.0.0"  # CVE remediation: 13.0.0 fixes the 12.3.0 advisory set (CVE-2026-96639, CVE-2026-112398, and the rest); vLLM 0.33 already requires this floor
 pyasn1 = ">=0.6.5" # CVE remediation: 0.6.5 fixes CVE-2026-119194/119195/119196/119197
 pybase64 = ">=1.5.0" # SIMD base64 for bulk per-row data-URL encode; matches the version vllm already pins
 pylance = ">=14.0.2,<15.0.0" # conda-forge package is too old
@@ -271,7 +271,7 @@ cuda-version = "13.0.*"
 loguru = "*"
 numpy = ">2,<2.3" # OpenCV requires >=2; numba 0.61.x requires <2.3
 openssl = ">=3.6.5,<4.0a0" # cuml env: bin/openssl; 3.6.5 fixes CVE-2026-84782, CVE-2026-84784, CVE-2026-72897, CVE-2026-54873; stay on 3.x
-pillow = ">=12.2.0" # CVE-2026-40192: same floor as core; cuml omits core so pin conda pillow (RAPIDS pulls it), not only core's pypi-dep
+pillow = ">=13.0.0" # CVE remediation: same floor as core; RAPIDS installs conda pillow, so the PyPI floor alone does not move this solve
 pyjwt = ">=2.14.0" # CVE remediation: 2.14.0 fixes CVE-2026-102266/102267/102268/102271/102272/102273 (cuml env; same floor as core)
 msgpack-python = ">=1.2.3" # CVE remediation: 1.2.3 fixes CVE-2026-114613; conda name differs from the pypi "msgpack" dep in core.pypi-dependencies, and distributed/rapids-dask-dependency pull the conda build in here, so it needs its own conda-side floor
 raft-dask = "*"
@@ -315,6 +315,7 @@ av = "==17.0.0" # PyAV; pinned because 17.0.1 deadlocks in CodecContext.__deallo
 ffmpeg = { version = "==8.1.2", build = "lgpl_*" }
 libopencv = { version = "*", build = "headless_*" }
 opencv = { version = "*", build = "headless_*" }
+pillow = ">=13.0.0" # CVE remediation: same floor as core; av pulls conda pillow, so the PyPI floor alone does not move this solve
 py-opencv = { version = "*", build = "headless_*" }
 
 [feature.legacy-transformers]

@@ -44,7 +44,10 @@ IMAGE_ENVIRONMENTS = (
     "style-transfer",
 )
 EXCLUDED_FEATURES = {"tools", "cluster", "dev"}
-MEDIA_CONDA_PACKAGES = {"av", "ffmpeg", "libopencv", "opencv", "py-opencv"}
+# Conda packages replaced by the redistributable media wheels. pillow is included
+# because the root media feature pins it only to move the conda av solve; the
+# wheel build must not keep a conda dependency in this feature.
+MEDIA_CONDA_PACKAGES = {"av", "ffmpeg", "libopencv", "opencv", "pillow", "py-opencv"}
 MEDIA_PYPI_PACKAGES = {
     "av": "==17.0.0",
     "opencv-python-headless": "*",

@@ -415,6 +415,42 @@ class ArtificialTextDetector:
 
 
 _PADDLE_CPU_PATCHED: bool = False
+_PADDLEOCR_DOWNLOADS_DISABLED: bool = False
+
+
+def _require_pinned_weights(model_dir: Path) -> None:
+    """Fail fast unless ``model_dir`` holds a staged inference model (graph plus params).
+
+    The graph is ``inference.json`` (PIR export, what the pinned Hugging Face revisions ship) or
+    ``inference.pdmodel`` (legacy export).
+    """
+    has_graph = (model_dir / "inference.json").is_file() or (model_dir / "inference.pdmodel").is_file()
+    if not has_graph or not (model_dir / "inference.pdiparams").is_file():
+        msg = (
+            f"PaddleOCR weights missing or incomplete in {model_dir}: need inference.pdiparams and one of "
+            "inference.json / inference.pdmodel. Stage them with model-download."
+        )
+        raise FileNotFoundError(msg)
+
+
+def _disable_paddleocr_downloads() -> None:
+    """Stop paddleocr from downloading weights into (and overwriting) the staged model directories.
+
+    paddleocr 2.x calls ``maybe_download`` for det, rec and cls, which fetches a legacy tarball from Baidu and
+    extracts it over ``inference.pdiparams`` whenever ``inference.pdmodel`` is absent. The pinned Hugging Face
+    revisions ship ``inference.json`` instead, so that check always fires, replacing the pinned params with a
+    different model's and bypassing the sha256 pins. Weights come from model-download only; det and rec are
+    validated by :func:`_require_pinned_weights`, and cls is unused (detection only, ``cls=False``).
+
+    Guarded by a module-level flag so repeated calls don't stack patches.
+    """
+    global _PADDLEOCR_DOWNLOADS_DISABLED  # noqa: PLW0603
+    if _PADDLEOCR_DOWNLOADS_DISABLED:
+        return
+    import paddleocr.paddleocr as paddleocr_module  # type: ignore[import-not-found]  # noqa: PLC0415
+
+    paddleocr_module.maybe_download = lambda *_args, **_kwargs: None
+    _PADDLEOCR_DOWNLOADS_DISABLED = True
 
 
 def _patch_paddle_cpu_inference() -> None:
@@ -482,15 +518,10 @@ class PaddleOCRModel(ModelInterface):
 
     def setup(self) -> None:
         """Load PaddleOCR detection model."""
-        cls_model_dir = Path(WEIGHTS_NAME_PREFIX) / PADDLE_OCR_CLS_MODEL_ID
-        if not cls_model_dir.is_dir() or not (cls_model_dir / "inference.pdmodel").exists():
-            logger.warning(
-                "PaddleOCR cls (angle classifier) weights not found at {}. "
-                "Pre-download per cosmos_curator/models/README.md to avoid runtime failures "
-                "when multiple workers trigger PaddleOCR's download.",
-                cls_model_dir,
-            )
         model_root = Path(WEIGHTS_NAME_PREFIX)
+        _require_pinned_weights(model_root / PADDLE_OCR_DET_MODEL_ID)
+        _require_pinned_weights(model_root / PADDLE_OCR_REC_MODEL_ID)
+        _disable_paddleocr_downloads()
         if not self._use_gpu:
             _patch_paddle_cpu_inference()
         self._model = PaddleOCR(

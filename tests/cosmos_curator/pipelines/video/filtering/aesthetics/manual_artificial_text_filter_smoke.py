@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Smoke test for artificial text filter stage (manual run only; not in default CI).
+"""Smoke test for artificial text filter stage (not in default CI; manual, non-blocking job on MRs).
 
 Run manually from inside the Docker image with the paddle-ocr env. You must pass
 -m env so these tests are selected (default pytest addopts deselect env-marked tests):

@@ -3,7 +3,18 @@ set -euo pipefail
 
 # Install pixi environments inside the container from the Lustre-mounted cache.
 # This writes .pixi to local container storage so Python imports are fast.
-ENVS=(default legacy-transformers)
+# GPU_TEST_ENVS, when set, replaces the default list with additional envs that
+# are not installed on every merge request.
+if [[ -n "${GPU_TEST_ENVS:-}" ]]; then
+  # shellcheck disable=SC2206
+  ENVS=(${GPU_TEST_ENVS})
+  if [[ ${#ENVS[@]} -eq 0 ]]; then
+    echo "GPU_TEST_ENVS is set but names no environments" >&2
+    exit 1
+  fi
+else
+  ENVS=(default legacy-transformers)
+fi
 ENV_ARGS=()
 for e in "${ENVS[@]}"; do ENV_ARGS+=(-e "$e"); done
 echo "Installing pixi environments: ${ENVS[*]}"
@@ -21,8 +32,17 @@ WHEEL_DIR="/config/project/cosmos-xenna/target/wheels" \
 # The `gpu-test` task bakes in `pytest -m env <test paths>`; the flags below are
 # forwarded to pytest.
 for env in "${ENVS[@]}"; do
+  test_cmd=(gpu-test)
+  # paddlepaddle-gpu is not in the lockfile. The full image runs this
+  # post_install; the slim job has to run it before the tests.
+  if [[ "$env" == "paddle-ocr" ]]; then
+    echo "Running paddle-ocr post_install"
+    pixi run --as-is -e paddle-ocr bash /config/project/package/cosmos_curator/envs/paddle-ocr/post_install.sh
+    # The smoke file is not named test_*.py, so gpu-test's directory collection skips it.
+    test_cmd=(pytest -m env tests/cosmos_curator/pipelines/video/filtering/aesthetics/manual_artificial_text_filter_smoke.py)
+  fi
   echo "Running tests for $env environment"
-  pixi run --as-is -e $env gpu-test -n "${PYTEST_XDIST_WORKERS}" \
+  pixi run --as-is -e $env "${test_cmd[@]}" -n "${PYTEST_XDIST_WORKERS}" \
     --junitxml="/config/project/$env-report.xml" \
     --cov=cosmos_curator \
     --cov-report=term \

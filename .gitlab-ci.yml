@@ -1145,6 +1145,23 @@ gpu_tests:
       - ".coverage.gpu_*"
     expire_in: 1 week
 
+# Additional pixi envs, not part of every merge request. Manual on a merge request
+# (the "play" button) and never blocking: `when: manual` inside `rules` defaults to
+# allow_failure: false, so it is set explicitly. Deliberately not on the merge train.
+# gpu_tests stays default and legacy-transformers.
+extra_env_gpu_tests:
+  extends: gpu_tests
+  rules:
+    - *skip_single_purpose_web_rule
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
+    - when: never
+  variables:
+    GPU_TEST_ENVS: style-transfer paddle-ocr
+
 # Run end-to-end pipelines on SLURM cluster
 #
 # `build_xenna_wheels` is `optional: true` so the job runs unchanged when
