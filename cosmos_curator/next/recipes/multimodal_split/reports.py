@@ -13,14 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Write clip manifests and session- or episode-scoped failure reports."""
+"""Clip manifests, planning reports, and failure diagnostics."""
 
 import json
 from typing import Any
 
+from av.error import InvalidDataError
 from loguru import logger
+from mcap.exceptions import EndOfFile, InvalidMagic, RecordLengthLimitExceeded
 
 from cosmos_curator.core.sensors.exceptions import AlignmentError
+from cosmos_curator.core.sensors.mp4.errors import UnindexableVideoError
+from cosmos_curator.core.sensors.sensors.streaming_camera_sensor import IndexRecordUnusableError
+from cosmos_curator.core.sensors.utils.mcap import EmptyMcapTopicError
 from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split.uris import clip_dir_uri
@@ -52,19 +57,13 @@ def log_failures(failures: list[dict[str, Any]]) -> None:
 
 
 def errors_prefix(output_path: str) -> str:
-    """Return the output prefix containing planning and creation reports."""
+    """Return the output prefix containing planning reports."""
     return f"{output_path.rstrip('/')}/{_ERRORS_PREFIX}"
 
 
 def plan_error_uri(output_path: str, session_id: str) -> str:
     """Return where a session's planning failures are written, for a reader with the ID."""
     return f"{output_path.rstrip('/')}/{_ERRORS_PREFIX}/{session_id}/{_PLAN_ERROR_NAME}"
-
-
-def sensor_error_uri(output_path: str, session_id: str, sensor_key: str | None, clip_id: str) -> str:
-    """Return where one sensor's split failures are written for an episode."""
-    suffix = f".{sensor_key}" if sensor_key is not None else ""
-    return f"{output_path.rstrip('/')}/{_ERRORS_PREFIX}/{session_id}/{clip_id}/create_episode{suffix}.json"
 
 
 def write_plan_errors(
@@ -84,34 +83,6 @@ def write_plan_errors(
     }
     write_media(
         plan_error_uri(output_path, session_id),
-        json.dumps(payload, indent=2).encode(),
-        storage_profile=storage_profile,
-    )
-
-
-def write_sensor_errors(  # noqa: PLR0913 -- episode identity isolates each sensor writer
-    session_id: str,
-    sensor_key: str | None,
-    failures: list[dict[str, Any]],
-    *,
-    clip_id: str,
-    output_path: str,
-    storage_profile: str,
-    episode_id: str | None = None,
-) -> None:
-    """Write episode-scoped sensor failures; write nothing for an empty failure list."""
-    if not failures:
-        return
-    payload = {
-        "source_session_id": session_id,
-        "sensor_key": sensor_key,
-        "clip_id": clip_id,
-        "failures": failures,
-    }
-    if episode_id is not None:
-        payload["episode_id"] = episode_id
-    write_media(
-        sensor_error_uri(output_path, session_id, sensor_key, clip_id),
         json.dumps(payload, indent=2).encode(),
         storage_profile=storage_profile,
     )
@@ -169,3 +140,34 @@ def write_clip_manifest(  # noqa: PLR0913 -- a clip is placed by exactly these f
     }
     destination = f"{clip_dir_uri(output_path, session_id, clip_id)}/{_MANIFEST_NAME}"
     write_media(destination, json.dumps(manifest, indent=2).encode(), storage_profile=storage_profile, client=client)
+
+
+class InputDataError(ValueError):
+    """A classified source-data defect that retrying unchanged inputs cannot repair."""
+
+
+def terminal_failure(  # noqa: PLR0913 -- matches the diagnostic contract
+    session_id: str,
+    sensor_key: str | None,
+    span: Span | None,
+    stage: str,
+    error: BaseException,
+    clip_id: str | None = None,
+) -> dict[str, Any]:
+    """Describe known data failures; propagate infrastructure and unclassified exceptions."""
+    if not isinstance(
+        error,
+        (
+            InputDataError,
+            AlignmentError,
+            UnindexableVideoError,
+            IndexRecordUnusableError,
+            EmptyMcapTopicError,
+            EndOfFile,
+            InvalidMagic,
+            RecordLengthLimitExceeded,
+            InvalidDataError,
+        ),
+    ):
+        raise error
+    return {**failure(session_id, sensor_key, span, stage, error, clip_id), "terminal_policy": _FAIL_CLIP}

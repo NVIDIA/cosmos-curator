@@ -15,7 +15,6 @@
 
 """Plan session coverage into episode rows with source references and timeline hashes."""
 
-import json
 from typing import Any
 
 import numpy as np
@@ -46,9 +45,11 @@ from cosmos_curator.next.recipes.multimodal_split.identities import (
 )
 from cosmos_curator.next.recipes.multimodal_split.index_input import indexed_timeline, timeline_sha256
 from cosmos_curator.next.recipes.multimodal_split.records import RECORD_SCHEMA_VERSION
+from cosmos_curator.next.recipes.multimodal_split.recovery import SESSION_CONTROL_SCHEMA, session_control
 from cosmos_curator.next.recipes.multimodal_split.reports import (
-    failure,
+    InputDataError,
     log_failures,
+    terminal_failure,
     write_plan_errors,
 )
 from cosmos_curator.next.recipes.multimodal_split.storage import (
@@ -115,9 +116,9 @@ def open_cameras(
 ) -> tuple[dict[str, str], dict[str, npt.NDArray[np.int64]], dict[str, str], list[dict[str, Any]]]:
     """Return resolved camera URIs, indexed timelines, selected clocks, and failures.
 
-    Missing optional cameras are omitted. Missing required cameras, invalid
-    indexes, and read errors produce sensor-specific failures. No resolved
-    cameras also produces a failure. External timestamp sidecars are ignored.
+    Missing optional cameras are omitted. Missing required cameras and known
+    index defects produce sensor-specific data failures. Infrastructure and
+    unclassified errors propagate. External timestamp sidecars are ignored.
     """
     index_lookup = Mp4IndexLookup.open_required(config.input.mp4_index_uri, storage_profile=storage_profile)
     sensor_uris: dict[str, str] = {}
@@ -135,27 +136,30 @@ def open_cameras(
             )
         except FileNotFoundError as error:
             if camera.required:
-                failures.append(failure(session_id, key, None, "open_sensor", error))
+                failures.append(terminal_failure(session_id, key, None, "open_sensor", InputDataError(str(error))))
             continue
-        except Exception as error:  # noqa: BLE001 -- an ambiguous pattern is one failed sensor
-            failures.append(failure(session_id, key, None, "open_sensor", error))
+        except ValueError as error:
+            failures.append(terminal_failure(session_id, key, None, "open_sensor", InputDataError(str(error))))
             continue
         try:
-            index, metadata = index_lookup.require_index_for(uri, storage_profile=storage_profile)
+            try:
+                index, metadata = index_lookup.require_index_for(uri, storage_profile=storage_profile)
+            except (ValueError, FileNotFoundError) as error:
+                raise InputDataError(str(error)) from error
             assert camera.camera_alignment_fields is not None
             timeline, alignment_field = indexed_timeline(
                 index, metadata, alignment_fields=camera.camera_alignment_fields
             )
         except Exception as error:  # noqa: BLE001 -- one unreadable timeline is one failed sensor
-            failures.append(failure(session_id, key, None, "open_sensor", error))
+            failures.append(terminal_failure(session_id, key, None, "open_sensor", error))
             continue
         timelines[key] = timeline
         sensor_uris[key] = uri
         alignment_fields[key] = alignment_field
 
     if not sensor_uris and not failures:
-        no_camera = ValueError("no configured camera could be opened")
-        failures.append(failure(session_id, None, None, "open_sensor", no_camera))
+        no_camera = InputDataError("no configured camera could be opened")
+        failures.append(terminal_failure(session_id, None, None, "open_sensor", no_camera))
     return sensor_uris, timelines, alignment_fields, failures
 
 
@@ -169,8 +173,8 @@ def open_mcap_sensors(
 ) -> tuple[dict[str, str], dict[str, tuple[int, int]], list[dict[str, Any]]]:
     """Return resolved MCAP URIs, inclusive topic bounds, and sensor-specific failures.
 
-    Missing optional sensors are omitted; missing required sensors and read
-    errors produce failures. Message payloads are not decoded.
+    Missing optional sensors are omitted. Known data failures produce diagnostics;
+    infrastructure and unclassified errors propagate. Payloads are not decoded.
     """
     sensor_uris: dict[str, str] = {}
     bounds: dict[str, tuple[int, int]] = {}
@@ -182,10 +186,10 @@ def open_mcap_sensors(
             )
         except FileNotFoundError as error:
             if sensor.required:
-                failures.append(failure(session_id, key, None, "open_sensor", error))
+                failures.append(terminal_failure(session_id, key, None, "open_sensor", InputDataError(str(error))))
             continue
-        except Exception as error:  # noqa: BLE001 -- an ambiguous pattern is one failed sensor
-            failures.append(failure(session_id, key, None, "open_sensor", error))
+        except ValueError as error:
+            failures.append(terminal_failure(session_id, key, None, "open_sensor", InputDataError(str(error))))
             continue
         try:
             bounds[key] = load_mcap_bounds(
@@ -195,7 +199,7 @@ def open_mcap_sensors(
                 read_buffer_bytes=config.execution.read_buffer_bytes,
             )
         except Exception as error:  # noqa: BLE001 -- one unreadable sensor is one failed sensor
-            failures.append(failure(session_id, key, None, "open_sensor", error))
+            failures.append(terminal_failure(session_id, key, None, "open_sensor", error))
             continue
         sensor_uris[key] = uri
     return sensor_uris, bounds, failures
@@ -228,7 +232,7 @@ def _plan_session(
     try:
         session_paths = list_relative_files(session_uri, profile_name=storage_profile)
     except Exception as error:  # noqa: BLE001 -- a session that cannot be listed is one failed session
-        return [], [failure(session_id, None, None, "list_session", error)]
+        return [], [terminal_failure(session_id, None, None, "list_session", error)]
 
     sensor_uris, timelines, alignment_fields, failures = open_cameras(
         session_id, session_uri, session_paths, config=config, storage_profile=storage_profile
@@ -247,7 +251,7 @@ def _plan_session(
     try:
         spans = plan_common_spans(timelines, config, bounds=mcap_bounds)
     except Exception as error:  # noqa: BLE001 -- a rig whose views never overlap is one failed session
-        return [], [failure(session_id, None, None, "plan_spans", error)]
+        return [], [terminal_failure(session_id, None, None, "plan_spans", error)]
 
     # Where the session is, not what it is called: two prefixes can each hold a
     # ``session-000``, and the name alone would key both into the same clips.
@@ -329,8 +333,7 @@ EPISODES_PER_GROUP = 4
 EPISODE_GROUP_SCHEMA = pa.schema(
     [
         pa.field("episode_plans", pa.large_list(pa.struct(PLANNING_RESULT_SCHEMA)), nullable=False),
-        pa.field("planning_failure_id", pa.string()),
-        pa.field("planning_failures_json", pa.large_string()),
+        pa.field("session_control", pa.struct(SESSION_CONTROL_SCHEMA)),
     ]
 )
 
@@ -373,14 +376,12 @@ def plan_episodes_batch(
         )
         log_failures(failures)
         groups.extend(group_episode_plans(pa.Table.from_pylist(plans, schema=PLANNING_RESULT_SCHEMA)).to_pylist())
-        if failures:
-            groups.append(
-                {
-                    "episode_plans": [],
-                    "planning_failure_id": make_source_id(str(session["session_uri"])),
-                    "planning_failures_json": json.dumps(failures),
-                }
-            )
+        groups.append(
+            {
+                "episode_plans": [],
+                "session_control": session_control(session, plans, failures, config=config),
+            }
+        )
     return pa.Table.from_pylist(groups, schema=EPISODE_GROUP_SCHEMA)
 
 
@@ -403,6 +404,9 @@ def plan_common_spans(
         # span ending on it would be asking for one that has not arrived.
         ends.append(last_ns + 1)
     start_ns, end_ns = max(starts), min(ends)
+    if end_ns <= start_ns:
+        msg = f"Sensor timelines have no common coverage: start_ns={start_ns}, end_ns={end_ns}"
+        raise InputDataError(msg)
     if config.clip.whole_session:
         return (Span(start_ns=start_ns, end_ns=end_ns),)
     return plan_clip_spans(start_ns=start_ns, end_ns=end_ns, duration_ns=clip_duration_ns(config))
@@ -436,7 +440,7 @@ def partition_by_coverage(
             sensor_id=key,
             align_timestamps_ns=references,
         )
-        refused.append(failure(session_id, key, span, "coverage", error, make_clip_id(source_id, span)))
+        refused.append(terminal_failure(session_id, key, span, "coverage", error, make_clip_id(source_id, span)))
     return tuple(servable), refused
 
 

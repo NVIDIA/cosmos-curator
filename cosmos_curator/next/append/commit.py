@@ -17,7 +17,6 @@ from typing import Any
 
 import lance
 import pyarrow as pa
-import pyarrow.compute as pc
 from lance.fragment import FragmentMetadata, write_fragments
 from loguru import logger
 
@@ -25,6 +24,7 @@ from cosmos_curator.core.utils.misc.retry_utils import do_with_retries
 from cosmos_curator.next.append.contracts import AppendBindings
 from cosmos_curator.next.append.inputs import validate_target
 from cosmos_curator.next.core.lance_transactions import CONTRACT_DIGEST_KEY, KIND_KEY
+from cosmos_curator.next.utils.lance_fragment_recovery import sql_string_literal
 from cosmos_curator.next.utils.lance_utils import LANCE_DATA_STORAGE_VERSION
 
 DESCRIPTOR_SCHEMA = pa.schema([pa.field("fragment", pa.large_string(), nullable=False)])
@@ -120,7 +120,8 @@ def commit_append(
             verify_appended(current, fragments)
             return True
         if added:
-            predicate = pc.field(spec.id_column).isin(selected)
+            column = "`" + spec.id_column.replace("`", "``") + "`"
+            predicate = f"{column} IN ({','.join(sql_string_literal(value) for value in selected)})"
             scanner = current.scanner(columns=[spec.id_column], fragments=added, filter=predicate)
             if any(batch.num_rows for batch in scanner.to_batches()):
                 msg = "Another publication appended selected items; one producer must own the table"

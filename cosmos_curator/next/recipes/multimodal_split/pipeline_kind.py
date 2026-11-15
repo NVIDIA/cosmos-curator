@@ -105,7 +105,7 @@ def _prepare_run(
             json_payload=summary,
             message=(
                 f"multimodal-split: published {summary['episodes_newly_published']} new episode(s), "
-                f"dropped {summary['episodes_dropped']} incomplete episode(s), and wrote "
+                f"recorded terminal data errors for {summary['episodes_dropped']} episode(s), and wrote "
                 f"{summary['camera_clips_written']} camera clip(s) and "
                 f"{summary['sensor_clips_written']} sensor clip(s) from {summary['sessions']} session(s) to "
                 f"{summary['episodes_lance_uri']} at Lance v{summary['episodes_lance_version']}, with "

@@ -449,6 +449,16 @@ Recipes use `AppendSpec` and `AppendBindings` from [`contracts`](../../../cosmos
 [`AppendExecutionConfig`](../../../cosmos_curator/next/append/config.py). The shared code owns selection, checkpoint
 scope, expansion, packed fragment writes, atomic publication, and cleanup.
 
+### Derived catalogs
+
+`multimodal-split` composes three standard append passes. The first publishes one complete canonical session result.
+Two metadata-only passes select nonempty parents and expand their episodes and terminal errors into separate catalogs.
+All three use the session's `source_id` as their work-item identity, and every selected item contributes rows.
+Session completion belongs to the parent table; run success additionally requires both catalogs to catch up to the
+pinned parent snapshot. The recipe drains catalog backlog before admitting new media work. Each table's selection,
+checkpoint, atomic append, and cleanup remain owned by `run_append`; see the
+[recipe contract](multimodal-av-episode-publication.md#publication-and-recovery).
+
 ### Append contract
 
 - `id_column` names one work item and is the same non-null string field in all three schemas.
@@ -717,10 +727,10 @@ two-phase engine that video-caption owned before its migration,
 [`caption_fragment_recovery`](../../../cosmos_curator/next/legacy/caption_fragment_recovery/__init__.py), which stages
 Parquet. Multimodal-caption also publishes through it, one fragment per commit, while multimodal-embedding uses its own
 atomic publisher. Multimodal-caption's whole-fragment, `episode_id`-checkpointed enrichment is the closest fit; the
-engine retires once both migrate. Mp4-index and multimodal-split still append through the deprecated
-[`lance_fragment_recovery`](../../../cosmos_curator/next/utils/lance_fragment_recovery.py), which retires once they
-migrate to append publication. They append rows in bounded fragments as work completes and treat row presence in the
-table as their progress record. Migrating means checkpointing one result per work item, representing empty outcomes and
+engine retires once both migrate. Mp4-index still appends through the deprecated
+[`lance_fragment_recovery`](../../../cosmos_curator/next/utils/lance_fragment_recovery.py), which retires once its producers
+migrate to append publication. It appends rows in bounded fragments as work completes and treats row presence in the
+table as its progress record. Migrating means checkpointing one result per work item, representing empty outcomes and
 terminal errors as canonical rows, and publishing each selection atomically, with
 `execution.max_items` set where results should become visible sooner; see
 [append migration decisions](#append-migration-decisions). Shared APIs and package paths remain provisional during

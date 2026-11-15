@@ -18,6 +18,7 @@ import pytest
 
 from cosmos_curator.core.sensors.data.mp4 import Mp4FrameIndex
 from cosmos_curator.core.sensors.mp4.box_primitives import BoxNotFoundError, read_box_header
+from cosmos_curator.core.sensors.mp4.errors import UnindexableVideoError
 from cosmos_curator.core.sensors.mp4.indexing import Mp4Indexer, index_video
 from cosmos_curator.core.sensors.utils import video
 from cosmos_curator.core.sensors.utils.video import (
@@ -370,7 +371,8 @@ def test_decode_errors_close_owned_media(monkeypatch: pytest.MonkeyPatch, tmp_pa
     context = SimpleNamespace(decode=Mock(return_value=output))
     monkeypatch.setattr(video, "_open_track_codec_context", Mock(return_value=context))
     decoder = StreamingVideoDecoder(source, indexed_video.metadata, index)
-    with pytest.raises(ValueError, match={"missing": "ended before target", "identity": "identity"}[failure]):
+    error_type = UnindexableVideoError if failure == "missing" else ValueError
+    with pytest.raises(error_type, match={"missing": "ended before target", "identity": "identity"}[failure]):
         list(execute_streaming_decode_plan(decoder, make_streaming_decode_plan(index, np.array([0], dtype=np.int64))))
     assert decoder.closed
     assert opened[0].closed

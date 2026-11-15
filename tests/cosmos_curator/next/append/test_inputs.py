@@ -16,7 +16,7 @@ import pytest
 from cosmos_curator.next.append import contracts, inputs
 from cosmos_curator.next.core.lance_transactions import CONTRACT_DIGEST_KEY, KIND_KEY
 from cosmos_curator.next.utils.identity import canonical_digest, canonical_json
-from tests.cosmos_curator.next.append.helpers import ROW_FIELDS, make_items, publish_attempt, select
+from tests.cosmos_curator.next.append.helpers import ROW_FIELDS, make_items, make_results, publish_attempt, select
 
 
 def _create(bindings: contracts.AppendBindings, schema: pa.Schema, **kwargs: object) -> lance.LanceDataset:
@@ -185,3 +185,28 @@ def test_current_rows_cover_every_item_after_pruning(
     assert inputs.published_item_ids(current, bindings, ["b", "absent"]) == {"b"}
     assert select(bindings, items).selected == ()
     assert select(bindings, make_items(["a", "b", "c", "d"])).selected == ("d",)
+
+
+@pytest.mark.parametrize("item_id", ["a", "a'b"])
+def test_published_ids_support_nested_large_list_fields(bindings: contracts.AppendBindings, item_id: str) -> None:
+    """An unrelated nested column must not prevent ID-only completion lookups."""
+    schema = bindings.spec.output_fields.append(
+        pa.field("nested", pa.large_list(pa.struct([pa.field("value", pa.int64())])))
+    )
+    bindings = attrs.evolve(bindings, spec=attrs.evolve(bindings.spec, output_fields=schema))
+    dataset = inputs.open_target(bindings)
+    rows = pa.Table.from_pylist(
+        [{"item_id": item_id, "row_id": "row", "value": 1, "nested": [{"value": 2}]}], schema=schema
+    )
+    dataset = lance.write_dataset(rows, dataset.uri, mode="append", data_storage_version="2.2")
+    assert inputs.published_item_ids(dataset, bindings, [item_id, "missing"]) == {item_id}
+
+
+def test_published_ids_support_later_nested_extensions(
+    bindings: contracts.AppendBindings, items: pa.Table, results: pa.Table
+) -> None:
+    """A nullable nested extension preserves completion lookups across later appends."""
+    dataset = publish_attempt(select(bindings, items), results).dataset
+    dataset.add_columns(pa.schema([pa.field("nested", pa.large_list(pa.struct([pa.field("value", pa.int64())])))]))
+    dataset = publish_attempt(select(bindings, make_items(["d"])), make_results(bindings.spec, {"d": [4]})).dataset
+    assert inputs.published_item_ids(dataset, bindings, ["a", "b", "c", "d", "missing"]) == {"a", "b", "c", "d"}

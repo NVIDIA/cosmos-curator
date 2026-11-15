@@ -33,7 +33,6 @@ from cosmos_curator.next.recipes.multimodal_split import pipeline, processing
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.grids import sampling_grid_ns
 from cosmos_curator.next.recipes.multimodal_split.plan import PLANNING_RESULT_SCHEMA, group_episode_plans, span_planner
-from cosmos_curator.next.recipes.multimodal_split.publication import write_episode_reports
 from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 
 from .conftest import (
@@ -167,32 +166,6 @@ def test_later_episode_seeks_to_its_preceding_keyframe(
     assert len(selected_source_timestamps(result["camera_media"][0])) == 30
 
 
-def test_creation_reports_for_sibling_episodes_do_not_overwrite(
-    tmp_path: Path,
-    make_session: Callable[..., Path],
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-    capfd: pytest.CaptureFixture[str],
-) -> None:
-    """One unreadable source yields separate episode reports and dropped results."""
-    session = make_session(tmp_path / "sessions", "one")
-    config = make_config(session.parent, tmp_path / "clips")
-    plans = span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config)
-    (session / "camera/front.mp4").unlink()
-    for plan in plans:
-        batch = LocalPipeline(config=config)(
-            group_episode_plans(pa.Table.from_pylist([plan], schema=PLANNING_RESULT_SCHEMA))
-        )
-        result = batch.to_pylist()[0]
-        assert result["assembly_status"] == "dropped"
-        write_episode_reports(batch, output_path=config.output.path, storage_profile="default")
-    reports = list(Path(config.output.path).glob("errors/one/*/create_episode.front.json"))
-    assert len(reports) == 3
-    assert {json.loads(path.read_text())["clip_id"] for path in reports} == {
-        plan["episode"]["clip_id"] for plan in plans
-    }
-    assert "Failed session" in capfd.readouterr().err
-
-
 @pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_two_episode_groups_from_one_session_encode_concurrently(
@@ -260,16 +233,13 @@ def test_changed_indexed_clock_is_refused_before_encoding(
         pytest.fail("a changed camera timeline must not reach encoding")
 
     monkeypatch.setattr(processing, "encode_frames_to_path", unexpected_encode)
-    batch = LocalPipeline(config=config)(
-        group_episode_plans(pa.Table.from_pylist(plans[:1], schema=PLANNING_RESULT_SCHEMA))
-    )
-    result = batch.to_pylist()[0]
-    assert result["assembly_status"] == "dropped"
-    write_episode_reports(batch, output_path=config.output.path, storage_profile="default")
-    reports = list(Path(config.output.path).glob("errors/one/*/create_episode.front.json"))
-    assert len(reports) == 1
-    assert "timestamps changed since planning" in reports[0].read_text()
-    assert "Failed session" in capfd.readouterr().err
+    with pytest.raises(ValueError, match="timestamps changed since planning"):
+        LocalPipeline(config=config)(
+            group_episode_plans(pa.Table.from_pylist(plans[:1], schema=PLANNING_RESULT_SCHEMA))
+        )
+    assert not list(Path(config.output.path).rglob("*.mp4"))
+
+    assert "Failed session" not in capfd.readouterr().err
 
 
 @pytest.mark.integration
@@ -348,12 +318,12 @@ def test_streamed_run_with_no_episode_plans_has_zero_accounting(
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """A refused session leaves an empty terminal stream and no canonical episodes."""
+    """A refused session retains a terminal planning-error result and no canonical episodes."""
     root = tmp_path / "sessions"
     (root / "empty").mkdir(parents=True)
     config = make_config(root, tmp_path / "clips")
     summary = pipeline.run_config(config)
-    assert "Failed for empty" in capfd.readouterr().err
+    assert "terminal data failure" in capfd.readouterr().err
     assert summary["episodes_planned"] == 0
     assert summary["episodes_newly_published"] == summary["episodes_dropped"] == 0
     assert summary["camera_clips_written"] == summary["sensor_clips_written"] == 0
@@ -367,7 +337,7 @@ def test_populated_episode_table_is_refused_before_ray_or_artifact_writes(
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without restart reconciliation, a published output requires a fresh destination."""
+    """An unbound development table cannot be mixed with the session-based append contract."""
     session = make_session(tmp_path / "sessions", "one")
     config = make_config(session.parent, tmp_path / "clips")
     plans = span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config)
@@ -383,11 +353,11 @@ def test_populated_episode_table_is_refused_before_ray_or_artifact_writes(
         if path.is_file()
     }
 
-    def unexpected_ray() -> None:
-        pytest.fail("a populated episode table must be refused before Ray starts")
+    def unexpected_ray(**_kwargs: object) -> None:
+        pytest.fail("an incompatible episode table must be refused before Ray starts")
 
     monkeypatch.setattr(pipeline, "ensure_ray_initialized", unexpected_ray)
-    with pytest.raises(ValueError, match="fresh output path"):
+    with pytest.raises(ValueError, match="new output location"):
         pipeline.run_config(config)
     assert {path: path.stat().st_mtime_ns for path in artifacts} == artifacts
     unchanged = lance.dataset(config.output.episodes_lance_uri)

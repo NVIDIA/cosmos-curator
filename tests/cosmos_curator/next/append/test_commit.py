@@ -205,3 +205,20 @@ def test_verification_requires_the_appended_files(
         commit.verify_appended(lance.dataset(dataset.uri), fragments)
     with pytest.raises(ValueError, match="Appended rows are missing or changed"):
         commit.verify_appended(published, _stage(bindings, _rows(("b", 1))))
+
+
+def test_unrelated_append_with_nested_columns_preserves_commit_recovery(bindings: contracts.AppendBindings) -> None:
+    """A nested schema must still allow checking another writer's added item IDs."""
+    schema = bindings.spec.output_fields.append(
+        pa.field("nested", pa.large_list(pa.struct([pa.field("value", pa.int64())])))
+    )
+    bindings = attrs.evolve(bindings, spec=attrs.evolve(bindings.spec, output_fields=schema))
+    dataset = inputs.open_target(bindings)
+    rows = pa.Table.from_pylist(
+        [{"item_id": "a", "row_id": "a:1", "value": 1, "nested": [{"value": 2}]}], schema=schema
+    )
+    fragments = _stage(bindings, rows)
+    other = pa.Table.from_pylist([{"item_id": "z", "row_id": "z:9", "value": 9, "nested": []}], schema=schema)
+    lance.write_dataset(other, dataset.uri, mode="append", data_storage_version="2.2")
+    published = _commit(bindings, dataset, fragments)
+    assert set(published.to_table(columns=["row_id"])["row_id"].to_pylist()) == {"a:1", "z:9"}

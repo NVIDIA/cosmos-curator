@@ -56,6 +56,37 @@ def sensor_work(
     return config, group_episode_plans(plans)
 
 
+@pytest.mark.parametrize(
+    ("error", "attempts"),
+    [(EndpointConnectionError(endpoint_url="https://unavailable.example"), 3), (PermissionError("denied"), 1)],
+)
+def test_mcap_infrastructure_failures_propagate(
+    tmp_path: Path,
+    make_session: Callable[..., Path],
+    make_ego_mcap: Callable[..., Path],
+    make_config: Callable[..., ResolvedMultimodalSplitConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    error: Exception,
+    attempts: int,
+) -> None:
+    """Transport retries and permission failures cannot become terminal source errors."""
+    root = tmp_path / "input"
+    session = make_session(root, "s")
+    make_ego_mcap(session)
+    config = make_config(root, tmp_path / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
+    plans = span_planner({"source_session_id": "s", "session_uri": str(session)}, config=config)
+    source = next(source for source in plans[0]["sources"] if source["sensor_key"] == "ego")
+    reader = Mock(side_effect=error)
+    monkeypatch.setattr(processing, "open_reader", reader)
+    monkeypatch.setattr(storage, "_STORAGE_RETRY_WAIT", tenacity.wait_none())
+    with pytest.raises(type(error)) as caught:
+        list(processing.EpisodeSplitter(config=config)._read({"episode_plans": plans, "source": source}))
+    assert caught.value is error
+    assert reader.call_count == attempts
+    assert ("Storage operation failed" in capfd.readouterr().err) == (attempts > 1)
+
+
 def test_index_view_preserves_clocks_offsets_and_the_cached_full_index(
     sensor_work: tuple[ResolvedMultimodalSplitConfig, pa.Table],
     monkeypatch: pytest.MonkeyPatch,
@@ -203,13 +234,11 @@ def test_upload_retries_reuse_encoded_file(
     monkeypatch.setattr(processing, "encode_frames_to_path", encode)
     monkeypatch.setattr(processing, "publish_prepared_output_index", publish)
     monkeypatch.setattr(storage, "_STORAGE_RETRY_WAIT", tenacity.wait_none())
-    result = LocalPipeline(config=config)(groups)
-    assert publish.call_count == 12
-    assert encode.call_count == 4
-    assert result["assembly_status"].to_pylist() == ["dropped"] * 4
-    output = capfd.readouterr().err
-    assert "Storage operation failed" in output
-    assert "upload_sensor" in output
+    with pytest.raises(EndpointConnectionError):
+        LocalPipeline(config=config)(groups)
+    assert publish.call_count == 3
+    assert encode.call_count == 1
+    assert "Storage operation failed" in capfd.readouterr().err
 
 
 def test_missing_all_sensor_results_still_drops_the_planned_episode(
@@ -343,10 +372,9 @@ def test_read_outage_returns_terminal_failures_for_every_planned_episode(
     read = Mock(side_effect=EndpointConnectionError(endpoint_url="https://unavailable.invalid"))
     monkeypatch.setattr(processing, "open_range_reader", read)
     monkeypatch.setattr(storage, "_STORAGE_RETRY_WAIT", tenacity.wait_none())
-    result = LocalPipeline(config=config)(work)
-    assert result["assembly_status"].to_pylist() == ["dropped"] * 4
-    assert all("EndpointConnectionError" in row for row in result["failures_json"].to_pylist())
-    assert read.call_count == 12
+    with pytest.raises(EndpointConnectionError):
+        LocalPipeline(config=config)(work)
+    assert read.call_count == 3
     assert "Storage operation failed" in capfd.readouterr().err
 
 
@@ -399,9 +427,9 @@ def test_planning_diagnostics_survive_without_emitting_an_episode(
     read = Mock(side_effect=AssertionError("planning diagnostics must not read media"))
     monkeypatch.setattr(processing, "open_range_reader", read)
     assembled = LocalPipeline(config=config)(groups).to_pylist()[0]
-    assert assembled["assembly_status"] == "planning_failure"
+    assert assembled["assembly_status"] == "session"
     assert assembled["episode_id"] is None
     assert assembled["camera_clips_written"] == 0
-    assert "FileNotFoundError" in assembled["failures_json"]
+    assert "InputDataError" in assembled["failures_json"]
     read.assert_not_called()
     assert "open_sensor" in capfd.readouterr().err

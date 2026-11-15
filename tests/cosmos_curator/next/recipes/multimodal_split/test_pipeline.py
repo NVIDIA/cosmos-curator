@@ -17,11 +17,9 @@
 
 import copy
 import hashlib
-import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
 
 import lance
 import numpy as np
@@ -36,21 +34,11 @@ from cosmos_curator.next.recipes.multimodal_split.config import (
 from cosmos_curator.next.recipes.multimodal_split.pipeline import run_config
 from cosmos_curator.next.recipes.multimodal_split.plan import plan_common_spans
 from cosmos_curator.next.recipes.multimodal_split.reports import (
-    failure,
+    InputDataError,
     plan_error_uri,
 )
 
 from .conftest import DEVICE_ORIGIN_NS, extend_source_index
-
-
-def test_episode_accounting_rejects_a_missing_terminal_outcome() -> None:
-    """The independently planned count must equal the three terminal states."""
-    with pytest.raises(RuntimeError, match=r"planned=1.*newly_published=0.*dropped=0"):
-        pipeline.validate_episode_accounting(
-            episodes_planned=1,
-            episodes_newly_published=0,
-            episodes_dropped=0,
-        )
 
 
 @pytest.mark.integration
@@ -173,21 +161,21 @@ def test_a_post_planning_camera_failure_drops_only_the_incomplete_episodes(
         def _encode_camera(self, window: Any, entry: dict[str, Any], source_spec: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401 -- same encoder boundary
             if source_spec["sensor_key"] == "left":
                 message = "controlled post-planning camera failure"
-                raise OSError(message)
+                raise InputDataError(message)
             return super()._encode_camera(window, entry, source_spec)
 
     monkeypatch.setattr(pipeline, "EpisodeSplitter", FailingSplitter)
 
     summary = run_config(config)
 
-    assert "controlled post-planning camera failure" in capfd.readouterr().err
+    assert "terminal data failure" in capfd.readouterr().err
     assert summary["episodes_planned"] == 3
     assert summary["episodes_newly_published"] == 0
     assert summary["episodes_dropped"] == 3
     assert summary["camera_clips_written"] == 3
     assert lance.dataset(config.output.episodes_lance_uri).count_rows() == 0
     assert len(list(media.rglob("front.mp4"))) == 3
-    assert len(list(media.glob("errors/session-000/*/create_episode.left.json"))) == 3
+    assert lance.dataset(str(media / "errors.lance")).count_rows() == 3
 
 
 def test_a_run_that_finds_no_sessions_is_refused(
@@ -272,7 +260,7 @@ def test_failures_are_summarized_by_category_rather_than_one_line_each(
     summary = run_config(make_config(root, tmp_path / "media"))
 
     assert summary["failures"] == 2
-    assert summary["failures_by_category"] == {"FileNotFoundError": 2}
+    assert summary["failures_by_category"] == {"InputDataError": 2}
 
 
 def _split_stage_kwargs(
@@ -415,7 +403,7 @@ def test_a_flood_of_failures_is_counted_without_being_collected(
     summary = run_config(config)
 
     assert summary["failures"] == 8
-    assert summary["failures_by_category"] == {"FileNotFoundError": 8}
+    assert summary["failures_by_category"] == {"InputDataError": 8}
 
 
 @pytest.mark.integration
@@ -436,23 +424,6 @@ def test_failure_summary_does_not_depend_on_preexisting_or_readable_reports(
     assert summary["failures"] == 0
     assert summary["episodes_newly_published"] == 3
     assert damaged.read_text() == '{"failures": ['
-
-
-def test_failure_summary_counts_outcomes_and_bounds_examples() -> None:
-    """Planning and sensor diagnostics are counted without reading report objects."""
-    errors = [failure("session", "front", None, "upload_sensor", ValueError(str(i))) for i in range(8)]
-    assembled = Mock()
-    assembled.select_columns.return_value.iter_rows.return_value = iter(
-        [
-            {"failures_json": json.dumps(errors[:3])},
-            {"failures_json": None},
-            {"failures_json": json.dumps(errors[3:])},
-        ]
-    )
-    summary = pipeline.summarize_failures(assembled)
-    assert summary.total == 8
-    assert summary.by_category == {"ValueError": 8}
-    assert list(summary.examples) == errors[:5]
 
 
 @pytest.mark.integration
@@ -493,13 +464,7 @@ def test_unreachable_storage_stops_the_run_before_ray_starts(
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The point of checking is that it happens before a cluster exists.
-
-    A credential that cannot reach the input otherwise fails once per session
-    inside Ray: a thousand identical reports and a run that writes nothing and
-    exits successfully. Nothing else pins the ordering, so dropping the checks
-    or moving them after ``ensure_ray_initialized`` would pass every other test.
-    """
+    """Input access errors propagate before any session planning or splitting."""
     root = tmp_path / "recordings"
     make_session(root, "session-000")
     started = {"ray": False}
@@ -513,13 +478,18 @@ def test_unreachable_storage_stops_the_run_before_ray_starts(
         del args, kwargs
         started["ray"] = True
 
+    def forbid_planning(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("planning must not run with unreadable input")
+
+    monkeypatch.setattr(pipeline, "plan_dataset", forbid_planning)
     monkeypatch.setattr(pipeline, "check_readable", refuse)
     monkeypatch.setattr(pipeline, "ensure_ray_initialized", note_ray_start)
 
     with pytest.raises(RuntimeError, match="Cannot read the input prefix"):
         run_config(make_config(root, tmp_path / "media"))
 
-    assert not started["ray"], "storage was checked after Ray had already started"
+    assert not started["ray"]
+    assert not list((tmp_path / "media").rglob("*.mp4"))
 
 
 @pytest.mark.integration

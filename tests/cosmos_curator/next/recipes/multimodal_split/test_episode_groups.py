@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
+import av
 import pyarrow as pa
 import pytest
 import tenacity
@@ -26,6 +27,7 @@ from cosmos_curator.next.recipes.multimodal_split.plan import (
     plan_episodes_batch,
     span_planner,
 )
+from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError
 
 from .conftest import LocalPipeline
 
@@ -50,7 +52,7 @@ def test_planning_emits_partial_groups_without_crossing_sessions_sources_or_gaps
     sessions = [make_session(root, name, frames=frames) for name, frames in (("first", 150), ("second", 60))]
     config = make_config(root, tmp_path / "output")
     table = pa.Table.from_pylist([{"source_session_id": s.name, "session_uri": str(s)} for s in sessions])
-    groups = plan_episodes_batch(table, config=config)["episode_plans"].to_pylist()
+    groups = [group for group in plan_episodes_batch(table, config=config)["episode_plans"].to_pylist() if group]
     assert [len(group) for group in groups] == [4, 1, 2]
     assert all(len({p["source_session_id"] for p in group}) == 1 for group in groups)
     assert len({p["episode_id"] for group in groups for p in group}) == 7
@@ -174,7 +176,7 @@ def test_decode_failure_reopens_for_later_episodes_without_repeating_successes(
             if index == 65 and not interrupted:
                 interrupted = True
                 message = "bad indexed frame"
-                raise ValueError(message)
+                raise av.error.InvalidDataError(22, message)
             yield index, packet
 
     def observed_encode(frames: Any, path: Path, **kwargs: Any) -> int:  # noqa: ANN401 -- observe encoder retries
@@ -217,7 +219,7 @@ def test_one_failed_episode_preserves_earlier_and_later_siblings(
         if entry["clip_id"] == failed_id:
             attempts += 1
             message = "controlled encoder failure"
-            raise ValueError(message)
+            raise InputDataError(message)
         return process(self, window, entry, source)
 
     def unavailable_manifest(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401 -- inject a manifest outage
@@ -232,6 +234,12 @@ def test_one_failed_episode_preserves_earlier_and_later_siblings(
         monkeypatch.setattr(processing.EpisodeSplitter, "_encode_camera", unavailable_clip)
     else:
         monkeypatch.setattr(split, "write_clip_manifest", unavailable_manifest)
+    if failure == "manifest":
+        with pytest.raises(EndpointConnectionError):
+            LocalPipeline(config=config)(group_episode_plans(plans))
+        assert attempts == 3
+        assert "Storage operation failed" in capfd.readouterr().err
+        return
     rows = LocalPipeline(config=config)(group_episode_plans(plans)).to_pylist()
     expected = ["complete", "dropped", "complete", "complete"]
     assert [r["assembly_status"] for r in rows] == expected

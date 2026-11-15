@@ -25,14 +25,11 @@ import pyarrow.compute as pc
 import pytest
 import ray
 
+from cosmos_curator.next.recipes.multimodal_split import pipeline, recovery
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.discovery import discover_candidate_sessions
-from cosmos_curator.next.recipes.multimodal_split.lance_sink import (
-    append_episode_fragment,
-    open_or_create_episode_table,
-)
 from cosmos_curator.next.recipes.multimodal_split.plan import plan_episodes_batch
-from cosmos_curator.next.recipes.multimodal_split.publication import stage_episode_batch
+from tests.cosmos_curator.next.append.helpers import replace_ray
 
 from .conftest import LocalPipeline
 
@@ -53,13 +50,11 @@ def _assemble_and_publish(config: ResolvedMultimodalSplitConfig) -> pa.Table:
     sessions = discover_candidate_sessions(config.input, storage_profile=profile)
     plans = plan_episodes_batch(sessions, config=config, storage_profile=profile)
     assembled = LocalPipeline(config=config)(plans)
-    uri = config.output.episodes_lance_uri
-    open_or_create_episode_table(uri=uri, storage_profile=profile)
-    complete = assembled.filter(pc.equal(assembled["assembly_status"], "complete"))
-    staged = stage_episode_batch(complete, uri=uri, storage_profile=profile)
-    for candidate in staged["candidate_json"].to_pylist():
-        append_episode_fragment(candidate, uri=uri, storage_profile=profile, attempts=3)
-    return assembled
+    results = recovery.assemble_session(assembled)
+    with pytest.MonkeyPatch.context() as patch:
+        replace_ray(pipeline, patch, results=results)
+        pipeline.run_config(config)
+    return assembled.filter(pc.not_equal(assembled["assembly_status"], "session"))
 
 
 def test_local_publication_keeps_one_episode_carrying_both_its_video_and_its_trajectory(

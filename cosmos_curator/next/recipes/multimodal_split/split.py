@@ -50,9 +50,8 @@ from cosmos_curator.next.recipes.multimodal_split.cpu_video_encode import (
 from cosmos_curator.next.recipes.multimodal_split.gps_streams import GpsClipWriter
 from cosmos_curator.next.recipes.multimodal_split.grids import sampling_grid_ns, sampling_spec
 from cosmos_curator.next.recipes.multimodal_split.mcap_streams import McapSpanWriter, SpanCut
-from cosmos_curator.next.recipes.multimodal_split.reports import write_clip_manifest
+from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError, write_clip_manifest
 from cosmos_curator.next.recipes.multimodal_split.setup import EpisodeSetup
-from cosmos_curator.next.utils.storage import is_transient_storage_error
 
 _GPS_SCHEMA_NAME = "foxglove.LocationFix"
 _GPS_PROTOBUF_MAPPING = (
@@ -69,12 +68,18 @@ def gps_policy(sensor: MultimodalSplitSensorConfig) -> GpsSamplingPolicy:
 
 def read_gps_payload(payload: bytes, sensor: MultimodalSplitSensorConfig) -> tuple[GpsClipWriter, GpsData]:
     """Decode GPS and require consistent, strictly increasing source timestamps."""
-    writer = GpsClipWriter(payload, sensor.topic)
-    writer.verify_log_time_matches_payload()
-    decoded = GpsSensor(
-        io.BytesIO(payload), topic=writer.topic, schema_name=_GPS_SCHEMA_NAME, protobuf_mapping=_GPS_PROTOBUF_MAPPING
-    ).read_all()
-    require_strictly_increasing("GPS source align_timestamps_ns", decoded.align_timestamps_ns)
+    try:
+        writer = GpsClipWriter(payload, sensor.topic)
+        writer.verify_log_time_matches_payload()
+        decoded = GpsSensor(
+            io.BytesIO(payload),
+            topic=writer.topic,
+            schema_name=_GPS_SCHEMA_NAME,
+            protobuf_mapping=_GPS_PROTOBUF_MAPPING,
+        ).read_all()
+        require_strictly_increasing("GPS source align_timestamps_ns", decoded.align_timestamps_ns)
+    except ValueError as error:
+        raise InputDataError(str(error)) from error
     return writer, decoded
 
 
@@ -109,7 +114,7 @@ def mcap_clip_payload(writer: McapSpanWriter, cut: SpanCut) -> bytes:
                 f"the recording has no messages between {cut.span.start_ns} and {cut.span.end_ns}, "
                 "so this clip holds none of its own"
             )
-            raise ValueError(msg)
+            raise InputDataError(msg)
         return local.read_bytes()
 
 
@@ -192,18 +197,9 @@ def sensor_outcome(
 
 
 def decode_window(window: StreamingCameraData) -> Iterator[npt.NDArray[np.uint8]]:
-    """Yield pixels while distinguishing decode failures from encoder failures."""
-    try:
-        for _align_ns, _source_ns, frame in window.frames():
-            yield frame
-    except Exception as error:
-        if is_transient_storage_error(error):
-            raise
-        raise _StreamEndedError(str(error)) from error
-
-
-class _StreamEndedError(Exception):
-    """Frame iteration failed and the shared camera pass cannot continue."""
+    """Yield pixels while preserving decoder exceptions for failure classification."""
+    for _align_ns, _source_ns, frame in window.frames():
+        yield frame
 
 
 def spec_for_spans(spans: tuple[Span, ...], config: ResolvedMultimodalSplitConfig) -> SamplingSpec:

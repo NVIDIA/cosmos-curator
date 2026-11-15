@@ -39,6 +39,7 @@ from cosmos_curator.next.recipes.multimodal_split.config import (
 )
 from cosmos_curator.next.recipes.multimodal_split.identities import make_split_contract_digest
 from cosmos_curator.next.recipes.multimodal_split.index_input import timeline_sha256
+from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError
 
 from .conftest import (
     DEVICE_ORIGIN_NS,
@@ -256,7 +257,7 @@ def test_indexed_windows_continue_after_a_partial_encode_failure(
             for index, _frame in enumerate(frames):  # type: ignore[call-overload]
                 if index == 5:
                     msg = "encoder failed"
-                    raise RuntimeError(msg)
+                    raise InputDataError(msg)
             return 0
         return real_encode(frames, path, **kwargs)  # type: ignore[arg-type]
 
@@ -413,7 +414,7 @@ def test_local_uri_matches_the_producers_normalized_media_location(
     assert plans[0]["spans"][0]["start_ns"] == DEVICE_ORIGIN_NS
 
 
-def test_missing_configured_manifest_fails_before_ray_or_output_writes(
+def test_missing_configured_manifest_fails_before_ray_or_media_writes(
     tmp_path: Path,
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     monkeypatch: pytest.MonkeyPatch,
@@ -425,7 +426,8 @@ def test_missing_configured_manifest_fails_before_ray_or_output_writes(
     monkeypatch.setattr(pipeline, "ensure_ray_initialized", _forbid_direct_index)
     with pytest.raises(FileNotFoundError, match="Configured mp4-index manifest"):
         pipeline.run_config(config)
-    assert not Path(config.output.path).exists()
+    assert not (Path(config.output.path) / "sessions").exists()
+    assert lance.dataset(pipeline.resolve_bindings(config).uri).count_rows() == 0
 
 
 @pytest.mark.integration

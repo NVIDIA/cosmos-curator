@@ -26,14 +26,19 @@ from collections import Counter
 from functools import partial
 from pathlib import Path
 from time import monotonic
-from typing import Any, NamedTuple, cast
+from typing import Any, cast
 
+import attrs
+import lance
 import pyarrow as pa
 import ray
 from loguru import logger
-from ray.data.aggregate import Sum
-from ray.data.expressions import col
+from ray.data.context import ShuffleStrategy
 
+from cosmos_curator.core.utils.storage.storage_utils import get_lance_storage_options
+from cosmos_curator.next.append.config import AppendExecutionConfig
+from cosmos_curator.next.append.contracts import AppendBindings, AppendSpec
+from cosmos_curator.next.append.execution import AppendOutcome, ProcessingScope, run_append
 from cosmos_curator.next.core.ray_runtime import (
     configure_ray_data_eager_actor_autoscaling,
     configure_ray_data_progress,
@@ -43,143 +48,222 @@ from cosmos_curator.next.core.ray_runtime import (
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig, resolve_config
 from cosmos_curator.next.recipes.multimodal_split.discovery import discover_candidate_sessions
-from cosmos_curator.next.recipes.multimodal_split.lance_sink import (
-    append_episode_fragment,
-    open_or_create_episode_table,
-)
+from cosmos_curator.next.recipes.multimodal_split.identities import make_source_id, make_split_contract_digest
 from cosmos_curator.next.recipes.multimodal_split.plan import plan_episodes_batch
 from cosmos_curator.next.recipes.multimodal_split.preflight import check_readable, check_writable
 from cosmos_curator.next.recipes.multimodal_split.processing import EpisodeSplitter
-from cosmos_curator.next.recipes.multimodal_split.publication import (
-    PublicationSummary,
-    stage_episode_batch,
-    write_episode_reports,
+from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.recovery import (
+    CATALOG_BATCH_SIZE,
+    ERROR_SCHEMA,
+    SELECTION_SCHEMA,
+    SESSION_RESULT_SCHEMA,
+    assemble_session,
+    expand_results,
+    read_session_results,
+    table_uri,
+    validate_results,
 )
-from cosmos_curator.next.recipes.multimodal_split.storage import (
-    retry_storage,
-)
+from cosmos_curator.next.utils.lance_utils import open_dataset
 
 
-def run_config(config: ResolvedMultimodalSplitConfig) -> dict[str, Any]:
-    """Plan sessions, create complete episodes independently, and publish canonical rows."""
-    started_at = monotonic()
-    Mp4IndexLookup.open_required(config.input.mp4_index_uri, storage_profile=config.execution.storage_profile)
-    sessions = discover_candidate_sessions(config.input, storage_profile=config.execution.storage_profile)
-    if sessions.num_rows == 0:
-        msg = (
-            f"Discovery realized 0 candidate sessions under {config.input.input_path_prefix}; "
-            f"refusing to write to {config.output.path}"
-        )
-        raise ValueError(msg)
-    logger.info("Discovered {} candidate session(s)", sessions.num_rows)
-
-    # After discovery, because when discovery lists the input prefix it already
-    # reports a missing one in terms of the config field it came from, and its
-    # wording is better than anything this could add. It is the other mode that
-    # needs this: reading session IDs from a file never touches the input
-    # prefix, so a credential that cannot reach it surfaces once per session
-    # inside Ray -- a thousand identical failures and a run that writes nothing
-    # and exits successfully. Nothing checks the output at all until a clip is
-    # ready to be written, by which point the run has decoded a session.
-    #
-    # Still before Ray: both of these answer in one request.
-    check_readable(config.input.input_path_prefix, storage_profile=config.execution.storage_profile)
-    check_writable(config.output.path, storage_profile=config.execution.storage_profile)
-
-    episode_dataset = open_or_create_episode_table(
-        uri=config.output.episodes_lance_uri,
-        storage_profile=config.execution.storage_profile,
+def resolve_bindings(config: ResolvedMultimodalSplitConfig, *, table: str = "session_results") -> AppendBindings:
+    """Bind session work and each derived catalog to native append publication."""
+    schema = {"session_results": SESSION_RESULT_SCHEMA, "episodes": EPISODE_SCHEMA, "errors": ERROR_SCHEMA}[table]
+    spec = AppendSpec(
+        owner=config.kind,
+        id_column="source_id",
+        input_fields=SELECTION_SCHEMA
+        if table == "session_results"
+        else pa.schema([SELECTION_SCHEMA.field("source_id")]),
+        result_fields=SESSION_RESULT_SCHEMA,
+        output_fields=schema,
+        result_contract={
+            "recovery_version": 2,
+            "split_contract_digest": make_split_contract_digest(config),
+            "table": table,
+        },
+        validate_batch=partial(validate_results, split_contract_digest=make_split_contract_digest(config), table=table),
+        expand=partial(expand_results, table=table),
+        error_column="error_stage" if table == "session_results" else None,
     )
-    if episode_dataset.count_rows():
-        msg = f"Episode table {config.output.episodes_lance_uri} is populated; use a fresh output path"
-        raise ValueError(msg)
+    execution = AppendExecutionConfig(
+        **config.execution.model_dump(
+            include={"storage_profile", "rows_per_checkpoint", "commit_attempts", "progress"}
+        ),
+        # A parent can contain thousands of episode records; catalogs contain individual records.
+        rows_per_fragment=1 if table == "session_results" else CATALOG_BATCH_SIZE,
+    )
+    return AppendBindings(
+        uri=table_uri(config, table),
+        spec=spec,
+        staging_root=config.output.episodes_lance_uri.removesuffix("episodes.lance") + ".recovery",
+        execution=execution,
+    )
 
-    ensure_ray_initialized()
+
+def discover_sessions(config: ResolvedMultimodalSplitConfig) -> pa.Table:
+    """Discover stable session work items only when no saved selection remains."""
+    Mp4IndexLookup.open_required(config.input.mp4_index_uri, storage_profile=config.execution.storage_profile)
+    check_readable(config.input.input_path_prefix, storage_profile=config.execution.storage_profile)
+    candidates = discover_candidate_sessions(config.input, storage_profile=config.execution.storage_profile)
+    if candidates.num_rows == 0:
+        msg = f"Discovery realized 0 candidate sessions under {config.input.input_path_prefix}"
+        raise ValueError(msg)
+    check_writable(config.output.path, storage_profile=config.execution.storage_profile)
+    return pa.Table.from_pylist(
+        [{"source_id": make_source_id(row["session_uri"]), **row} for row in candidates.to_pylist()],
+        schema=SELECTION_SCHEMA,
+    )
+
+
+def start_ray(bindings: AppendBindings, config: ResolvedMultimodalSplitConfig) -> None:
+    """Start the recipe runtime for processing or metadata-only publication."""
+    ensure_ray_initialized(
+        runtime_env_vars=bindings.storage_env_vars(config.input.input_path_prefix, config.input.mp4_index_uri)
+    )
     configure_ray_data_progress(progress=config.execution.progress)
     configure_ray_data_eager_actor_autoscaling()
     configure_ray_data_stability(disable_high_memory_detector=True)
 
-    plans = plan_dataset(sessions, config)
-    # One streaming execution lets creation backpressure planning. Materialize only
-    # terminal results so accounting and publication cannot replay artifact writes.
-    assembled = clip_dataset(plans, config).materialize()
-    episodes_planned = assembled.filter(expr=col("assembly_status") != "planning_failure").count()
-    if assembled.count():
-        publication = publish_assembled_episodes(assembled, config=config)
-    else:
-        publication = PublicationSummary(
-            episodes_newly_published=0,
-            episodes_dropped=0,
-            camera_clips_written=0,
-            clip_bytes=0,
-            episodes_lance_version=int(episode_dataset.version),
-        )
-    validate_episode_accounting(
-        episodes_planned=episodes_planned,
-        episodes_newly_published=publication.episodes_newly_published,
-        episodes_dropped=publication.episodes_dropped,
-    )
-    final_lance_version = publication.episodes_lance_version or int(episode_dataset.version)
 
-    failures = summarize_failures(assembled)
-    # A sample, not the set. One warning per failure buries the shape of a bad
-    # run: a thousand lines say nothing about whether they are one cause or
-    # twenty, and a run where every span was refused would print one line per
-    # span. The counts say it; a few examples make it actionable.
-    for entry in failures.examples:
-        logger.warning(
-            "Failed for {} episode {} sensor {} at {}: {} ({})",
-            entry["source_session_id"],
-            entry.get("clip_id"),
-            entry["sensor_key"],
-            entry["start_ns"],
-            entry["message"],
-            entry["category"],
-        )
-    if failures.total > len(failures.examples):
-        logger.warning("...and {} more failure(s)", failures.total - len(failures.examples))
-    errors_by_category = failures.by_category
-    elapsed_seconds = monotonic() - started_at
-    summary: dict[str, Any] = {
-        "sessions": sessions.num_rows,
-        "camera_clips_written": publication.camera_clips_written,
-        "sensor_clips_written": publication.sensor_clips_written,
-        "sensor_clip_bytes": publication.sensor_clip_bytes,
-        "episodes_planned": episodes_planned,
-        "episodes_newly_published": publication.episodes_newly_published,
-        "episodes_dropped": publication.episodes_dropped,
-        "failures": failures.total,
-        "failures_by_category": errors_by_category,
-        "clip_bytes": publication.clip_bytes,
-        "elapsed_seconds": elapsed_seconds,
+def process_sessions(scope: ProcessingScope, config: ResolvedMultimodalSplitConfig) -> None:
+    """Checkpoint complete sessions after independently splitting their episode groups."""
+    sessions = scope.read(num_cpus=config.execution.span_planner.num_cpus)
+    outcomes = clip_dataset(plan_dataset(sessions, config), config)
+    outcomes.context.shuffle_strategy = ShuffleStrategy.HASH_SHUFFLE
+    results = outcomes.groupby("source_id").map_groups(assemble_session, batch_format="pyarrow")
+    scope.write(results)
+
+
+def discover_catalog(parent: lance.LanceDataset | None, *, table: str) -> pa.Table:
+    """Select only sessions that owe at least one row to this catalog."""
+    if parent is None:
+        return pa.schema([SELECTION_SCHEMA.field("source_id")]).empty_table()
+    count = {"episodes": "episode_count", "errors": "error_count"}[table]
+    return parent.to_table(columns=["source_id"], filter=f"{count} > 0")
+
+
+def process_catalog(
+    scope: ProcessingScope, config: ResolvedMultimodalSplitConfig, *, parent: lance.LanceDataset | None
+) -> None:
+    """Checkpoint immutable parent metadata from a pinned canonical snapshot."""
+    if parent is None:
+        msg = "Catalog recovery requires canonical session results"
+        raise ValueError(msg)
+    results = scope.read().map_batches(
+        cast("Any", read_session_results),
+        batch_format="pyarrow",
+        batch_size=None,
+        fn_kwargs={
+            "uri": parent.uri,
+            "version": int(parent.version),
+            "storage_profile": config.execution.storage_profile,
+        },
+    )
+    scope.write(results)
+
+
+def sync_catalogs(parent: lance.LanceDataset | None, config: ResolvedMultimodalSplitConfig) -> dict[str, AppendOutcome]:
+    """Drain saved selections and catch both catalogs up to the pinned parent snapshot."""
+    outcomes = {}
+    for table in ("episodes", "errors"):
+        appended = 0
+        while True:
+            outcome = run_append(
+                resolve_bindings(config, table=table),
+                partial(discover_catalog, parent, table=table),
+                start_ray=partial(start_ray, config=config),
+                process=partial(process_catalog, parent=parent, config=config),
+            )
+            appended += outcome.appended_rows
+            # Resuming a saved selection defers discovery and reports an unknown remaining count.
+            if outcome.attempt.remaining_items == 0:
+                break
+        outcomes[table] = attrs.evolve(outcome, appended_rows=appended)
+    return outcomes
+
+
+def session_summary(outcome: AppendOutcome) -> dict[str, Any]:
+    """Summarize only the newly appended parent fragments."""
+    summary = dict.fromkeys(
+        (
+            "episodes_planned",
+            "episodes_dropped",
+            "failures",
+            "camera_clips_written",
+            "clip_bytes",
+            "sensor_clips_written",
+            "sensor_clip_bytes",
+        ),
+        0,
+    )
+    before = {fragment.fragment_id for fragment in outcome.attempt.dataset.get_fragments()}
+    appended = [fragment for fragment in outcome.dataset.get_fragments() if fragment.fragment_id not in before]
+    categories: Counter[str] = Counter()
+    if appended:
+        columns = [
+            "expected_episode_ids",
+            "errors",
+            "camera_clips_written",
+            "camera_clip_bytes",
+            "sensor_clips_written",
+            "sensor_clip_bytes",
+        ]
+        for batch in outcome.dataset.scanner(columns=columns, fragments=appended).to_batches():
+            for row in batch.to_pylist():
+                summary["episodes_planned"] += len(row["expected_episode_ids"])
+                summary["episodes_dropped"] += len(
+                    {e["episode_id"] for e in row["errors"] if e["episode_id"] is not None}
+                )
+                summary["failures"] += len(row["errors"])
+                categories.update(error["category"] for error in row["errors"])
+                for key in ("camera_clips_written", "sensor_clips_written", "sensor_clip_bytes"):
+                    summary[key] += row[key]
+                summary["clip_bytes"] += row["camera_clip_bytes"]
+    return {**summary, "failures_by_category": dict(categories)}
+
+
+def run_config(config: ResolvedMultimodalSplitConfig) -> dict[str, Any]:
+    """Publish canonical session results, then catch up their append-only catalogs."""
+    started_at = monotonic()
+    uri = table_uri(config, "session_results")
+    parent = open_dataset(
+        uri, storage_options=get_lance_storage_options(uri, profile_name=config.execution.storage_profile)
+    )
+    recovered = sync_catalogs(parent, config)
+    outcome = run_append(
+        resolve_bindings(config),
+        partial(discover_sessions, config),
+        start_ray=partial(start_ray, config=config),
+        process=partial(process_sessions, config=config),
+    )
+    catalogs = sync_catalogs(outcome.dataset, config)
+    summary = {
+        **outcome.summary(),
+        **session_summary(outcome),
+        "cleanup_complete": outcome.cleanup_complete
+        and all(result.cleanup_complete for result in (*recovered.values(), *catalogs.values())),
+        "sessions": outcome.attempt.selection.num_rows,
+        "sessions_completed": outcome.appended_rows,
+        **{
+            f"{name}_newly_published": catalogs[name].appended_rows + recovered[name].appended_rows for name in catalogs
+        },
         "output_path": config.output.path,
         "episodes_lance_uri": config.output.episodes_lance_uri,
-        "episodes_lance_version": final_lance_version,
+        "episodes_lance_version": int(catalogs["episodes"].dataset.version),
+        "session_results_lance_uri": uri,
+        "session_results_lance_version": int(outcome.dataset.version),
+        "elapsed_seconds": monotonic() - started_at,
     }
+    if summary["failures"]:
+        logger.warning("Recorded {} terminal data failure(s) in errors.lance", summary["failures"])
     logger.info(
-        "Wrote {} camera clip(s) ({}) from {} session(s) to {}",
-        publication.camera_clips_written,
-        _format_bytes(publication.clip_bytes),
-        sessions.num_rows,
-        config.output.path,
+        "Multimodal split finished: elapsed={}, camera_bytes={}, summary={}",
+        _format_elapsed(summary["elapsed_seconds"]),
+        _format_bytes(summary["clip_bytes"]),
+        json.dumps(summary, sort_keys=True),
     )
-    # Every report under errors/, planning's and splitting's alike, so a run that
-    # lost clips to a bad camera no longer summarises as clean.
-    logger.info("Recorded {} failure(s) under {}/errors/", failures.total, config.output.path)
-    if errors_by_category:
-        logger.info(
-            "Failures by category: {}",
-            ", ".join(f"{category}={count}" for category, count in sorted(errors_by_category.items())),
-        )
-    logger.info(
-        "Canonical episodes at {} v{}: planned={}, newly_published={}, dropped={}",
-        config.output.episodes_lance_uri,
-        final_lance_version,
-        episodes_planned,
-        publication.episodes_newly_published,
-        publication.episodes_dropped,
-    )
-    logger.info("Multimodal split finished: elapsed={}", _format_elapsed(elapsed_seconds))
     return summary
 
 
@@ -207,37 +291,22 @@ def _format_bytes(total: int) -> str:
     return f"{size:.1f} GiB"
 
 
-def validate_episode_accounting(
-    *,
-    episodes_planned: int,
-    episodes_newly_published: int,
-    episodes_dropped: int,
-) -> None:
-    """Require every independently planned episode to reach one terminal state."""
-    accounted = episodes_newly_published + episodes_dropped
-    if episodes_planned != accounted:
-        msg = (
-            f"Episode accounting mismatch: planned={episodes_planned}, "
-            f"newly_published={episodes_newly_published}, dropped={episodes_dropped}"
-        )
-        raise RuntimeError(msg)
-
-
 # Bytes per gibibyte, so the config's ``memory_gb`` maps to Ray's
 # ``memory=`` (bytes) without a magic ``1024**3`` at the call site. This matches
 # how the embeddings recipe converts its own per-worker reservation.
 _BYTES_PER_GIB = 1024**3
-# Enough to see whether a bad run is one cause or twenty, without printing a
-# line per refused span.
-_FAILURE_EXAMPLES = 5
 
 
 def plan_dataset(
-    session_table: pa.Table,
+    session_table: pa.Table | ray.data.Dataset,
     config: ResolvedMultimodalSplitConfig,
 ) -> ray.data.Dataset:
     """Return a lazy Ray Data plan with one planning task per session."""
-    sessions: ray.data.Dataset = ray.data.from_arrow(session_table, override_num_blocks=session_table.num_rows)
+    sessions = (
+        ray.data.from_arrow(session_table, override_num_blocks=session_table.num_rows)
+        if isinstance(session_table, pa.Table)
+        else session_table
+    )
     return sessions.map_batches(
         cast("Any", plan_episodes_batch),
         batch_format="pyarrow",
@@ -269,92 +338,6 @@ def clip_dataset(plans: ray.data.Dataset, config: ResolvedMultimodalSplitConfig)
         num_cpus=resources.num_cpus,
         memory=(None if resources.memory_gb is None else int(resources.memory_gb * _BYTES_PER_GIB)),
     )
-
-
-# Reuse robot_action_split's private 8,000-row publish-batch default.
-# Tune independently when multimodal episode fragment measurements exist.
-_EPISODES_PER_PUBLICATION_BLOCK = 8_000
-_APPEND_ATTEMPTS = 3
-
-
-def publish_assembled_episodes(
-    assembled: ray.data.Dataset,
-    *,
-    config: ResolvedMultimodalSplitConfig,
-) -> PublicationSummary:
-    """Stage complete rows on workers, commit serially, and total terminal accounting."""
-    assembled = assembled.map_batches(
-        cast("Any", write_episode_reports),
-        batch_format="pyarrow",
-        batch_size=64,
-        fn_kwargs={"output_path": config.output.path, "storage_profile": config.execution.storage_profile},
-    ).materialize()
-    totals = assembled.aggregate(
-        Sum("camera_clips_written"),
-        Sum("camera_clip_bytes"),
-        Sum("sensor_clips_written"),
-        Sum("sensor_clip_bytes"),
-    )
-    camera_clips_written = int(totals["sum(camera_clips_written)"] or 0)
-    clip_bytes = int(totals["sum(camera_clip_bytes)"] or 0)
-    sensor_clips_written = int(totals["sum(sensor_clips_written)"] or 0)
-    sensor_clip_bytes = int(totals["sum(sensor_clip_bytes)"] or 0)
-    dropped = assembled.filter(expr=col("assembly_status") == "dropped").count()
-    complete = assembled.filter(expr=col("assembly_status") == "complete")
-    complete_count = complete.count()
-    if complete_count == 0:
-        return PublicationSummary(0, dropped, camera_clips_written, clip_bytes, sensor_clips_written, sensor_clip_bytes)
-
-    batches = complete.repartition(target_num_rows_per_block=_EPISODES_PER_PUBLICATION_BLOCK, strict=True)
-    staged = batches.map_batches(
-        cast("Any", stage_episode_batch),
-        batch_format="pyarrow",
-        batch_size=None,
-        fn_kwargs={
-            "uri": config.output.episodes_lance_uri,
-            "storage_profile": config.execution.storage_profile,
-        },
-    )
-    published = 0
-    version = 0
-    for batch in staged.iter_batches(prefetch_batches=0, batch_size=None, batch_format="pyarrow"):
-        for result in cast("pa.Table", batch).to_pylist():
-            version = retry_storage(
-                partial(
-                    append_episode_fragment,
-                    str(result["candidate_json"]),
-                    uri=config.output.episodes_lance_uri,
-                    storage_profile=config.execution.storage_profile,
-                    attempts=_APPEND_ATTEMPTS,
-                ),
-                attempts=None,
-            )
-            published += int(result["episode_count"])
-    return PublicationSummary(
-        published, dropped, camera_clips_written, clip_bytes, sensor_clips_written, sensor_clip_bytes, version
-    )
-
-
-class FailureSummary(NamedTuple):
-    """Failure count, category counts, and a bounded sample of diagnostic records."""
-
-    total: int
-    by_category: dict[str, int]
-    examples: tuple[dict[str, Any], ...]
-
-
-def summarize_failures(assembled: ray.data.Dataset) -> FailureSummary:
-    """Count current-run diagnostics from materialized outcomes, retaining five examples."""
-    counted: Counter[str] = Counter()
-    examples: list[dict[str, Any]] = []
-    total = 0
-    for row in assembled.select_columns(["failures_json"]).iter_rows():
-        for entry in json.loads(row["failures_json"] or "[]"):
-            total += 1
-            counted[str(entry["category"])] += 1
-            if len(examples) < _FAILURE_EXAMPLES:
-                examples.append(entry)
-    return FailureSummary(total=total, by_category=dict(counted), examples=tuple(examples))
 
 
 def main() -> None:

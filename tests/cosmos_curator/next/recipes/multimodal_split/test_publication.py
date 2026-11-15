@@ -15,23 +15,11 @@
 
 """Tests for complete-camera episode assembly."""
 
-from pathlib import Path
-from typing import Any
-
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.next.recipes.multimodal_split import output_index
 from cosmos_curator.next.recipes.multimodal_split.contracts import SENSOR_OUTCOME_SCHEMA
-from cosmos_curator.next.recipes.multimodal_split.lance_sink import (
-    append_episode_fragment,
-    open_or_create_episode_table,
-)
-from cosmos_curator.next.recipes.multimodal_split.publication import (
-    ASSEMBLY_RESULT_SCHEMA,
-    assemble_sensor_outcomes,
-    stage_episode_batch,
-)
+from cosmos_curator.next.recipes.multimodal_split.publication import assemble_sensor_outcomes
 
 from .conftest import assemble_outcomes
 
@@ -164,42 +152,6 @@ def test_a_successful_camera_requires_every_artifact_descriptor() -> None:
 
     with pytest.raises(ValueError, match="missing artifact descriptors"):
         _assemble(rows)
-
-
-def test_staging_rejects_mixed_assembly_states_before_writing() -> None:
-    """Only complete assembly rows may cross the Lance staging boundary."""
-    batch = pa.table({"assembly_status": ["complete", "dropped"]})
-
-    with pytest.raises(ValueError, match=r"assembly states.*complete.*dropped"):
-        stage_episode_batch(batch, uri="/unused", storage_profile="default")
-
-
-def test_large_publication_batch_does_not_reopen_camera_artifacts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Packing 372 verified episodes writes metadata without 4,464 remote artifact checks."""
-    camera_keys = [f"camera-{index:02}" for index in range(12)]
-    episodes = []
-    for index in range(372):
-        rows = [_outcome(key) for key in camera_keys]
-        for row in rows:
-            row.update(episode_id=f"episode-{index}", split_clip_id=f"clip-{index}", planned_camera_keys=camera_keys)
-        episodes.append(_assemble(rows))
-
-    def unexpected_read(*_args: Any, **_kwargs: Any) -> None:  # noqa: ANN401 -- refuse any artifact lookup
-        pytest.fail("Publication must use the verified creation result without reopening artifacts")
-
-    monkeypatch.setattr(output_index, "find_output_index", unexpected_read)
-    uri = str(tmp_path / "episodes.lance")
-    table = open_or_create_episode_table(uri=uri, storage_profile="default")
-    staged = stage_episode_batch(
-        pa.Table.from_pylist(episodes, schema=ASSEMBLY_RESULT_SCHEMA), uri=uri, storage_profile="default"
-    ).to_pylist()
-    assert len(staged) == 1
-    assert staged[0]["episode_count"] == 372
-    assert table.count_rows() == 0
-    append_episode_fragment(staged[0]["candidate_json"], uri=uri, storage_profile="default", attempts=3)
-    assert open_or_create_episode_table(uri=uri, storage_profile="default").count_rows() == 372
 
 
 def _sensor_rows(*, planned: list[str], received: list[str]) -> list[dict[str, object]]:

@@ -15,7 +15,6 @@
 
 """Fixtures for ``multimodal-split`` processing tests."""
 
-from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -39,7 +38,6 @@ from cosmos_curator.next.recipes.multimodal_split.plan import PLANNING_RESULT_SC
 from cosmos_curator.next.recipes.multimodal_split.publication import (
     ASSEMBLY_RESULT_SCHEMA,
     assemble_sensor_outcomes,
-    write_episode_reports,
 )
 
 _NS_PER_SECOND = 1_000_000_000
@@ -538,7 +536,6 @@ def split_all(
         span_planner(item, config=config, storage_profile=storage_profile), schema=PLANNING_RESULT_SCHEMA
     )
     outcomes = LocalPipeline(config=config).process(group_episode_plans(plans)).to_pylist()
-    persist_outcomes(outcomes, config=config)
     outcomes = [row for row in outcomes if row["sensor_type"] == "camera"]
     return [
         {
@@ -551,20 +548,6 @@ def split_all(
         for outcome in outcomes
         if outcome["status"] == "success"
     ]
-
-
-def persist_outcomes(outcomes: list[dict[str, Any]], *, config: ResolvedMultimodalSplitConfig) -> list[dict[str, Any]]:
-    """Persist direct-call diagnostics through the same assembly/publication path as the recipe."""
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for outcome in outcomes:
-        grouped[outcome["episode_id"]].append(outcome)
-    for rows in grouped.values():
-        write_episode_reports(
-            assemble_outcomes(pa.Table.from_pylist(rows, schema=SENSOR_OUTCOME_SCHEMA)),
-            output_path=config.output.path,
-            storage_profile=config.execution.storage_profile,
-        )
-    return outcomes
 
 
 @pytest.fixture

@@ -13,13 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the artifacts a run leaves behind about itself.
-
-Exercised directly rather than through planning or splitting: each writer here
-takes only the output path (and, for the manifest, the output rate) it actually
-needs, not the whole resolved config, so a session's receipts can be pinned
-without building a rig to produce them.
-"""
+"""Clip manifests and planning error reports."""
 
 import json
 from pathlib import Path
@@ -28,10 +22,8 @@ from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split.reports import (
     failure,
     plan_error_uri,
-    sensor_error_uri,
     write_clip_manifest,
     write_plan_errors,
-    write_sensor_errors,
 )
 
 
@@ -50,30 +42,6 @@ def test_write_plan_errors_names_the_stage_and_carries_every_failure(tmp_path: P
 
     written = json.loads(Path(plan_error_uri(str(tmp_path), "session-000")).read_text(encoding="utf-8"))
     assert written["stage"] == "span_planner"
-    assert written["failures"] == failures
-
-
-def test_write_sensor_errors_writes_nothing_for_a_healthy_sensor(tmp_path: Path) -> None:
-    """A sensor with no encode failures leaves no report behind to be listed."""
-    write_sensor_errors(
-        "session-000", "front", [], clip_id="clip-a", output_path=str(tmp_path), storage_profile="default"
-    )
-
-    assert not Path(sensor_error_uri(str(tmp_path), "session-000", "front", "clip-a")).exists()
-
-
-def test_write_sensor_errors_names_the_sensor_that_failed(tmp_path: Path) -> None:
-    """A sensor's report is written under its own name and carries its own failures."""
-    failures = [failure("session-000", "left", None, "sample_and_encode", RuntimeError("encoder gave up"))]
-
-    write_sensor_errors(
-        "session-000", "left", failures, clip_id="clip-a", output_path=str(tmp_path), storage_profile="default"
-    )
-
-    written = json.loads(
-        Path(sensor_error_uri(str(tmp_path), "session-000", "left", "clip-a")).read_text(encoding="utf-8")
-    )
-    assert written["sensor_key"] == "left"
     assert written["failures"] == failures
 
 

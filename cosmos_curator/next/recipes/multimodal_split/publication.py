@@ -13,12 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Episode assembly and bounded canonical Lance publication."""
+"""Assemble sensor outcomes into complete or dropped episodes."""
 
 import json
-from collections import defaultdict
-from dataclasses import dataclass
-from functools import partial
 from typing import Any
 
 import pyarrow as pa
@@ -26,10 +23,8 @@ import pyarrow as pa
 from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split.config import SENSOR_TYPE_CAMERA
-from cosmos_curator.next.recipes.multimodal_split.lance_sink import write_episode_fragment
 from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA, EpisodeFacts, build_episode_record
-from cosmos_curator.next.recipes.multimodal_split.reports import failure, write_sensor_errors
-from cosmos_curator.next.recipes.multimodal_split.storage import retry_storage
+from cosmos_curator.next.recipes.multimodal_split.reports import failure
 
 _COMPLETE = "complete"
 _DROPPED = "dropped"
@@ -37,6 +32,7 @@ _DROPPED = "dropped"
 ASSEMBLY_RESULT_SCHEMA = pa.schema(
     [
         pa.field("assembly_status", pa.string(), nullable=False),
+        pa.field("expected_episode_ids", pa.large_list(pa.field("item", pa.string(), nullable=False))),
         pa.field("failures_json", pa.large_string()),
         pa.field("camera_clips_written", pa.int64(), nullable=False),
         pa.field("camera_clip_bytes", pa.int64(), nullable=False),
@@ -49,26 +45,6 @@ ASSEMBLY_RESULT_SCHEMA = pa.schema(
         *[pa.field(field.name, field.type, nullable=True, metadata=field.metadata) for field in EPISODE_SCHEMA],
     ]
 )
-
-PUBLICATION_RESULT_SCHEMA = pa.schema(
-    [
-        pa.field("candidate_json", pa.large_string(), nullable=False),
-        pa.field("episode_count", pa.int64(), nullable=False),
-    ]
-)
-
-
-@dataclass(frozen=True)
-class PublicationSummary:
-    """Canonical publication results for one invocation."""
-
-    episodes_newly_published: int
-    episodes_dropped: int
-    camera_clips_written: int
-    clip_bytes: int
-    sensor_clips_written: int = 0
-    sensor_clip_bytes: int = 0
-    episodes_lance_version: int = 0
 
 
 def _canonical_key_set(row: dict[str, Any], field: str, episode_id: object, label: str) -> tuple[str, ...]:
@@ -139,55 +115,9 @@ def _assembly_table(row: dict[str, Any]) -> pa.Table:
     return pa.Table.from_pylist([row], schema=ASSEMBLY_RESULT_SCHEMA)
 
 
-def write_episode_reports(batch: pa.Table, *, output_path: str, storage_profile: str) -> pa.Table:
-    """Persist episode diagnostics after processing; failures do not mark an episode complete."""
-    for episode in batch.to_pylist():
-        if episode["assembly_status"] == "planning_failure":
-            continue
-        grouped: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
-        for error in json.loads(episode["failures_json"] or "[]"):
-            grouped[error["sensor_key"]].append(error)
-        for sensor_key, failures in grouped.items():
-            retry_storage(
-                partial(
-                    write_sensor_errors,
-                    str(episode["source_session_id"]),
-                    sensor_key,
-                    failures,
-                    output_path=output_path,
-                    storage_profile=storage_profile,
-                    clip_id=str(episode["split_clip_id"]),
-                    episode_id=str(episode["episode_id"]),
-                ),
-                attempts=None,
-            )
-    return batch
-
-
-def stage_episode_batch(batch: pa.Table, *, uri: str, storage_profile: str) -> pa.Table:
-    """Stage one bounded block of complete episode rows on a Ray worker."""
-    statuses = {str(value) for value in batch["assembly_status"].to_pylist()}
-    if statuses != {_COMPLETE}:
-        msg = f"Episode publication received assembly states {sorted(statuses)}"
-        raise ValueError(msg)
-    episodes = batch.select(EPISODE_SCHEMA.names).cast(EPISODE_SCHEMA)
-    candidate = retry_storage(
-        partial(write_episode_fragment, episodes, uri=uri, storage_profile=storage_profile), attempts=None
-    )
-    if candidate is None:
-        msg = "Episode publication received an empty complete block"
-        raise ValueError(msg)
-    return pa.Table.from_pylist(
-        [{"candidate_json": candidate, "episode_count": episodes.num_rows}],
-        schema=PUBLICATION_RESULT_SCHEMA,
-    )
-
-
 def assemble_sensor_outcomes(batch: pa.Table) -> pa.Table:  # noqa: C901, PLR0912 -- validate and assemble episode terminal states
     """Join one episode's expected sensor set with terminal upload outcomes, including all-failed work."""
     rows = batch.to_pylist()
-    if rows and rows[0]["status"] == "planning_failure":
-        return _assemble_planning_failures(rows)
     controls = [r for r in rows if r["sensor_type"] == "expectation"]
     if not controls or any(r != controls[0] for r in controls[1:]):
         msg = "Episode assembly requires one consistent planning expectation"
@@ -296,24 +226,3 @@ def _terminal_sensor_key(row: dict[str, Any], cameras: tuple[str, ...], sensors:
         msg = f"Nonterminal sensor outcome for episode {row['episode_id']}"
         raise ValueError(msg)
     return key
-
-
-def _assemble_planning_failures(rows: list[dict[str, Any]]) -> pa.Table:
-    if (
-        rows[0]["sensor_type"] != "planning"
-        or not rows[0]["episode_id"].startswith("planning:")
-        or any(row != rows[0] for row in rows)
-        or not json.loads(rows[0]["failures_json"] or "[]")
-    ):
-        msg = "Planning diagnostics require one consistent nonempty failure outcome"
-        raise ValueError(msg)
-    return _assembly_table(
-        {
-            "assembly_status": "planning_failure",
-            "failures_json": rows[0]["failures_json"],
-            "camera_clips_written": 0,
-            "camera_clip_bytes": 0,
-            "sensor_clips_written": 0,
-            "sensor_clip_bytes": 0,
-        }
-    )

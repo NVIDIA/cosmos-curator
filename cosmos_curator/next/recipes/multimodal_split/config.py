@@ -26,7 +26,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cosmos_curator.core.utils.storage.s3_validation import validate_configured_s3_location
-from cosmos_curator.next.core.config import apply_dotted_overrides
+from cosmos_curator.next.core.config import CheckpointedExecutionConfig, apply_dotted_overrides
 from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import CameraAlignmentField
 
 _MODEL_CONFIG = ConfigDict(frozen=True, strict=True, extra="forbid")
@@ -468,7 +468,7 @@ class CreateEpisodeResources(BaseModel):
     )
 
 
-class MultimodalSplitExecutionConfig(BaseModel):
+class MultimodalSplitExecutionConfig(CheckpointedExecutionConfig):
     """Configure resources, storage access, and progress reporting.
 
     Execution settings are excluded from output identities and contract digests.
@@ -490,6 +490,7 @@ class MultimodalSplitExecutionConfig(BaseModel):
         ge=1,
         description="Read buffer bytes; null uses 8 MiB for planned camera ranges and smart_open's 128 KiB for MCAP.",
     )
+    rows_per_checkpoint: int = Field(default=1, ge=1)
     span_planner: SpanPlannerResources = Field(default_factory=SpanPlannerResources)
     create_episode: CreateEpisodeResources = Field(default_factory=CreateEpisodeResources)
 

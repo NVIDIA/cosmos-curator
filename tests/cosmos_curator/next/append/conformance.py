@@ -202,7 +202,8 @@ class AppendConformance:
         dataset.add_columns(pa.schema([pa.field("extra", pa.string())]))
         dataset.cleanup_old_versions(older_than=timedelta(seconds=0))
         errors = lance.dataset(bindings.uri).to_table(
-            columns=[spec.id_column, spec.error_column], filter=pc.field(spec.error_column).is_valid()
+            columns=[spec.id_column, spec.error_column],
+            filter="`" + spec.error_column.replace("`", "``") + "` IS NOT NULL",
         )
         assert sorted(errors.to_pylist(), key=json.dumps) == expected
         # Independently of the recipe's expansion: every failed item keeps its own error in some row.

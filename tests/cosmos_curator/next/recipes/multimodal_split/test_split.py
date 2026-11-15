@@ -50,7 +50,7 @@ from cosmos_curator.next.recipes.multimodal_split.gps_streams import (
 from cosmos_curator.next.recipes.multimodal_split.grids import clip_duration_ns, plan_clip_spans, sampling_grid_ns
 from cosmos_curator.next.recipes.multimodal_split.plan import PLANNING_RESULT_SCHEMA, group_episode_plans
 from cosmos_curator.next.recipes.multimodal_split.plan import span_planner as episode_planner
-from cosmos_curator.next.recipes.multimodal_split.reports import plan_error_uri
+from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError, plan_error_uri
 
 from .conftest import (
     DEVICE_ORIGIN_NS,
@@ -59,7 +59,6 @@ from .conftest import (
     extend_source_index,
     gps_source_fixes,
     output_index_record,
-    persist_outcomes,
     selected_source_timestamps,
     split_all,
     split_sensor,
@@ -104,7 +103,7 @@ def test_a_recording_that_is_an_exact_multiple_of_the_clip_keeps_every_clip(
     rows = split_all({"source_session_id": "session-000", "session_uri": str(root / "session-000")}, config=config)
 
     assert len(rows) == 2
-    assert not _errors(config)
+    assert not _planning_errors(config)
 
 
 def test_the_last_clip_is_served_from_real_frames(
@@ -158,13 +157,15 @@ def test_an_end_before_the_start_is_rejected() -> None:
         plan_clip_spans(start_ns=_EPOCH, end_ns=_EPOCH - _S, duration_ns=10 * _S)
 
 
-def _errors(config: ResolvedMultimodalSplitConfig, session_id: str = "session-000") -> list[dict[str, Any]]:
-    """Read a session's persisted planning and episode diagnostics."""
-    found: list[dict[str, Any]] = []
-    reports = Path(config.output.path).glob(f"errors/{session_id}/**/*.json")
-    for report in reports:
-        found.extend(json.loads(report.read_text(encoding="utf-8"))["failures"])
-    return found
+def _planning_errors(config: ResolvedMultimodalSplitConfig, session_id: str = "session-000") -> list[dict[str, Any]]:
+    """Read a session's persisted planning diagnostics."""
+    report = Path(plan_error_uri(config.output.path, session_id))
+    return json.loads(report.read_text(encoding="utf-8"))["failures"] if report.exists() else []
+
+
+def _failures(outcomes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Read diagnostics from the splitter's returned outcomes."""
+    return [failure for outcome in outcomes for failure in json.loads(outcome["failures_json"] or "[]")]
 
 
 def _decoded_means(path: Path) -> list[float]:
@@ -191,7 +192,7 @@ def test_a_session_yields_one_playable_clip_per_full_span(
 
     clips = rows
     assert len(clips) == 3
-    assert not _errors(config)
+    assert not _planning_errors(config)
     for clip in clips:
         assert len(selected_source_timestamps(clip)) == 30
         assert len(_decoded_means(Path(clip["clip_location"]))) == 30
@@ -209,7 +210,7 @@ def test_whole_session_encodes_the_full_recording_despite_a_short_clip_duration(
 
     clips = split_all({"source_session_id": "session-000", "session_uri": str(root / "session-000")}, config=config)
 
-    assert not _errors(config)
+    assert not _planning_errors(config)
     assert len(clips) == 1
     clip = clips[0]
     assert clip["start_ns"] == DEVICE_ORIGIN_NS
@@ -260,17 +261,17 @@ def test_a_missing_camera_artifact_is_reported_rather_than_raised(
 
     rows = split_all({"source_session_id": "session-000", "session_uri": str(root / "session-000")}, config=config)
 
-    errors = _errors(config)
+    errors = _planning_errors(config)
     assert not rows
     assert len(errors) == 1
     error = errors[0]
     assert error["sensor_key"] == "front"
     assert error["source_session_id"] == "session-000"
     assert error["stage"] == "open_sensor"
-    assert error["category"] == "FileNotFoundError"
+    assert error["category"] == "InputDataError"
     assert error["message"]
     # Nothing about an unreadable file says whether reopening it would work.
-    assert error["terminal_policy"] == "unclassified"
+    assert error["terminal_policy"] == "fail_clip"
     # A session that never opened has no span, but the clip it would have been
     # is unknown too -- so neither is invented.
     assert error["start_ns"] is None
@@ -300,7 +301,7 @@ def test_a_tolerance_no_frame_can_meet_fails_the_clip_and_writes_nothing(
     rows = split_all({"source_session_id": "session-000", "session_uri": str(root / "session-000")}, config=config)
 
     assert not rows
-    errors = _errors(config)
+    errors = _planning_errors(config)
     assert list(media.rglob("*.mp4")) == []
     first = errors[0]
     assert first["stage"] == "coverage"
@@ -447,13 +448,11 @@ def test_a_short_encode_fails_the_clip_instead_of_publishing_it(
     config = make_config(root, media)
     monkeypatch.setattr(processing, "encode_frames_to_path", lambda *_args, **_kwargs: 1)
 
-    rows = split_all({"source_session_id": "session-000", "session_uri": str(root / "session-000")}, config=config)
-
-    assert not rows
-    assert all(error["category"] == "ValueError" for error in _errors(config))
-    assert "differs from its planned sampling grid" in _errors(config)[0]["message"]
+    with pytest.raises(ValueError, match="differs from its planned sampling grid"):
+        split_all({"source_session_id": "session-000", "session_uri": str(root / "session-000")}, config=config)
     assert list(media.rglob("*.mp4")) == []
-    assert "Failed session" in capfd.readouterr().err
+
+    assert "Failed session" not in capfd.readouterr().err
 
 
 def test_a_recording_shorter_than_one_clip_yields_no_rows(
@@ -471,7 +470,7 @@ def test_a_recording_shorter_than_one_clip_yields_no_rows(
     assert rows == []
     # Quiet means quiet: a recording too short to fill a clip is a legitimate
     # empty result, and reporting it as a failure would bury the real ones.
-    assert _errors(config) == []
+    assert _planning_errors(config) == []
 
 
 def test_a_camera_is_opened_as_a_stream_rather_than_a_path(
@@ -531,12 +530,10 @@ def test_an_unreadable_camera_emits_one_failure_outcome_per_planned_span(
         lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("camera unavailable")),
     )
 
-    outcomes = split_sensor(plan, config=config)
+    with pytest.raises(OSError, match="camera unavailable"):
+        split_sensor(plan, config=config)
 
-    assert len(outcomes) == len(plan["spans"])
-    assert {outcome["status"] for outcome in outcomes} == {"failure"}
-    assert all(outcome["expected_row_count"] == 30 for outcome in outcomes)
-    assert "Failed session" in capfd.readouterr().err
+    assert "Failed session" not in capfd.readouterr().err
 
 
 def test_splitting_builds_no_video_index(
@@ -691,8 +688,8 @@ def test_a_moment_a_camera_cannot_serve_is_refused_before_anything_is_written(
 
     assert not rows
     assert list(media.rglob("*.mp4")) == []
-    assert {row["stage"] for row in _errors(config)} == {"coverage"}
-    assert {row["sensor_key"] for row in _errors(config)} == {"left"}
+    assert {row["stage"] for row in _planning_errors(config)} == {"coverage"}
+    assert {row["sensor_key"] for row in _planning_errors(config)} == {"left"}
 
 
 def test_a_wildcard_finds_a_camera_without_naming_its_recorder(
@@ -729,9 +726,9 @@ def test_a_wildcard_matching_nothing_is_a_missing_camera(
     config = make_config(root, tmp_path / "media", uri_pattern="*/camera_rear.mp4")
 
     split_all(item, config=config)
-    errors = _errors(config)
+    errors = _planning_errors(config)
 
-    assert errors[0]["category"] == "FileNotFoundError"
+    assert errors[0]["category"] == "InputDataError"
     assert "matches" in errors[0]["message"] or "no artifact" in errors[0]["message"]
 
 
@@ -753,9 +750,9 @@ def test_a_wildcard_matching_several_names_no_camera_at_all(
     config = make_config(root, tmp_path / "media", uri_pattern="*/camera_front.mp4")
 
     split_all(item, config=config)
-    errors = _errors(config)
+    errors = _planning_errors(config)
 
-    assert errors[0]["category"] == "ValueError"
+    assert errors[0]["category"] == "InputDataError"
     assert "matches 2 artifacts" in errors[0]["message"]
 
 
@@ -873,26 +870,19 @@ def test_a_clip_is_never_published_without_its_moov(
 
     monkeypatch.setattr(output_index, "write_if_absent", fail_on_moov)
 
-    clips = split_all({"source_session_id": "session-000", "session_uri": str(root / "session-000")}, config=config)
-
-    assert clips == []
+    with pytest.raises(OSError, match="storage went away"):
+        split_all({"source_session_id": "session-000", "session_uri": str(root / "session-000")}, config=config)
     assert list(media.rglob("*.mp4")) == []
-    assert _errors(config)[0]["stage"] == "upload_sensor"
-    assert "Failed session" in capfd.readouterr().err
+
+    assert "Failed session" not in capfd.readouterr().err
 
 
-def test_a_run_that_went_well_writes_nothing_under_errors(
+def test_a_run_that_went_well_writes_no_planning_reports(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
 ) -> None:
-    """A directory named errors should be empty when there were none.
-
-    Both stages write only on failure. A receipt per healthy session would be a
-    write per session before any media exists -- three per session at twelve
-    sensors -- and it would defend against a session vanishing unnoticed, which
-    Ray Data does not permit: a task that raises kills the dataset.
-    """
+    """A healthy session leaves no planning diagnostics."""
     root = tmp_path / "recordings"
     make_session(root, "session-000")
     media = tmp_path / "media"
@@ -902,26 +892,17 @@ def test_a_run_that_went_well_writes_nothing_under_errors(
 
     assert clips
     assert not Path(plan_error_uri(str(media), "session-000")).exists()
-    assert not list(media.glob("errors/session-000/*/create_episode.front.json"))
     assert not (media / "errors").exists()
 
 
-def test_one_sensors_failure_leaves_the_other_sensors_clips_and_report_alone(
+def test_one_sensors_storage_failure_preserves_the_other_sensors_clips(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """A run is mixed far more often than it is all-healthy or all-broken.
-
-    Twelve cameras and one bad encoder is the ordinary bad run, and two things
-    have to hold that neither uniform case can show. The healthy sensor keeps
-    its clips, because a sensor is its own row and its own task. And the report
-    is named for the sensor that failed, so the one that did not stays absent
-    from the errors tree rather than being buried under a shared file: a single
-    split_session.json would let the last writer decide whose failures survive.
-    """
+    """An upload outage preserves the other camera's completed media for a retry."""
     root = tmp_path / "recordings"
     item = _two_camera_session(root, make_session, left_origin_ns=DEVICE_ORIGIN_NS)
     media = tmp_path / "media"
@@ -939,16 +920,14 @@ def test_one_sensors_failure_leaves_the_other_sensors_clips_and_report_alone(
 
     monkeypatch.setattr(output_index, "write_if_absent", fail_the_left_camera)
 
+    with pytest.raises(OSError, match="storage went away"):
+        split_all(item, config=config)
+    assert next(media.rglob("front.mp4")).is_file()
+    monkeypatch.setattr(output_index, "write_if_absent", real_write)
     clips = split_all(item, config=config)
+    assert {clip["sensor_key"] for clip in clips} == {"front", "left"}
 
-    assert {clip["sensor_key"] for clip in clips} == {"front"}
-    assert [path.name for path in sorted(media.rglob("*.mp4"))] == ["front.mp4"] * len(clips)
-    assert not list(media.glob("errors/session-000/*/create_episode.front.json"))
-    recorded = next(media.glob("errors/session-000/*/create_episode.left.json"))
-    assert recorded.is_file()
-    written = json.loads(recorded.read_text(encoding="utf-8"))
-    assert {failure["sensor_key"] for failure in written["failures"]} == {"left"}
-    assert "Failed session" in capfd.readouterr().err
+    assert "Failed session" not in capfd.readouterr().err
 
 
 def test_a_timeline_that_outruns_its_media_reports_every_span_it_cost(
@@ -972,10 +951,10 @@ def test_a_timeline_that_outruns_its_media_reports_every_span_it_cost(
         for row in span_planner(item, config=config, storage_profile="default")
         for entry in row["spans"]
     }
-    clips = split_all(item, config=config)
+    outcomes = split_sensor(span_planner(item, config=config)[0], config=config)
 
-    recorded = _errors(config)
-    produced = {clip["clip_id"] for clip in clips}
+    recorded = _failures(outcomes)
+    produced = {outcome["split_clip_id"] for outcome in outcomes if outcome["status"] == "success"}
     reported = {entry["clip_id"] for entry in recorded}
 
     assert produced, "the case needs a span the media could serve"
@@ -1035,7 +1014,7 @@ def test_a_failed_clip_does_not_shift_the_frames_of_the_clips_after_it(
             for index, _frame in enumerate(frames):  # type: ignore[call-overload]
                 if index == 10:
                     msg = "encoder gave up"
-                    raise RuntimeError(msg)
+                    raise InputDataError(msg)
             return 0
         return real_encode(frames, path, **kwargs)  # type: ignore[arg-type]
 
@@ -1077,11 +1056,11 @@ def test_invalid_read_ranges_preserve_readable_clips_and_report_each_failed_span
         for row in span_planner(item, config=config, storage_profile="default")
         for entry in row["spans"]
     ]
-    clips = split_all(item, config=config)
+    outcomes = split_sensor(span_planner(item, config=config)[0], config=config)
 
-    recorded = _errors(config)
+    recorded = _failures(outcomes)
     stages = {entry["clip_id"]: entry["stage"] for entry in recorded}
-    produced = {clip["clip_id"] for clip in clips}
+    produced = {outcome["split_clip_id"] for outcome in outcomes if outcome["status"] == "success"}
 
     assert len(planned) > 3, "the case needs spans after the one that fails"
     assert produced == set(planned[:2])
@@ -1113,16 +1092,16 @@ def test_a_failure_on_the_last_span_is_still_reported(
             for index, _frame in enumerate(frames):  # type: ignore[call-overload]
                 if index == 10:
                     msg = "encoder gave up"
-                    raise RuntimeError(msg)
+                    raise InputDataError(msg)
             return 0
         return real_encode(frames, path, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(processing, "encode_frames_to_path", fail_the_last_clip_partway)
 
-    written = split_all(item, config=config)
+    outcomes = split_sensor(span_planner(item, config=config)[0], config=config)
 
-    assert len(written) == 2, "the two clips before the failure should still be written"
-    recorded = _errors(config)
+    assert [outcome["status"] for outcome in outcomes] == ["success", "success", "failure"]
+    recorded = _failures(outcomes)
     assert [entry["stage"] for entry in recorded] == ["sample_and_encode"]
     assert "Failed session" in capfd.readouterr().err
 
@@ -1171,7 +1150,7 @@ def test_decoder_failure_reopens_for_later_clips_and_preserves_successes(
         for position, pixels in real_decode(state, plan):
             if position == 40:
                 msg = "decoder failed"
-                raise ValueError(msg)
+                raise av.error.InvalidDataError(22, msg)
             yield position, pixels
 
     decoder = Mock(wraps=streaming_camera_sensor.StreamingVideoDecoder)
@@ -1180,10 +1159,10 @@ def test_decoder_failure_reopens_for_later_clips_and_preserves_successes(
     monkeypatch.setattr(streaming_camera_sensor, "execute_streaming_decode_plan", fail_partway)
     monkeypatch.setattr(processing, "encode_frames_to_path", encoder)
 
-    outcomes = persist_outcomes(split_sensor(plan, config=config), config=config)
+    outcomes = split_sensor(plan, config=config)
 
     assert [outcome["status"] for outcome in outcomes] == ["success", "failure", "success"]
-    recorded = _errors(config)
+    recorded = _failures(outcomes)
     assert [error["clip_id"] for error in sorted(recorded, key=lambda error: error["start_ns"])] == [
         entry["clip_id"] for entry in plan["spans"][1:2]
     ]
@@ -1218,18 +1197,19 @@ def test_two_failures_in_a_row_leave_the_next_clip_where_it_belongs(
             for index, _frame in enumerate(frames):  # type: ignore[call-overload]
                 if index == stop:
                     msg = "encoder gave up"
-                    raise RuntimeError(msg)
+                    raise InputDataError(msg)
             return 0
         return real_encode(frames, path, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(processing, "encode_frames_to_path", fail_the_first_two)
     config = make_config(root, tmp_path / "damaged", duration_s=1.0)
 
-    written = split_all(item, config=config)
+    outcomes = split_sensor(span_planner(item, config=config)[0], config=config)
+    written = [outcome for outcome in outcomes if outcome["status"] == "success"]
 
-    assert [clip["clip_id"] for clip in written] == [reference[2]["clip_id"]]
+    assert [clip["split_clip_id"] for clip in written] == [reference[2]["clip_id"]]
     assert selected_source_timestamps(written[0]) == selected_source_timestamps(reference[2])
-    assert len(_errors(config)) == 2
+    assert len(_failures(outcomes)) == 2
     assert "Failed session" in capfd.readouterr().err
 
 
@@ -1240,7 +1220,7 @@ def _ego_clips(
     """Plan one session and cut its MCAP sensor, as the pipeline does."""
     plans = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
     ego_plan = next(row for row in plans if row["result_kind"] == "mcap_plan")
-    return persist_outcomes(split_sensor(ego_plan, config=config), config=config)
+    return split_sensor(ego_plan, config=config)
 
 
 def test_an_mcap_clip_is_written_per_span_and_catalogued(
@@ -1404,7 +1384,7 @@ def test_a_clip_spanning_a_trajectory_gap_is_refused_with_its_reason(
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """A clip holding no poses of its own fails, and the report says why.
+    """A clip holding no poses of its own fails with a diagnostic.
 
     Planning cannot see a dropout -- it reads the topic's first and last time and
     nothing between -- so this span is a legitimate plan output. The clip carries
@@ -1419,12 +1399,10 @@ def test_a_clip_spanning_a_trajectory_gap_is_refused_with_its_reason(
     outcomes = _ego_clips(session, config)
 
     assert [outcome["status"] for outcome in outcomes] == ["success", "failure", "success"]
-    report = json.loads(
-        next(Path(config.output.path).glob("errors/session-000/*/create_episode.ego.json")).read_bytes()
-    )
-    assert len(report["failures"]) == 1
-    assert report["failures"][0]["stage"] == "split_sensor"
-    assert "no messages between" in report["failures"][0]["message"]
+    failures = _failures(outcomes)
+    assert len(failures) == 1
+    assert failures[0]["stage"] == "split_sensor"
+    assert "no messages between" in failures[0]["message"]
     assert "Failed session" in capfd.readouterr().err
 
 
@@ -1452,12 +1430,10 @@ def test_an_imu_clip_spanning_a_gap_is_refused_with_its_reason(
     outcomes = _ego_clips(session, config)
 
     assert [outcome["status"] for outcome in outcomes] == ["success", "failure", "success"]
-    report = json.loads(
-        next(Path(config.output.path).glob("errors/session-000/*/create_episode.imu.json")).read_bytes()
-    )
-    assert len(report["failures"]) == 1
-    assert report["failures"][0]["stage"] == "split_sensor"
-    assert "no messages between" in report["failures"][0]["message"]
+    failures = _failures(outcomes)
+    assert len(failures) == 1
+    assert failures[0]["stage"] == "split_sensor"
+    assert "no messages between" in failures[0]["message"]
     assert "Failed session" in capfd.readouterr().err
 
 
@@ -1646,7 +1622,7 @@ def _gps_clips(
     """Plan one session and align its GPS sensor, as the pipeline does."""
     plans = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
     gps_plan = next(row for row in plans if row["sensor_key"] == "gps")
-    return persist_outcomes(split_sensor(gps_plan, config=config), config=config)
+    return split_sensor(gps_plan, config=config)
 
 
 def _rows(location: object) -> list[tuple[int, int, float, float, float, dict[str, str]]]:
@@ -1812,11 +1788,9 @@ def test_a_stale_fix_beyond_the_tolerance_refuses_only_its_own_clip(
     statuses = [outcome["status"] for outcome in outcomes]
     assert "failure" in statuses
     assert "success" in statuses
-    report = json.loads(
-        next(Path(config.output.path).glob("errors/session-000/*/create_episode.gps.json")).read_bytes()
-    )
-    assert report["failures"][0]["stage"] == "split_sensor"
-    assert "max_delta" in report["failures"][0]["message"]
+    failures = _failures(outcomes)
+    assert failures[0]["stage"] == "split_sensor"
+    assert "max_delta" in failures[0]["message"]
     assert "Failed session" in capfd.readouterr().err
 
 
@@ -1842,14 +1816,11 @@ def test_an_unreadable_gps_source_fails_every_span_and_says_so(
     gps_plan = next(row for row in plans if row["sensor_key"] == "gps")
     gps.write_bytes(b"not an mcap")
 
-    outcomes = persist_outcomes(split_sensor(gps_plan, config=config), config=config)
+    outcomes = split_sensor(gps_plan, config=config)
 
     assert [outcome["status"] for outcome in outcomes] == ["failure"] * 3
     assert all(outcome["media_location"] is None for outcome in outcomes)
-    report = json.loads(
-        next(Path(config.output.path).glob("errors/session-000/*/create_episode.gps.json")).read_bytes()
-    )
-    assert report["failures"][0]["stage"] == "split_sensor"
+    assert _failures(outcomes)[0]["stage"] == "split_sensor"
     assert "Failed session" in capfd.readouterr().err
 
 
@@ -1990,10 +1961,7 @@ def test_a_tightened_tolerance_refuses_rows_the_default_would_serve(
     outcomes = _gps_clips(session, config)
 
     assert [outcome["status"] for outcome in outcomes] == ["failure"] * 3
-    report = json.loads(
-        next(Path(config.output.path).glob("errors/session-000/*/create_episode.gps.json")).read_bytes()
-    )
-    assert "max_delta" in report["failures"][0]["message"]
+    assert "max_delta" in _failures(outcomes)[0]["message"]
 
     # And the same data under the default bound is served, so the refusal above
     # is the tolerance biting rather than the fixture being unservable.
@@ -2027,14 +1995,12 @@ def test_a_source_whose_envelope_and_payload_disagree_is_refused(
     plans = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
     gps_plan = next(row for row in plans if row["sensor_key"] == "gps")
 
-    outcomes = persist_outcomes(split_sensor(gps_plan, config=config), config=config)
+    outcomes = split_sensor(gps_plan, config=config)
 
     assert [outcome["status"] for outcome in outcomes] == ["failure"] * len(outcomes)
-    report = json.loads(
-        next(Path(config.output.path).glob("errors/session-000/*/create_episode.gps.json")).read_bytes()
-    )
-    assert report["failures"][0]["stage"] == "split_sensor"
-    assert "a gap of 200000000 ns" in report["failures"][0]["message"]
+    failures = _failures(outcomes)
+    assert failures[0]["stage"] == "split_sensor"
+    assert "a gap of 200000000 ns" in failures[0]["message"]
     assert "Failed session" in capfd.readouterr().err
 
 
@@ -2047,7 +2013,7 @@ def test_a_source_with_repeated_fix_times_is_refused_once(
     sampling: str,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """Repeated source times produce one setup diagnostic in each affected episode's report."""
+    """Repeated source times produce one setup diagnostic per affected episode."""
     root = tmp_path / "recordings"
     session = make_session(root, "session-000")
     make_gps_mcap(session, repeated=frozenset({5}))
@@ -2057,16 +2023,14 @@ def test_a_source_with_repeated_fix_times_is_refused_once(
     plans = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
     gps_plan = next(row for row in plans if row["sensor_key"] == "gps")
 
-    outcomes = persist_outcomes(split_sensor(gps_plan, config=config), config=config)
+    outcomes = split_sensor(gps_plan, config=config)
 
     assert outcomes
     assert [outcome["status"] for outcome in outcomes] == ["failure"] * len(outcomes)
-    reports = list(Path(config.output.path).glob("errors/session-000/*/create_episode.gps.json"))
-    assert len(reports) == len(outcomes)
-    for path in reports:
-        report = json.loads(path.read_bytes())
-        assert [entry["stage"] for entry in report["failures"]] == ["split_sensor"]
-        assert "strictly sorted" in report["failures"][0]["message"]
+    for outcome in outcomes:
+        failures = json.loads(outcome["failures_json"])
+        assert [entry["stage"] for entry in failures] == ["split_sensor"]
+        assert "strictly sorted" in failures[0]["message"]
     assert "Failed session" in capfd.readouterr().err
 
 
@@ -2161,7 +2125,8 @@ def test_output_index_publication_resumes_after_interruption(
                 raise OSError(msg)
 
             patch.setattr(module, name, interrupt_index)
-        assert split_all(item, config=config) == []
+        with pytest.raises(OSError, match="interrupted"):
+            split_all(item, config=config)
 
     if boundary == "receipt":
         monkeypatch.setattr(processing, "encode_frames_to_path", Mock(side_effect=AssertionError("encoded twice")))
@@ -2172,7 +2137,7 @@ def test_output_index_publication_resumes_after_interruption(
     with output_index.open_episode_camera(episode, "front") as window:
         assert len(list(window.frames())) == 30
     assert not list(Path(config.output.path).rglob("*.npy"))
-    assert "Failed session" in capfd.readouterr().err
+    capfd.readouterr()
 
 
 @pytest.mark.parametrize("missing", ["index", "moov"])
@@ -2225,16 +2190,16 @@ def test_camera_publication_retry_and_completed_reuse(
 
     with monkeypatch.context() as patch:
         patch.setattr(output_index, "write_fragments", Mock(side_effect=OSError("index staging interrupted")))
-        assert split_all(item, config=config) == []
-    assert _errors(config)[0]["message"] == "index staging interrupted"
+        with pytest.raises(OSError, match="index staging interrupted"):
+            split_all(item, config=config)
     media = next(Path(config.output.path).rglob("*.mp4"))
     with media.open("rb") as stream:
         expected_sha256 = hashlib.sha256(stream.read()).hexdigest()
     if retry_conflict:
         with media.open("r+b") as stream:
             stream.write(b"conflicting bytes")
-        assert split_all(item, config=config) == []
-        assert "already exists with different bytes" in _errors(config)[0]["message"]
+        with pytest.raises(ValueError, match="already exists with different bytes"):
+            split_all(item, config=config)
         assert (
             output_index.find_output_index(
                 str(media), uri=output_index.output_index_uri(str(media)), storage_profile="default"
@@ -2251,4 +2216,4 @@ def test_camera_publication_retry_and_completed_reuse(
         monkeypatch.setattr(processing, "encode_frames_to_path", Mock(side_effect=AssertionError("encoded twice")))
         monkeypatch.setattr(Path, "read_bytes", forbid_mp4_read_bytes)
         assert len(split_all(item, config=config)) == 1
-    assert "Failed session" in capfd.readouterr().err
+    capfd.readouterr()

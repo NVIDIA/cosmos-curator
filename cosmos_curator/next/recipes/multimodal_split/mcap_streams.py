@@ -47,6 +47,7 @@ from cosmos_curator.core.sensors.utils.mcap import (
     write_mcap_messages,
 )
 from cosmos_curator.next.media.spans import Span
+from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError
 
 McapMessage = tuple[Schema | None, Channel, Message]
 
@@ -91,16 +92,16 @@ def resolve_topic(summary: Summary | None, configured: str | None) -> str:
     """
     if summary is None:
         msg = "MCAP has no summary, so its topics cannot be listed without reading it whole"
-        raise ValueError(msg)
+        raise InputDataError(msg)
     if configured is not None:
         return configured
     topics = sorted({channel.topic for channel in summary.channels.values()})
     if not topics:
         msg = "MCAP carries no channels, so there is no topic to cut"
-        raise ValueError(msg)
+        raise InputDataError(msg)
     if len(topics) > 1:
         msg = f"MCAP carries {len(topics)} topics, so one must be named in config: {', '.join(topics)}"
-        raise ValueError(msg)
+        raise InputDataError(msg)
     return topics[0]
 
 
@@ -136,12 +137,12 @@ class McapTopicWriter:
         summary = self._reader.get_summary()
         if summary is None:
             msg = "MCAP has no summary, so its channels cannot be read without reading it whole"
-            raise ValueError(msg)
+            raise InputDataError(msg)
         self.topic = resolve_topic(summary, configured_topic)
         channel = channel_for_topic(summary, self.topic)
         if channel is None:
             msg = f"MCAP carries no channel for topic {self.topic!r}"
-            raise ValueError(msg)
+            raise InputDataError(msg)
         schema = schema_for_channel(summary, channel, self.topic)
         self.schema_name = schema.name
         self._stream = McapStreamSpec(
@@ -195,7 +196,7 @@ class McapSpanWriter(McapTopicWriter):
         for span in spans:
             if last_end_ns is not None and span.start_ns < last_end_ns:
                 msg = f"spans must ascend and not overlap, but {span.start_ns} follows {last_end_ns}"
-                raise ValueError(msg)
+                raise InputDataError(msg)
             last_end_ns = span.end_ns
 
             # Everything before the span is behind the cursor; the last of them is

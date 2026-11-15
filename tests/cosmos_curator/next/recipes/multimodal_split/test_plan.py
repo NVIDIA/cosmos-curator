@@ -519,11 +519,9 @@ def test_a_transient_failure_on_an_optional_sensor_still_refuses_the_session(
         lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError("connection reset")),
     )
 
-    results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
-
-    assert results == []
-    report = json.loads(Path(plan_error_uri(config.output.path, "session-000")).read_bytes())
-    assert [entry["sensor_key"] for entry in report["failures"]] == ["ego"]
+    with pytest.raises(TimeoutError, match="connection reset"):
+        span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
+    assert not Path(plan_error_uri(config.output.path, "session-000")).exists()
 
 
 def test_an_optional_sensor_that_is_present_is_planned_like_any_other(

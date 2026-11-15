@@ -1598,7 +1598,7 @@ def _decode_streaming_target(state: StreamingVideoDecoder, position: int) -> npt
         frame = _next_streaming_frame(state)
         if frame is None:
             msg = f"indexed media ended before target frame index {frame_idx} (presentation position {position})"
-            raise ValueError(msg)
+            raise UnindexableVideoError(msg)
         identity = frame.opaque
         if not isinstance(identity, int) or not 0 <= identity < len(state.frame_index):
             msg = "decoder output has no valid indexed frame identity"

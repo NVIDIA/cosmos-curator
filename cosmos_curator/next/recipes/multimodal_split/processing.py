@@ -4,7 +4,6 @@
 """Split adjacent episode groups and assemble terminal results inside one actor."""
 
 import hashlib
-import json
 import os
 import tempfile
 from collections import defaultdict
@@ -14,7 +13,7 @@ from contextlib import ExitStack
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import attrs
 import numpy as np
@@ -49,9 +48,13 @@ from cosmos_curator.next.recipes.multimodal_split.output_index import (
     publish_prepared_output_index,
     validate_output_index,
 )
-from cosmos_curator.next.recipes.multimodal_split.plan import EPISODES_PER_GROUP, can_share_camera_pass
+from cosmos_curator.next.recipes.multimodal_split.plan import (
+    EPISODES_PER_GROUP,
+    can_share_camera_pass,
+)
 from cosmos_curator.next.recipes.multimodal_split.publication import assemble_sensor_outcomes
-from cosmos_curator.next.recipes.multimodal_split.reports import failure, log_failures
+from cosmos_curator.next.recipes.multimodal_split.recovery import control_outcome
+from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError, log_failures, terminal_failure
 from cosmos_curator.next.recipes.multimodal_split.setup import EpisodeSetup
 from cosmos_curator.next.recipes.multimodal_split.storage import (
     retry_storage,
@@ -63,13 +66,19 @@ from cosmos_curator.next.utils.storage import is_transient_storage_error, open_r
 _MAX_MCAP_BYTES = 2 * 1024**3
 
 
+class _CameraPublicationError(Exception):
+    """Publication exhausted its retries; the source retry must not transcode again."""
+
+
 def _span(entry: dict[str, Any]) -> Span:
     return Span(start_ns=int(entry["start_ns"]), end_ns=int(entry["exclusive_end_ns"]))
 
 
 def _failed(work: dict[str, Any], entry: dict[str, Any], error: Exception, stage: str) -> dict[str, Any]:
     source = work["source"]
-    errors = [failure(entry["source_session_id"], source["sensor_key"], _span(entry), stage, error, entry["clip_id"])]
+    errors = [
+        terminal_failure(entry["source_session_id"], source["sensor_key"], _span(entry), stage, error, entry["clip_id"])
+    ]
     log_failures(errors)
     return split.sensor_outcome(
         source,
@@ -91,6 +100,18 @@ class EpisodeSplitter:
     def __call__(self, batch: pa.Table) -> Iterator[pa.Table]:
         """Yield complete or dropped episode metadata; media stays local to this actor."""
         for group in batch.to_pylist():
+            if group.get("session_control") is not None:
+                if group["episode_plans"]:
+                    msg = "Session expectations cannot carry episode creation work"
+                    raise ValueError(msg)
+                yield control_outcome(group["session_control"])
+                continue
+            plans = group["episode_plans"]
+            if not 1 <= len(plans) <= EPISODES_PER_GROUP or any(
+                not can_share_camera_pass(a, b) for a, b in pairwise(plans)
+            ):
+                msg = "Splitting requires one to four adjacent episodes with identical sources"
+                raise ValueError(msg)
             outcomes: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for outcome in self._process_group(group):
                 outcomes[outcome["episode_id"]].append(outcome)
@@ -99,22 +120,6 @@ class EpisodeSplitter:
 
     def _process_group(self, group: dict[str, Any]) -> Iterator[dict[str, Any]]:
         plans = group["episode_plans"]
-        if group["planning_failures_json"]:
-            if plans or not group["planning_failure_id"] or not json.loads(group["planning_failures_json"]):
-                msg = "Planning diagnostics must have a source identity and no episode plans"
-                raise ValueError(msg)
-            yield {
-                "status": "planning_failure",
-                "sensor_type": "planning",
-                "episode_id": "planning:" + group["planning_failure_id"],
-                "failures_json": group["planning_failures_json"],
-            }
-            return
-        if not 1 <= len(plans) <= EPISODES_PER_GROUP or any(
-            not can_share_camera_pass(a, b) for a, b in pairwise(plans)
-        ):
-            msg = "Splitting requires one to four adjacent episodes with identical sources"
-            raise ValueError(msg)
         for plan in plans:
             outcome = split.sensor_outcome(
                 {
@@ -126,23 +131,9 @@ class EpisodeSplitter:
                 None,
             )
             outcome["status"] = "expected"
-            try:
-                retry_storage(
-                    partial(split.write_episode_manifest, plan, self.config, self.setup.storage_profile, self.setup)
-                )
-            except Exception as error:  # noqa: BLE001 -- a manifest outage drops only this episode
-                errors = [
-                    failure(
-                        plan["source_session_id"],
-                        None,
-                        _span(plan["episode"]),
-                        "upload_sensor",
-                        error,
-                        plan["episode"]["clip_id"],
-                    )
-                ]
-                log_failures(errors)
-                outcome.update(status="manifest_failure", failures_json=json.dumps(errors))
+            retry_storage(
+                partial(split.write_episode_manifest, plan, self.config, self.setup.storage_profile, self.setup)
+            )
             yield outcome
         for source in plans[0]["sources"]:
             yield from self._read({"episode_plans": plans, "source": source})
@@ -154,16 +145,19 @@ class EpisodeSplitter:
 
         def read() -> bytes:
             uri = work["source"]["sensor_uri"]
-            with open_reader(
-                uri,
-                storage_profile=self.setup.storage_profile,
-                read_buffer_bytes=self.config.execution.read_buffer_bytes,
-                client=self.setup.client(uri),
-            ) as source:
-                payload = source.read(_MAX_MCAP_BYTES + 1)
+            try:
+                with open_reader(
+                    uri,
+                    storage_profile=self.setup.storage_profile,
+                    read_buffer_bytes=self.config.execution.read_buffer_bytes,
+                    client=self.setup.client(uri),
+                ) as source:
+                    payload = source.read(_MAX_MCAP_BYTES + 1)
+            except FileNotFoundError as error:
+                raise InputDataError(str(error)) from error
             if len(payload) > _MAX_MCAP_BYTES:
                 msg = "MCAP source exceeds the 2 GiB input limit"
-                raise ValueError(msg)
+                raise InputDataError(msg)
             return payload
 
         try:
@@ -187,20 +181,23 @@ class EpisodeSplitter:
             for position, plan in enumerate(work["episode_plans"]):
                 entry = plan["episode"]
 
-                def process(position: int = position, entry: dict[str, Any] = entry) -> dict[str, Any]:
+                def process(position: int = position, entry: dict[str, Any] = entry) -> dict[str, Any]:  # noqa: C901 -- shared pass lifetime and retries
                     nonlocal windows, stop, source, indexed, sensor, size
                     try:
                         if source_spec["mp4_index_uri"] != self.config.input.mp4_index_uri:
                             msg = "camera plan uses a different mp4-index manifest"
                             raise ValueError(msg)  # noqa: TRY301 -- close the shared pass on any failure
                         if windows is None:
-                            source = streams.enter_context(
-                                open_range_reader(
-                                    uri,
-                                    client=self.setup.client(uri),
-                                    read_buffer_bytes=self.config.execution.read_buffer_bytes,
+                            try:
+                                source = streams.enter_context(
+                                    open_range_reader(
+                                        uri,
+                                        client=self.setup.client(uri),
+                                        read_buffer_bytes=self.config.execution.read_buffer_bytes,
+                                    )
                                 )
-                            )
+                            except FileNotFoundError as error:
+                                raise InputDataError(str(error)) from error
                             size = source.seek(0, os.SEEK_END)
                             indexed, fingerprint = self.setup.camera(uri, source_spec["camera_alignment_field"], size)
                             if fingerprint != source_spec["timeline_sha256"]:
@@ -244,6 +241,8 @@ class EpisodeSplitter:
 
                 try:
                     yield retry_storage(process)
+                except _CameraPublicationError as error:
+                    raise cast("Exception", error.__cause__) from None
                 except Exception as error:  # noqa: BLE001 -- exhausted input/encode failures affect one clip
                     yield _failed(work, entry, error, "sample_and_encode")
 
@@ -375,8 +374,8 @@ class EpisodeSplitter:
                         client=self.setup.client(destination),
                     )
                 )
-            except Exception as error:  # noqa: BLE001 -- upload retries retain the encoded local file
-                return _failed({"source": source_spec}, entry, error, "upload_sensor")
+            except Exception as error:
+                raise _CameraPublicationError from error
             return split.sensor_outcome(
                 source_spec,
                 entry,

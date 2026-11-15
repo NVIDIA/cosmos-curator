@@ -3,7 +3,6 @@
 
 """Actor setup reuse preserves bounded memory, validation, and storage retries."""
 
-import json
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import Mock
@@ -146,9 +145,8 @@ def test_cached_camera_still_rejects_changed_source_or_plan(
     else:
         camera["mp4_index_uri"] += ".different"
         expected = "different mp4-index manifest"
-    result = actor(group_episode_plans(pa.Table.from_pylist([plan], schema=PLANNING_RESULT_SCHEMA))).to_pylist()[0]
-    assert result["assembly_status"] == "dropped"
-    assert expected in json.loads(result["failures_json"])[0]["message"]
+    with pytest.raises(ValueError, match=expected):
+        actor(group_episode_plans(pa.Table.from_pylist([plan], schema=PLANNING_RESULT_SCHEMA)))
     assert actor.setup.camera.cache_info().currsize == 1
     if changed == "size":
         assert "index is stale" in capfd.readouterr().err

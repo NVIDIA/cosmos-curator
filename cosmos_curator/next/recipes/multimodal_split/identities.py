@@ -45,7 +45,7 @@ EPISODE_IDENTITY_VERSION = 1
 # a trajectory.
 #
 # 6: ordered camera timestamp preferences replace the PTS fallback switch.
-SPLIT_CONTRACT_DIGEST_VERSION = 6
+SPLIT_CONTRACT_DIGEST_VERSION = 7
 
 # Bump when materialization digest inputs or rules change, so incompatible fingerprints stay distinct.
 MATERIALIZATION_DIGEST_VERSION = 4
@@ -108,6 +108,8 @@ def make_split_contract_digest(config: ResolvedMultimodalSplitConfig) -> str:
                 {
                     "camera_key": key,
                     "sensor_type": camera.sensor_type,
+                    "uri_pattern": camera.uri_pattern,
+                    "required": camera.required,
                     "camera_alignment_fields": camera.camera_alignment_fields,
                 }
                 for key, camera in sorted(config.cameras.items())
@@ -121,6 +123,8 @@ def make_split_contract_digest(config: ResolvedMultimodalSplitConfig) -> str:
                 {
                     "sensor_key": key,
                     "sensor_type": sensor.sensor_type,
+                    "uri_pattern": sensor.uri_pattern,
+                    "required": sensor.required,
                     "topic": sensor.topic,
                     # How a sensor is placed on the grid decides what its clip
                     # holds, not merely how it was produced: the same span under

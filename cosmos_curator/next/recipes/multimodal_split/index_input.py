@@ -25,6 +25,7 @@ from cosmos_curator.core.sensors.data.mp4 import Mp4FrameIndex, Mp4Metadata
 from cosmos_curator.core.sensors.sensors.streaming_camera_sensor import StreamingCameraSensor
 from cosmos_curator.core.sensors.utils.validation import require_1d, require_strictly_increasing
 from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import first_complete_alignment_field
+from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError
 
 
 def indexed_timeline(
@@ -33,24 +34,30 @@ def indexed_timeline(
     """Select the first complete column; invalid available timestamps remain errors."""
     if len(index) == 0:
         msg = "mp4-index record has no frames"
-        raise ValueError(msg)
+        raise InputDataError(msg)
     alignment_field = first_complete_alignment_field(index, alignment_fields)
     if alignment_field is None:
         msg = f"mp4-index record has no complete camera timestamp column from {list(alignment_fields)}"
-        raise ValueError(msg)
+        raise InputDataError(msg)
     sensor = StreamingCameraSensor(metadata=metadata, frame_index=index, alignment_field=alignment_field)
-    timeline = sensor.timestamps_ns
+    try:
+        timeline = sensor.timestamps_ns
+    except ValueError as error:
+        raise InputDataError(str(error)) from error
     validate_timeline(timeline, frame_count=len(index))
     return timeline, alignment_field.value
 
 
 def validate_timeline(timeline: npt.NDArray[np.int64], *, frame_count: int) -> None:
     """Require one increasing timeline value per indexed frame."""
-    require_1d("camera timeline", timeline, np.int64)
-    require_strictly_increasing("camera timeline", timeline)
+    try:
+        require_1d("camera timeline", timeline, np.int64)
+        require_strictly_increasing("camera timeline", timeline)
+    except ValueError as error:
+        raise InputDataError(str(error)) from error
     if len(timeline) != frame_count:
         msg = f"camera timeline has {len(timeline)} timestamps for {frame_count} indexed frames"
-        raise ValueError(msg)
+        raise InputDataError(msg)
 
 
 def timeline_sha256(timeline: npt.NDArray[np.int64]) -> str:

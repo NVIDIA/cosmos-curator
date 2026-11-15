@@ -12,14 +12,18 @@ and prevents different views of the same interval from receiving inconsistent ep
 
 ## Background and use cases
 
-Driver discovery finds sessions and rejects a populated episode table before starting Ray. Ray Data runs two
-streaming stages, then publishes terminal metadata:
+Driver discovery skips sessions with compatible canonical session results.
+Ray Data plans sessions, splits episode groups, and groups the resulting metadata by session:
 
 ```mermaid
 flowchart LR
-    D[Discover sessions] --> P["plan_episodes_batch"]
-    P -->|"Fan out: groups of up to 4 adjacent episodes"| S["EpisodeSplitter actor pool"]
-    S -->|"Complete / dropped episode metadata"| L[Publish Lance]
+    D[Discover unfinished sessions] --> P[plan_episodes_batch]
+    P -->|Groups of up to four episodes| S[EpisodeSplitter]
+    P -->|Session expectations| V[Validate session outcomes]
+    S -->|Episode metadata| V
+    V --> C[Checkpoint session result]
+    C --> F[Publish session_results.lance]
+    F --> L[Append episode and error catalogs]
 ```
 
 1. **Plan.** Resolve participating sensors and indexed camera timelines, calculate common coverage, and pack up to
@@ -32,7 +36,8 @@ flowchart LR
    cached. Compatible camera receipts bypass encoding. Each camera shares a decoder pass across adjacent episodes.
    GPS is aligned to the episode grid; IMU and egotrajectory retain source messages and the preceding boundary sample.
    Assembly requires every planned sensor to succeed, plus the episode's `clip.json` manifest. An incomplete episode
-   is dropped, with successful sibling artifacts and failure details retained.
+   becomes a terminal data-error outcome. Infrastructure and unclassified failures propagate; successful sibling
+   artifacts remain available to the next run.
 
 The recipe's `camera_source.make_video_read_plan` includes keyframe preroll and decode dependencies and merges
 ranges separated by up to 64 KiB. The recipe's `camera_source.RangeReader` serves those ranges through a
@@ -50,10 +55,10 @@ commit needs no immediate read-back. Receipt comparison uses Arrow values rather
 Other modalities retain their existing MCAP write contract. Producer work is joined before closing its generator,
 including on encoder or decoder failure.
 
-Ray transports plans and terminal episode metadata. Compressed camera bytes, decoded frames, and encoded payloads
-stay inside the splitter; there is no sensor handoff or episode assembly shuffle. Complete and dropped results are
-materialized once, then complete episodes are staged in bounded Lance fragments and appended through the existing
-serial commit boundary.
+Ray transports plans and terminal metadata. Compressed camera bytes, decoded frames, and encoded payloads stay
+inside the splitter. A metadata-only session grouping stage validates exact episode coverage, then the shared
+checkpoint writer stages one complete session result containing its successful episodes and terminal data errors.
+Standard append publication commits the session results before deriving the episode and error catalogs.
 
 `execution.read_buffer_bytes` controls buffered camera reads, defaulting to 8 MiB. A two-frame queue adds roughly
 50 MiB for two 4K RGB frames, excluding frames currently consumed and codec-internal buffers. GPS, IMU, and
@@ -71,16 +76,14 @@ Resource tuning is separate from output identity:
   Ray grows the actor pool from current resources and backlog, with one in-flight call per actor and no fixed maximum.
   CPU/heap admission bounds concurrent readers as part of the combined actor; it consumes no separate `curator_io` slot.
 
-Optional missing sensors are omitted from the planned set. Successful sibling artifacts remain available after an
-incomplete episode. Failure details travel with terminal outcomes; diagnostic error reports are persisted during
-publication with episode-specific paths. Reports are not completion checkpoints. Canonical publication retries
-transient storage failures and writes complete metadata without reopening every remote camera artifact.
+Optional missing sensors are omitted from the planned set. Known source-data defects become terminal errors;
+transport failures and unclassified exceptions remain retryable and prevent session completion. A session with no
+full-length episodes has an explicit empty result, and a classified planning failure has an explicit planning-error
+result. Both survive session grouping.
 
-This version requires an absent or empty `episodes.lance`. Populated tables are rejected before media work and
-require a fresh output path. Session/episode reconciliation and Rong's checkpoint/recovery framework remain deferred
-to [CVC-1504](https://nvidia.atlassian.net/browse/CVC-1504). Compatible camera reuse before canonical publication does
-not establish cross-run completion. Sensor-specific MCAP indexing, range reads, and caching remain deferred; LiDAR
-is the driver for that future work.
+Completed sessions skip planning and creation. An uncheckpointed session may repeat episode work; matching camera
+output indexes reuse durable MP4s before transcoding. Sensor-specific MCAP indexing, range reads,
+and caching remain deferred; LiDAR is the driver for that work.
 
 The published row has three complementary shapes:
 
@@ -190,19 +193,23 @@ The output root has one fixed layout:
 ```text
 <output.path>/
   episodes.lance
+  errors.lance
+  session_results.lance
+  .recovery/<table-contract-digest>/
   sessions/<source_session_id>/<split_clip_id>/
     clip.json
     <camera_key>.mp4
     <camera_key>.mp4.moov
     <camera_key>.mp4.index.lance/
     <sensor_key>.mcap
-  errors/
+  errors/<source_session_id>/span_planner.json
 ```
 
 `episodes.lance` is the canonical episode authority. Once referenced by a row, the clip's artifacts are immutable by
-contract. The per-clip `clip.json` and sparse files under `errors/` remain path-local diagnostics; they are not
-publication inputs or current canonical state. Sensor outcomes carried within one invocation are transient assembly
-inputs and are not another durable table.
+contract. The per-clip `clip.json` and per-session planning JSON under `errors/` are path-local diagnostics.
+Planning and splitting failures are published in `errors.lance`. Sensor outcomes are transient assembly inputs.
+Validated session results are staged in the shared recovery workspace; canonical completion is the corresponding
+full row in `session_results.lance`.
 
 `clip.json` records each camera's selected indexed clock in `camera_alignment_fields`.
 
@@ -330,7 +337,7 @@ across rendering choices.
 ```text
 {
   "kind": "multimodal-av-split-contract",
-  "split_contract_digest_version": 6,
+  "split_contract_digest_version": 7,
   "media_contract_version": <media contract version>,
   "clip": {
     "duration_ns": <resolved integer duration>,
@@ -339,13 +346,16 @@ across rendering choices.
   # Required; changing the indexed timeline source is a contract change.
   "index_manifest_uri": <input.mp4_index_uri>,
   "cameras": [
-    {"camera_key": <key>, "sensor_type": <type>, "camera_alignment_fields": <ordered list>},
+    {"camera_key": <key>, "sensor_type": <type>, "uri_pattern": <pattern>, "required": <bool>,
+     "camera_alignment_fields": <ordered list>},
     ... sorted by camera_key
   ],
   "mcap_sensors": [
     {
       "sensor_key": <key>,
       "sensor_type": <type>,
+      "uri_pattern": <pattern>,
+      "required": <bool>,
       "topic": <topic or null>,
       "sampling": <policy or null>,
       "sampling_bound_ns": <bound the policy consults, or null>
@@ -364,9 +374,10 @@ across rendering choices.
 }
 ```
 
-Discovery limits, URI patterns, input/output roots, credentials, resources, concurrency, progress, buffering, retries,
-and publication block sizing are excluded. URI patterns locate sources rather than defining the transform; each
-resolved `source_media_location` remains explicit in the row and in pre-write compatibility checks.
+Discovery limits, input/output roots, credentials, resources, concurrency, progress, buffering, retries, and
+publication block sizing are excluded. Source-selection patterns and required/optional sensor settings participate
+in compatibility because completed sessions skip source resolution. Source identity binds the session location;
+resolved `source_media_location` remains explicit in episode rows and artifact compatibility checks.
 
 ### Materialization identity
 
@@ -463,38 +474,43 @@ Ego clock and continues to support canonical `container_pts` episodes.
 
 ## Publication and recovery
 
-After non-empty discovery and storage preflight, the driver creates an absent table with zero rows or validates an
-existing table. A nonzero row count is rejected before Ray starts. There is no canonical-episode read, completion
-lookup, or skip path in planning or creation. Session and episode reconciliation belong to CVC-1504.
+`session_results.lance` is the completion authority: one immutable row per source session containing the exact
+expected episode IDs, all successful episode records, all terminal data errors, a completion status (`complete`,
+`empty`, or `planning_error`), and an outcome digest. A session is terminal when every expected episode has either
+succeeded or received a classified data error. Infrastructure and unclassified failures propagate without completing
+the session. Empty and failed-planning sessions retain explicit canonical rows.
 
-Source artifacts and indexed records must remain immutable during execution. Corrected inputs must use a new session
-location, and therefore a new source identity.
+All publication uses the existing `AppendSpec` / `run_append` lifecycle, in three passes:
 
-Each planned sensor emits exactly one current-run outcome per planned span. Both successes and failures carry the
-complete shared episode facts and expected row count. Successes additionally carry all artifact descriptors that apply
-to that sensor kind; a non-camera sensor has no MP4 index, so those descriptors are null for it. Durable
-error JSON supplies detailed failure category and message but does not veto a later successful current-run outcome.
+1. Plan and split sessions, group their metadata, checkpoint one full session result per source ID, and atomically
+   append the selected results to `session_results.lance`.
+2. Select canonical sessions with successful episodes and append their episode records to `episodes.lance`.
+3. Select canonical sessions with errors and append their diagnostics to `errors.lance`.
 
-The splitter assembles outcomes locally for each episode. Assembly compares shared facts with the planning
-expectation and requires one logical outcome for every planned sensor. Identical replayed rows collapse; unexpected
-sensors or conflicting duplicates are internal contract errors. A missing or failed sensor of either kind drops the
-episode without publishing a partial row.
-Successful sibling artifacts remain available for diagnosis or retry. The splitter refuses an encode whose written row
-count differs from the planned grid before it emits a successful outcome.
+Each pass uses `source_id` as its work-item and completion identity. Catalog selections include only parents with
+nonempty corresponding lists, so every selected item contributes rows. `episodes.lance` retains its success-only
+schema. Both catalogs append new fragments, preserving existing downstream enrichment columns and values.
 
-Complete rows are staged in bounded Lance fragments by workers and appended serially by the driver. Append recovery is
-idempotent by `episode_id`: an ambiguous response is resolved by reopening the table and accepting all candidate IDs as
-committed, retrying when none are present, and failing on partial presence. Earlier committed fragments survive a later
-fragment failure.
+The canonical parent commit completes the session. The recipe run succeeds only after both catalogs have caught up
+to its pinned parent snapshot. Readers can observe a completed parent before its catalog rows; a restart finishes
+catalog publication for existing parents before admitting new media work. A resumed append selection defers discovery,
+so catalog synchronization repeats until discovery confirms no pending parents remain. Catalog work reads only
+canonical metadata and never reopens media.
 
-The supported consistency model has one `multimodal-split` base-row publisher. Reruns against a populated episode
-table are rejected. Creation enforces exactly one matching complete or dropped result for every planned episode.
-Terminal results are materialized once for accounting and publication, so neither consumer re-executes planning or
-artifact writes. After publication, the pipeline verifies:
+Native checkpoint filtering skips durable session results before planning, including when a processing marker is
+lost. Plans remain transient; work within an uncheckpointed session may repeat. Matching camera output indexes still
+reuse durable media. Canonical rows prove completion after publication, even if cleanup removed staged results before
+crashing. Each table's workspace and its cleanup remain owned by `run_append`.
 
-```text
-episodes_planned = episodes_newly_published + episodes_dropped
-```
+Source artifacts and indexed records must remain immutable. Corrected inputs use a new session location and source
+identity. Tables bind one producer and split contract; incompatible development outputs require a fresh location.
+Execution tuning is excluded from recovery compatibility. One active producer owns the output tables and workspaces.
+Session write counters describe the work captured by that session's checkpoint; the outcome digest covers logical
+records, excluding these observational counters. Planning JSON files remain diagnostics and do not drive recovery.
+
+All three passes run the shared append conformance suite and the fresh-cluster checkpoint scenario. Recipe integration
+tests also interrupt each canonical table commit and partial workspace cleanup, then compare the recovered tables
+with a clean reference run. These tests do not qualify managed worker churn.
 
 ## Downstream extension seam
 
@@ -536,8 +552,8 @@ Lance result update. Captions are not required for video embedding. The
 
 Terminal failures are logged when their stage produces them. Planning failures, including sessions that produce no
 episodes, also travel through the processing graph as diagnostic control rows. Completion counts current-run failures
-from materialized outcomes; it does not list or reread newly written reports. Error JSON remains available for
-diagnosis. The final table version comes from the acknowledged episode commit or the original empty table when
+from validated session results; it does not list or reread newly written reports. Planning error JSON remains
+available for diagnosis. The final table version comes from the acknowledged episode commit or the original empty table when
 nothing was appended.
 
 Canonical publication does not bump the configuration schema. It is an unconditional completion step of version 1:
@@ -563,10 +579,9 @@ open boundary resolves `file://localhost/...` itself rather than relying on a
 dependency that only handles the empty-authority form. A `file://` URI with any
 other authority is refused because it does not name a path on the local machine.
 
-The Lance URI is always `<output.path>/episodes.lance`; there is no location override or publication tuning surface.
-The invocation succeeds only after canonical publication succeeds. Artifacts committed before a publication failure
-remain available for diagnosis. If any canonical rows were committed, a subsequent run requires a fresh output path;
-automatic reconciliation is deferred to CVC-1504.
+Canonical tables use fixed names beneath `output.path`. `execution.rows_per_checkpoint` defaults to one session;
+`commit_attempts` defaults to five. The invocation succeeds after canonical publication. Interrupted publication
+retains processing checkpoints and compatible artifacts for the next invocation.
 
 The contract does not migrate incompatible base schemas or artifacts from earlier record or media contracts, coordinate
 concurrent base publishers, proactively detect out-of-band artifact replacement without a reader verifying the stored
@@ -578,10 +593,10 @@ canonical row.
 `multimodal_split.plan` owns synchronized span facts and resolved source references. `split` retains the
 per-sensor processing within one group worker and emits a locally validated result for every episode. `output_index` owns output MP4 indexing,
 conditional payload publication, index receipts, and downstream frame/timestamp reads.
-`records` owns the episode schema, construction invariants, and exact camera resolver. `publication` owns
-engine-neutral complete-artifact-set assembly and fragment staging; the `pipeline` driver owns bounded Ray batching,
-serial commits, and accounting. `lance_sink` is a thin episode-schema binding over the shared Curator Next fragment
-bootstrap and recovery primitives.
+`records` owns the successful episode schema, construction invariants, and exact camera resolver. `publication`
+assembles complete episode metadata. `recovery` owns engine-independent session/error schemas, exact coverage validation, and canonical lookups.
+`pipeline` owns workspace selection, the Ray Data stages and checkpoint writer, ordered publication through shared
+append primitives, and invocation accounting.
 
 The existing split URI, grid, identity, storage, and diagnostic helpers remain authoritative for their delivered
 contracts. Digest-bound nullable caption-field registration is an extension precedent, not a dependency of base

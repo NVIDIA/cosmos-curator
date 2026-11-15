@@ -23,6 +23,7 @@ from cosmos_curator.next.append.contracts import AppendBindings, AppendSpec
 from cosmos_curator.next.core.lance_transactions import CONTRACT_DIGEST_KEY, KIND_KEY
 from cosmos_curator.next.core.recovery_workspace import RecoveryWorkspace
 from cosmos_curator.next.utils.identity import canonical_digest, canonical_json
+from cosmos_curator.next.utils.lance_fragment_recovery import sql_string_literal
 from cosmos_curator.next.utils.lance_utils import LANCE_DATA_STORAGE_VERSION, open_dataset
 
 CONTRACT_METADATA = b"cosmos_curator.append.contract"
@@ -127,7 +128,9 @@ def published_item_ids(dataset: lance.LanceDataset, bindings: AppendBindings, it
     published: set[str] = set()
     # One scan, including when the table has no scalar index. Chunking the
     # predicate would rescan the table once per chunk at large discovery sizes.
-    predicate = pc.field(id_column).isin(item_ids)
+    # Lance's Substrait filter bridge cannot serialize unrelated large_list fields.
+    column = "`" + id_column.replace("`", "``") + "`"
+    predicate = f"{column} IN ({','.join(sql_string_literal(value) for value in item_ids)})"
     for batch in dataset.scanner(columns=[id_column], filter=predicate).to_batches():
         published.update(pc.unique(batch[id_column]).to_pylist())
     return published

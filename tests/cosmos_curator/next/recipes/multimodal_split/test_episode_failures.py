@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Episode failures remain results, including when diagnostic storage is unavailable."""
+"""Episode failures preserve completed media and keep infrastructure errors retryable."""
 
-import json
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,7 @@ import pytest
 import tenacity
 from botocore.exceptions import ClientError, EndpointConnectionError
 
-from cosmos_curator.next.recipes.multimodal_split import output_index, pipeline, processing, publication, split, storage
+from cosmos_curator.next.recipes.multimodal_split import output_index, pipeline, processing, split, storage
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.plan import PLANNING_RESULT_SCHEMA, group_episode_plans, span_planner
 
@@ -54,23 +53,15 @@ def test_manifest_outage_exhausts_only_that_episode_and_preserves_a_retryable_re
         original(*args, **kwargs)
 
     monkeypatch.setattr(split, "write_clip_manifest", unavailable_first_episode)
+    with pytest.raises(EndpointConnectionError):
+        LocalPipeline(config=config)(group_episode_plans(pa.Table.from_pylist(plans, schema=PLANNING_RESULT_SCHEMA)))
+    assert attempts == 3
+    assert not list(Path(config.output.path).glob("errors/**/*.json"))
+    monkeypatch.setattr(split, "write_clip_manifest", original)
     result = LocalPipeline(config=config)(
         group_episode_plans(pa.Table.from_pylist(plans, schema=PLANNING_RESULT_SCHEMA))
     )
-    failed, complete = result.to_pylist()
-
-    assert attempts == 3
-    assert failed["assembly_status"] == "dropped"
-    assert failed["episode_id"] == plans[0]["episode_id"]
-    assert failed["source_session_id"] == "session"
-    assert json.loads(failed["failures_json"])[0]["category"] == "EndpointConnectionError"
-    assert complete["assembly_status"] == "complete"
-    assert not list(Path(config.output.path).glob("errors/**/*.json"))
-
-    publication.write_episode_reports(result, output_path=config.output.path, storage_profile="default")
-    report = json.loads(next(Path(config.output.path).glob("errors/**/*.json")).read_text())
-    assert report["episode_id"] == plans[0]["episode_id"]
-    assert report["failures"][0]["stage"] == "upload_sensor"
+    assert result["assembly_status"].to_pylist() == ["complete", "complete"]
     assert "Storage operation failed" in capfd.readouterr().err
 
 
@@ -111,13 +102,14 @@ def test_permanent_upload_errors_are_not_retried(
     denied = ClientError({"Error": {"Code": "AccessDenied"}, "ResponseMetadata": {"HTTPStatusCode": 403}}, "PutObject")
     write = Mock(side_effect=denied)
     monkeypatch.setattr(split, "write_clip_manifest", write)
-    result = LocalPipeline(config=config)(
-        group_episode_plans(pa.Table.from_pylist(plans[:1], schema=PLANNING_RESULT_SCHEMA))
-    )
-    assert result["assembly_status"].to_pylist() == ["dropped"]
-    assert "AccessDenied" in result["failures_json"][0].as_py()
+    with pytest.raises(ClientError, match="AccessDenied"):
+        LocalPipeline(config=config)(
+            group_episode_plans(pa.Table.from_pylist(plans[:1], schema=PLANNING_RESULT_SCHEMA))
+        )
     assert write.call_count == 1
-    assert "Failed session" in capfd.readouterr().err
+    assert not list(Path(config.output.path).glob("errors/**/*.json"))
+
+    assert "Failed session" not in capfd.readouterr().err
 
 
 def test_lost_camera_commit_response_reuses_the_receipt_without_reencoding(
@@ -145,37 +137,6 @@ def test_lost_camera_commit_response_reuses_the_receipt_without_reencoding(
     assert "Failed session" not in capfd.readouterr().err
 
 
-def test_report_publication_waits_for_storage_without_repeating_episode_processing(
-    episode_plans: tuple[ResolvedMultimodalSplitConfig, list[dict[str, Any]]],
-    monkeypatch: pytest.MonkeyPatch,
-    capfd: pytest.CaptureFixture[str],
-) -> None:
-    """Error-report outages retry publication while retaining the materialized failed result."""
-    config, plans = episode_plans
-    monkeypatch.setattr(split, "write_clip_manifest", Mock(side_effect=ConnectionRefusedError("offline")))
-    result = LocalPipeline(config=config)(
-        group_episode_plans(pa.Table.from_pylist(plans[:1], schema=PLANNING_RESULT_SCHEMA))
-    )
-    original = publication.write_sensor_errors
-    calls = 0
-
-    def unavailable_twice(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401 -- transparent report spy
-        nonlocal calls
-        calls += 1
-        if calls < 3:
-            message = "offline"
-            raise ConnectionRefusedError(message)
-        original(*args, **kwargs)
-
-    monkeypatch.setattr(publication, "write_sensor_errors", unavailable_twice)
-    assert (
-        publication.write_episode_reports(result, output_path=config.output.path, storage_profile="default") == result
-    )
-    assert calls == 3
-    assert len(list(Path(config.output.path).glob("errors/**/*.json"))) == 1
-    assert "Storage operation failed" in capfd.readouterr().err
-
-
 def test_failed_camera_retains_the_other_cameras_artifact_and_accounting(
     tmp_path: Path,
     make_session: Callable[..., Path],
@@ -201,16 +162,15 @@ def test_failed_camera_retains_the_other_cameras_artifact_and_accounting(
 
     monkeypatch.setattr(processing, "open_range_reader", unavailable_left)
     monkeypatch.setattr(storage, "_STORAGE_RETRY_WAIT", tenacity.wait_none())
+    with pytest.raises(EndpointConnectionError):
+        LocalPipeline(config=config)(group_episode_plans(pa.Table.from_pylist(plans, schema=PLANNING_RESULT_SCHEMA)))
+    assert calls == 3
+    assert next(Path(config.output.path).rglob("front.mp4")).stat().st_size > 0
+    monkeypatch.setattr(processing, "open_range_reader", original)
     result = LocalPipeline(config=config)(
         group_episode_plans(pa.Table.from_pylist(plans, schema=PLANNING_RESULT_SCHEMA))
     )
-    row = result.to_pylist()[0]
-    assert calls == 3
-    assert row["assembly_status"] == "dropped"
-    assert row["camera_media"] is None
-    assert row["camera_clips_written"] == 1
-    assert row["camera_clip_bytes"] == next(Path(config.output.path).rglob("front.mp4")).stat().st_size
-    assert json.loads(row["failures_json"])[0]["sensor_key"] == "left"
+    assert result["assembly_status"].to_pylist() == ["complete"]
     assert "Storage operation failed" in capfd.readouterr().err
 
 
@@ -224,12 +184,12 @@ def test_storage_wait_does_not_swallow_cancellation() -> None:
 
 @pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
-def test_a_manifest_outage_preserves_the_failure_and_publishes_the_other_episode(
+def test_manifest_outage_prevents_completion_and_the_next_run_recovers(
     episode_plans: tuple[ResolvedMultimodalSplitConfig, list[dict[str, Any]]],
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """Real Ray execution publishes the healthy episode after the other exhausts its storage retries."""
+    """Infrastructure failure remains retryable; a later run publishes both episodes without terminal errors."""
     config, plans = episode_plans
     failed_clip = plans[0]["episode"]["clip_id"]
 
@@ -253,11 +213,12 @@ def test_a_manifest_outage_preserves_the_failure_and_publishes_the_other_episode
                 storage._STORAGE_RETRY_WAIT = original_wait
 
     monkeypatch.setattr(pipeline, "EpisodeSplitter", UnavailableSplitter)
+    with pytest.raises(pipeline.ray.exceptions.RayTaskError, match="controlled storage outage"):
+        pipeline.run_config(config)
+    assert not list(Path(config.output.path).glob("errors/**/*.json"))
+    monkeypatch.setattr(pipeline, "EpisodeSplitter", processing.EpisodeSplitter)
     summary = pipeline.run_config(config)
-    assert summary["episodes_planned"] == 2
-    assert summary["episodes_newly_published"] == 1
-    assert summary["episodes_dropped"] == 1
-    assert summary["failures_by_category"] == {"ConnectionRefusedError": 1}
-    report = json.loads(next(Path(config.output.path).glob("errors/**/*.json")).read_text())
-    assert report["episode_id"] == plans[0]["episode_id"]
-    assert "controlled storage outage" in capfd.readouterr().err
+    assert summary["episodes_newly_published"] == 2
+    assert summary["episodes_dropped"] == 0
+    assert summary["failures"] == 0
+    assert "Multimodal split finished" in capfd.readouterr().err
