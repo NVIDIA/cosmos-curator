@@ -34,6 +34,7 @@ from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimod
 from cosmos_curator.next.recipes.multimodal_split.grids import sampling_grid_ns
 from cosmos_curator.next.recipes.multimodal_split.plan import PLANNING_RESULT_SCHEMA, group_episode_plans, span_planner
 from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import read_index_rows, write_index_rows
 
 from .conftest import (
     LocalPipeline,
@@ -161,7 +162,7 @@ def test_later_episode_seeks_to_its_preceding_keyframe(
     ).to_pylist()[0]
     assert result["assembly_status"] == "complete"
     assert len(starts) == 1
-    source_frames = lance.dataset(config.input.mp4_index_uri).to_table().to_pylist()[0]["frames"]
+    source_frames = read_index_rows(config.input.mp4_index_uri)[0]["frames"]
     assert starts[0] == source_frames[60]["offset"]
     assert len(selected_source_timestamps(result["camera_media"][0])) == 30
 
@@ -224,10 +225,9 @@ def test_changed_indexed_clock_is_refused_before_encoding(
     session = make_session(tmp_path / "sessions", "one")
     config = make_config(session.parent, tmp_path / "clips")
     plans = span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config)
-    dataset = lance.dataset(config.input.mp4_index_uri)
-    rows = dataset.to_table().to_pylist()
+    rows = read_index_rows(config.input.mp4_index_uri)
     rows[0]["frames"][0]["eof_ns"] += 1
-    lance.write_dataset(pa.Table.from_pylist(rows, schema=dataset.schema), config.input.mp4_index_uri, mode="overwrite")
+    write_index_rows(rows, config.input.mp4_index_uri)
 
     def unexpected_encode(*_args: object, **_kwargs: object) -> int:
         pytest.fail("a changed camera timeline must not reach encoding")

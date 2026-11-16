@@ -68,6 +68,17 @@ def test_exclude_globs_drops_a_globs_hit(tmp_path: pathlib.Path) -> None:
     assert [s.media_location for s in sources] == [f"{tmp_path}/sess-a/unit-00/camera.mp4"]
 
 
+def test_index_artifacts_beside_sources_are_never_discovered(tmp_path: pathlib.Path) -> None:
+    """Beside-source artifacts stay out of the candidate set even when a broad glob matches them."""
+    _touch(tmp_path, "sess-a/unit-00/camera.mp4")
+    _touch(tmp_path, "sess-a/unit-00/camera.mp4.index.arrow")
+    _touch(tmp_path, "sess-a/derived/unit-00/camera.mp4.index.arrow")
+
+    sources = discovery.discover_videos(path_prefix=str(tmp_path), globs=["*"])
+
+    assert [s.media_location for s in sources] == [f"{tmp_path}/sess-a/unit-00/camera.mp4"]
+
+
 def test_multiple_globs_match_any(tmp_path: pathlib.Path) -> None:
     """A video matches if any pattern in the list matches -- real layouts commonly need more than one shape."""
     _touch(tmp_path, "sess-a/unit-00/camera.mp4")

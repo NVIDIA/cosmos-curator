@@ -28,6 +28,7 @@ from cosmos_curator.next.recipes.multimodal_split.plan import (
     span_planner,
 )
 from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import read_index_rows, write_index_rows
 
 from .conftest import LocalPipeline
 
@@ -260,16 +261,13 @@ def test_invalid_later_read_range_preserves_the_groups_readable_prefix(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     """Upfront range validation isolates the bad episode rather than dropping the whole group."""
-    import lance  # noqa: PLC0415 -- only this test edits the input manifest
-
     config, plans = four_episodes
-    dataset = lance.dataset(config.input.mp4_index_uri)
-    rows = dataset.to_table().to_pylist()
+    rows = read_index_rows(config.input.mp4_index_uri)
     if defect == "offset":
         rows[0]["frames"][90]["offset"] = rows[0]["media_size_bytes"]
     else:
         rows[0]["frames"][90]["size"] = 0
-    lance.write_dataset(pa.Table.from_pylist(rows, schema=dataset.schema), config.input.mp4_index_uri, mode="overwrite")
+    write_index_rows(rows, config.input.mp4_index_uri)
     encode = Mock(wraps=processing.encode_frames_to_path)
     monkeypatch.setattr(processing, "encode_frames_to_path", encode)
     result = LocalPipeline(config=config)(group_episode_plans(plans)).to_pylist()

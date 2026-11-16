@@ -13,4 +13,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Index MP4 metadata and frame byte ranges in Lance, caching raw moov/moof boxes."""
+"""Index MP4 metadata and frame byte ranges into per-video index artifacts, published through Lance."""

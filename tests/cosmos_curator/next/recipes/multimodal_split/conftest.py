@@ -29,7 +29,7 @@ from mcap.writer import Writer as McapWriter
 
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import VIDEO_MANIFEST_SCHEMA, make_video_id
-from cosmos_curator.next.recipes.mp4_index.processing import process_one_video, result_table
+from cosmos_curator.next.recipes.mp4_index.processing import process_one_video
 from cosmos_curator.next.recipes.multimodal_split import processing
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.contracts import SENSOR_OUTCOME_SCHEMA
@@ -38,6 +38,11 @@ from cosmos_curator.next.recipes.multimodal_split.plan import PLANNING_RESULT_SC
 from cosmos_curator.next.recipes.multimodal_split.publication import (
     ASSEMBLY_RESULT_SCHEMA,
     assemble_sensor_outcomes,
+)
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import (
+    expanded_row,
+    read_index_rows,
+    write_index_rows,
 )
 
 _NS_PER_SECOND = 1_000_000_000
@@ -59,7 +64,7 @@ def input_manifest_uri(root: Path) -> Path:
 
 def extend_source_index(manifest: str, *, frames: int) -> None:
     """Make a fixture index claim extra packets so real decoding fails after valid clips."""
-    rows = lance.dataset(manifest).to_table().to_pylist()
+    rows = read_index_rows(manifest)
     for row in rows:
         samples = row["frames"]
         period_ticks = samples[1]["dts_ticks"] - samples[0]["dts_ticks"]
@@ -75,7 +80,7 @@ def extend_source_index(manifest: str, *, frames: int) -> None:
                 }
             )
         row["metadata"]["frame_count"] = frames
-    lance.write_dataset(pa.Table.from_pylist(rows, schema=VIDEO_MANIFEST_SCHEMA), manifest, mode="overwrite")
+    write_index_rows(rows, manifest)
 
 
 @pytest.fixture
@@ -129,15 +134,11 @@ def make_session() -> Callable[..., Path]:
             {"video_id": make_video_id(str(path)), "media_location": str(path)}, config=index_config
         )
         assert result["status"] == "success"
-        row = result_table(result).to_pylist()[0]
+        row = expanded_row(result)
         if sensor_timestamps:
             for index, frame in enumerate(row["frames"]):
                 frame["eof_ns"] = origin_ns + round(index * _NS_PER_SECOND / fps)
-        lance.write_dataset(
-            pa.Table.from_pylist([row], schema=VIDEO_MANIFEST_SCHEMA),
-            str(manifest),
-            mode="append" if manifest.exists() else "create",
-        )
+        write_index_rows([row], str(manifest), mode="append" if manifest.exists() else "create")
         return root / session_id
 
     return build

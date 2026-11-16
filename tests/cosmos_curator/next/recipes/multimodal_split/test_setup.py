@@ -40,10 +40,10 @@ def test_actor_reuses_manifest_camera_inputs_and_contract_across_calls(
     """Repeated episodes reuse setup while producing independent complete results."""
     config, plans = planned_session
     open_index = Mock(wraps=setup.Mp4IndexLookup.open_required)
-    read_moov = Mock(wraps=index_lookup.read_bytes)
+    read_artifact = Mock(wraps=index_lookup.read_bytes)
     digest = Mock(wraps=setup.make_split_contract_digest)
     monkeypatch.setattr(setup.Mp4IndexLookup, "open_required", open_index)
-    monkeypatch.setattr(index_lookup, "read_bytes", read_moov)
+    monkeypatch.setattr(index_lookup, "read_bytes", read_artifact)
     monkeypatch.setattr(setup, "make_split_contract_digest", digest)
 
     actor = LocalPipeline(config=config)
@@ -52,7 +52,7 @@ def test_actor_reuses_manifest_camera_inputs_and_contract_across_calls(
         assert actor(group_episode_plans(plans.slice(i, 1)))["assembly_status"].to_pylist() == ["complete"]
 
     open_index.assert_called_once_with(config.input.mp4_index_uri, storage_profile="default")
-    read_moov.assert_called_once()
+    read_artifact.assert_called_once()
     digest.assert_called_once()
     digest.assert_called_with(config)
     assert actor.setup.camera.cache_info().hits == 1

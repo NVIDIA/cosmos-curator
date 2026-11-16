@@ -31,9 +31,7 @@ from collections.abc import Callable, Iterator
 from fractions import Fraction
 
 import av
-import lance
 import numpy as np
-import pyarrow as pa
 import pytest
 from numpy.typing import NDArray
 
@@ -49,12 +47,9 @@ from cosmos_curator.core.sensors.data_integrity.results import (
 )
 from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
-from cosmos_curator.next.recipes.mp4_index.contracts import (
-    CONTAINER_KIND_NONFRAGMENTED,
-    VIDEO_MANIFEST_SCHEMA,
-    make_video_id,
-)
-from cosmos_curator.next.recipes.mp4_index.processing import process_one_video, result_table
+from cosmos_curator.next.recipes.mp4_index.contracts import CONTAINER_KIND_NONFRAGMENTED, make_video_id
+from cosmos_curator.next.recipes.mp4_index.processing import process_one_video
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import expanded_row, write_index_rows
 
 HZ_100_PERIOD_NS = 10_000_000  # one sample every 10 ms at 100 Hz
 
@@ -302,16 +297,12 @@ def sensor_timeline() -> Callable[..., pathlib.Path]:
         location = str(video.resolve())
         result = process_one_video({"video_id": make_video_id(location), "media_location": location}, config=config)
         assert result["status"] == "success", result["error_message"]
-        (row,) = result_table(result).to_pylist()
+        row = expanded_row(result)
         assert len(row["frames"]) == frames
         for i, frame in enumerate(row["frames"]):
             frame["eof_ns"] = start_ns + i * period_ns
         manifest = output / "manifest.lance"
-        lance.write_dataset(
-            pa.Table.from_pylist([row], schema=VIDEO_MANIFEST_SCHEMA),
-            str(manifest),
-            mode="append" if manifest.exists() else "create",
-        )
+        write_index_rows([row], str(manifest), mode="append" if manifest.exists() else "create")
         return manifest
 
     return _write

@@ -29,7 +29,6 @@ from cosmos_curator.next.recipes.mp4_index.contracts import (
     make_session_camera_id,
 )
 from cosmos_curator.next.utils.lance_utils import LANCE_DATA_STORAGE_VERSION
-from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import _FRAME_ROWS, _METADATA_ROW
 
 _CURRENT_CONTRACT_ID = "contract-v1"
 
@@ -51,10 +50,7 @@ def _publish_manifest_row(uri: str, *, video_id: str, record_schema_version: int
                 "source_frame_count": 1,
                 "source_duration_ns": 1_000_000_000,
                 "source_video_codec": "h264",
-                "metadata": _METADATA_ROW,
-                "frames": _FRAME_ROWS,
-                "moov_location": f"s3://unused/{video_id}.moov",
-                "moof_table_location": None,
+                "index_location": f"s3://unused/{video_id}.mp4.index.arrow",
                 "container_kind": "nonfragmented",
                 "record_schema_version": record_schema_version,
                 "extraction_contract_id": extraction_contract_id,
@@ -222,8 +218,7 @@ def test_validate_committed_versions_raises_on_a_mismatched_extraction_contract_
 def test_complete_video_fragment_is_visible_only_after_commit_and_replay_is_idempotent(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Staging and replay publish exactly one complete nested record, with metadata projections intact."""
-    from cosmos_curator.next.recipes.mp4_index.contracts import read_video_record  # noqa: PLC0415
+    """Staging and replay publish exactly one complete record, with its summaries and artifact location intact."""
     from cosmos_curator.next.recipes.mp4_index.processing import result_table  # noqa: PLC0415
 
     uri = str(tmp_path / "manifest.lance")
@@ -242,10 +237,9 @@ def test_complete_video_fragment_is_visible_only_after_commit_and_replay_is_idem
     assert lance_sink.append_manifest_fragment(candidate, uri=uri, storage_profile="default") == first_version
     dataset = lance.dataset(uri)
     assert dataset.count_rows() == 2
-    summary = dataset.to_table(columns=["video_id", "source_frame_count"], filter="video_id = 'new-video'")
-    assert summary.to_pylist() == [{"video_id": "new-video", "source_frame_count": 3}]
-    frames, metadata = read_video_record(
-        dataset.to_table(columns=["metadata", "frames"], filter="video_id = 'new-video'")
+    summary = dataset.to_table(
+        columns=["video_id", "source_frame_count", "index_location"], filter="video_id = 'new-video'"
     )
-    assert frames.to_pylist() == _FRAME_ROWS
-    assert metadata == _METADATA_ROW
+    assert summary.to_pylist() == [
+        {"video_id": "new-video", "source_frame_count": 3, "index_location": "s3://unused/seed.mp4.index.arrow"}
+    ]

@@ -33,13 +33,10 @@ from cosmos_curator.next.recipes.data_integrity import processing, store, store_
 from cosmos_curator.next.recipes.data_integrity.config import GpsConfig, ResolvedDataIntegrityConfig
 from cosmos_curator.next.recipes.mp4_index import processing as mp4_index_processing
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
-from cosmos_curator.next.recipes.mp4_index.contracts import (
-    CONTAINER_KIND_NONFRAGMENTED,
-    VIDEO_MANIFEST_SCHEMA,
-    make_video_id,
-)
+from cosmos_curator.next.recipes.mp4_index.contracts import CONTAINER_KIND_NONFRAGMENTED, make_video_id
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from cosmos_curator.next.utils.uris import normalize_location
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import read_index_rows, write_index_rows
 
 RUN_ID = "0" * 32
 CREATED_AT = datetime.datetime(2026, 8, 20, 12, 0, tzinfo=datetime.UTC)
@@ -179,7 +176,7 @@ def _add_eof_to_manifest(manifest_uri: str, *, reorder: bool = False) -> dict[st
     edit list cancels, which leaves presentation order equal to decode order. The video
     is never opened for an indexed stream, so the row is all that has to say it.
     """
-    rows = lance.dataset(manifest_uri).to_table().to_pylist()
+    rows = read_index_rows(manifest_uri)
     eof_by_source: dict[str, list[int]] = {}
     for row in rows:
         frames = row["frames"]
@@ -195,7 +192,7 @@ def _add_eof_to_manifest(manifest_uri: str, *, reorder: bool = False) -> dict[st
         for frame, rank in zip(frames, presentation_rank, strict=True):
             frame["eof_ns"] = _SENSOR_EPOCH_NS + int(rank) * _FRAME_PERIOD_NS
         eof_by_source[str(row["media_location"])] = [frame["eof_ns"] for frame in frames]
-    lance.write_dataset(pa.Table.from_pylist(rows, schema=VIDEO_MANIFEST_SCHEMA), manifest_uri, mode="overwrite")
+    write_index_rows(rows, manifest_uri)
     return eof_by_source
 
 
@@ -388,6 +385,24 @@ def test_a_stale_index_row_reads_the_video_it_describes_rather_than_trusting_it(
     # The clock above does not say why the video was read: any index miss reads it too.
     # The warning is what pins that staleness was the reason.
     assert any("the index is stale for this video" in warning for warning in warnings)
+
+
+def test_a_missing_index_artifact_reads_the_video_rather_than_failing_the_stream(session: pathlib.Path) -> None:
+    """A row whose artifact is gone is a miss like a stale row: this one video is opened instead."""
+    manifest_uri = _manifest(session, session / "front.mp4")
+    _add_eof_to_manifest(manifest_uri)
+    for row in lance.dataset(manifest_uri).to_table(columns=["index_location"]).to_pylist():
+        pathlib.Path(row["index_location"]).unlink()
+    warnings: list[str] = []
+    sink_id = logger.add(warnings.append, level="WARNING")
+
+    try:
+        record = _check(session, mp4_index_uri=manifest_uri)
+    finally:
+        logger.remove(sink_id)
+
+    assert _timestamp_sources(record)[str(session / "front.mp4")] == "container_pts"
+    assert any("mp4-index artifact for" in warning for warning in warnings)
 
 
 def test_a_session_that_cannot_be_listed_is_reported_rather_than_raised(tmp_path: pathlib.Path) -> None:

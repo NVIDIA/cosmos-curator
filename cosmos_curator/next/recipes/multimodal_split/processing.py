@@ -22,13 +22,13 @@ import pyarrow as pa
 from cosmos_curator.core.sensors.data.mp4 import IndexedVideo, Mp4FrameIndex
 from cosmos_curator.core.sensors.data.streaming_camera_data import StreamingCameraData
 from cosmos_curator.core.sensors.mp4.errors import InvalidFrameByteRangeError
+from cosmos_curator.core.sensors.mp4.index_artifact import FRAME_INDEX_SCHEMA
 from cosmos_curator.core.sensors.sampling.policy import NearestTimestampPolicy
 from cosmos_curator.core.sensors.sampling.sampler import find_closest_indices
 from cosmos_curator.core.sensors.sensors.streaming_camera_sensor import StreamingCameraSensor
 from cosmos_curator.core.sensors.types.types import VideoFrameAlignmentField
 from cosmos_curator.core.sensors.utils.video import make_streaming_decode_plan
 from cosmos_curator.next.media.spans import Span
-from cosmos_curator.next.recipes.mp4_index.contracts import FRAME_INDEX_SCHEMA
 from cosmos_curator.next.recipes.multimodal_split import split
 from cosmos_curator.next.recipes.multimodal_split.camera_source import (
     RangeReader,
@@ -352,7 +352,7 @@ class EpisodeSplitter:
             ):
                 msg = "Encoded clip differs from its planned sampling grid"
                 raise ValueError(msg)
-            table, moov = prepare_output_index(
+            table, index_artifact = prepare_output_index(
                 local,
                 destination=destination,
                 uri=output_index_uri(destination),
@@ -369,7 +369,7 @@ class EpisodeSplitter:
                         publish_prepared_output_index,
                         table,
                         media=local,
-                        moov=moov,
+                        index_artifact=index_artifact,
                         storage_profile=self.setup.storage_profile,
                         client=self.setup.client(destination),
                     )

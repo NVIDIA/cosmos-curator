@@ -13,13 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The moof-table sidecar shape ``moof_walk.py``'s output is written to."""
+"""Deprecated: the moof-table sidecar shape, kept temporarily for callers outside this package.
 
-import pyarrow as pa
+Index artifacts carry moofs under :data:`~cosmos_curator.core.sensors.mp4.index_artifact.MOOF_SCHEMA`.
+Remove this module once no caller writes moof-table sidecars.
+"""
 
-MOOF_TABLE_SCHEMA = pa.schema(
-    [
-        pa.field("moof_start", pa.int64(), nullable=False),
-        pa.field("moof_bytes", pa.binary(), nullable=False),
-    ]
-)
+from cosmos_curator.core.sensors.mp4.index_artifact import MOOF_SCHEMA
+
+MOOF_TABLE_SCHEMA = MOOF_SCHEMA

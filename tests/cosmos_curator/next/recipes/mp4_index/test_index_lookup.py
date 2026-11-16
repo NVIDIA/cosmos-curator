@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reading one video's frame index back out of a manifest row."""
+"""Reading one video's frame index back through a manifest row and its index artifact."""
 
 import pathlib
 import struct
@@ -36,6 +36,7 @@ from cosmos_curator.next.recipes.mp4_index.contracts import (
     make_video_id,
 )
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import artifact_bytes, write_artifact_row
 
 #: Ticks per second. Deliberately not a divisor of 1e9 -- one tick is 81380.2... ns --
 #: so the tick-to-nanosecond conversion has to actually happen for these timestamps to
@@ -48,6 +49,8 @@ FRAME_TICKS = TIME_BASE_DEN // 30
 #: What the fixture rows record as the indexed object's size. Lookups pass this as the
 #: size observed now; a test about staleness passes something else.
 INDEXED_SIZE_BYTES = 1234
+
+_MOOV = b"\x00\x00\x00\x0cmoovdata"
 
 
 def _metadata(**overrides: object) -> dict[str, Any]:
@@ -125,8 +128,7 @@ def _manifest_row(media_location: str, **overrides: object) -> dict[str, Any]:
         "source_video_codec": "h264",
         "metadata": _metadata(),
         "frames": _frames(),
-        "moov_location": "s3://bucket/index/moov.bin",
-        "moof_table_location": None,
+        "moov_bytes": _MOOV,
         "container_kind": "nonfragmented",
         "record_schema_version": RECORD_SCHEMA_VERSION,
         "extraction_contract_id": "contract-1",
@@ -136,6 +138,11 @@ def _manifest_row(media_location: str, **overrides: object) -> dict[str, Any]:
 
 
 def _write_manifest(path: pathlib.Path, rows: list[dict[str, Any]]) -> str:
+    """Write each row's local artifact, defaulting its location under *path*, then the manifest."""
+    for position, row in enumerate(rows):
+        row.setdefault("index_location", str(path / "index" / f"{position}.mp4.index.arrow"))
+        if "://" not in row["index_location"]:
+            write_artifact_row(row)
     uri = str(path / "manifest.lance")
     lance.write_dataset(pa.Table.from_pylist(rows, schema=VIDEO_MANIFEST_SCHEMA), uri)
     return uri
@@ -253,79 +260,76 @@ def test_required_lookup_checks_s3_size_using_the_requested_profile(
     client.stat.assert_called_once_with(S3Prefix(video))
 
 
-@pytest.mark.parametrize("fault", [None, "missing sidecar", "stale size"])
-def test_required_video_lookup_reads_the_moov_sidecar_of_a_current_record(
+@pytest.mark.parametrize("fault", [None, "missing artifact", "stale size"])
+def test_required_video_lookup_reads_the_artifact_of_a_current_record(
     tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str], loguru_records: list[dict[str, Any]], fault: str | None
 ) -> None:
-    """The sidecar is read only for a record that still describes the source, and must exist."""
+    """The artifact is read only for a record that still describes the source, and must exist."""
     video = tmp_path / "front.mp4"
     video.write_bytes(bytes(INDEXED_SIZE_BYTES + (fault == "stale size")))
-    sidecar = tmp_path / "moov" / "front.moov"
-    if fault != "missing sidecar":
-        sidecar.parent.mkdir()
-        sidecar.write_bytes(b"\x00\x00\x00\x0cmoovdata")
-    lookup = Mp4IndexLookup.open_required(
-        _write_manifest(tmp_path, [_manifest_row(str(video), moov_location=str(sidecar))])
-    )
+    row = _manifest_row(str(video))
+    lookup = Mp4IndexLookup.open_required(_write_manifest(tmp_path, [row]))
+    if fault == "missing artifact":
+        pathlib.Path(row["index_location"]).unlink()
 
     if fault is None:
         indexed = lookup.require_indexed_video_for(str(video), storage_profile="default")
-        assert indexed.moov_bytes == b"\x00\x00\x00\x0cmoovdata"
+        assert indexed.moov_bytes == _MOOV
         assert indexed.metadata.frame_count == len(indexed.frame_index) == 3
         return
-    with pytest.raises(FileNotFoundError if fault == "missing sidecar" else ValueError):
+    with pytest.raises(FileNotFoundError if fault == "missing artifact" else ValueError):
         lookup.require_indexed_video_for(str(video), storage_profile="default")
     capfd.readouterr()
     assert _warned(loguru_records, "the index is stale") == (fault == "stale size")
 
 
-def test_required_video_lookup_reads_an_s3_sidecar_with_the_requested_profile(
+def test_required_video_lookup_reads_an_s3_artifact_with_the_manifest_profile(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The sidecar is read through the same storage client factory and profile as the size check."""
-    video, moov_location = "s3://bucket/session/front.mp4", "s3://index-bucket/moov/front.moov"
-    lookup = Mp4IndexLookup.open_required(
-        _write_manifest(tmp_path, [_manifest_row(video, moov_location=moov_location)])
-    )
+    """The artifact is read through the same storage client factory and profile as the size check."""
+    video, index_location = "s3://bucket/session/front.mp4", "s3://index-bucket/session/front.mp4.index.arrow"
+    row = _manifest_row(video, index_location=index_location)
+    lookup = Mp4IndexLookup.open_required(_write_manifest(tmp_path, [row]), storage_profile="video-profile")
     client = Mock(spec=S3Client)
     client.stat.return_value.size_bytes = INDEXED_SIZE_BYTES
-    client.download_object_as_bytes.return_value = b"moov-bytes"
+    client.download_object_as_bytes.return_value = artifact_bytes(row)
     factory = Mock(return_value=client)
     monkeypatch.setattr(index_lookup, "get_storage_client", factory)
 
     indexed = lookup.require_indexed_video_for(video, storage_profile="video-profile")
 
-    assert indexed.moov_bytes == b"moov-bytes"
-    assert [call.args for call in factory.call_args_list] == [(video,), (moov_location,)]
+    assert indexed.moov_bytes == _MOOV
+    assert [call.args for call in factory.call_args_list] == [(video,), (index_location,)]
     assert all(call.kwargs == {"profile_name": "video-profile"} for call in factory.call_args_list)
-    client.download_object_as_bytes.assert_called_once_with(S3Prefix(moov_location))
+    client.download_object_as_bytes.assert_called_once_with(S3Prefix(index_location))
 
 
-@pytest.mark.parametrize("moov_location", ["s3://index-bucket/front.moov", "az://index-container/front.moov"])
+@pytest.mark.parametrize(
+    "index_location", ["s3://index-bucket/front.mp4.index.arrow", "az://index-container/front.mp4.index.arrow"]
+)
 @pytest.mark.parametrize("observed_size", [None, INDEXED_SIZE_BYTES])
-def test_supplied_source_client_is_not_used_for_a_sidecar_on_another_backend(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, moov_location: str, observed_size: int | None
+def test_supplied_source_client_is_not_used_for_an_artifact_on_another_backend(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, index_location: str, observed_size: int | None
 ) -> None:
-    """Remote sidecars outside the source backend resolve their own profile client."""
+    """Remote artifacts outside the source backend resolve their own profile client."""
     video = "s3://bucket/front.mp4"
-    lookup = Mp4IndexLookup.open_required(
-        _write_manifest(tmp_path, [_manifest_row(video, moov_location=moov_location)])
-    )
+    row = _manifest_row(video, index_location=index_location)
+    lookup = Mp4IndexLookup.open_required(_write_manifest(tmp_path, [row]), storage_profile="selected")
     source_client = Mock(spec=S3Client)
     source_client.stat.return_value.size_bytes = INDEXED_SIZE_BYTES
     source_client.download_object_as_bytes.return_value = b"wrong-client"
-    moov_client = Mock(spec=StorageClient)
-    moov_client.download_object_as_bytes.return_value = b"moov-bytes"
-    factory = Mock(return_value=moov_client)
+    artifact_client = Mock(spec=StorageClient)
+    artifact_client.download_object_as_bytes.return_value = artifact_bytes(row)
+    factory = Mock(return_value=artifact_client)
     monkeypatch.setattr(index_lookup, "get_storage_client", factory)
 
     indexed = lookup.require_indexed_video_for(
         video, storage_profile="selected", client=source_client, media_size_bytes=observed_size
     )
 
-    assert indexed.moov_bytes == b"moov-bytes"
-    factory.assert_called_once_with(moov_location, profile_name="selected")
-    moov_client.download_object_as_bytes.assert_called_once_with(storage_utils.path_to_prefix(moov_location))
+    assert indexed.moov_bytes == _MOOV
+    factory.assert_called_once_with(index_location, profile_name="selected")
+    artifact_client.download_object_as_bytes.assert_called_once_with(storage_utils.path_to_prefix(index_location))
     source_client.download_object_as_bytes.assert_not_called()
     if observed_size is None:
         source_client.stat.assert_called_once_with(S3Prefix(video))
@@ -338,20 +342,19 @@ def test_required_video_lookup_reuses_client_and_checks_the_open_stream_size(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], observed_size: int
 ) -> None:
     """An observed size avoids a second HEAD without accepting stale index rows."""
-    video, moov_location = "s3://bucket/front.mp4", "s3://bucket/front.moov"
-    lookup = Mp4IndexLookup.open_required(
-        _write_manifest(tmp_path, [_manifest_row(video, moov_location=moov_location)])
-    )
+    video, index_location = "s3://bucket/front.mp4", "s3://bucket/front.mp4.index.arrow"
+    row = _manifest_row(video, index_location=index_location)
+    lookup = Mp4IndexLookup.open_required(_write_manifest(tmp_path, [row]))
     client = Mock(spec=S3Client)
-    client.download_object_as_bytes.return_value = b"moov-bytes"
+    client.download_object_as_bytes.return_value = artifact_bytes(row)
     factory = Mock(side_effect=AssertionError("created a second client"))
     monkeypatch.setattr(index_lookup, "get_storage_client", factory)
     if observed_size == INDEXED_SIZE_BYTES:
         indexed = lookup.require_indexed_video_for(
             video, storage_profile="selected", client=client, media_size_bytes=observed_size
         )
-        assert indexed.moov_bytes == b"moov-bytes"
-        client.download_object_as_bytes.assert_called_once_with(S3Prefix(moov_location))
+        assert indexed.moov_bytes == _MOOV
+        client.download_object_as_bytes.assert_called_once_with(S3Prefix(index_location))
     else:
         with pytest.raises(ValueError, match="size is stale"):
             lookup.require_indexed_video_for(
@@ -361,6 +364,67 @@ def test_required_video_lookup_reuses_client_and_checks_the_open_stream_size(
         assert "index is stale" in capfd.readouterr().err
     client.stat.assert_not_called()
     factory.assert_not_called()
+
+
+def test_cli_opened_lookup_reads_artifacts_with_the_cli_credentials(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A manifest opened with CLI credentials reads its remote artifacts with the same ones."""
+    video, index_location = "s3://bucket/front.mp4", "s3://index-bucket/front.mp4.index.arrow"
+    row = _manifest_row(video, index_location=index_location)
+    uri = _write_manifest(tmp_path, [row])
+    monkeypatch.setattr(index_lookup, "get_cli_lance_storage_options", Mock(return_value=None))
+    lookup = Mp4IndexLookup.open(uri, s3_profile_name="cli-profile", endpoint_url="https://s3.example.invalid")
+    assert lookup is not None
+    client = Mock(spec=S3Client)
+    client.download_object_as_bytes.return_value = artifact_bytes(row)
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(index_lookup, "make_storage_client", factory)
+
+    assert lookup.index_for(video, media_size_bytes=INDEXED_SIZE_BYTES) is not None
+    assert lookup.index_for(video, media_size_bytes=INDEXED_SIZE_BYTES) is not None
+
+    factory.assert_called_once_with(
+        index_location, s3_profile_name="cli-profile", endpoint_url="https://s3.example.invalid"
+    )
+
+
+@pytest.mark.parametrize("fault", ["missing", "corrupt", "another source"])
+def test_optional_lookup_falls_back_for_an_unusable_artifact(
+    tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str], loguru_records: list[dict[str, Any]], fault: str
+) -> None:
+    """A missing, corrupt, or mismatched artifact is like an unusable row: the caller opens the video."""
+    video = str(tmp_path / "front.mp4")
+    row = _manifest_row(video)
+    uri = _write_manifest(tmp_path, [row])
+    artifact = pathlib.Path(row["index_location"])
+    if fault == "missing":
+        artifact.unlink()
+    elif fault == "corrupt":
+        artifact.write_bytes(artifact.read_bytes()[:64])
+    else:
+        write_artifact_row({**row, "media_location": str(tmp_path / "rear.mp4")})
+    lookup = Mp4IndexLookup.open(uri)
+    assert lookup is not None
+
+    assert lookup.index_for(video, media_size_bytes=INDEXED_SIZE_BYTES) is None
+    capfd.readouterr()
+    assert _warned(loguru_records, "artifact for")
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_artifact_access_errors_propagate_rather_than_falling_back(tmp_path: pathlib.Path, *, required: bool) -> None:
+    """Failing to reach an artifact is not a fact about the video, so neither lookup swallows it."""
+    video, index_location = "s3://bucket/front.mp4", "s3://index-bucket/front.mp4.index.arrow"
+    client = Mock(spec=S3Client)
+    client.object_exists.side_effect = PermissionError("artifact access denied")
+    lookup = Mp4IndexLookup(
+        lance.dataset(_write_manifest(tmp_path, [_manifest_row(video, index_location=index_location)])),
+        artifact_client=lambda _location: client,
+    )
+
+    with pytest.raises(PermissionError, match="artifact access denied"):
+        lookup.index_for(video, media_size_bytes=INDEXED_SIZE_BYTES, required=required)
 
 
 def test_lookup_serves_the_frame_index_for_an_indexed_video(tmp_path: pathlib.Path) -> None:
@@ -452,7 +516,7 @@ def test_lookup_serves_a_row_holding_no_frames_and_leaves_the_refusal_to_the_sen
 
 
 def test_lookup_falls_back_when_a_row_contradicts_itself(tmp_path: pathlib.Path) -> None:
-    """read_video_record rejects a frame count that disagrees with the metadata; that is still a miss."""
+    """An artifact whose frame count disagrees with its metadata is invalid; that is still a miss."""
     video = tmp_path / "front.mp4"
     uri = _write_manifest(tmp_path, [_manifest_row(str(video), metadata=_metadata(frame_count=99))])
 
@@ -471,6 +535,23 @@ def test_lookup_refuses_a_row_describing_a_video_of_a_different_size(tmp_path: p
     assert lookup is not None
 
     assert lookup.index_for(str(video), media_size_bytes=INDEXED_SIZE_BYTES + 1) is None
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_lookup_refuses_an_artifact_describing_a_video_of_a_different_size(
+    tmp_path: pathlib.Path, *, required: bool
+) -> None:
+    """An artifact replaced after its row was published cannot supply offsets for the current video."""
+    video = str(tmp_path / "front.mp4")
+    row = _manifest_row(video)
+    lookup = Mp4IndexLookup.open_required(_write_manifest(tmp_path, [row]))
+    write_artifact_row({**row, "media_size_bytes": INDEXED_SIZE_BYTES + 1})
+
+    if required:
+        with pytest.raises(ValueError, match=r"describes .* as 1235 bytes"):
+            lookup.index_for(video, media_size_bytes=INDEXED_SIZE_BYTES, required=True)
+    else:
+        assert lookup.index_for(video, media_size_bytes=INDEXED_SIZE_BYTES) is None
 
 
 def test_lookup_refuses_a_row_it_cannot_check_and_says_so_once(tmp_path: pathlib.Path) -> None:
@@ -508,7 +589,7 @@ def test_required_index_raises_instead_of_falling_back(tmp_path: pathlib.Path, f
         row["metadata"] = _metadata(frame_count=99)
     lookup = Mp4IndexLookup.open(_write_manifest(tmp_path, rows))
     assert lookup is not None
-    with pytest.raises(ValueError, match=r"exactly one|stale|Frame count"):
+    with pytest.raises(ValueError, match=r"exactly one|stale|metadata states"):
         lookup.index_for(video, media_size_bytes=INDEXED_SIZE_BYTES + (fault == "size"), required=True)
 
 

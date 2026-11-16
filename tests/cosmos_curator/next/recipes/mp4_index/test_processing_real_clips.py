@@ -14,7 +14,7 @@
 # limitations under the License.
 """Per-video indexing over real clips, compared with PyAV demuxing the whole source.
 
-``test_processing.py`` covers the box-format and caching paths with hand-packed files.
+``test_processing.py`` covers the box-format and artifact-reuse paths with hand-packed files.
 """
 
 import io
@@ -42,12 +42,13 @@ from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import (
     CONTAINER_KIND_FRAGMENTED,
     CONTAINER_KIND_NONFRAGMENTED,
+    VIDEO_MANIFEST_SCHEMA,
     make_video_id,
-    read_video_record,
 )
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from tests.cosmos_curator.core.sensors.mp4 import _real_fixtures as real_mp4
 from tests.cosmos_curator.core.utils.storage.conftest import FakeStorageClient
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import artifact_record
 
 
 class _NoOpExtension:
@@ -97,7 +98,7 @@ def _leading_ftyp(data: bytes) -> bytes:
 def _assert_frames_match_the_source(result: dict[str, Any], data: bytes) -> None:
     probe: VideoProbe = video_probe(data, index_method=VideoIndexCreationMethod.FULL_DEMUX)
     assert result["status"] == "success", result["error_message"]
-    frame_table, metadata_row = read_video_record(processing.result_table(result))
+    frame_table, metadata_row = artifact_record(result)
     assert metadata_row["ftyp_bytes"] == _leading_ftyp(data)
     with av.open(io.BytesIO(data)) as container:
         assert metadata_row["track_id"] == container.streams.video[0].id
@@ -144,7 +145,7 @@ def test_process_one_video_indexes_a_real_clip_as_pyav_demuxes_the_source(
 def test_indexed_track_survives_lance_and_selects_the_decoded_video(
     tmp_path: pathlib.Path, *, with_extension: bool
 ) -> None:
-    """The stored index and moov sidecar decode the selected video track after a Lance round trip."""
+    """The stored index and its artifact's moov decode the selected video track after a Lance round trip."""
     data = real_mp4.audio_then_two_video_tracks_clip()
     with av.open(io.BytesIO(data)) as container:
         selected = container.streams.video[1]
@@ -191,16 +192,16 @@ def test_process_one_video_indexes_a_real_fragment_layout_the_box_walker_refuses
     result = _process(tmp_path, _write(tmp_path, data), container_kind=CONTAINER_KIND_FRAGMENTED)
 
     _assert_frames_match_the_source(result, data)
-    frame_table, _metadata_row = read_video_record(processing.result_table(result))
+    frame_table, _metadata_row = artifact_record(result)
     assert frame_table.column("composition_offset_ticks").null_count == 0
 
 
-def test_process_one_video_reads_only_boxes_from_a_remote_source_cold_and_only_ftyp_warm(
+def test_process_one_video_reads_only_boxes_from_a_remote_source_cold_and_nothing_warm(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Cold, the source is read for its moov, whose head range holds its ftyp, and its moof walk.
 
-    Warm, the cached boxes index it and only its ftyp, which no sidecar holds, is read.
+    Warm, the artifact, which holds ftyp too, is reused and the source is only statted.
     """
     media_location = "s3://bucket/session-a/unit-00/video-1.mp4"
     data = real_mp4.fragmented_clip()
@@ -240,10 +241,9 @@ def test_process_one_video_reads_only_boxes_from_a_remote_source_cold_and_only_f
     assert cold_opens
     assert all(transport_params == {"client": storage_client} for transport_params in opened)
     assert warm["status"] == "success"
-    assert warm["frames"].equals(cold["frames"])
-    assert warm["metadata"].equals(cold["metadata"])
+    assert {name: warm[name] for name in VIDEO_MANIFEST_SCHEMA.names} == {
+        name: cold[name] for name in VIDEO_MANIFEST_SCHEMA.names
+    }
     assert cold_opens == 2  # the moov head guess, whose range also serves ftyp, and the moof walk
-    assert len(opened) == cold_opens + 1
-    [(warm_offset, warm_size)] = reads[cold_reads:]
-    assert warm_offset == 0
-    assert len(_leading_ftyp(data)) <= warm_size < 1024
+    assert len(opened) == cold_opens
+    assert len(reads) == cold_reads

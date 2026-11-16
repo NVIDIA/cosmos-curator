@@ -139,7 +139,9 @@ def write_media(
         temporary_path.unlink(missing_ok=True)
 
 
-def read_media_if_present(location: str, *, storage_profile: str = "default") -> bytes | None:
+def read_media_if_present(
+    location: str, *, storage_profile: str = "default", client: StorageClient | None = None
+) -> bytes | None:
     """Read a media object's bytes, or ``None`` when it does not exist.
 
     The read-direction counterpart of :func:`write_media` and the same
@@ -153,6 +155,7 @@ def read_media_if_present(location: str, *, storage_profile: str = "default") ->
     Args:
         location: Local path or remote (``s3://`` / ``az://``) object URI.
         storage_profile: Credential profile for the remote read.
+        client: Reusable client for a remote read; omitted clients are resolved from the profile.
 
     Returns:
         The object's bytes when present, otherwise ``None``.
@@ -162,7 +165,8 @@ def read_media_if_present(location: str, *, storage_profile: str = "default") ->
 
     """
     if is_remote_path(location):
-        client = get_storage_client(location, profile_name=storage_profile)
+        if client is None:
+            client = get_storage_client(location, profile_name=storage_profile)
         if client is None:
             msg = f"no storage client available to read remote object {location}"
             raise ValueError(msg)

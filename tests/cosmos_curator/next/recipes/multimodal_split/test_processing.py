@@ -23,8 +23,8 @@ from cosmos_curator.core.sensors.sampling.sampler import find_closest_indices
 from cosmos_curator.core.sensors.sensors.streaming_camera_sensor import StreamingCameraSensor
 from cosmos_curator.core.sensors.utils.video import CpuVideoDecodeConfig, iter_video_frames
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
-from cosmos_curator.next.recipes.mp4_index.contracts import VIDEO_MANIFEST_SCHEMA, make_video_id
-from cosmos_curator.next.recipes.mp4_index.processing import process_one_video, result_table
+from cosmos_curator.next.recipes.mp4_index.contracts import make_video_id
+from cosmos_curator.next.recipes.mp4_index.processing import process_one_video
 from cosmos_curator.next.recipes.multimodal_split import pipeline, processing, publication, split, storage
 from cosmos_curator.next.recipes.multimodal_split.camera_source import RangeReader
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
@@ -36,6 +36,11 @@ from cosmos_curator.next.recipes.multimodal_split.plan import (
     span_planner,
 )
 from tests.cosmos_curator.core.sensors.mp4 import _real_fixtures as fixtures
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import (
+    expanded_row,
+    read_index_rows,
+    write_index_rows,
+)
 
 from .conftest import LocalPipeline, output_index_record
 
@@ -93,13 +98,12 @@ def test_index_view_preserves_clocks_offsets_and_the_cached_full_index(
 ) -> None:
     """Bounded decoder views retain all source clocks without changing the cached index."""
     config, groups = sensor_work
-    dataset = lance.dataset(config.input.mp4_index_uri)
-    rows = dataset.to_table().to_pylist()
+    rows = read_index_rows(config.input.mp4_index_uri)
     source_frames = rows[0]["frames"]
     for i, frame in enumerate(source_frames):
         frame["sof_ns"] = frame["eof_ns"] - 1_000_000 if i % 3 else None
         frame["moe_ns"] = frame["eof_ns"] - 500_000 if i % 5 else None
-    lance.write_dataset(pa.Table.from_pylist(rows, schema=dataset.schema), config.input.mp4_index_uri, mode="overwrite")
+    write_index_rows(rows, config.input.mp4_index_uri)
     plans = groups["episode_plans"][0].as_py()[2:]
     source = plans[0]["sources"][0]
     views = []
@@ -157,13 +161,11 @@ def test_reader_index_views_decode_bframes_with_original_pixels_and_clocks(
         {"video_id": make_video_id(str(media)), "media_location": str(media)}, config=index_config
     )
     assert result["status"] == "success"
-    row = result_table(result).to_pylist()[0]
+    row = expanded_row(result)
     indexed = index_video(data)
     for frame, pts_ns in zip(row["frames"], indexed.frame_index.pts_ns, strict=True):
         frame["eof_ns"] = 1_700_000_000_000_000_000 + int(pts_ns)
-    lance.write_dataset(
-        pa.Table.from_pylist([row], schema=VIDEO_MANIFEST_SCHEMA), config.input.mp4_index_uri, mode="overwrite"
-    )
+    write_index_rows([row], config.input.mp4_index_uri)
     plans = pa.Table.from_pylist(
         span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config),
         schema=PLANNING_RESULT_SCHEMA,
@@ -260,13 +262,10 @@ def test_invalid_later_ranges_preserve_readable_sibling_episodes(
 ) -> None:
     """A bad later packet claim falls back to individual reads without discarding the valid prefix."""
     config, work = sensor_work
-    table = lance.dataset(config.input.mp4_index_uri).to_table()
-    rows = table.to_pylist()
+    rows = read_index_rows(config.input.mp4_index_uri)
     for frame in rows[0]["frames"][60:]:
         frame["offset"] = rows[0]["media_size_bytes"]
-    lance.write_dataset(
-        pa.Table.from_pylist(rows, schema=VIDEO_MANIFEST_SCHEMA), config.input.mp4_index_uri, mode="overwrite"
-    )
+    write_index_rows(rows, config.input.mp4_index_uri)
     outcomes = LocalPipeline(config=config).process(work)
     camera_rows = [r for r in outcomes.to_pylist() if r["sensor_type"] == "camera"]
     assert [r["status"] for r in camera_rows] == ["success", "success", "failure", "failure"]

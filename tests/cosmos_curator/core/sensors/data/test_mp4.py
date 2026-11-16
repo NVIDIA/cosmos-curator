@@ -37,10 +37,10 @@ from cosmos_curator.core.sensors.data.video import VideoProbe
 from cosmos_curator.core.sensors.mp4.box_primitives import read_box_header
 from cosmos_curator.core.sensors.mp4.errors import UnindexableVideoError
 from cosmos_curator.core.sensors.mp4.fragment_table import parse_fragment_table
+from cosmos_curator.core.sensors.mp4.index_artifact import FRAME_INDEX_SCHEMA
 from cosmos_curator.core.sensors.mp4.moov import parse_video_track
 from cosmos_curator.core.sensors.types.types import VideoIndexCreationMethod
 from cosmos_curator.core.sensors.utils.video import make_index_and_metadata
-from cosmos_curator.next.recipes.mp4_index.contracts import FRAME_INDEX_SCHEMA
 from tests.cosmos_curator.core.sensors.mp4 import _box_fixtures as bf
 
 #: Same real, checked-in B-frame clip core.sensors.video's own tests use

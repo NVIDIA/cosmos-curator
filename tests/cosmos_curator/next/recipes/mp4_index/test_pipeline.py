@@ -12,15 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for the mp4-index Ray Data driver, including the caching guard end to end.
+"""Tests for the mp4-index Ray Data driver, including index artifact reuse end to end.
 
 ``process_one_video`` is tested directly (no Ray) in ``test_processing.py``. ``run_config`` is
 tested here: the reconciliation/skip-known-failure paths without starting Ray at all (pre-seeded
 tables), and the real dispatch/publish/error-log paths through a real small local Ray Data run --
-covering discovery, container_kind-declared dispatch, and (the real proof the caching guard works
-end to end, not just at the ``process_one_video`` level) a video whose final sidecars are already
-present but whose manifest row is not, run against a deliberately corrupted media file: if the
-run still succeeds, moov/moof were never touched.
+covering discovery, container_kind-declared dispatch, and a video whose artifact is already
+present but whose manifest row is not, run against a media file whose boxes were since corrupted
+at the same size: if the run still succeeds, its boxes were never read.
 
 ``input.container_kind`` is a whole-run declaration, not a per-video fact, so a single
 ``run_config`` call here only ever targets one container shape -- there is no "mixed corpus in
@@ -44,19 +43,15 @@ from cosmos_curator.next.recipes.mp4_index.contracts import (
     INDEXER_PYAV,
     RECORD_SCHEMA_VERSION,
     VIDEO_MANIFEST_SCHEMA,
-    VIDEO_METADATA_SCHEMA,
     derive_session_and_camera,
     make_session_camera_id,
     make_video_id,
-    read_arrow_sidecar,
-    read_bytes_sidecar,
-    read_video_record,
-    write_bytes_sidecar,
 )
+from cosmos_curator.next.recipes.mp4_index.processing import process_one_video
 from cosmos_curator.next.utils import lance_fragment_recovery
 from cosmos_curator.next.utils.lance_utils import LANCE_DATA_STORAGE_VERSION
 from tests.cosmos_curator.core.sensors.mp4 import _box_fixtures as bf
-from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import _FRAME_ROWS, _METADATA_ROW
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import artifact_record, artifact_row
 
 
 def _write_synthetic_nonfragmented_mp4(path: pathlib.Path, *, frame_count: int = 1) -> None:
@@ -78,7 +73,6 @@ def _write_synthetic_fragmented_mp4(path: pathlib.Path) -> None:
 
 def _publish_manifest_row(manifest_row: dict[str, object], manifest_lance_uri: str) -> None:
     """Stage and commit one manifest row directly, bypassing Ray entirely -- pre-seeds a table."""
-    manifest_row = {**manifest_row, "metadata": _METADATA_ROW, "frames": _FRAME_ROWS}
     table = pa.Table.from_pylist([manifest_row], schema=VIDEO_MANIFEST_SCHEMA)
     lance_fragment_recovery.open_or_create_table(
         uri=manifest_lance_uri,
@@ -189,9 +183,7 @@ def test_run_config_skips_already_committed_videos_without_starting_ray(
             "source_frame_count": 1,
             "source_duration_ns": 1_000_000_000,
             "source_video_codec": "h264",
-            "video_sidecar_location": str(tmp_path / "output" / "frames" / "unused.arrow"),
-            "moov_location": str(tmp_path / "output" / "moov" / "unused.moov"),
-            "moof_table_location": None,
+            "index_location": str(tmp_path / "output" / "index" / "unused.mp4.index.arrow"),
             "container_kind": "nonfragmented",
             "record_schema_version": RECORD_SCHEMA_VERSION,
             "extraction_contract_id": cfg.extraction_contract_id(indexer=INDEXER_PYAV),
@@ -272,8 +264,8 @@ def test_run_config_raises_on_two_video_ids_sharing_one_session_camera_id(
 
     session_id_path_depth=2 ignores any directory above it -- "batch1/sess-a/unit-00/camera.mp4"
     and "batch2/sess-a/unit-00/camera.mp4" derive identical (source_session_id, camera_key), so
-    they'd otherwise publish two "success" manifest rows pointing at one frame_index/metadata
-    sidecar pair, second write silently winning. Caught upfront instead, since both video_ids are
+    they'd otherwise publish two "success" manifest rows with ambiguous session/camera ownership,
+    and a separate index root would map both to one artifact path. Caught upfront instead, since both video_ids are
     fully known on the driver from path strings alone -- no I/O, no Ray needed to detect it.
     """
     first_path = tmp_path / "input" / "batch1" / "sess-a" / "unit-00" / "camera.mp4"
@@ -312,7 +304,7 @@ def test_run_config_raises_on_a_session_camera_id_collision_against_an_already_c
     """A new candidate deriving an already-committed session_camera_id under a different video_id is refused.
 
     Two runs over disjoint batch prefixes can derive the same (source_session_id, camera_key) --
-    and therefore the same frame_index/metadata sidecar path -- for two genuinely different
+    and therefore the same separate-root artifact path -- for two genuinely different
     video_ids. The in-batch check alone misses this: the second run's own candidate set has no
     internal collision, only a collision against history.
     """
@@ -359,7 +351,7 @@ def test_run_config_raises_on_a_session_camera_id_collision_against_an_already_c
 def test_run_config_end_to_end_over_a_real_local_ray_data_run_nonfragmented(
     tmp_path: pathlib.Path, curator_io_cluster: None
 ) -> None:
-    """A real (local) Ray Data run declared non-fragmented: a moov sidecar, a frame index, and metadata.
+    """A real (local) Ray Data run declared non-fragmented: an artifact with moov, a frame index, and metadata.
 
     Depends on ``curator_io_cluster`` because ``run_config`` reserves ``curator_io`` unconditionally;
     without it, an integration test elsewhere in this directory that starts Ray first without that
@@ -382,20 +374,19 @@ def test_run_config_end_to_end_over_a_real_local_ray_data_run_nonfragmented(
     row = lance.dataset(summary["manifest_lance_uri"]).to_table().to_pylist()[0]
     assert row["video_id"] == make_video_id(str(media_path))
     assert row["container_kind"] == "nonfragmented"
-    frame_table, metadata_row = read_video_record(lance.dataset(summary["manifest_lance_uri"]).to_table())
+    assert row["index_location"] == str(tmp_path / "output" / "index" / "sess-a" / "unit-00" / "camera.mp4.index.arrow")
+    frame_table, metadata_row = artifact_record(row)
     assert frame_table.num_rows == 1
-    assert set(VIDEO_METADATA_SCHEMA.names) <= set(metadata_row)
     assert row["source_width"] == metadata_row["width"]
     assert row["source_video_codec"] == metadata_row["codec_name"]
-    assert read_bytes_sidecar(row["moov_location"])
-    assert row["moof_table_location"] is None
+    assert artifact_row(row["index_location"])["moofs"] == []
 
 
 @pytest.mark.integration
 def test_run_config_end_to_end_over_a_real_local_ray_data_run_fragmented(
     tmp_path: pathlib.Path, curator_io_cluster: None
 ) -> None:
-    """A real (local) Ray Data run declared fragmented: both a moov sidecar and a moof table are extracted.
+    """A real (local) Ray Data run declared fragmented: its artifact holds the moov and every moof.
 
     Depends on ``curator_io_cluster``; see the nonfragmented test above for why.
     """
@@ -414,12 +405,9 @@ def test_run_config_end_to_end_over_a_real_local_ray_data_run_fragmented(
     row = lance.dataset(summary["manifest_lance_uri"]).to_table().to_pylist()[0]
     assert row["video_id"] == make_video_id(str(media_path))
     assert row["container_kind"] == "fragmented"
-    video_id = row["video_id"]
-    assert row["moov_location"] == str(tmp_path / "output" / "moov" / f"{video_id}.moov")
-    assert row["moof_table_location"] == str(tmp_path / "output" / "moof" / f"{video_id}.arrow")
-    assert read_bytes_sidecar(row["moov_location"])
-    table = read_arrow_sidecar(row["moof_table_location"])
-    assert table.num_rows == 3
+    stored = artifact_row(row["index_location"])
+    assert stored["moov_bytes"]
+    assert len(stored["moofs"]) == 3
 
 
 @pytest.mark.integration
@@ -468,15 +456,11 @@ def test_run_config_a_failing_video_lands_in_the_error_log(tmp_path: pathlib.Pat
 
 
 @pytest.mark.integration
-def test_run_config_reuses_already_extracted_sidecars_via_the_caching_guard(
-    tmp_path: pathlib.Path, curator_io_cluster: None
-) -> None:
-    """A video whose final sidecars already exist, but whose manifest row does not, is never re-extracted.
+def test_run_config_reuses_an_already_written_artifact(tmp_path: pathlib.Path, curator_io_cluster: None) -> None:
+    """A video whose artifact already exists, but whose manifest row does not, is never re-extracted.
 
-    This is the real end-to-end proof the caching guard works through actual Ray dispatch, not
-    just at the process_one_video level: the media file is deliberately corrupted (no real moov
-    box) after its sidecars are pre-populated, so if the run tried to refetch moov it would fail
-    with BoxNotFoundError. The run instead succeeds, proving moov/moof were never touched.
+    The media file's boxes are corrupted at the same size after its artifact is written, so if the
+    run tried to refetch moov it would fail with BoxNotFoundError. The run instead succeeds.
 
     Depends on ``curator_io_cluster``; see the nonfragmented test above for why.
     """
@@ -486,9 +470,8 @@ def test_run_config_reuses_already_extracted_sidecars_via_the_caching_guard(
 
     cfg = _resolved_config(tmp_path)
     video_id = make_video_id(str(media_path))
-    moov_box = bf.synthetic_moov(frame_count=5, keyframe_index=0, ctts_offset=None)
-    write_bytes_sidecar(moov_box, str(tmp_path / "output" / "moov" / f"{video_id}.moov"))
-    # Corrupt the media file after its sidecars are pre-populated -- a real refetch would fail.
+    row = {"video_id": video_id, "media_location": str(media_path)}
+    assert process_one_video(row, config=cfg)["status"] == "success"
     prefix = bf.ftyp_box()
     media_path.write_bytes(prefix + bf.pack_box("mdat", bytes(media_path.stat().st_size - len(prefix) - 8)))
 
@@ -499,9 +482,58 @@ def test_run_config_reuses_already_extracted_sidecars_via_the_caching_guard(
     assert summary["videos_failed"] == 0
     row = lance.dataset(summary["manifest_lance_uri"]).to_table().to_pylist()[0]
     assert row["video_id"] == video_id
-    assert len(row["frames"]) == 5
-    assert row["metadata"]["frame_count"] == 5
-    assert not (tmp_path / "output" / "frames").exists()
+    assert row["source_frame_count"] == 5
+    frames, _metadata = artifact_record(row)
+    assert frames.num_rows == 5
+
+
+def test_run_config_fails_before_discovery_when_the_index_root_is_not_writable(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unwritable separate root fails the run before any source is listed or processed."""
+
+    def deny(*_args: object, **_kwargs: object) -> None:
+        msg = "write denied"
+        raise PermissionError(msg)
+
+    def unexpected_discovery(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("discovery must not run when the index root is not writable")
+
+    monkeypatch.setattr(pipeline, "write_media", deny)
+    monkeypatch.setattr(pipeline, "discover_rows", unexpected_discovery)
+
+    with pytest.raises(pipeline.IndexRootNotWritableError, match=r"output/index.*write denied"):
+        pipeline.run_config(_resolved_config(tmp_path))
+
+
+def test_index_root_write_probe_leaves_nothing_behind(tmp_path: pathlib.Path) -> None:
+    """The probe proves the root is writable and is then removed, so runs leave no debris."""
+    config = _resolved_config(tmp_path)
+
+    pipeline._require_writable_index_root(config)
+
+    assert config.output.index_root is not None
+    assert list(pathlib.Path(config.output.index_root).iterdir()) == []
+
+
+def test_an_index_root_probe_that_cannot_be_removed_does_not_fail_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Write access is already proven, so a refused delete is reported rather than refusing the run."""
+    config = _resolved_config(tmp_path)
+
+    def deny(*_args: object, **_kwargs: object) -> None:
+        msg = "delete denied"
+        raise PermissionError(msg)
+
+    monkeypatch.setattr(pipeline, "remove_object", deny)
+
+    pipeline._require_writable_index_root(config)
+
+    assert config.output.index_root is not None
+    [leftover] = pathlib.Path(config.output.index_root).iterdir()
+    assert leftover.name.startswith(".mp4-index-preflight-")
+    assert "left a write probe behind" in capfd.readouterr().err
 
 
 def test_empty_summary_shape() -> None:

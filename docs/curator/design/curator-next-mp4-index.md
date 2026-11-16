@@ -14,15 +14,14 @@ extraction orchestration, and publication only.
   fragmented walk over a non-fragmented file buffers unboundedly past `mdat`. Per-file detection is
   tracked separately; an earlier attempt against real corpus data surfaced complications needing
   dedicated investigation, not a quick fix folded into this recipe.
-- **Video payloads are keyed by source identity.** `video_id` (location-derived) names the
-  raw `moov`/`moof` extraction caches. `session_camera_id` remains a queryable logical key;
-  this recipe continues to refuse ambiguous ownership of one session/camera across videos.
-- **Metadata and frame indexes are canonical Lance fields.** One video row contains
-  `metadata: struct<…>` and `frames: large_list<struct<…>>`, published together with identity
-  and provenance. There is no derived metadata/index sidecar.
+- **Each video's index is one self-contained artifact.** A single-row Arrow IPC file holds the
+  metadata, frame index, `moov`, every `moof`, and the source identity it describes, placed by the
+  source's path (see "Index artifacts"). `manifest.lance` holds identity, summaries, and the
+  artifact's `index_location`, so row size does not grow with duration. `session_camera_id` remains
+  a queryable logical key; this recipe continues to refuse ambiguous ownership of one session/camera
+  across videos.
 - **PyAV builds the frame index from the extracted boxes.** Every sample field comes from libav's
-  reading of the `moov`/`moof` boxes alone, on cold and warm runs alike, so indexing never reads
-  media. When an extension decodes UUID boxes, the box walker indexes the video instead, and the
+  reading of the `moov`/`moof` boxes alone, so indexing never reads media. When an extension decodes UUID boxes, the box walker indexes the video instead, and the
   contract id records which indexer ran. The published schema does not depend on it. See
   "Frame indexing" below.
 - **Extraction-affecting settings are hashed into one contract id**, stamped on every manifest row and
@@ -45,64 +44,52 @@ falls back to a single full listing.
 
 | Identity | Meaning |
 | --- | --- |
-| `video_id` | Hash of the normalized `media_location`. Deliberately stable: changing it would orphan every already-extracted `moov`/`moof` sidecar on disk. |
+| `video_id` | Hash of the normalized `media_location`. |
 | `session_camera_id` | Hash of `(source_session_id, camera_key)`, derived from `media_location`'s path `execution.session_id_path_depth` directories up (default 2). Two distinct `video_id`s deriving the same `session_camera_id` refuse the whole run upfront (`SessionCameraIdCollisionError`), before any Ray dispatch. Consumers can query this logical key in Lance. |
-| `extraction_contract_id` | Hash of `{kind, extraction_version, indexer, container_kind, session_id_path_depth}` -- see "Reconciliation" below. |
+| `extraction_contract_id` | Hash of `{kind, format_version, extraction_version, indexer, container_kind, session_id_path_depth}` -- see "Reconciliation" below. |
 
 One row per video in `manifest.lance`
 ([`VIDEO_MANIFEST_SCHEMA`](../../../cosmos_curator/next/recipes/mp4_index/contracts.py)):
 
-The record schema version is 9. Version 8 lacks the metadata's `ftyp_bytes`; version 7 also lacks
-the selected MP4 `track_id`; version 6 also requires the `mvhd` and `tkhd` metadata fields that PyAV
-leaves null, and version 5 lacks the nullable EOF/SOF/MOE frame fields. Older manifests require
-rebuilding into a fresh output dataset; readers refuse them. Moov/moof caches can be reused; the
-rebuild reads each source's `ftyp` again, since no sidecar holds it.
+The record schema version is 10. Version 9 stored `metadata`, `frames`, and `moov`/`moof` sidecar
+locations in each row instead of `index_location`. Older manifests require rebuilding into a fresh
+output dataset; readers refuse them. Their `moov`/`moof` sidecars are not reused.
 
 | Field | Nullable | Notes |
 | --- | --- | --- |
 | `video_id`, `media_location`, `media_size_bytes` | no | |
 | `source_session_id`, `camera_key` | no | |
-| `source_width`, `source_height`, `source_frame_rate`, `source_frame_count`, `source_duration_ns`, `source_video_codec` | no | Summary fields derived from the same metadata object, named to match `video_cut`. Queries can project these columns without loading frame arrays. |
-| `metadata` | no | Struct containing every `VIDEO_METADATA_SCHEMA` field, including extradata, edit-list bytes, and the source's `ftyp` box (`ftyp_bytes`, null when the source has no top-level `ftyp` ahead of `moov`). |
-| `frames` | no | Large list of non-null `FRAME_INDEX_SCHEMA` structs, in decode order. Composition offsets may be all null when absent from the source. EOF/SOF/MOE timestamps are nullable int64 nanoseconds. |
-| `moov_location` | no | Raw `moov` bytes, named by `video_id`. Decoding consumers read it to set up the decoder without reading the source's boxes. |
-| `moof_table_location` | yes | Raw `moof` bytes, one row per fragment; null for a nonfragmented video. |
+| `source_width`, `source_height`, `source_frame_rate`, `source_frame_count`, `source_duration_ns`, `source_video_codec` | no | Summary fields derived from the artifact's metadata, named to match `video_cut`. |
+| `index_location` | no | The video's index artifact (see "Index artifacts"); how every consumer finds it. |
 | `container_kind` | no | `"fragmented"`/`"nonfragmented"`, this video's own declared run shape. |
 | `record_schema_version`, `extraction_contract_id` | no | See "Reconciliation" below. |
 
-`video_id` presence is the single source of truth for "already indexed." Workers stage complete
-video records as Lance fragments; the driver receives only fragment descriptors, counts, and
-failures, and appends each fragment atomically. Metadata, frame index, summaries, and provenance
-become visible under the same Lance commit. Uncommitted work can be recomputed from the raw-box
-caches, fetching only the source's leading `ftyp`.
+`video_id` presence is the single source of truth for "already indexed." A worker writes the
+video's artifact atomically before returning its row, then stages rows as Lance fragments; the
+driver receives only fragment descriptors, counts, and failures, and appends each fragment
+atomically. A row is visible only after its artifact is durable. Uncommitted work reuses an
+artifact already written for it (see "Reconciliation, artifact reuse, and failure policy").
 
-Extraction actors construct frame columns directly from NumPy arrays and return typed Arrow
-batches. No Python dictionary per frame or nested IPC schema-metadata blob is created. Publication
-batches retain the existing default of 1,000 videos; tune
-`execution.videos_per_fragment` and actor memory for the corpus. This is a row-count bound, not a
-hard byte bound: exceptionally long recordings may require smaller batches, and one complete
-video index must fit in memory.
+Extraction actors construct frame columns directly from NumPy arrays. Publication batches retain
+the existing default of 1,000 videos; tune `execution.videos_per_fragment` and actor memory for the
+corpus. One complete video index must fit in an actor's memory.
 
 The custom box parser receives the actual source size from storage and rejects compact
 sample-count claims that cannot fit in it; see
 [`file_size`](sensor-library-mp4-parsing.md#parsing-inputs-and-results). Large files still
 require memory for the complete index.
 
-A consumer can project summaries for selection, then read selected `metadata`/`frames` fields
-in distributed input workers. `read_video_record(table, row_index=…)` unwraps the nested frame
-list into an ordinary frame table while reusing Arrow value buffers. The reader requires each
-frame column's declared type and rejects mismatches without casting. `Mp4Metadata.from_row` and
-`Mp4FrameIndex.from_frame_index_table` remain independent of Lance. Arrow unwrapping does not
-eliminate allocations for subsequent NumPy conversion or derived timestamp calculations.
-
 `Mp4IndexLookup` owns manifest opening, source-location normalization, source-size checks, and
-record decoding. Consumers requiring indexed input use `open_required()` and
-`require_index_for()`; missing, ambiguous, stale, or invalid records raise. Consumers that decode
-use `require_indexed_video_for()`, which also reads the record's `moov` sidecar through the same
-storage profile and raises if it cannot. It returns the sensor library's `IndexedVideo`, the record
-`index_video()` builds from a source. Passing that `moov` to `StreamingCameraSensor` sets up the
-decoder without reading the source beyond packet byte ranges; multimodal splitting does so.
-Optional consumers use `open()` and `index_for()` to retain their fallback behavior. Timestamp selection belongs
+artifact reads, with the credentials the manifest was opened with (a recipe `storage_profile`, or
+the CLI's S3 profile and endpoint). Consumers requiring indexed input use `open_required()` and
+`require_index_for()`; missing, ambiguous, stale, or invalid records or artifacts raise. Consumers
+that decode use `require_indexed_video_for()`, which returns the sensor library's `IndexedVideo`
+(frame index, metadata, and `moov`), the record `index_video()` builds from a source. Passing that
+`moov` to `StreamingCameraSensor` sets up the decoder without reading the source beyond packet byte
+ranges; multimodal splitting does so. Optional consumers use `open()` and `index_for()` to retain
+their fallback behavior: a missing or corrupt artifact is a miss, like a stale row, while an error
+reaching it (permissions, throttling, credentials) propagates, so data-integrity reports the stream
+as unreachable rather than as a finding. Timestamp selection belongs
 to the consumer: multimodal splitting and data-integrity checks both select EOF/SOF/MOE or explicit
 `pts_ns`/`edited_pts_ns` through `camera_alignment_fields`, the first field a record fully populates
 (`mp4_index.timestamp_field_selection`). The two differ in what they then require: splitting rejects a timeline that
@@ -115,8 +102,38 @@ masked `int64` arrays (`True` marks missing timing), fully populated columns as 
 arrays, and entirely missing columns as `None`. The sensor library checks dtype and frame count
 without requiring EOF when SOF or MOE is present.
 
-Raw `moof` Arrow caches are still fetched wholesale before IPC parsing; they are extraction caches,
-not the canonical metadata/index output. Source media remains in its original storage.
+### Index artifacts
+
+[`core/sensors/mp4/index_artifact.py`](../../../cosmos_curator/core/sensors/mp4/index_artifact.py)
+defines the artifact and reads and writes it from bytes or a binary stream only. One row:
+
+| Column | Notes |
+| --- | --- |
+| `metadata` | Every `VIDEO_METADATA_SCHEMA` field, including `track_id`, time base, extradata, `elst_bytes`, and `ftyp_bytes` (null when the source has no top-level `ftyp` ahead of `moov`). |
+| `moov_bytes`, `moofs` | The source's `moov`, and every `moof` with its source offset (empty when nonfragmented). |
+| `frames` | Large list of non-null `FRAME_INDEX_SCHEMA` structs, in decode order. Composition offsets may be all null when absent from the source. EOF/SOF/MOE timestamps are nullable int64 nanoseconds. |
+| `media_location`, `media_size_bytes` | The source it describes; size is the staleness check. |
+| `media_last_modified`, `media_etag` | Recorded where the store reports them; advisory only. |
+
+Schema metadata records the format name, format version (1), and the run's artifact contract (see
+"Reconciliation"). Readers accept every supported format version and reject others, extra rows,
+mistyped columns, and nulls in required fields, without casting. Frame columns stay Arrow-native.
+
+Placement ([`placement.py`](../../../cosmos_curator/next/recipes/mp4_index/placement.py)) splits each
+source where `session_id_path_depth` puts its session:
+
+```text
+src: {src_root}/{session_id}/{source_dir_struct}/{name}.mp4
+dst: {dst_root}/{session_id}/{optional_path}/{source_dir_struct}/{name}.mp4.index.arrow
+```
+
+`output.index_placement.mode` is `separate_root` (default; `dst_root` is `root`, or
+`{output.path}/index`) or `beside_source` (`dst_root` is the source's own `src_root`, which needs
+write access to the source tree). `optional_path` defaults to none. A separate root drops
+`src_root`, so session IDs must be unique under it; within one manifest the
+`SessionCameraIdCollisionError` check guarantees it, and across manifests the embedded
+`media_location` refuses a collision. Path-prefix discovery never selects `*.index.arrow` files.
+Source media remains in its original storage.
 
 Failures append to `errors.lance` (`ERROR_SCHEMA`): `video_id`, `media_location`, `error_type`,
 `error_message`, `attempted_at`.
@@ -130,7 +147,7 @@ video's extracted boxes out as a file the size of its source: the source's `ftyp
 `moov` right after it (`moov` at offset 0 for a source without `ftyp`), each `moof` at its source
 offset (a `trun` data offset may be relative to it), a `free` or `mdat` header spanning each gap, and
 zeros in place of media. The `ftyp` is read from the source's head, from the range the `moov` fetch
-already holds when it is fresh; libav reads a file without one as QuickTime. libav takes each sample's decode time, composition offset, byte
+already holds; libav reads a file without one as QuickTime. libav takes each sample's decode time, composition offset, byte
 range, and duration from the boxes, so a full demux of that file reports the source's packets
 without reading the source. libav also derives a demuxed packet's key flag from its payload, so
 zero-filled media demuxes with no keyframes. Keyframes therefore come from libav's header index,
@@ -181,28 +198,31 @@ For training data, encode without B-frames, frame reordering, or edit lists. Tho
 decode order, presentation order, and stored timestamps diverge, and so where indexers, decoders,
 and players disagree.
 
-## Reconciliation, caching, and failure policy
+## Reconciliation, artifact reuse, and failure policy
 
 Reconciliation keys on `video_id` alone, which is permanent once committed -- so a fix to how a video is
 extracted needs a separate signal to find rows it predates.
-[`ResolvedMp4IndexConfig.extraction_contract`](../../../cosmos_curator/next/recipes/mp4_index/config.py)
-hashes exactly the settings that change what gets extracted for identical input bytes, including
-which indexer the run uses:
+[`ResolvedMp4IndexConfig.artifact_contract`](../../../cosmos_curator/next/recipes/mp4_index/config.py)
+names exactly the settings that change an artifact's content for identical input bytes, including
+the recipe and which indexer it uses, and is embedded in every artifact. Recipes that share an
+indexer can join different frame columns, so `kind` keeps one from reusing another's artifact:
 
 ```python
 {
     "kind": config.kind,
+    "format_version": 1,
     "extraction_version": 2,  # bumped manually when extraction semantics change
     "indexer": indexer,  # "pyav", or "box_walker" when an extension runs
     "container_kind": config.input.container_kind,
-    "session_id_path_depth": config.execution.session_id_path_depth,
 }
 ```
 
-Interpretation-layer behavior (e.g. edit-list application) is deliberately excluded: that code runs at
-read time against already-persisted undecoded fields, so a fix applies to every existing sidecar on its
-next read, with no version bump or re-extraction needed. Execution-only tuning (`chunk_bytes`,
-`skip_existing_sidecars`, actor pool sizing) is excluded too -- it never changes the output.
+`extraction_contract_id` hashes that plus `session_id_path_depth`, which changes the
+manifest's identity columns but not artifacts, and is stamped on every manifest row as run
+provenance. Interpretation-layer behavior (e.g. edit-list application) is deliberately excluded:
+that code runs at read time against already-persisted undecoded fields, so a fix applies to every
+existing artifact on its next read. Placement and execution-only tuning (`chunk_bytes`, actor pool
+sizing) are excluded too -- neither changes the content.
 
 Before reconciliation, [`lance_sink.validate_committed_versions`](../../../cosmos_curator/next/recipes/mp4_index/lance_sink.py)
 scans the whole manifest table (not just this run's own candidates -- a row for a video outside this
@@ -211,15 +231,16 @@ run's set would otherwise go unchecked forever) and raises, naming how many rows
 recreating the table and rerunning, or a scoped backfill -- is a deliberate, separate action; a normal
 run never attempts it automatically.
 
-Before fetching/walking a video's `moov`/`moof` (`execution.skip_existing_sidecars`, default on), the
-deterministic sidecar path is checked first and read back instead of refetched, atomically on both
-local and `s3://` backends. A cache entry that writes completely but fails to parse or index retries
-once with caching off, treated as a cache miss rather than a video failure. A failure fetching boxes
-from the source, such as a fresh `moof` walk beside a cached `moov`, is the source's own and does not
-retry. For uncommitted videos, the metadata/index record is always
-rebuilt -- cheap once `moov`/`moof` bytes are in hand. **Known gap**: the guard trusts a
-sidecar's mere existence, not whether `media_location`'s content still matches what produced it -- a
-source file replaced in place between two runs would read back stale bytes.
+Before fetching a video's boxes, the run reads any artifact already at its placement. One with the
+same artifact contract, `media_location`, and source size is reused without reading the source's
+boxes. One whose size differs, or that cannot be read as an artifact, is re-extracted from the
+source and overwritten (`write_media`: local temp file, fsync, rename; whole-object S3 PUT). One that
+names another `media_location` or another contract is never overwritten: the run fails with
+`IndexArtifactConflictError`, naming the path and both values, rather than recording a per-video
+error that `skip_known_failures` would make sticky. Write to a new `root` or `optional_path` instead.
+A missing artifact is created only if still absent (`write_if_absent`), so when two runs sharing a root
+both find none, the second judges the first's artifact by the same rules instead of replacing it.
+**Known gap**: equal-size in-place replacements are not detected.
 
 | Outcome | Where it lands |
 | --- | --- |
@@ -228,6 +249,9 @@ source file replaced in place between two runs would read back stale bytes.
 | `UnresolvableMediaLocationError` (path too shallow for session/camera derivation) | `errors.lance`, per-video |
 | `FileNotFoundError` (an explicit `uris` entry that's missing -- no upfront `HEAD`) | `errors.lance`, per-video |
 | Manifest table has rows from a different contract/schema version | Whole run refuses before dispatch |
+| Separate index root refuses a probe write (`IndexRootNotWritableError`) | Whole run refuses before discovery |
+| Existing artifact for another source or contract (`IndexArtifactConflictError`) | Whole run fails; no per-video error row |
+| Artifact read or write denied, or other storage errors | Whole run fails; no per-video error row |
 | Extension contract violations or unexpected extension errors | Whole run fails; no per-video error row |
 
 Before the demux, every frame's byte range in libav's header index is checked against the source
@@ -236,11 +260,9 @@ sizes and ranges extending past EOF, as in a truncated source, produce an
 `InvalidFrameByteRangeError` per-video failure without demuxing or decoding frames.
 
 Extensions report malformed source data through explicit `UnindexableVideoError` subclasses.
-Refusals from extension construction or handler registration become per-video failures without
-cache recovery. Refusals after parsing cached boxes may trigger the same one-time refetch as
-standard MP4 parse failures, with a fresh extension for the retry.
+Refusals from extension construction, handler registration, or parsing become per-video failures.
 Unknown or duplicate columns, schema/type mismatches, and incorrectly shaped extension batches fail the run
-without retrying cached boxes or adding the video to `errors.lance`. Previously recorded failures can
+without adding the video to `errors.lance`. Previously recorded failures can
 be retried with `--set execution.skip_known_failures=false` after fixing the extension.
 
 Every video's own extraction is a real network read against `media_location`, and a fragmented run's
@@ -272,10 +294,12 @@ input:
   container_kind: nonfragmented
 output:
   path: s3://example-bucket/mp4-index/
+  index_placement:
+    mode: separate_root  # or beside_source
+    root: null  # separate_root only; null means {output.path}/index
+    optional_path: null  # e.g. derived/mp4-index, below each session
 ```
 
-`manifest.lance`, `errors.lance`, `moov/`, and `moof/` are all written under
-`output.path`. Local/shared paths are supported in place of S3, visible to every Ray worker.
-
-Older manifest layouts require a fresh output dataset. Existing moov/moof caches
-remain reusable. No standalone Arrow export is included.
+`manifest.lance` and `errors.lance` are written under `output.path`; artifacts go where
+`index_placement` puts them. Local/shared paths are supported in place of S3, visible to every Ray
+worker. Older manifest layouts require a fresh output dataset.

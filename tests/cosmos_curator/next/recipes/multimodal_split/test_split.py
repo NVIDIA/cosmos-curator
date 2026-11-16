@@ -51,6 +51,7 @@ from cosmos_curator.next.recipes.multimodal_split.grids import clip_duration_ns,
 from cosmos_curator.next.recipes.multimodal_split.plan import PLANNING_RESULT_SCHEMA, group_episode_plans
 from cosmos_curator.next.recipes.multimodal_split.plan import span_planner as episode_planner
 from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError, plan_error_uri
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import read_index_rows
 
 from .conftest import (
     DEVICE_ORIGIN_NS,
@@ -845,14 +846,14 @@ def test_a_rerun_over_the_same_output_rewrites_identical_bytes(
     assert after == before, "a rerun rewrote an artifact with different bytes"
 
 
-def test_a_clip_is_never_published_without_its_moov(
+def test_a_clip_is_never_published_without_its_index_artifact(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """A failed decoder-header write cannot produce a successful camera receipt."""
+    """A failed index-artifact write cannot produce a successful camera receipt."""
     root = tmp_path / "recordings"
     make_session(root, "session-000")
     media = tmp_path / "media"
@@ -860,15 +861,15 @@ def test_a_clip_is_never_published_without_its_moov(
 
     real_write = output_index.write_if_absent
 
-    def fail_on_moov(
+    def fail_on_index_artifact(
         location: str, data: bytes | Path, *, storage_profile: str, client: StorageClient | None = None
     ) -> bool:
-        if location.endswith(".moov"):
+        if location.endswith(".index.arrow"):
             msg = "storage went away"
             raise OSError(msg)
         return real_write(location, data, storage_profile=storage_profile, client=client)
 
-    monkeypatch.setattr(output_index, "write_if_absent", fail_on_moov)
+    monkeypatch.setattr(output_index, "write_if_absent", fail_on_index_artifact)
 
     with pytest.raises(OSError, match="storage went away"):
         split_all({"source_session_id": "session-000", "session_uri": str(root / "session-000")}, config=config)
@@ -2065,7 +2066,7 @@ def test_output_index_preserves_repeated_source_frames(
     assert len(clips) == 1
     clip = clips[0]
     assert not list(Path(config.output.path).rglob("*.npy"))
-    index = lance.dataset(clip["mp4_index_uri"]).to_table().to_pylist()[0]
+    (index,) = read_index_rows(clip["mp4_index_uri"])
     assert index["media_location"] == str(Path(clip["clip_location"]))
     assert index["metadata"]["frame_count"] == 30
     assert len(index["alignment_timestamps_ns"]) == 30
@@ -2086,7 +2087,7 @@ def test_output_index_preserves_repeated_source_frames(
     np.testing.assert_allclose([mean for _, _, mean in frames], source_means[expected_positions], atol=3)
 
 
-@pytest.mark.parametrize("boundary", ["moov", "media", "index_create", "receipt"])
+@pytest.mark.parametrize("boundary", ["index_artifact", "media", "index_create", "receipt"])
 def test_output_index_publication_resumes_after_interruption(
     tmp_path: Path,
     make_session: Callable[..., Path],
@@ -2101,14 +2102,14 @@ def test_output_index_publication_resumes_after_interruption(
     config = make_config(root, tmp_path / "media")
     item = {"source_session_id": "session-000", "session_uri": str(root / "session-000")}
     with monkeypatch.context() as patch:
-        if boundary in ("moov", "media"):
+        if boundary in ("index_artifact", "media"):
             original = output_index.write_if_absent
 
             def interrupt_payload(
                 location: str, data: bytes | Path, *, storage_profile: str, client: StorageClient | None = None
             ) -> bool:
                 result = original(location, data, storage_profile=storage_profile, client=client)
-                if location.endswith(".moov" if boundary == "moov" else ".mp4"):
+                if location.endswith(".index.arrow" if boundary == "index_artifact" else ".mp4"):
                     msg = "interrupted after payload write"
                     raise OSError(msg)
                 return result
@@ -2140,7 +2141,7 @@ def test_output_index_publication_resumes_after_interruption(
     capfd.readouterr()
 
 
-@pytest.mark.parametrize("missing", ["index", "moov"])
+@pytest.mark.parametrize("missing", ["index", "artifact"])
 def test_episode_reader_requires_a_complete_output_index(
     tmp_path: Path,
     make_session: Callable[..., Path],
@@ -2153,8 +2154,8 @@ def test_episode_reader_requires_a_complete_output_index(
     config = make_config(root, tmp_path / "media")
     clips = split_all({"source_session_id": "session-000", "session_uri": str(root / "session-000")}, config=config)
     assembled = assemble_outcomes(pa.Table.from_pylist(clips, schema=SENSOR_OUTCOME_SCHEMA))
-    if missing == "moov":
-        Path(output_index_record(clips[0])["moov_location"]).unlink()
+    if missing == "artifact":
+        Path(output_index_record(clips[0])["index_location"]).unlink()
     else:
         clips[0]["mp4_index_uri"] = str(tmp_path / "missing-index.lance")
         assembled = assemble_outcomes(pa.Table.from_pylist(clips, schema=SENSOR_OUTCOME_SCHEMA))

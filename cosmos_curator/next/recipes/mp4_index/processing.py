@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Discover, extract, and index one video in a single pass."""
+"""Discover, extract, and index one video in a single pass, writing its index artifact."""
 
+import io
 import pathlib
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -34,35 +36,33 @@ from cosmos_curator.core.sensors.mp4.box_traversal import UuidCallbackError, Uui
 from cosmos_curator.core.sensors.mp4.byte_range import FetchRange
 from cosmos_curator.core.sensors.mp4.errors import UnindexableVideoError
 from cosmos_curator.core.sensors.mp4.fragment_table import parse_fragment_table
-from cosmos_curator.core.sensors.mp4.moof_schema import MOOF_TABLE_SCHEMA
+from cosmos_curator.core.sensors.mp4.index_artifact import (
+    FRAME_INDEX_SCHEMA,
+    InvalidIndexArtifactError,
+    Mp4IndexArtifact,
+    read_index_artifact,
+    write_index_artifact,
+)
 from cosmos_curator.core.sensors.mp4.moof_walk import NoFragmentsFoundError, walk_moofs
 from cosmos_curator.core.sensors.mp4.moov import parse_video_track
 from cosmos_curator.core.sensors.mp4.moov_track import VideoTrack
 from cosmos_curator.core.utils.storage.s3_client import S3Prefix
 from cosmos_curator.core.utils.storage.storage_client import StorageClient
-from cosmos_curator.core.utils.storage.storage_utils import (
-    get_smart_open_client_params,
-    get_storage_client,
-    path_exists,
-)
+from cosmos_curator.core.utils.storage.storage_utils import get_smart_open_client_params, get_storage_client
 from cosmos_curator.next.recipes.mp4_index.config import Mp4IndexRunConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import (
     CONTAINER_KIND_FRAGMENTED,
-    FRAME_INDEX_SCHEMA,
     INDEXER_BOX_WALKER,
     INDEXER_PYAV,
     RECORD_SCHEMA_VERSION,
     VIDEO_MANIFEST_SCHEMA,
-    VIDEO_METADATA_SCHEMA,
     Indexer,
     UnresolvableMediaLocationError,
     derive_session_and_camera,
     make_session_camera_id,
-    read_arrow_sidecar,
-    read_bytes_sidecar,
-    write_arrow_sidecar,
-    write_bytes_sidecar,
 )
+from cosmos_curator.next.recipes.mp4_index.placement import index_artifact_location
+from cosmos_curator.next.utils.storage import read_media_if_present, write_if_absent, write_media
 
 #: Every VIDEO_MANIFEST_SCHEMA field a failed video carries as None.
 _VIDEO_ONLY_FIELDS = tuple(set(VIDEO_MANIFEST_SCHEMA.names) - {"video_id", "media_location"})
@@ -77,17 +77,6 @@ def failed_result(row: dict[str, Any], error: Exception) -> dict[str, Any]:
         "error_message": str(error),
         **dict.fromkeys(_VIDEO_ONLY_FIELDS),
     }
-
-
-def _file_size(media_location: str, storage_client: StorageClient | None) -> int:
-    """Return *media_location*'s byte size, local or ``s3://``."""
-    if storage_client is not None:
-        size_bytes = storage_client.stat(S3Prefix(media_location)).size_bytes
-        if size_bytes is None:
-            msg = f"{media_location}: storage backend reported no size for an object that exists"
-            raise UnindexableVideoError(msg)
-        return size_bytes
-    return pathlib.Path(media_location).stat().st_size
 
 
 def _standard_frame_columns(
@@ -125,8 +114,8 @@ def _validate_frame_column(field: pa.Field, column: pa.Array) -> None:
         raise ValueError(msg)
 
 
-def _frame_index_array(standard: pa.RecordBatch, extension: pa.RecordBatch | None = None) -> pa.LargeListArray:
-    """Merge disjoint frame batches and fill omitted nullable fields."""
+def _frame_table(standard: pa.RecordBatch, extension: pa.RecordBatch | None = None) -> pa.Table:
+    """Merge disjoint frame batches into a ``FRAME_INDEX_SCHEMA`` table, filling omitted nullable fields."""
     arrays: dict[str, pa.Array] = {}
     for batch in (standard, extension):
         if batch is None:
@@ -146,79 +135,98 @@ def _frame_index_array(standard: pa.RecordBatch, extension: pa.RecordBatch | Non
                 msg = f"Required frame column {field.name!r} is missing"
                 raise ValueError(msg)
             arrays[field.name] = pa.nulls(standard.num_rows, type=field.type)
-    values = pa.StructArray.from_arrays(
-        [arrays[field.name] for field in FRAME_INDEX_SCHEMA], fields=list(FRAME_INDEX_SCHEMA)
-    )
-    return pa.LargeListArray.from_arrays(
-        pa.array([0, standard.num_rows], type=pa.int64()), values, type=VIDEO_MANIFEST_SCHEMA.field("frames").type
-    )
-
-
-# Failure rows have absent derived fields; canonical successful rows retain their non-null schema.
-_PROCESS_RESULT_SCHEMA = pa.schema(
-    [pa.field(field.name, field.type) for field in VIDEO_MANIFEST_SCHEMA]
-    + [pa.field(name, pa.string()) for name in ("status", "error_type", "error_message")]
-)
+    return pa.Table.from_arrays([arrays[field.name] for field in FRAME_INDEX_SCHEMA], schema=FRAME_INDEX_SCHEMA)
 
 
 def result_table(result: dict[str, Any], *, schema: pa.Schema = VIDEO_MANIFEST_SCHEMA) -> pa.Table:
-    """Wrap an extraction result, retaining its nested Arrow arrays."""
-    result_schema = (
-        _PROCESS_RESULT_SCHEMA
-        if schema == VIDEO_MANIFEST_SCHEMA
-        else pa.schema(
-            [pa.field(field.name, field.type) for field in schema]
-            + [pa.field(name, pa.string()) for name in ("status", "error_type", "error_message")]
-        )
+    """Wrap one extraction result as a single row of *schema* plus its status columns.
+
+    Failure rows have absent derived fields, so the result schema is nullable throughout.
+    """
+    result_schema = pa.schema(
+        [pa.field(field.name, field.type) for field in schema]
+        + [pa.field(name, pa.string()) for name in ("status", "error_type", "error_message")]
     )
     return pa.Table.from_arrays(
-        [
-            result[field.name]
-            if isinstance(result.get(field.name), pa.Array)
-            else pa.array([result.get(field.name)], type=field.type)
-            for field in result_schema
-        ],
-        schema=result_schema,
+        [pa.array([result.get(field.name)], type=field.type) for field in result_schema], schema=result_schema
     )
 
 
-class _CachedBoxReadError(Exception):
-    """A selected moov/moof sidecar could not be read or deserialized."""
+class IndexArtifactConflictError(RuntimeError):
+    """An existing index artifact names another source or another content contract.
 
-    def __init__(self, error: Exception) -> None:
-        super().__init__(str(error))
-        self.error = error
-
-
-class _ExtensionSetupError(Exception):
-    """Keep setup refusals outside cache recovery while retaining per-video handling."""
-
-    def __init__(self, error: UnindexableVideoError) -> None:
-        super().__init__(str(error))
-        self.error = error
+    Raised rather than recorded as a per-video failure, so the run stops without overwriting it.
+    """
 
 
 class _ExtensionContractError(Exception):
-    """Keep extension bugs outside per-video failure and cache-recovery handling."""
+    """Keep extension bugs outside per-video failure handling."""
 
     def __init__(self, error: Exception) -> None:
         super().__init__(str(error))
         self.error = error
 
 
-def _moof_rows(moof_table_location: str, *, transport_params: dict[str, Any] | None) -> list[tuple[int, bytes]]:
-    """Read a published ``MOOF_TABLE_SCHEMA`` sidecar back into ``(moof_start, moof_bytes)`` pairs, in file order."""
-    table = read_arrow_sidecar(moof_table_location, transport_params=transport_params)
-    # Validate cached values before handing them to the byte parser. Arrow IPC
-    # can be readable while its columns violate the sidecar's required shape.
-    for field in MOOF_TABLE_SCHEMA:
-        column = table.column(field.name)
-        if column.type != field.type or column.null_count:
-            msg = f"Cached moof column {field.name!r} must contain non-null {field.type} values"
-            raise pa.ArrowInvalid(msg)
-    starts = table.column("moof_start").to_pylist()
-    contents = table.column("moof_bytes").to_pylist()
-    return list(zip(starts, contents, strict=True))
+def _media_stat(media_location: str, storage_client: StorageClient | None) -> tuple[int, datetime | None, str | None]:
+    """Return *media_location*'s ``(size, last_modified, etag)``; the last two where the store reports them."""
+    if storage_client is not None:
+        stat = storage_client.stat(S3Prefix(media_location))
+        if stat.size_bytes is None:
+            msg = f"{media_location}: storage backend reported no size for an object that exists"
+            raise UnindexableVideoError(msg)
+        return stat.size_bytes, stat.last_modified, stat.etag
+    local_stat = pathlib.Path(media_location).stat()
+    return local_stat.st_size, datetime.fromtimestamp(local_stat.st_mtime, UTC), None
+
+
+def _reusable_artifact(  # noqa: PLR0913 -- the artifact's location, the identity it must match, and storage access
+    index_location: str,
+    *,
+    media_location: str,
+    media_size_bytes: int,
+    content_contract: dict[str, object],
+    storage_profile: str,
+    client: StorageClient | None,
+) -> Mp4IndexArtifact | None:
+    """Return the artifact at *index_location* if it describes *media_location* at its current size.
+
+    Returns ``None`` when no artifact exists, or it is unreadable or stale. Storage errors propagate.
+
+    Raises:
+        IndexArtifactConflictError: The artifact names another source or another content contract.
+
+    """
+    data = read_media_if_present(index_location, storage_profile=storage_profile, client=client)
+    if data is None:
+        return None
+    try:
+        artifact = read_index_artifact(data)
+    except InvalidIndexArtifactError as exc:
+        logger.warning("mp4-index: {} is unreadable ({}); re-extracting it from the source", index_location, exc)
+        return None
+    if artifact.media_location != media_location:
+        msg = (
+            f"mp4-index: {index_location} already indexes {artifact.media_location!r}, not {media_location!r}; "
+            "use a different output.index_placement root or optional_path"
+        )
+        raise IndexArtifactConflictError(msg)
+    if dict(artifact.content_contract) != content_contract:
+        msg = (
+            f"mp4-index: {index_location} was built under content contract {dict(artifact.content_contract)}, "
+            f"not this run's {content_contract}; write to a new output.index_placement root or optional_path, "
+            "or remove the existing artifacts"
+        )
+        raise IndexArtifactConflictError(msg)
+    if artifact.media_size_bytes != media_size_bytes:
+        logger.info(
+            "mp4-index: {} describes {} bytes but {} is {} now; re-extracting it",
+            index_location,
+            artifact.media_size_bytes,
+            media_location,
+            media_size_bytes,
+        )
+        return None
+    return artifact
 
 
 def _make_fetch_range(uri: str, transport_params: dict[str, Any] | None) -> FetchRange:
@@ -248,57 +256,26 @@ def _reusing_head(fetch_range: FetchRange) -> FetchRange:
     return fetch
 
 
-def _ensure_moov(  # noqa: PLR0913 -- one caller-supplied identity/location/tuning field per arg; all independent
+def _fetch_boxes(
     media_location: str,
-    moov_sidecar_location: str,
     *,
-    file_size: int,
-    skip_existing_sidecars: bool,
-    output_storage_client: StorageClient | None,
-    input_transport_params: dict[str, Any] | None,
-    output_transport_params: dict[str, Any] | None,
-) -> tuple[bytes | None, bytes, bool]:
-    """Return ``(ftyp_bytes, moov_bytes, moov_from_cache)``; ``moov_from_cache`` marks an already-extracted sidecar.
-
-    ``ftyp`` is always read from the source; a fresh ``moov`` fetch's head range usually holds it.
-    """
-    fetch_range = _reusing_head(_make_fetch_range(media_location, input_transport_params))
-    if skip_existing_sidecars and path_exists(moov_sidecar_location, output_storage_client):
-        try:
-            moov_bytes = read_bytes_sidecar(moov_sidecar_location, transport_params=output_transport_params)
-        except FileNotFoundError as exc:
-            raise _CachedBoxReadError(exc) from exc
-        return box_locate.get_ftyp(file_size, fetch_range), moov_bytes, True
-    moov_bytes = box_locate.get_moov_auto(file_size, fetch_range, source_name=media_location)
-    write_bytes_sidecar(moov_bytes, moov_sidecar_location, transport_params=output_transport_params)
-    return box_locate.get_ftyp(file_size, fetch_range), moov_bytes, False
-
-
-def _ensure_moof(  # noqa: PLR0913 -- one caller-supplied identity/location/tuning field per arg; all independent
-    media_location: str,
-    moof_table_location: str,
-    *,
+    container_kind: str,
     file_size: int,
     chunk_bytes: int,
-    skip_existing_sidecars: bool,
-    output_storage_client: StorageClient | None,
-    input_transport_params: dict[str, Any] | None,
-    output_transport_params: dict[str, Any] | None,
-) -> tuple[list[tuple[int, bytes]], bool]:
-    """Return (this video's ``(moof_start, moof_bytes)`` pairs, whether they came from an already-extracted sidecar)."""
-    if skip_existing_sidecars and path_exists(moof_table_location, output_storage_client):
-        try:
-            return _moof_rows(moof_table_location, transport_params=output_transport_params), True
-        except (FileNotFoundError, pa.ArrowInvalid, KeyError) as exc:
-            raise _CachedBoxReadError(exc) from exc
-    with smart_open.open(media_location, "rb", transport_params=input_transport_params) as handle:
-        moof_pairs = list(walk_moofs(file_size, handle, chunk_bytes=chunk_bytes))
-    if not moof_pairs:
+    transport_params: dict[str, Any] | None,
+) -> tuple[bytes | None, bytes, list[tuple[int, bytes]] | None]:
+    """Return the source's ``(ftyp_bytes, moov_bytes, moof_rows)``; ``moof_rows`` is ``None`` unless fragmented."""
+    fetch_range = _reusing_head(_make_fetch_range(media_location, transport_params))
+    moov_bytes = box_locate.get_moov_auto(file_size, fetch_range, source_name=media_location)
+    ftyp_bytes = box_locate.get_ftyp(file_size, fetch_range)
+    if container_kind != CONTAINER_KIND_FRAGMENTED:
+        return ftyp_bytes, moov_bytes, None
+    with smart_open.open(media_location, "rb", transport_params=transport_params) as handle:
+        moof_rows = list(walk_moofs(file_size, handle, chunk_bytes=chunk_bytes))
+    if not moof_rows:
         msg = f"{media_location}: input.container_kind=fragmented but no moof boxes found"
         raise NoFragmentsFoundError(msg)
-    moof_rows = [{"moof_start": start, "moof_bytes": moof_bytes} for start, moof_bytes in moof_pairs]
-    write_arrow_sidecar(moof_rows, MOOF_TABLE_SCHEMA, moof_table_location, transport_params=output_transport_params)
-    return moof_pairs, False
+    return ftyp_bytes, moov_bytes, moof_rows
 
 
 @attrs.define(frozen=True)
@@ -360,19 +337,19 @@ def _parse_mp4(  # noqa: PLR0913 -- the video's location, each extracted box, si
     *,
     file_size: int,
     ftyp_bytes: bytes | None,
-) -> tuple[Mp4Metadata, pa.LargeListArray]:
+) -> tuple[Mp4Metadata, pa.Table]:
     if extension_factory is None:
         index = index_from_boxes(file_size, moov_bytes, moof_rows or (), ftyp_bytes=ftyp_bytes)
         probe = index.probe
         standard = _standard_frame_columns(
             probe.dts, probe.composition_offset, probe.is_keyframe, probe.offset, probe.size
         )
-        return index.metadata, _frame_index_array(standard)
+        return index.metadata, _frame_table(standard)
     try:
         extension = extension_factory(media_location)
         handlers = extension.uuid_handlers
-    except UnindexableVideoError as exc:
-        raise _ExtensionSetupError(exc) from exc
+    except UnindexableVideoError:
+        raise
     except Exception as exc:
         raise _ExtensionContractError(exc) from exc
     try:
@@ -390,71 +367,12 @@ def _parse_mp4(  # noqa: PLR0913 -- the video's location, each extracted box, si
     standard = _standard_frame_columns(*video_track_sample_arrays(track), track.offset, track.size)
     try:
         columns = _extension_frame_columns(extension, extraction)
-        frames = _frame_index_array(standard, columns)
+        frames = _frame_table(standard, columns)
     except UnindexableVideoError:
         raise
     except Exception as exc:
         raise _ExtensionContractError(exc) from exc
     return Mp4Metadata.from_video_track(track, ftyp_bytes=ftyp_bytes), frames
-
-
-def _extract_mp4(  # noqa: PLR0913 -- source, sidecars, transport, and parsing settings
-    media_location: str,
-    moov_sidecar_location: str,
-    moof_table_location: str,
-    *,
-    container_kind: str,
-    file_size: int,
-    chunk_bytes: int,
-    skip_existing_sidecars: bool,
-    output_storage_client: StorageClient | None,
-    input_transport_params: dict[str, Any] | None,
-    output_transport_params: dict[str, Any] | None,
-    extension_factory: Mp4ExtensionFactory | None = None,
-) -> tuple[Mp4Metadata, pa.LargeListArray]:
-    """Parse standard and extension fields, refetching invalid cached boxes once."""
-    for attempt in range(2):
-        use_cache = skip_existing_sidecars and attempt == 0
-        moov_from_cache = moof_from_cache = parsing = False
-        try:
-            ftyp_bytes, moov_bytes, moov_from_cache = _ensure_moov(
-                media_location,
-                moov_sidecar_location,
-                file_size=file_size,
-                skip_existing_sidecars=use_cache,
-                output_storage_client=output_storage_client,
-                input_transport_params=input_transport_params,
-                output_transport_params=output_transport_params,
-            )
-            moof_rows = None
-            if container_kind == CONTAINER_KIND_FRAGMENTED:
-                moof_rows, moof_from_cache = _ensure_moof(
-                    media_location,
-                    moof_table_location,
-                    file_size=file_size,
-                    chunk_bytes=chunk_bytes,
-                    skip_existing_sidecars=use_cache,
-                    output_storage_client=output_storage_client,
-                    input_transport_params=input_transport_params,
-                    output_transport_params=output_transport_params,
-                )
-            parsing = True
-            return _parse_mp4(
-                media_location, moov_bytes, moof_rows, extension_factory, file_size=file_size, ftyp_bytes=ftyp_bytes
-            )
-        except _ExtensionSetupError as exc:
-            raise exc.error from exc
-        except (UnindexableVideoError, pa.ArrowInvalid, OverflowError, _CachedBoxReadError) as exc:
-            # A failure fetching boxes from the source is the source's own, whatever else came from cache.
-            cache_at_fault = isinstance(exc, _CachedBoxReadError) or (parsing and (moov_from_cache or moof_from_cache))
-            if attempt == 0 and cache_at_fault:
-                logger.warning("mp4-index: {} has invalid cached boxes; refetching from the source", media_location)
-                continue
-            if isinstance(exc, _CachedBoxReadError):
-                raise exc.error from exc
-            raise
-    msg = "MP4 extraction exhausted its retry without a result"
-    raise RuntimeError(msg)
 
 
 def process_one_video(
@@ -465,33 +383,33 @@ def process_one_video(
     output_storage_client: StorageClient | None = None,
     extension_factory: Mp4ExtensionFactory | None = None,
 ) -> dict[str, Any]:
-    """Extract or reuse moov/moof sidecars and build one complete video record.
+    """Reuse or build one video's index artifact and return its manifest record.
 
-    PyAV indexes the frames from those boxes alone, so a video whose sidecars are cached is
-    indexed reading only its leading ``ftyp``, which no sidecar holds. With *extension_factory*,
-    the box walker indexes instead, so the extension's UUID decoders run.
+    An artifact already at the video's placement is reused, without reading the source's boxes,
+    when it names this source, was built under the run's artifact contract, and records the
+    source's current size. Otherwise the boxes are fetched from the source and indexed, and the
+    artifact is written atomically before this returns. PyAV indexes from the boxes alone; with
+    *extension_factory*, the box walker indexes instead, so the extension's UUID decoders run.
 
     Returns manifest fields plus ``status``, ``error_type``, and ``error_message``.
-    ``metadata`` and ``frames`` are single-row Arrow arrays whose buffers are retained
-    by ``result_table``. On failure, video-specific manifest fields are ``None``.
+    On failure, video-specific manifest fields are ``None``.
 
     Args:
         row: Discovered ``video_id`` and ``media_location``.
         config: Resolved recipe configuration.
         input_storage_client: Source-video reads; ``None`` for local files.
-        output_storage_client: Moov/moof sidecar reads and writes; ``None`` for local files.
+        output_storage_client: Index artifact reads and overwriting writes; ``None`` for local files.
         extension_factory: Optional factory for an extension local to each parsing attempt.
 
-    Known per-video errors produce a ``"failed"`` result; unexpected errors propagate.
+    Known per-video errors produce a ``"failed"`` result. Unexpected errors, storage access
+    failures, and :class:`IndexArtifactConflictError` propagate.
 
     """
     container_kind = config.input.container_kind
-    chunk_bytes = config.execution.chunk_bytes
     session_id_path_depth = config.execution.session_id_path_depth
-    moov_sidecar_root = config.output.moov_sidecar_root
-    moof_table_root = config.output.moof_table_root
-    skip_existing_sidecars = config.execution.skip_existing_sidecars
-    extraction_contract_id = config.extraction_contract_id(indexer=indexer_for(extension_factory))
+    storage_profile = config.execution.storage_profile
+    indexer = indexer_for(extension_factory)
+    content_contract = config.artifact_contract(indexer=indexer)
 
     media_location = row["media_location"]
     video_id = row["video_id"]
@@ -500,35 +418,49 @@ def process_one_video(
         if input_storage_client is not None
         else None
     )
-    output_transport_params = (
-        get_smart_open_client_params(output_storage_client)["transport_params"]
-        if output_storage_client is not None
-        else None
-    )
 
     try:
         source_session_id, camera_key = derive_session_and_camera(
             media_location, session_id_path_depth=session_id_path_depth
         )
-        session_camera_id = make_session_camera_id(source_session_id, camera_key)
-
-        file_size = _file_size(media_location, input_storage_client)
-        moov_sidecar_location = f"{moov_sidecar_root.rstrip('/')}/{video_id}.moov"
-        moof_table_location = f"{moof_table_root.rstrip('/')}/{video_id}.arrow"
-        metadata, frames = _extract_mp4(
+        index_location = index_artifact_location(
             media_location,
-            moov_sidecar_location,
-            moof_table_location,
-            container_kind=container_kind,
-            file_size=file_size,
-            chunk_bytes=chunk_bytes,
-            skip_existing_sidecars=skip_existing_sidecars,
-            output_storage_client=output_storage_client,
-            input_transport_params=input_transport_params,
-            output_transport_params=output_transport_params,
-            extension_factory=extension_factory,
+            root=config.output.index_root,
+            optional_path=config.output.index_placement.optional_path,
+            session_id_path_depth=session_id_path_depth,
         )
-        metadata_array = pa.array([attrs.asdict(metadata)], type=pa.struct(VIDEO_METADATA_SCHEMA))
+        file_size, last_modified, etag = _media_stat(media_location, input_storage_client)
+        artifact = _reusable_artifact(
+            index_location,
+            media_location=media_location,
+            media_size_bytes=file_size,
+            content_contract=content_contract,
+            storage_profile=storage_profile,
+            client=output_storage_client,
+        )
+        reused = artifact is not None
+        if artifact is None:
+            ftyp_bytes, moov_bytes, moof_rows = _fetch_boxes(
+                media_location,
+                container_kind=container_kind,
+                file_size=file_size,
+                chunk_bytes=config.execution.chunk_bytes,
+                transport_params=input_transport_params,
+            )
+            metadata, frames = _parse_mp4(
+                media_location, moov_bytes, moof_rows, extension_factory, file_size=file_size, ftyp_bytes=ftyp_bytes
+            )
+            artifact = Mp4IndexArtifact(
+                metadata=metadata,
+                moov_bytes=moov_bytes,
+                moofs=tuple(moof_rows or ()),
+                frames=frames,
+                media_location=media_location,
+                media_size_bytes=file_size,
+                content_contract=content_contract,
+                media_last_modified=last_modified,
+                media_etag=etag,
+            )
     except _ExtensionContractError as exc:
         raise exc.error from exc
     except (
@@ -541,13 +473,33 @@ def process_one_video(
         logger.warning("mp4-index: {} could not be indexed: {}", media_location, exc)
         return failed_result({"video_id": video_id, "media_location": media_location}, exc)
 
+    if not reused:
+        sink = io.BytesIO()
+        write_index_artifact(artifact, sink)
+        data = sink.getvalue()
+        # Another run may create this path after the check above, so only an absent artifact is created
+        # blindly; anything present is judged again, and only a stale or unreadable one is replaced.
+        if not write_if_absent(index_location, data, storage_profile=storage_profile, client=output_storage_client):
+            existing = _reusable_artifact(
+                index_location,
+                media_location=media_location,
+                media_size_bytes=file_size,
+                content_contract=content_contract,
+                storage_profile=storage_profile,
+                client=output_storage_client,
+            )
+            if existing is None:
+                write_media(index_location, data, storage_profile=storage_profile, client=output_storage_client)
+            else:
+                artifact = existing
+    metadata = artifact.metadata
     return {
         "status": "success",
         "video_id": video_id,
         "media_location": media_location,
         "source_session_id": source_session_id,
         "camera_key": camera_key,
-        "session_camera_id": session_camera_id,
+        "session_camera_id": make_session_camera_id(source_session_id, camera_key),
         "media_size_bytes": file_size,
         "source_width": metadata.width,
         "source_height": metadata.height,
@@ -555,13 +507,10 @@ def process_one_video(
         "source_frame_count": metadata.frame_count,
         "source_duration_ns": metadata.duration_ns,
         "source_video_codec": metadata.codec_name,
-        "metadata": metadata_array,
-        "frames": frames,
-        "moov_location": moov_sidecar_location,
-        "moof_table_location": moof_table_location if container_kind == CONTAINER_KIND_FRAGMENTED else None,
+        "index_location": index_location,
         "container_kind": container_kind,
         "record_schema_version": RECORD_SCHEMA_VERSION,
-        "extraction_contract_id": extraction_contract_id,
+        "extraction_contract_id": config.extraction_contract_id(indexer=indexer),
         "error_type": None,
         "error_message": None,
     }
@@ -570,8 +519,8 @@ def process_one_video(
 class _ProcessOneVideo:
     """Ray Data actor UDF wrapping :func:`process_one_video`.
 
-    ``_storage_clients`` caches one client per URI scheme, not a single client: nothing in
-    ``input.uris`` stops one run from mixing local and ``s3://``/``az://`` locations.
+    ``_storage_clients`` caches one client per URI scheme and write permission, not a single
+    client: nothing in ``input.uris`` stops one run from mixing local and ``s3://`` locations.
     """
 
     def __init__(
@@ -582,25 +531,25 @@ class _ProcessOneVideo:
     ) -> None:
         self._config = config
         self._extension_factory = extension_factory
-        self._storage_clients: dict[str, StorageClient | None] = {}
+        self._storage_clients: dict[tuple[str, bool], StorageClient | None] = {}
 
-    def _client_for(self, location: str) -> StorageClient | None:
-        scheme = urlsplit(location).scheme
-        if scheme not in self._storage_clients:
-            self._storage_clients[scheme] = get_storage_client(
-                location, profile_name=self._config.execution.storage_profile
+    def _client_for(self, location: str, *, overwrite: bool = False) -> StorageClient | None:
+        key = (urlsplit(location).scheme, overwrite)
+        if key not in self._storage_clients:
+            self._storage_clients[key] = get_storage_client(
+                location, profile_name=self._config.execution.storage_profile, can_overwrite=overwrite
             )
-        return self._storage_clients[scheme]
+        return self._storage_clients[key]
 
     def __call__(self, batch: pa.Table) -> pa.Table:
-        # Input contains only source references; never materialize output frame lists in Python.
+        index_root = self._config.output.index_root
         results = [
             result_table(
                 process_one_video(
                     row,
                     config=self._config,
                     input_storage_client=self._client_for(row["media_location"]),
-                    output_storage_client=self._client_for(self._config.output.moov_sidecar_root),
+                    output_storage_client=self._client_for(index_root or row["media_location"], overwrite=True),
                     extension_factory=self._extension_factory,
                 )
             )

@@ -13,29 +13,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Read video frame indexes from a ``manifest.lance`` written by this recipe.
+"""Read video frame indexes through a ``manifest.lance`` written by this recipe.
 
-The reader sits beside :mod:`.lance_sink`, which writes the rows, and hands back the
-sensor library's own :class:`Mp4FrameIndex` and :class:`Mp4Metadata`. Interpreting those
-values is the library's job; unpacking the stored representation is this module's.
-Consumers choose which timestamps to use.
+Each lookup finds the video's row in the manifest, then reads the row's index artifact with the
+credentials the manifest was opened with. The artifact is returned as the sensor library's
+:class:`Mp4FrameIndex` and :class:`Mp4Metadata`. This module finds and reads the artifact, the
+sensor library interprets it, and consumers choose which timestamps to use.
 
-Source videos and manifests must remain immutable during a run. Size checks catch
+Source videos, manifests, and artifacts must remain immutable during a run. Size checks catch
 changed-length replacements, not equal-size replacements.
 
 ``FRAME_INDEX_SCHEMA`` has no ``is_discard`` column, so the index includes samples
 that a decoder may discard. This difference cannot be detected from the index alone.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Literal, Self, overload
 
-import attrs
 import lance  # type: ignore[import-untyped]
 import pyarrow as pa
 from loguru import logger
 
 from cosmos_curator.core.sensors.data.mp4 import IndexedVideo, Mp4FrameIndex, Mp4Metadata
+from cosmos_curator.core.sensors.mp4.index_artifact import read_index_artifact
 from cosmos_curator.core.utils.storage.s3_client import S3Client, S3Prefix
 from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.core.utils.storage.storage_utils import (
@@ -43,10 +43,12 @@ from cosmos_curator.core.utils.storage.storage_utils import (
     get_lance_storage_options,
     get_storage_client,
     is_remote_path,
+    path_exists,
     read_bytes,
 )
 from cosmos_curator.core.utils.storage_cli import get_lance_storage_options as get_cli_lance_storage_options
-from cosmos_curator.next.recipes.mp4_index.contracts import RECORD_SCHEMA_VERSION, read_video_record
+from cosmos_curator.core.utils.storage_cli import make_storage_client
+from cosmos_curator.next.recipes.mp4_index.contracts import RECORD_SCHEMA_VERSION
 from cosmos_curator.next.utils.lance_fragment_recovery import sql_string_literal
 from cosmos_curator.next.utils.lance_utils import open_dataset
 from cosmos_curator.next.utils.local_uri import local_path
@@ -54,34 +56,31 @@ from cosmos_curator.next.utils.uris import normalize_location
 
 #: The columns one lookup projects. ``media_size_bytes`` is compared against the
 #: object's current size before the row is used (see :meth:`Mp4IndexLookup.index_for`).
-_PROJECTION = ("media_location", "media_size_bytes", "metadata", "frames", "moov_location")
+_PROJECTION = ("media_location", "media_size_bytes", "index_location")
 
 #: Schemes :func:`normalize_location` can spell. An ``az://`` source is never in a
 #: manifest, and normalizing one resolves it as a relative local path, which would
 #: then be looked up as if it were a real key.
 _INDEXABLE_SCHEMES = ("s3://",)
 
-
-@attrs.define(frozen=True)
-class _IndexRecord:
-    """One video's frame index and metadata, with the location of its ``moov`` sidecar."""
-
-    frame_index: Mp4FrameIndex
-    metadata: Mp4Metadata
-    moov_location: str
+#: Resolves the client that reads a remote artifact location.
+type ArtifactClientFactory = Callable[[str], StorageClient | None]
 
 
 class Mp4IndexLookup:
     """An open ``manifest.lance``, queried for one video's frame index.
 
     Opened once and held across a session's streams. Each lookup is a point query
-    against the manifest's BTREE index on ``media_location``. Optional lookups return
-    ``None`` for unusable records; required lookups raise.
+    against the manifest's BTREE index on ``media_location``, then one artifact read.
+    Optional lookups return ``None`` for unusable records, including a missing or corrupt
+    artifact; required lookups raise. Errors reaching an artifact propagate either way.
     """
 
-    def __init__(self, dataset: lance.LanceDataset) -> None:
-        """Wrap an already-open manifest dataset."""
+    def __init__(self, dataset: lance.LanceDataset, *, artifact_client: ArtifactClientFactory | None = None) -> None:
+        """Wrap an already-open manifest dataset; *artifact_client* defaults to the ``default`` profile."""
         self._dataset = dataset
+        self._artifact_client: ArtifactClientFactory = artifact_client or get_storage_client
+        self._artifact_clients: dict[str, StorageClient | None] = {}
         # Warn once per process rather than once per stream: if one metadata lookup
         # fails, they all will.
         self._warned_unverifiable = False
@@ -99,6 +98,7 @@ class Mp4IndexLookup:
 
         Use :meth:`open_required` when the manifest must exist.
         ``storage_profile`` selects recipe profiles; otherwise use CLI credentials.
+        Artifacts are read with the same credentials as the manifest.
 
         Raises:
             ValueError: if the manifest's rows predate the current
@@ -110,11 +110,19 @@ class Mp4IndexLookup:
             if storage_profile is not None
             else get_cli_lance_storage_options(manifest_uri, s3_profile_name=s3_profile_name, endpoint_url=endpoint_url)
         )
+
+        def artifact_client(location: str) -> StorageClient | None:
+            if storage_profile is not None:
+                return get_storage_client(location, profile_name=storage_profile)
+            if not is_remote_path(location):
+                return None
+            return make_storage_client(location, s3_profile_name=s3_profile_name, endpoint_url=endpoint_url)
+
         dataset = open_dataset(manifest_uri, storage_options=storage_options)
         if dataset is None:
             return None
         _reject_stale_schema(dataset, manifest_uri)
-        return cls(dataset)
+        return cls(dataset, artifact_client=artifact_client)
 
     @classmethod
     def open_required(
@@ -132,8 +140,8 @@ class Mp4IndexLookup:
 
     def require_index_for(self, source: str, *, storage_profile: str) -> tuple[Mp4FrameIndex, Mp4Metadata]:
         """Read the source's current size and require a matching indexed record."""
-        record = self._require_index_record_for(source, storage_profile=storage_profile)
-        return record.frame_index, record.metadata
+        indexed = self.require_indexed_video_for(source, storage_profile=storage_profile)
+        return indexed.frame_index, indexed.metadata
 
     def require_indexed_video_for(
         self,
@@ -143,40 +151,24 @@ class Mp4IndexLookup:
         client: StorageClient | None = None,
         media_size_bytes: int | None = None,
     ) -> IndexedVideo:
-        """Require a matching indexed record, as :meth:`require_index_for` does, and read its ``moov`` sidecar.
+        """Require a matching indexed record and return its frame index, metadata, and ``moov``.
 
-        The sidecar reuses the supplied client only for the same backend and authority;
-        otherwise it uses *storage_profile*. A supplied size must describe the opened
-        source; otherwise the source is statted.
-        Missing, stale, or unreadable inputs raise.
+        The source is statted with *client*, or a *storage_profile* client, unless
+        *media_size_bytes* already describes the opened source. The artifact reuses *client*
+        only for the same backend and authority. Missing, stale, or unreadable inputs raise.
         """
-        record = (
-            self._require_index_record_for(source, storage_profile=storage_profile, client=client)
-            if media_size_bytes is None
-            else self._index_record_for(source, media_size_bytes=media_size_bytes, required=True)
-        )
-        moov_client = None
-        if is_remote_path(record.moov_location):
-            moov_client = client
-            if moov_client is None or backend_key(source) != backend_key(record.moov_location):
-                moov_client = get_storage_client(record.moov_location, profile_name=storage_profile)
-        return IndexedVideo(record.frame_index, record.metadata, read_bytes(record.moov_location, moov_client))
-
-    def _require_index_record_for(
-        self, source: str, *, storage_profile: str, client: StorageClient | None = None
-    ) -> _IndexRecord:
-        """Read the source's current size and require a matching indexed record."""
         location = normalize_location(source)
-        if is_remote_path(location):
-            if client is None:
-                client = get_storage_client(location, profile_name=storage_profile)
-            if not isinstance(client, S3Client):
-                msg = f"Cannot check the indexed source size for {source}"
-                raise ValueError(msg)
-            media_size = client.stat(S3Prefix(location)).size_bytes
-        else:
-            media_size = local_path(location).stat().st_size
-        return self._index_record_for(location, media_size_bytes=media_size, required=True)
+        if media_size_bytes is None:
+            if is_remote_path(location):
+                if client is None:
+                    client = get_storage_client(location, profile_name=storage_profile)
+                if not isinstance(client, S3Client):
+                    msg = f"Cannot check the indexed source size for {source}"
+                    raise ValueError(msg)
+                media_size_bytes = client.stat(S3Prefix(location)).size_bytes
+            else:
+                media_size_bytes = local_path(location).stat().st_size
+        return self._indexed_video_for(location, media_size_bytes=media_size_bytes, required=True, client=client)
 
     @overload
     def index_for(
@@ -203,30 +195,60 @@ class Mp4IndexLookup:
 
         Returns:
             The video's frame index and box metadata, or ``None`` if there is no row for
-            *source* or its size does not match.
+            *source*, its size does not match, or its artifact is missing or corrupt.
 
         """
-        record = self._index_record_for(source, media_size_bytes=media_size_bytes, required=required)
-        return None if record is None else (record.frame_index, record.metadata)
+        indexed = self._indexed_video_for(source, media_size_bytes=media_size_bytes, required=required)
+        return None if indexed is None else (indexed.frame_index, indexed.metadata)
 
     @overload
-    def _index_record_for(
-        self, source: str, *, media_size_bytes: int | None, required: Literal[True]
-    ) -> _IndexRecord: ...
+    def _indexed_video_for(
+        self, source: str, *, media_size_bytes: int | None, required: Literal[True], client: StorageClient | None = None
+    ) -> IndexedVideo: ...
 
     @overload
-    def _index_record_for(
-        self, source: str, *, media_size_bytes: int | None, required: bool
-    ) -> _IndexRecord | None: ...
+    def _indexed_video_for(
+        self, source: str, *, media_size_bytes: int | None, required: bool, client: StorageClient | None = None
+    ) -> IndexedVideo | None: ...
 
-    def _index_record_for(self, source: str, *, media_size_bytes: int | None, required: bool) -> _IndexRecord | None:
-        """Return *source*'s usable indexed record, as :meth:`index_for` describes, with its ``moov_location``."""
+    def _indexed_video_for(
+        self, source: str, *, media_size_bytes: int | None, required: bool, client: StorageClient | None = None
+    ) -> IndexedVideo | None:
+        """Return *source*'s usable indexed video, as :meth:`index_for` describes, with its ``moov``."""
         key = _manifest_key(source)
         if key is None:
             if required:
                 msg = f"Cannot look up indexed source {source}"
                 raise ValueError(msg)
             return None
+        index_location = self._index_location_for(source, key, media_size_bytes=media_size_bytes, required=required)
+        if index_location is None:
+            return None
+        # Reaching the artifact is not a fact about it: access errors propagate in both modes.
+        artifact_client = self._client_for(index_location, source, client)
+        try:
+            if not path_exists(index_location, artifact_client):
+                msg = f"mp4-index artifact {index_location} for {source} does not exist; re-run mp4-index"
+                raise FileNotFoundError(msg)  # noqa: TRY301 -- strict errors propagate; optional reads fall back
+            artifact = read_index_artifact(read_bytes(index_location, artifact_client))
+            if artifact.media_location != key:
+                msg = f"mp4-index artifact {index_location} indexes {artifact.media_location}, not {source}"
+                raise ValueError(msg)  # noqa: TRY301 -- strict errors propagate; optional reads fall back
+            if artifact.media_size_bytes != media_size_bytes:
+                msg = (
+                    f"mp4-index artifact {index_location} describes {source} as {artifact.media_size_bytes} "
+                    f"bytes but it is {media_size_bytes}; re-run mp4-index"
+                )
+                raise ValueError(msg)  # noqa: TRY301 -- strict errors propagate; optional reads fall back
+            return artifact.indexed_video()
+        except (ValueError, FileNotFoundError):
+            if required:
+                raise
+            logger.opt(exception=True).warning("mp4-index artifact for {} unusable; opening the video", source)
+            return None
+
+    def _index_location_for(self, source: str, key: str, *, media_size_bytes: int | None, required: bool) -> str | None:
+        """Return the artifact location of *key*'s single current manifest row."""
         # Optional consumers can read the media when the stored row is unusable.
         # Required consumers propagate the original error.
         try:
@@ -241,7 +263,6 @@ class Mp4IndexLookup:
                     msg = f"mp4-index size is stale or unverifiable for {source}; re-run mp4-index"
                     raise ValueError(msg)  # noqa: TRY301 -- strict errors propagate; optional reads fall back
                 return None
-            return _unwrap(table)
         except (ValueError, OSError):
             if required:
                 raise
@@ -249,6 +270,19 @@ class Mp4IndexLookup:
             # and nothing explains why. Warn so there is something to read.
             logger.opt(exception=True).warning("mp4-index row for {} unusable; opening the video", source)
             return None
+        index_location: str = table.column("index_location")[0].as_py()
+        return index_location
+
+    def _client_for(self, location: str, source: str, client: StorageClient | None) -> StorageClient | None:
+        """Reuse *client* for an artifact on *source*'s backend; otherwise resolve one per backend."""
+        if not is_remote_path(location):
+            return None
+        backend = backend_key(location)
+        if client is not None and backend == backend_key(source):
+            return client
+        if backend not in self._artifact_clients:
+            self._artifact_clients[backend] = self._artifact_client(location)
+        return self._artifact_clients[backend]
 
     def _describes_current_bytes(self, source: str, table: pa.Table, media_size_bytes: int | None) -> bool:
         """Whether the indexed row still matches the object now at *source*.
@@ -290,25 +324,6 @@ def _manifest_key(source: str) -> str | None:
         return normalize_location(source)
     except ValueError:
         return None
-
-
-def _unwrap(table: pa.Table) -> _IndexRecord:
-    """Convert one manifest row into the sensor library's ``Mp4FrameIndex`` and ``Mp4Metadata``.
-
-    Also carries the row's ``moov_location``.
-
-    The sensor library computes media and edited PTS; unsupported edits raise
-    during frame-index construction.
-    """
-    frame_table, metadata_row = read_video_record(table)
-    metadata = Mp4Metadata.from_row(metadata_row)
-    index = Mp4FrameIndex.from_frame_index_table(
-        frame_table,
-        time_base_num=metadata.time_base_num,
-        time_base_den=metadata.time_base_den,
-        elst_bytes=metadata.elst_bytes,
-    )
-    return _IndexRecord(index, metadata, table.column("moov_location")[0].as_py())
 
 
 def _reject_stale_schema(dataset: lance.LanceDataset, manifest_uri: str) -> None:

@@ -24,14 +24,13 @@ from unittest.mock import Mock
 import av
 import lance
 import numpy as np
-import pyarrow as pa
 import pytest
 from pydantic import ValidationError
 
 from cosmos_curator.core.sensors.sensors import streaming_camera_sensor
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
-from cosmos_curator.next.recipes.mp4_index.contracts import VIDEO_MANIFEST_SCHEMA, make_video_id
-from cosmos_curator.next.recipes.mp4_index.processing import process_one_video, result_table
+from cosmos_curator.next.recipes.mp4_index.contracts import make_video_id
+from cosmos_curator.next.recipes.mp4_index.processing import process_one_video
 from cosmos_curator.next.recipes.multimodal_split import plan, processing
 from cosmos_curator.next.recipes.multimodal_split.config import (
     MultimodalSplitInputConfig,
@@ -40,6 +39,7 @@ from cosmos_curator.next.recipes.multimodal_split.config import (
 from cosmos_curator.next.recipes.multimodal_split.identities import make_split_contract_digest
 from cosmos_curator.next.recipes.multimodal_split.index_input import timeline_sha256
 from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import expanded_row, write_index_rows
 
 from .conftest import (
     DEVICE_ORIGIN_NS,
@@ -64,14 +64,11 @@ def indexed_camera(tmp_path: Path, make_session: Callable[..., Path]) -> tuple[P
     )
     result = process_one_video({"video_id": make_video_id(str(media)), "media_location": str(media)}, config=config)
     assert result["status"] == "success"
-    row = result_table(result).to_pylist()[0]
-    return session, row, tmp_path / "index/manifest.lance"
+    return session, expanded_row(result), tmp_path / "index/manifest.lance"
 
 
 def _write_manifest(row: dict[str, Any], manifest: Path, *, duplicate: bool = False) -> None:
-    lance.write_dataset(
-        pa.Table.from_pylist([row] * (2 if duplicate else 1), schema=VIDEO_MANIFEST_SCHEMA), str(manifest)
-    )
+    write_index_rows([row] * (2 if duplicate else 1), str(manifest), mode="create")
 
 
 def _config(

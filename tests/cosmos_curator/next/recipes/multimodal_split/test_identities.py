@@ -157,9 +157,9 @@ def test_episode_and_materialization_digest_fixtures(
 
     assert source_id == "e0f6ba3e1fd54cf7adc3e4491d1caca4e5337e9f86cbc2c5f0bf0175abd081d5"
     assert episode_id == "7bc8dd600c888cd42eb331f95b841438d9cc2db59e5468609956e61543d3c490"
-    assert split_clip_id == "a7923227eb2c6d741b9ed7614886e86c55dd9305dce69a1b5824fced48c0f361"
+    assert split_clip_id == "25680c059567cbf0098e8c022e0615cab986af14c85820a6e78d483bef3ddc3c"
     # The manifest participates in the contract, so pin its location independently of tmp_path.
-    assert split_digest == "e2498c79787183102a2a73b46c62e4bcc1b4a1ad35fa9f2229f31571e3679ef4"
+    assert split_digest == "8e66660b2bbe40a5586af1ea51d042d7d9e7f9ea04f539a46e68669724b4b84e"
     assert (
         make_materialization_digest(
             episode_id=episode_id,
@@ -169,7 +169,7 @@ def test_episode_and_materialization_digest_fixtures(
             row_count=30,
             camera_media=camera_media,
         )
-        == "841938f72319dbf969ba70e8afbdc9c8d664da491c23211d79e0a4466370daa9"
+        == "a6061b01a471f2079dd840a1a78dc93556a0b558a42ae6e35151a23be526ff46"
     )
 
 

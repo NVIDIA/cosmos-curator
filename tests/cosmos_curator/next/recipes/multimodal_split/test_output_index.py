@@ -19,6 +19,7 @@ import pyarrow as pa
 import pytest
 import tenacity
 
+from cosmos_curator.core.sensors.mp4.index_artifact import read_index_artifact
 from cosmos_curator.core.utils.storage.s3_client import S3Client
 from cosmos_curator.next.recipes.mp4_index.lance_sink import open_or_create_manifest_table
 from cosmos_curator.next.recipes.multimodal_split import output_index, storage
@@ -29,31 +30,32 @@ from .conftest import DEVICE_ORIGIN_NS
 
 def _publish(local: Path, **fields: Any) -> dict[str, Any]:  # noqa: ANN401 -- fixture receipt fields
     """Prepare and publish the compressed payloads passed between production actors."""
-    table, moov = output_index.prepare_output_index(local, **fields)
+    table, index_artifact = output_index.prepare_output_index(local, **fields)
     return output_index.publish_prepared_output_index(
-        table, media=local.read_bytes(), moov=moov.read_bytes(), storage_profile=fields["storage_profile"]
+        table, media=local.read_bytes(), index_artifact=index_artifact, storage_profile=fields["storage_profile"]
     )
 
 
-def test_receipt_fingerprint_uses_values_not_null_buffer_contents(
+def test_receipt_fingerprint_uses_values_not_unused_buffer_contents(
     output_candidate: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Lance may normalize unused bytes without changing a receipt's values."""
     original = output_index.result_table
     candidates = []
 
-    def noncanonical_null(*args: Any, **kwargs: Any) -> pa.Table:  # noqa: ANN401 -- same table-builder signature
+    def noncanonical_buffer(*args: Any, **kwargs: Any) -> pa.Table:  # noqa: ANN401 -- same table-builder signature
         table = original(*args, **kwargs)
+        value = table["index_location"][0].as_py().encode()
         column = pa.Array.from_buffers(
             pa.large_string(),
             1,
-            [pa.py_buffer(b"\x00"), pa.py_buffer(np.array([0, 5], dtype=np.int64)), pa.py_buffer(b"unused")],
+            [None, pa.py_buffer(np.array([0, len(value)], dtype=np.int64)), pa.py_buffer(value + b"unused")],
         )
-        table = table.set_column(table.schema.get_field_index("moof_table_location"), "moof_table_location", column)
+        table = table.set_column(table.schema.get_field_index("index_location"), "index_location", column)
         candidates.append(table.select(output_index.OUTPUT_INDEX_SCHEMA.names).cast(output_index.OUTPUT_INDEX_SCHEMA))
         return table
 
-    monkeypatch.setattr(output_index, "result_table", noncanonical_null)
+    monkeypatch.setattr(output_index, "result_table", noncanonical_buffer)
     local, fields = output_candidate
     descriptor = _publish(local, **fields)
     committed = output_index.find_output_index(fields["destination"], uri=fields["uri"], storage_profile="default")
@@ -103,6 +105,26 @@ def test_ambiguous_commit_retries_missing_readback_without_republishing(
     assert commit_attempt.call_count == 1
     assert descriptor == output_index.index_descriptor(lance.dataset(fields["uri"]).to_table(), uri=fields["uri"])
     assert "not yet visible" in capfd.readouterr().err
+
+
+def test_published_artifact_names_its_destination_and_matches_its_receipt(
+    output_candidate: tuple[Path, dict[str, Any]],
+) -> None:
+    """The published artifact describes the destination clip, and the receipt binds its bytes."""
+    local, fields = output_candidate
+    _publish(local, **fields)
+    receipt = output_index.find_output_index(fields["destination"], uri=fields["uri"], storage_profile="default")
+    assert receipt is not None
+    row = receipt.to_pylist()[0]
+    artifact_bytes = Path(row["index_location"]).read_bytes()
+
+    artifact = read_index_artifact(artifact_bytes)
+
+    assert row["index_location"] == f"{fields['destination']}.index.arrow"
+    assert artifact.media_location == row["media_location"] == fields["destination"]
+    assert artifact.media_last_modified is None
+    assert row["index_artifact_sha256"] == hashlib.sha256(artifact_bytes).hexdigest()
+    assert len(artifact.frames) == row["source_frame_count"] == 30
 
 
 def test_retry_checksum_streams_s3_through_a_bounded_read_buffer(monkeypatch: pytest.MonkeyPatch) -> None:

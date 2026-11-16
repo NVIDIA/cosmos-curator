@@ -32,6 +32,7 @@ import pyarrow as pa
 import pytest
 
 from cosmos_curator.core.sensors.data.mp4 import Mp4FrameIndex, Mp4Metadata, UnsupportedEditListError
+from cosmos_curator.core.sensors.mp4.index_artifact import FRAME_INDEX_SCHEMA
 from cosmos_curator.core.sensors.sampling.grid import SamplingGrid
 from cosmos_curator.core.sensors.sampling.policy import NearestTimestampPolicy
 from cosmos_curator.core.sensors.sampling.spec import SamplingSpec
@@ -47,7 +48,6 @@ from cosmos_curator.core.sensors.utils.video import (
     StreamingVideoDecoder,
     iter_video_frames,
 )
-from cosmos_curator.next.recipes.mp4_index.contracts import FRAME_INDEX_SCHEMA
 
 _DATA = pathlib.Path(__file__).resolve().parents[3] / "pipelines" / "video" / "data"
 _CLIP = _DATA / "test_clip_10s.mp4"

@@ -34,6 +34,7 @@ from cosmos_curator.next.recipes.multimodal_split.plan import (
 )
 from cosmos_curator.next.recipes.multimodal_split.reports import plan_error_uri
 from cosmos_curator.next.recipes.multimodal_split.storage import resolve_sensor_pattern
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import read_index_rows, write_index_rows
 
 from .conftest import DEVICE_ORIGIN_NS, input_manifest_uri
 
@@ -221,10 +222,9 @@ def test_an_invalid_indexed_timeline_never_falls_back(
     root = tmp_path / "recordings"
     session = make_session(root, "session-000")
     manifest = input_manifest_uri(root)
-    table = lance.dataset(str(manifest)).to_table()
-    rows = table.to_pylist()
+    rows = read_index_rows(str(manifest))
     rows[0]["frames"][1]["eof_ns"] = rows[0]["frames"][0]["eof_ns"]
-    lance.write_dataset(pa.Table.from_pylist(rows, schema=table.schema), str(manifest), mode="overwrite")
+    write_index_rows(rows, str(manifest))
     config = make_config(root, tmp_path / "media", camera_alignment_fields={"front": ["eof_ns", "edited_pts_ns"]})
 
     results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)

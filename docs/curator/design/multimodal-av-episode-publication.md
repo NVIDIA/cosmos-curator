@@ -49,7 +49,7 @@ so a readable prefix survives. Input/decode failures reset the shared pass; tran
 affected clip without repeating successful siblings.
 
 A decoder thread feeds the encoding thread through two prefetched frames. Each encoded MP4 stays in a temporary
-local file through publication: the actor writes MP4/moov artifacts, then the create-only camera receipt. Upload
+local file through publication: the actor writes the MP4 and its index artifact, then the create-only camera receipt. Upload
 retries reuse that file without re-encoding. Competing or ambiguous commits are checked; an acknowledged receipt
 commit needs no immediate read-back. Receipt comparison uses Arrow values rather than undefined null-buffer contents.
 Other modalities retain their existing MCAP write contract. Producer work is joined before closing its generator,
@@ -199,7 +199,7 @@ The output root has one fixed layout:
   sessions/<source_session_id>/<split_clip_id>/
     clip.json
     <camera_key>.mp4
-    <camera_key>.mp4.moov
+    <camera_key>.mp4.index.arrow
     <camera_key>.mp4.index.lance/
     <sensor_key>.mcap
   errors/<source_session_id>/span_planner.json
@@ -213,8 +213,9 @@ full row in `session_results.lance`.
 
 `clip.json` records each camera's selected indexed clock in `camera_alignment_fields`.
 
-Each re-encoded MP4 is indexed from its own bytes. Its MP4 and decoder `moov` payload are published with
-conditional writes before `<camera>.mp4.index.lance` is atomically created with its complete single row.
+Each re-encoded MP4 is indexed from its own bytes. Its MP4 and mp4-index artifact (frame index, metadata, and decoder
+`moov`, naming the published MP4) are published with conditional writes before `<camera>.mp4.index.lance` is
+atomically created with its complete single row.
 A successful Lance commit acknowledges publication without a receipt read-back. Competing creates and ambiguous
 commit responses resolve the winning receipt with bounded read-back retries instead of appending rows. That committed
 index row is the per-camera completion receipt. Episode assembly requires a consistent planning expectation and
@@ -228,15 +229,15 @@ collision.
 
 Each camera has a one-row manifest, avoiding a shared index-table commit bottleneck. Its schema extends
 `VIDEO_MANIFEST_SCHEMA` with non-null `alignment_timestamps_ns` and
-`source_timestamps_ns` arrays, both in output presentation order, plus `media_sha256`, `moov_sha256`, and
-`split_contract_digest`. Frame byte offsets, decode order, metadata, and `moov` describe the generated MP4, never
-the source recording. The original source timestamps may repeat; the alignment grid must strictly increase.
+`source_timestamps_ns` arrays, both in output presentation order, plus `media_sha256`, `index_artifact_sha256`, and
+`split_contract_digest`. Its `index_location` names the artifact, whose frame byte offsets, decode order, metadata,
+and `moov` describe the generated MP4, never the source recording. The original source timestamps may repeat; the alignment grid must strictly increase.
 The manifest's `source_session_id` retains the original source session ID.
 Its `video_id` identifies the individual output MP4.
 `index_sha256` hashes the complete single-row index as compact, sorted UTF-8 JSON with binary values encoded
 as hexadecimal strings and non-finite numbers rejected. Logical values determine the hash; Arrow chunking, null
-buffers, and Lance serialization do not. Media contract version 5 introduces this fingerprint and requires a fresh
-output root for older artifacts.
+buffers, and Lance serialization do not; the artifact's bytes enter it through `index_artifact_sha256`. Media contract
+version 6 replaces the `.moov` payload with the index artifact and requires a fresh output root for older artifacts.
 
 A restart validates and reuses completed receipts without re-encoding. An attempt interrupted before index commit
 can replay media/header writes and index publication. Existing payloads are checked with a streaming SHA-256 comparison;

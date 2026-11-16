@@ -24,6 +24,7 @@ from cosmos_curator.core.utils.storage.s3_client import S3Client, S3Prefix
 from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.core.utils.storage.storage_utils import get_files_relative, get_storage_client, is_remote_path
 from cosmos_curator.next.recipes.mp4_index.config import Mp4IndexInputConfig
+from cosmos_curator.next.recipes.mp4_index.placement import INDEX_ARTIFACT_SUFFIX
 
 #: Keeps concurrent per-session listing calls under the host's own rate limit.
 _S3_LISTING_CONCURRENCY = 8
@@ -85,6 +86,8 @@ def discover_videos(
 ) -> list[VideoSource]:
     """List every object beneath *path_prefix* matching *globs* and not *exclude_globs*.
 
+    Index artifacts (``*.index.arrow``) are never candidates, whatever the globs match.
+
     Args:
         path_prefix: local directory or ``s3://`` prefix holding candidate videos.
         globs: ``fnmatch``'s ``*`` crosses ``/``, so a pattern like ``"*/unit-*/*.mp4"`` already
@@ -106,7 +109,7 @@ def discover_videos(
 
     sources: list[VideoSource] = []
     for relative in relative_paths:
-        if not any(fnmatch.fnmatch(relative, pattern) for pattern in globs):
+        if relative.endswith(INDEX_ARTIFACT_SUFFIX) or not any(fnmatch.fnmatch(relative, pattern) for pattern in globs):
             continue
         if exclude_globs and any(fnmatch.fnmatch(relative, pattern) for pattern in exclude_globs):
             continue

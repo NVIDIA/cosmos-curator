@@ -4,17 +4,19 @@
 """Output MP4 indexes and episode clocks, committed before episode publication.
 
 Each camera's one-row manifest extends mp4-index's schema with presentation-order timing provenance.
-Media and moov are durable before the complete index manifest is created. Published artifacts
+Media and its index artifact are durable before the complete index manifest is created. Published artifacts
 and source recordings must remain immutable. Incomplete attempts can be replayed.
 """
 
 import hashlib
+import io
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import attrs
 import lance
 import numpy as np
 import numpy.typing as npt
@@ -22,6 +24,7 @@ import pyarrow as pa
 from lance.fragment import write_fragments
 
 from cosmos_curator.core.sensors.data.streaming_camera_data import StreamingCameraData
+from cosmos_curator.core.sensors.mp4.index_artifact import read_index_artifact, write_index_artifact
 from cosmos_curator.core.sensors.sampling.grid import make_ts_grid
 from cosmos_curator.core.sensors.utils.validation import require_nondecreasing, require_strictly_increasing
 from cosmos_curator.core.sensors.utils.video import (
@@ -54,7 +57,7 @@ OUTPUT_INDEX_SCHEMA = pa.schema(
         ),
         pa.field("source_timestamps_ns", pa.large_list(pa.field("item", pa.int64(), nullable=False)), nullable=False),
         pa.field("media_sha256", pa.string(), nullable=False),
-        pa.field("moov_sha256", pa.string(), nullable=False),
+        pa.field("index_artifact_sha256", pa.string(), nullable=False),
         pa.field("split_contract_digest", pa.string(), nullable=False),
     ]
 )
@@ -112,7 +115,7 @@ def validate_output_index(
 ) -> None:
     """Reject incomplete payloads and timing before a receipt is reused or read."""
     row = table.to_pylist()[0]
-    count = row["metadata"]["frame_count"]
+    count = row["source_frame_count"]
     alignment = np.asarray(row["alignment_timestamps_ns"], dtype=np.int64)
     source = np.asarray(row["source_timestamps_ns"], dtype=np.int64)
     if not count or len(alignment) != count or len(source) != count:
@@ -136,8 +139,8 @@ def prepare_output_index(  # noqa: PLR0913 -- one encoded output and its two clo
     source_timestamps_ns: npt.NDArray[np.int64],
     split_contract_digest: str,
     storage_profile: str,
-) -> tuple[pa.Table, Path]:
-    """Index a local MP4 and return its receipt and local moov without remote writes."""
+) -> tuple[pa.Table, bytes]:
+    """Index a local MP4 and return its receipt and index artifact bytes without remote writes."""
     if uri != output_index_uri(destination):
         msg = "Camera receipt URI must match its media location"
         raise ValueError(msg)
@@ -147,29 +150,35 @@ def prepare_output_index(  # noqa: PLR0913 -- one encoded output and its two clo
             "kind": "mp4-index",
             "input": {"uris": [str(local)], "container_kind": "nonfragmented"},
             "output": {"path": str(local.parent / "index")},
-            "execution": {"skip_existing_sidecars": False},
         }
     )
     result = process_one_video({"media_location": str(local), "video_id": make_video_id(str(local))}, config=config)
     if result["status"] != "success":
         msg = f"Could not index output MP4: {result['error_message']}"
         raise ValueError(msg)
-    moov = Path(result["moov_location"])
-    media_sha256 = _payload_sha256(str(local), storage_profile)
-    moov_sha256 = _payload_sha256(str(moov), storage_profile)
     location = normalize_location(destination)
-    moov_location = f"{destination}.moov"
+    # The artifact names its published location and omits local stat details, so replays write identical bytes.
+    artifact = attrs.evolve(
+        read_index_artifact(Path(result["index_location"]).read_bytes()),
+        media_location=location,
+        media_last_modified=None,
+        media_etag=None,
+    )
+    sink = io.BytesIO()
+    write_index_artifact(artifact, sink)
+    index_artifact = sink.getvalue()
+    media_sha256 = _payload_sha256(str(local), storage_profile)
     result.update(
         video_id=make_video_id(location),
         media_location=location,
         source_session_id=session_id,
         camera_key=camera_key,
         session_camera_id=make_session_camera_id(session_id, camera_key),
-        moov_location=moov_location,
+        index_location=f"{location}.index.arrow",
         alignment_timestamps_ns=alignment_timestamps_ns,
         source_timestamps_ns=source_timestamps_ns,
         media_sha256=media_sha256,
-        moov_sha256=moov_sha256,
+        index_artifact_sha256=hashlib.sha256(index_artifact).hexdigest(),
         split_contract_digest=split_contract_digest,
     )
     table = result_table(result, schema=OUTPUT_INDEX_SCHEMA)
@@ -179,14 +188,14 @@ def prepare_output_index(  # noqa: PLR0913 -- one encoded output and its two clo
         raise ValueError(msg)
     require_strictly_increasing("alignment_timestamps_ns", alignment_timestamps_ns)
     require_nondecreasing("source_timestamps_ns", source_timestamps_ns)
-    return table.select(OUTPUT_INDEX_SCHEMA.names).cast(OUTPUT_INDEX_SCHEMA), moov
+    return table.select(OUTPUT_INDEX_SCHEMA.names).cast(OUTPUT_INDEX_SCHEMA), index_artifact
 
 
 def publish_prepared_output_index(
     table: pa.Table,
     *,
     media: bytes | Path,
-    moov: bytes | Path,
+    index_artifact: bytes,
     storage_profile: str,
     client: StorageClient | None = None,
 ) -> dict[str, Any]:
@@ -198,7 +207,7 @@ def publish_prepared_output_index(
     destination = row["media_location"]
     uri = output_index_uri(destination)
     for target, payload, expected_sha256 in (
-        (row["moov_location"], moov, row["moov_sha256"]),
+        (row["index_location"], index_artifact, row["index_artifact_sha256"]),
         (destination, media, row["media_sha256"]),
     ):
         actual_sha256 = (

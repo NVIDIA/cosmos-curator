@@ -451,7 +451,7 @@ class Mp4Metadata:
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> Self:
-        """Build from one real ``VIDEO_METADATA_SCHEMA`` row (e.g. ``read_video_record``'s metadata row)."""
+        """Build from one real ``VIDEO_METADATA_SCHEMA`` row (e.g. an index artifact's metadata)."""
         return cls(**{field.name: row[field.name] for field in attrs.fields(cls)})
 
     @classmethod

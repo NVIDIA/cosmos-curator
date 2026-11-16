@@ -68,7 +68,6 @@ def test_resolves_a_minimal_uris_config(tmp_path: pathlib.Path) -> None:
     assert resolved.execution.skip_known_failures is True
     assert resolved.execution.videos_per_fragment == 1_000
     assert resolved.execution.progress is False
-    assert resolved.execution.skip_existing_sidecars is True
     assert resolved.execution.chunk_bytes == 64 * 1024 * 1024
     assert resolved.execution.no_progress_timeout_s == 3600.0
 
@@ -86,16 +85,16 @@ def test_resolves_a_minimal_path_prefix_config(tmp_path: pathlib.Path) -> None:
     assert resolved.input.limit is None
 
 
-def test_output_derives_frames_moov_moof_and_error_locations(tmp_path: pathlib.Path) -> None:
-    """All fixed output locations derive from output.path -- not separately configured."""
+def test_output_derives_manifest_error_and_default_index_locations(tmp_path: pathlib.Path) -> None:
+    """Fixed output locations derive from output.path; artifacts default to a separate root beneath it."""
     path = _write(tmp_path, _MINIMAL_URIS_CONFIG)
 
     resolved = config.resolve_config(path)
 
     assert resolved.output.manifest_lance_uri == "s3://bucket/mp4-index/manifest.lance"
-    assert resolved.output.moov_sidecar_root == "s3://bucket/mp4-index/moov"
-    assert resolved.output.moof_table_root == "s3://bucket/mp4-index/moof"
     assert resolved.output.errors_lance_uri == "s3://bucket/mp4-index/errors.lance"
+    assert resolved.output.index_placement.mode == "separate_root"
+    assert resolved.output.index_root == "s3://bucket/mp4-index/index"
 
 
 def test_output_derivation_works_for_a_local_path(tmp_path: pathlib.Path) -> None:
@@ -106,9 +105,8 @@ def test_output_derivation_works_for_a_local_path(tmp_path: pathlib.Path) -> Non
     resolved = config.resolve_config(path)
 
     assert resolved.output.manifest_lance_uri == "/data/mp4-index/manifest.lance"
-    assert resolved.output.moov_sidecar_root == "/data/mp4-index/moov"
-    assert resolved.output.moof_table_root == "/data/mp4-index/moof"
     assert resolved.output.errors_lance_uri == "/data/mp4-index/errors.lance"
+    assert resolved.output.index_root == "/data/mp4-index/index"
 
 
 def test_limit_override_resolves(tmp_path: pathlib.Path) -> None:
@@ -224,14 +222,40 @@ def test_session_id_path_depth_override_resolves(tmp_path: pathlib.Path) -> None
     assert resolved.execution.session_id_path_depth == 3
 
 
-def test_skip_existing_sidecars_override_resolves(tmp_path: pathlib.Path) -> None:
-    """The caching guard can be turned off to force a full re-extraction and re-index."""
-    payload = {**_MINIMAL_URIS_CONFIG, "execution": {"skip_existing_sidecars": False}}
-    path = _write(tmp_path, payload)
+@pytest.mark.parametrize(
+    ("placement", "expected_root"),
+    [
+        ({"root": "s3://other/artifacts/"}, "s3://other/artifacts"),
+        ({"mode": "beside_source", "optional_path": "derived/mp4-index"}, None),
+    ],
+)
+def test_index_placement_resolves(tmp_path: pathlib.Path, placement: dict[str, str], expected_root: str | None) -> None:
+    """A separate root may be set explicitly; beside-source has no single root."""
+    payload = {**_MINIMAL_URIS_CONFIG, "output": {"path": "s3://bucket/mp4-index", "index_placement": placement}}
 
-    resolved = config.resolve_config(path)
+    resolved = config.resolve_config(_write(tmp_path, payload))
 
-    assert resolved.execution.skip_existing_sidecars is False
+    assert resolved.output.index_root == expected_root
+    assert resolved.output.index_placement.optional_path == placement.get("optional_path")
+
+
+@pytest.mark.parametrize(
+    "placement",
+    [
+        {"mode": "beside_source", "root": "s3://other/artifacts"},
+        {"optional_path": "/absolute"},
+        {"optional_path": "../escape"},
+        {"optional_path": "trailing/"},
+        {"optional_path": "s3://bucket/key"},
+        {"mode": "elsewhere"},
+    ],
+)
+def test_rejects_invalid_index_placement(tmp_path: pathlib.Path, placement: dict[str, str]) -> None:
+    """A root only applies to a separate root; optional_path is a plain relative path."""
+    payload = {**_MINIMAL_URIS_CONFIG, "output": {"path": "s3://bucket/mp4-index", "index_placement": placement}}
+
+    with pytest.raises(pydantic.ValidationError):
+        config.resolve_config(_write(tmp_path, payload))
 
 
 def test_rejects_a_chunk_bytes_below_one(tmp_path: pathlib.Path) -> None:
@@ -428,14 +452,45 @@ def test_extraction_contract_id_changes_with_session_id_path_depth(tmp_path: pat
 
 
 def test_extraction_contract_id_is_unaffected_by_execution_tuning(tmp_path: pathlib.Path) -> None:
-    """chunk_bytes/skip_existing_sidecars/actor sizing never change the output -- must not change the contract id."""
+    """chunk_bytes/actor sizing never change the output -- must not change the contract id."""
     default_tuning = config.resolve_config(_write(tmp_path, _MINIMAL_URIS_CONFIG, "a.yaml"))
     retuned_payload = {
         **_MINIMAL_URIS_CONFIG,
-        "execution": {"chunk_bytes": 2048, "min_actors": 5, "skip_existing_sidecars": False, "progress": True},
+        "execution": {"chunk_bytes": 2048, "min_actors": 5, "progress": True},
     }
     retuned = config.resolve_config(_write(tmp_path, retuned_payload, "b.yaml"))
 
     assert default_tuning.extraction_contract_id(indexer=INDEXER_PYAV) == retuned.extraction_contract_id(
         indexer=INDEXER_PYAV
+    )
+
+
+def test_artifact_contract_excludes_identity_and_placement(tmp_path: pathlib.Path) -> None:
+    """Session depth and placement change Lance identity or locations, never an artifact's content."""
+    depth_3_payload = {
+        **_MINIMAL_URIS_CONFIG,
+        "output": {"path": "s3://bucket/elsewhere", "index_placement": {"optional_path": "v2"}},
+        "execution": {"session_id_path_depth": 3},
+    }
+    default = config.resolve_config(_write(tmp_path, _MINIMAL_URIS_CONFIG, "a.yaml"))
+    changed = config.resolve_config(_write(tmp_path, depth_3_payload, "b.yaml"))
+
+    assert default.artifact_contract(indexer=INDEXER_PYAV) == changed.artifact_contract(indexer=INDEXER_PYAV)
+    assert default.artifact_contract(indexer=INDEXER_PYAV) == {
+        "kind": "mp4-index",
+        "format_version": 1,
+        "extraction_version": 2,
+        "indexer": INDEXER_PYAV,
+        "container_kind": "nonfragmented",
+    }
+    assert default.artifact_contract(indexer=INDEXER_PYAV) != default.artifact_contract(indexer=INDEXER_BOX_WALKER)
+
+
+def test_artifact_contract_separates_recipes_sharing_an_indexer(tmp_path: pathlib.Path) -> None:
+    """Two recipes that both use the box walker can join different frame columns, so neither reuses the other's."""
+    mp4_index = config.resolve_config(_write(tmp_path, _MINIMAL_URIS_CONFIG))
+    other_recipe = config.Mp4IndexRunConfig.model_validate({**mp4_index.model_dump(), "kind": "other-recipe"})
+
+    assert mp4_index.artifact_contract(indexer=INDEXER_BOX_WALKER) != other_recipe.artifact_contract(
+        indexer=INDEXER_BOX_WALKER
     )

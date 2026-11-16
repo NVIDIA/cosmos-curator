@@ -16,6 +16,7 @@
 """Ray Data entry point for the ``mp4-index`` recipe -- the only module here allowed to import Ray."""
 
 import os
+import uuid
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -40,12 +41,42 @@ from cosmos_curator.next.recipes.mp4_index.contracts import (
 )
 from cosmos_curator.next.recipes.mp4_index.discovery import resolve_input_selection
 from cosmos_curator.next.recipes.mp4_index.processing import Mp4ExtensionFactory, _ProcessOneVideo, indexer_for
+from cosmos_curator.next.utils.storage import remove_object, write_media
 
 _BYTES_PER_GIB = 1024**3
+
+# Says whose it is, so an operator who finds a leftover knows it is safe to remove. Unique per
+# attempt, because two runs may probe the same root at once and neither may delete the other's.
+_WRITE_PROBE_PREFIX = ".mp4-index-preflight"
 
 
 class SessionCameraIdCollisionError(ValueError):
     """Two distinct video_ids derive the same (source_session_id, camera_key)."""
+
+
+class IndexRootNotWritableError(RuntimeError):
+    """The separate index artifact root refused a probe write."""
+
+
+def _require_writable_index_root(config: Mp4IndexRunConfig) -> None:
+    """Write and remove a probe under the separate artifact root; beside-source runs have no single root.
+
+    A failure to remove the probe is logged rather than raised: the write already proved what this checks.
+    """
+    root = config.output.index_root
+    if root is None:
+        return
+    probe = f"{root.rstrip('/')}/{_WRITE_PROBE_PREFIX}-{uuid.uuid4().hex}"
+    storage_profile = config.execution.storage_profile
+    try:
+        write_media(probe, b"", storage_profile=storage_profile)
+    except Exception as exc:
+        msg = f"{config.kind}: cannot write index artifacts under output.index_placement root {root}: {exc}"
+        raise IndexRootNotWritableError(msg) from exc
+    try:
+        remove_object(probe, storage_profile=storage_profile)
+    except Exception as exc:  # noqa: BLE001 -- the write already proved what this checks
+        logger.warning("{}: left a write probe behind at {}: {!r}", config.kind, probe, exc)
 
 
 def _check_no_session_camera_id_collisions(
@@ -288,11 +319,13 @@ def _run_manifest(
 
 
 def run_config(config: ResolvedMp4IndexConfig) -> dict[str, Any]:
-    """Discover, reconcile against already-indexed work, extract (with caching), index, and publish.
+    """Discover, reconcile against already-indexed work, extract or reuse index artifacts, and publish.
 
     Raises:
+        IndexRootNotWritableError: see that class's own docstring.
         SessionCameraIdCollisionError: see that class's own docstring.
 
     """
+    _require_writable_index_root(config)
     rows = discover_rows(config.input, storage_profile=config.execution.storage_profile, log_prefix=config.kind)
     return _run_manifest(rows, config)

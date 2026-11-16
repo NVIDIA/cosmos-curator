@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cosmos_curator.core.sensors.mp4.index_artifact import FORMAT_VERSION as INDEX_ARTIFACT_FORMAT_VERSION
 from cosmos_curator.next.core.config import apply_dotted_overrides
 from cosmos_curator.next.recipes.mp4_index.contracts import KIND, Indexer
 from cosmos_curator.next.utils.identity import canonical_digest
@@ -36,6 +37,10 @@ _YAML_SUFFIXES = frozenset({".yaml", ".yml"})
 SchemaVersion = Literal[1]
 Mp4IndexKind = Literal["mp4-index"]
 ContainerKind = Literal["fragmented", "nonfragmented"]
+IndexPlacementMode = Literal["separate_root", "beside_source"]
+
+#: Bumped manually when extraction semantics change.
+_EXTRACTION_VERSION = 2
 
 
 def _join(root: str, name: str) -> str:
@@ -113,14 +118,65 @@ class Mp4IndexInputConfig(BaseModel):
         return self
 
 
+class Mp4IndexPlacementConfig(BaseModel):
+    """Where each video's index artifact is written: ``{root}/{session}/{optional_path}/{below session}``."""
+
+    model_config = _MODEL_CONFIG
+
+    mode: IndexPlacementMode = Field(
+        default="separate_root",
+        description=(
+            "separate_root writes under root, mirroring sessions; beside_source writes into each "
+            "source's own tree and needs write access there."
+        ),
+    )
+    root: str | None = Field(
+        default=None,
+        min_length=1,
+        description="separate_root only: artifact root, or null for {output.path}/index.",
+        examples=["s3://example-bucket/mp4-index-artifacts"],
+    )
+    optional_path: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Relative path inserted below each session directory, e.g. derived/mp4-index.",
+        examples=["derived/mp4-index"],
+    )
+
+    @field_validator("root")
+    @classmethod
+    def _validate_root(cls, root: str | None) -> str | None:
+        return None if root is None else normalize_location(root)
+
+    @field_validator("optional_path")
+    @classmethod
+    def _validate_optional_path(cls, optional_path: str | None) -> str | None:
+        if optional_path is None:
+            return None
+        segments = optional_path.split("/")
+        if any(segment in ("", ".", "..") for segment in segments) or "://" in optional_path:
+            msg = "optional_path must be a relative path of non-empty segments, without '.', '..', or a scheme"
+            raise ValueError(msg)
+        return optional_path
+
+    @model_validator(mode="after")
+    def _validate_mode(self) -> Self:
+        if self.mode == "beside_source" and self.root is not None:
+            msg = "output.index_placement.root is only meaningful with mode separate_root"
+            raise ValueError(msg)
+        return self
+
+
 class Mp4IndexOutputConfig(BaseModel):
-    """Canonical datasets and raw-box cache paths under one output root."""
+    """Canonical datasets under one output root, and where index artifacts are placed."""
 
     model_config = _MODEL_CONFIG
 
     path: str = Field(
-        min_length=1, description="Root that will contain manifest.lance, errors.lance, and raw moov/moof caches."
+        min_length=1,
+        description="Root that will contain manifest.lance, errors.lance, and, by default, index artifacts.",
     )
+    index_placement: Mp4IndexPlacementConfig = Field(default_factory=Mp4IndexPlacementConfig)
 
     @property
     def manifest_lance_uri(self) -> str:
@@ -128,19 +184,16 @@ class Mp4IndexOutputConfig(BaseModel):
         return _join(self.path, "manifest.lance")
 
     @property
-    def moov_sidecar_root(self) -> str:
-        """``{path}/moov``."""
-        return _join(self.path, "moov")
-
-    @property
-    def moof_table_root(self) -> str:
-        """``{path}/moof``."""
-        return _join(self.path, "moof")
-
-    @property
     def errors_lance_uri(self) -> str:
         """``{path}/errors.lance``."""
         return _join(self.path, "errors.lance")
+
+    @property
+    def index_root(self) -> str | None:
+        """The separate artifact root (default ``{path}/index``), or ``None`` beside the source."""
+        if self.index_placement.mode == "beside_source":
+            return None
+        return self.index_placement.root or _join(self.path, "index")
 
     @field_validator("path")
     @classmethod
@@ -173,7 +226,7 @@ class Mp4IndexExecutionConfig(BaseModel):
     storage_profile: str = Field(
         default="default",
         min_length=1,
-        description="Profile name used to build the storage client for reading moov/moof-table sidecars.",
+        description="Profile name used to build storage clients for sources, index artifacts, and Lance datasets.",
     )
     min_actors: int = Field(
         default=2,
@@ -208,20 +261,12 @@ class Mp4IndexExecutionConfig(BaseModel):
         ),
     )
     progress: bool = Field(default=False, description="Draw Ray Data progress bars. Off by default.")
-    skip_existing_sidecars: bool = Field(
-        default=True,
-        description=(
-            "Caching guard for moov/moof sidecars. Off forces a full re-extraction of every "
-            "candidate; metadata and frame indexes are rebuilt into Lance records for uncommitted videos."
-        ),
-    )
     chunk_bytes: int = Field(
         default=64 * 1024 * 1024,
         ge=1,
         description=(
             "Bytes fetched per request while walking a fragmented file for moof boxes. Only "
-            "exercised when input.container_kind == 'fragmented' and the moof sidecar is not "
-            "already cached."
+            "exercised when input.container_kind == 'fragmented' and no reusable index artifact exists."
         ),
     )
     no_progress_timeout_s: float = Field(
@@ -263,19 +308,30 @@ class Mp4IndexRunConfig(BaseModel):
         """Render JSON Schema using this recipe's concrete model."""
         return json.dumps(cls.model_json_schema(), indent=indent, ensure_ascii=False) + "\n"
 
-    def extraction_contract(self, *, indexer: Indexer) -> dict[str, object]:
-        """Describe extraction-time output semantics, independently of execution tuning.
+    def artifact_contract(self, *, indexer: Indexer) -> dict[str, object]:
+        """Describe what determines an index artifact's content for identical input bytes.
 
-        Only fields that change what gets extracted/written for identical input bytes belong
-        here -- read-time-only interpretation behavior and execution-only tuning are both
-        excluded, since neither changes the output. *indexer* is ``INDEXER_PYAV`` or
-        ``INDEXER_BOX_WALKER``, whose timestamps and metadata can differ for the same file.
+        Embedded in every artifact. Identity, placement, and execution tuning are excluded, since
+        none changes the artifact. *indexer* is ``INDEXER_PYAV`` or ``INDEXER_BOX_WALKER``, whose
+        timestamps and metadata can differ for the same file. ``kind`` separates recipes that share
+        an indexer but produce different frame columns, so one never reuses another's artifact.
         """
         return {
             "kind": self.kind,
-            "extraction_version": 2,  # bumped manually when extraction semantics change
+            "format_version": INDEX_ARTIFACT_FORMAT_VERSION,
+            "extraction_version": _EXTRACTION_VERSION,
             "indexer": indexer,
             "container_kind": self.input.container_kind,
+        }
+
+    def extraction_contract(self, *, indexer: Indexer) -> dict[str, object]:
+        """Describe extraction-time manifest semantics, independently of execution tuning.
+
+        The artifact contract plus ``session_id_path_depth``, which changes the manifest's
+        identity columns for identical input bytes.
+        """
+        return {
+            **self.artifact_contract(indexer=indexer),
             "session_id_path_depth": self.execution.session_id_path_depth,
         }
 
@@ -301,6 +357,8 @@ _TEMPLATE_PREAMBLE = """\
 # All supported settings and their defaults are shown. Unchanged settings may be removed.
 # To discover a prefix recursively instead, replace `uris` with `path_prefix` + `globs`
 # (e.g. `path_prefix: s3://example-bucket/raw`, `globs: ["unit-*/*.mp4"]`).
+# Index artifacts go under `{output.path}/index` unless `output.index_placement` sets `root`, or
+# `mode: beside_source` writes them into each source's tree (`optional_path` nests them below each session).
 """
 
 
@@ -347,9 +405,9 @@ def config_template_payload() -> dict[str, Any]:
     return {
         "kind": KIND,
         "description": (
-            "Discover source video files and build complete per-video metadata/frame-index Lance records for "
-            "either fragmented or non-fragmented MP4s, extracting moov/moof directly (with a "
-            "caching guard that skips already-extracted videos)."
+            "Discover source video files, write one index artifact (metadata, frame index, moov/moof) per "
+            "fragmented or non-fragmented MP4, reusing a current artifact, and publish per-video summaries "
+            "and artifact locations to Lance."
         ),
         "required_fields": [
             {"path": "schema_version", "example": 1},

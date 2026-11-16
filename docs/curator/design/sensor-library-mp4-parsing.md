@@ -143,9 +143,9 @@ fragmented sources too, since `moov` alone describes the decoder.
 
 The `moov` comes from one of three places:
 
-- **Supplied by the caller**, as `StreamingCameraSensor(..., moov_bytes=...)`. The mp4-index manifest
-  stores it as a sidecar, which `Mp4IndexLookup.require_indexed_video_for()` reads, returning the
-  record and `moov` as an `IndexedVideo`. Decoding then reads the source only at packet byte ranges.
+- **Supplied by the caller**, as `StreamingCameraSensor(..., moov_bytes=...)`. An mp4-index artifact
+  stores it beside the frame index; `read_index_artifact(...).indexed_video()`, which
+  `Mp4IndexLookup.require_indexed_video_for()` uses, returns both as an `IndexedVideo`. Decoding then reads the source only at packet byte ranges.
 - **Kept from the sensor's own indexing.** `index_video()` returns the same `IndexedVideo`: metadata,
   a frame index, and the `moov` it read them from. A sensor built without metadata and a frame index
   indexes the source this way and hands that `moov` to its decoder.
@@ -348,7 +348,8 @@ and as its cause. Callers decide whether that exception represents invalid sourc
 | `box_traversal.py` | Scoped child scans, UUID dispatch, and location context |
 | `byte_range.py`, `box_locate.py` | Range-fetch contract and `moov` location strategies |
 | `box_layout.py` | Boxes-only layout of extracted `moov` and `moof` boxes, opened by libav in place of the source |
-| `moof_walk.py`, `moof_schema.py` | Sequential fragment extraction and the Arrow schema for caching fragment bytes and offsets |
+| `moof_walk.py` | Sequential fragment extraction |
+| `index_artifact.py` | Single-row Arrow IPC index artifact: frame, metadata, and moof schemas; bytes/stream reader and writer |
 | `moov_track.py` | `VideoTrack`, track headers, sample descriptions, and composition-offset runs |
 | `moov.py` | Nonfragmented sample-table parsing |
 | `fragment_table.py` | Fragmented sample-index assembly |
