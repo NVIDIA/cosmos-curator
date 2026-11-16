@@ -21,7 +21,9 @@ from typing import cast
 
 import numpy as np
 import numpy.typing as npt
+from foxglove_schemas_protobuf.LocationFix_pb2 import LocationFix
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+from google.protobuf.descriptor import FileDescriptor
 from google.protobuf.message import Message
 from mcap.writer import CompressionType, Writer
 
@@ -147,6 +149,63 @@ def write_protobuf_mcap(
                 sequence=sequence,
             )
         writer.finish()  # type: ignore[no-untyped-call]
+
+
+@dataclass(frozen=True)
+class GpsFix:
+    """One synthetic ``foxglove.LocationFix`` message and the MCAP log time it is written at.
+
+    ``sensor_time_ns`` defaults to ``log_time_ns``, which is how a healthy converter
+    writes them; set it apart to write a clock disagreement.
+    """
+
+    log_time_ns: int
+    latitude: float = 37.4
+    longitude: float = -122.26
+    altitude: float = 150.0
+    sensor_time_ns: int | None = None
+    metadata: tuple[tuple[str, str], ...] = ()
+
+
+def location_fix_descriptor_set() -> descriptor_pb2.FileDescriptorSet:
+    """Build ``foxglove.LocationFix``'s descriptor closure, as a recorder embeds it."""
+    descriptor_set = descriptor_pb2.FileDescriptorSet()
+    added: set[str] = set()
+
+    def _add(file_descriptor: FileDescriptor) -> None:
+        if file_descriptor.name in added:
+            return
+        for dependency in file_descriptor.dependencies:
+            _add(dependency)
+        file_descriptor.CopyToProto(descriptor_set.file.add())
+        added.add(file_descriptor.name)
+
+    _add(LocationFix.DESCRIPTOR.file)
+    return descriptor_set
+
+
+def write_location_fix_mcap(
+    path: Path, fixes: list[GpsFix], *, topic: str = "/gps", chunk_size: int = 1_048_576
+) -> Path:
+    """Write ``fixes`` as one ``foxglove.LocationFix`` MCAP channel, in the order given."""
+    samples = []
+    for fix in fixes:
+        message = LocationFix(latitude=fix.latitude, longitude=fix.longitude, altitude=fix.altitude)
+        sensor_time_ns = fix.log_time_ns if fix.sensor_time_ns is None else fix.sensor_time_ns
+        message.timestamp.seconds, message.timestamp.nanos = divmod(sensor_time_ns, 1_000_000_000)
+        for key, value in fix.metadata:
+            message.metadata.add(key=key, value=value)
+        samples.append(McapSample(log_time_ns=fix.log_time_ns, data=message.SerializeToString()))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_protobuf_mcap(
+        path,
+        samples,
+        topic=topic,
+        schema_name="foxglove.LocationFix",
+        schema_data=location_fix_descriptor_set().SerializeToString(),
+        chunk_size=chunk_size,
+    )
+    return path
 
 
 def one_window_spec(start_ns: int, exclusive_end_ns: int) -> SamplingSpec:

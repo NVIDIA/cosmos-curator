@@ -15,11 +15,14 @@
 
 """Strict config and deterministic resolution for Curator Next ``data-integrity``.
 
-Four blocks, split by what they decide rather than by what they configure:
+Four blocks, split by what they decide rather than by what they configure, plus one
+optional block per non-camera sensor:
 
 * ``input`` -- which sessions the run covers.
 * ``checks`` -- what the verdicts mean. Every field here reaches a measurement or a
   threshold, so changing one changes what the stored rows say.
+* ``gps`` -- whether each session's GPS recording is checked too, and how to find and
+  judge it. Absent means cameras only, as before.
 * ``output`` -- where the rows land.
 * ``execution`` -- credentials and concurrency. Nothing here changes a verdict, which
   is why ``session_concurrency`` sits beside ``s3_profile_name`` rather than in
@@ -199,9 +202,10 @@ class DataIntegrityChecksConfig(BaseModel):
         gt=0.0,
         allow_inf_nan=False,
         description=(
-            "Expected sample rate for every stream. Null takes each stream's own nominal rate, "
+            "Expected sample rate for every camera stream. Null takes each stream's own nominal rate, "
             "which is the right default across a heterogeneous dataset; where a container reports "
-            "none, the rate, gap and jitter metrics come back undefined for that stream."
+            "none, the rate, gap and jitter metrics come back undefined for that stream. GPS streams "
+            "use gps.expected_hz instead."
         ),
     )
     batch_size: int = Field(
@@ -237,6 +241,46 @@ class DataIntegrityChecksConfig(BaseModel):
             msg = f"camera_alignment_fields lists a field more than once: {list(fields)}"
             raise ValueError(msg)
         return fields
+
+
+class GpsConfig(BaseModel):
+    """Check each session's GPS recording (an MCAP topic of ``foxglove.LocationFix``) alongside its cameras."""
+
+    model_config = _MODEL_CONFIG
+
+    globs: tuple[str, ...] = Field(
+        min_length=1,
+        description=(
+            "Globs, relative to each session, naming its GPS MCAP files. Matched independently of "
+            "input.stream_globs and not counted toward input.limit. A session with cameras needs at "
+            "least one match; with none it gets an errored GPS stream and reports ERROR."
+        ),
+        examples=[["recorder-*/gps.mcap"]],
+    )
+    topic: str = Field(
+        default="/gps",
+        min_length=1,
+        description="MCAP topic holding the GPS messages.",
+    )
+    expected_hz: float = Field(
+        default=1.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Expected GPS fix rate, which the rate, gap and jitter metrics are judged against.",
+    )
+
+    @field_validator("globs", mode="before")
+    @classmethod
+    def _coerce_globs(cls, value: object) -> object:
+        return tuple(value) if isinstance(value, list) else value
+
+    @field_validator("globs")
+    @classmethod
+    def _reject_blank_globs(cls, globs: tuple[str, ...]) -> tuple[str, ...]:
+        if any(not glob.strip() for glob in globs):
+            msg = "gps.globs entries must be non-empty"
+            raise ValueError(msg)
+        return globs
 
 
 class DataIntegrityOutputConfig(BaseModel):
@@ -381,6 +425,10 @@ class ResolvedDataIntegrityConfig(BaseModel):
     # must name a store; ``pipeline_kind`` enforces that rather than this model.
     output: DataIntegrityOutputConfig = Field(default_factory=DataIntegrityOutputConfig)
     execution: DataIntegrityExecutionConfig = Field(default_factory=DataIntegrityExecutionConfig)
+    gps: GpsConfig | None = Field(
+        default=None,
+        description="Also check each session's GPS recording; null checks cameras only.",
+    )
 
 
 _TEMPLATE_BASE: dict[str, Any] = {
@@ -401,6 +449,9 @@ _TEMPLATE_PREAMBLE = """\
 # `checks.camera_alignment_fields` defaults to [eof_ns]: a stream with no recorder EOF clock
 # (no usable mp4-index row with eof_ns) is recorded as an error.
 # Use [eof_ns, edited_pts_ns] to measure such streams on container PTS instead.
+# `gps` is null (cameras only). To check GPS, set e.g. `gps: {globs: [recorder-*/gps.mcap]}`,
+# or `--set 'gps={globs: [recorder-*/gps.mcap]}'` (a dotted `gps.globs` cannot descend into null).
+# A session with cameras but no matching GPS file errors.
 """
 
 

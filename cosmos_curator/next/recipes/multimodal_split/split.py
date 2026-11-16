@@ -25,7 +25,6 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-import cosmos_curator.core.sensors as cosmos_sensors
 from cosmos_curator.core.sensors.alignment.gps import align_gps
 from cosmos_curator.core.sensors.data.gps_data import GpsData
 from cosmos_curator.core.sensors.data.streaming_camera_data import StreamingCameraData
@@ -36,7 +35,11 @@ from cosmos_curator.core.sensors.sampling.policy import (
     NearestTimestampPolicy,
 )
 from cosmos_curator.core.sensors.sampling.spec import SamplingSpec
-from cosmos_curator.core.sensors.sensors.gps_sensor import GpsSensor
+from cosmos_curator.core.sensors.sensors.gps_sensor import (
+    FOXGLOVE_LOCATION_FIX_MAPPING_PATH,
+    FOXGLOVE_LOCATION_FIX_SCHEMA_NAME,
+    GpsSensor,
+)
 from cosmos_curator.core.sensors.utils.validation import require_strictly_increasing
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split.config import (
@@ -52,11 +55,6 @@ from cosmos_curator.next.recipes.multimodal_split.grids import sampling_grid_ns,
 from cosmos_curator.next.recipes.multimodal_split.mcap_streams import McapSpanWriter, SpanCut
 from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError, write_clip_manifest
 from cosmos_curator.next.recipes.multimodal_split.setup import EpisodeSetup
-
-_GPS_SCHEMA_NAME = "foxglove.LocationFix"
-_GPS_PROTOBUF_MAPPING = (
-    Path(cosmos_sensors.__file__).parent / "examples" / "foxglove_location_fix_protobuf_mapping.yaml"
-)
 
 
 def gps_policy(sensor: MultimodalSplitSensorConfig) -> GpsSamplingPolicy:
@@ -74,8 +72,8 @@ def read_gps_payload(payload: bytes, sensor: MultimodalSplitSensorConfig) -> tup
         decoded = GpsSensor(
             io.BytesIO(payload),
             topic=writer.topic,
-            schema_name=_GPS_SCHEMA_NAME,
-            protobuf_mapping=_GPS_PROTOBUF_MAPPING,
+            schema_name=FOXGLOVE_LOCATION_FIX_SCHEMA_NAME,
+            protobuf_mapping=FOXGLOVE_LOCATION_FIX_MAPPING_PATH,
         ).read_all()
         require_strictly_increasing("GPS source align_timestamps_ns", decoded.align_timestamps_ns)
     except ValueError as error:

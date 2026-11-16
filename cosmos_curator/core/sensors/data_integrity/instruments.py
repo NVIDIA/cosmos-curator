@@ -419,15 +419,26 @@ _SENSOR_OVERLAP_SPEC = InstrumentSpec(
     margin_is_int=False,
 )
 
-#: Every per-stream metric, in report order: the timeline's own correctness first, then
-#: the three checks that need a rate to judge, then the codec-level flag.
-INSTRUMENTS: tuple[InstrumentSpec, ...] = (
+#: The metrics a camera stream runs, in report order: the timeline's own correctness
+#: first, then the three checks that need a rate to judge, then the codec-level flag.
+CAMERA_INSTRUMENTS: tuple[InstrumentSpec, ...] = (
     _ORDERING_SPEC,
     _RATE_SPEC,
     _GAP_SPEC,
     _JITTER_SPEC,
     _REORDERING_SPEC,
 )
+
+#: The metrics a GPS stream runs: the timing metrics, without the codec-level flag.
+GPS_INSTRUMENTS: tuple[InstrumentSpec, ...] = (
+    _ORDERING_SPEC,
+    _RATE_SPEC,
+    _GAP_SPEC,
+    _JITTER_SPEC,
+)
+
+#: Every per-stream metric of any sensor type, for the store and re-evaluation.
+INSTRUMENTS: tuple[InstrumentSpec, ...] = tuple(dict.fromkeys((*CAMERA_INSTRUMENTS, *GPS_INSTRUMENTS)))
 
 #: Every session-grain metric, whose subject is a whole session rather than one stream.
 #:

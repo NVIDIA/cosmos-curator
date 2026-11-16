@@ -402,6 +402,7 @@ azure-identity = "*"
 azure-storage-blob = "*"
 boto3 = "*"
 loguru = "*"
+mcap = ">=1.3.1,<2.0.0" # GPS streams are MCAP; keep in step with `core`
 numpy = ">2,<2.3" # OpenCV requires >=2; numba 0.61.x requires <2.3
 pyarrow = ">=23.0.1" # CVE-2026-25087: require patched Arrow floor
 pydantic = ">=2.12,<3"
@@ -411,6 +412,7 @@ tqdm = "*"
 
 [feature.di.pypi-dependencies]
 pylance = ">=14.0.2,<15.0.0" # conda-forge package is too old; keep in step with `core`
+protobuf = "*" # GPS messages are protobuf; from PyPI as in `core`, which gets it via foxglove-schemas-protobuf
 
 [feature.di.tasks]
 # Run from the project root, which is where pixi puts you: `python -m` adds the working

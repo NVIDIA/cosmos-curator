@@ -31,6 +31,7 @@ import sys
 import threading
 from collections.abc import Callable
 
+import attrs
 import pytest
 import yaml
 
@@ -699,6 +700,28 @@ def test_perf_profile_reports_each_stream_and_the_session_around_them(
     assert "render_ms" in err
     assert "total_ms" in err
     assert "stream_concurrency = 1" in err
+
+
+def test_perf_profile_shows_a_gps_stream_by_topic_rather_than_codec(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config: Callable[..., list[str]]
+) -> None:
+    """GPS has no codec or reordering flag to show."""
+    gps = attrs.evolve(
+        _stream("g", CheckStatus.PASS), selector_type="mcap_topic", selector_value="/gps", sensor_type="gps"
+    )
+
+    def _run(_session_path: str, **kwargs: object) -> SessionReport:
+        stats = kwargs["stats"]
+        assert isinstance(stats, dict)
+        stats["g"] = {"sensor_init_ms": 1.0, "stream_ms": 2.0, "evaluate_ms": 3.0}
+        return SessionReport("s", [gps])
+
+    monkeypatch.setattr(session_cli, "run_session", _run)
+    assert session_cli.main([*config(), "--perf-profile"]) == PASS_EXIT_CODE
+
+    err = capsys.readouterr().err
+    assert "topic          = /gps" in err
+    assert "codec" not in err
 
 
 def test_perf_profile_says_when_the_phases_cannot_be_added_up(

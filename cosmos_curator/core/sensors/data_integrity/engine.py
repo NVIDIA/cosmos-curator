@@ -36,12 +36,12 @@ aggregation live with the callers.
 
 import math
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Protocol
 
 from cosmos_curator.core.sensors.data_integrity.instruments import (
+    CAMERA_INSTRUMENTS,
     DEFAULT_THRESHOLDS,
-    INSTRUMENTS,
     NAME_GAP,
     NAME_JITTER,
     NAME_ORDERING,
@@ -50,6 +50,7 @@ from cosmos_curator.core.sensors.data_integrity.instruments import (
     NAME_SENSOR_OVERLAP,
     NAME_SENSOR_SPREAD,
     SESSION_INSTRUMENTS,
+    InstrumentSpec,
     Thresholds,
     evaluate_metric,
 )
@@ -221,15 +222,16 @@ class _MetricInstrument(Protocol):  # pragma: no cover
         ...
 
 
-def run_metrics(
+def run_metrics(  # noqa: PLR0913 -- the sensor plus one keyword per engine setting
     sensor: IntegritySensor,
     *,
     expected_hz: float | None,
     thresholds: Thresholds = DEFAULT_THRESHOLDS,
     batch_size: int = 0,
     stats: dict[str, float] | None = None,
+    instruments: Sequence[InstrumentSpec] = CAMERA_INSTRUMENTS,
 ) -> tuple[list[CheckResult], VideoInfo, ResolvedConfig]:
-    """Run every data-integrity metric over one open sensor and evaluate them.
+    """Run ``instruments`` over one open sensor and evaluate them.
 
     Streams the sensor's timestamps once (``stream_timestamps(batch_size)``),
     folding them into the ordering / rate / gap / jitter instruments, records the
@@ -249,10 +251,11 @@ def run_metrics(
             kernel guarantees the streaming result matches the one-shot result.
         stats: optional out-parameter; when provided, ``stream_ms`` and
             ``evaluate_ms`` wall-clock phase timings (milliseconds) are recorded.
+        instruments: metrics to report, in order; defaults to the camera set.
 
     Returns:
-        ``(results, video_info, resolved_cfg)`` with ``results`` in the fixed
-        metric order (ordering, rate, gap, jitter, reordering).
+        ``(results, video_info, resolved_cfg)`` with ``results`` in ``instruments``
+        order (by default ordering, rate, gap, jitter, reordering).
 
     Raises:
         ValueError: if ``expected_hz`` or ``batch_size`` is invalid (see
@@ -274,7 +277,9 @@ def run_metrics(
         for metric in timestamp_driven:
             metric.update(timestamps_ns=window)
     reordering = FrameReorderingPresentMetric()
-    reordering.update(has_reordering=sensor.has_bframes)
+    # A non-video sensor has no reordering flag; the metric stays undefined.
+    if sensor.has_bframes is not None:
+        reordering.update(has_reordering=sensor.has_bframes)
     if stats is not None:
         stats["stream_ms"] = (time.perf_counter() - t0) * 1000
 
@@ -291,7 +296,7 @@ def run_metrics(
     }
     t0 = time.perf_counter()
     results: list[CheckResult] = []
-    for spec in INSTRUMENTS:
+    for spec in instruments:
         instrument = built[spec.name]
         if instrument is None:
             results.append(_skipped_missing_hz(spec.name))

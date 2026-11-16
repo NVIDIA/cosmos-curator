@@ -29,9 +29,13 @@ from cosmos_curator.core.sensors.data_integrity.instruments import (
     Thresholds,
 )
 from cosmos_curator.core.sensors.data_integrity.results import (
+    SENSOR_TYPE_CAMERA,
+    SENSOR_TYPE_GPS,
     CheckStatus,
     SensorBounds,
     SessionTimestampSource,
+    StreamResult,
+    contributing_bounds,
     session_timestamp_source,
 )
 from cosmos_curator.core.sensors.types.types import TimestampSource
@@ -186,3 +190,31 @@ def test_which_clock_a_lone_camera_was_on_decides_which_skip_it_gets() -> None:
     assert "num_sensors=1" in measured.reason
     assert never_ran.measurement is None
     assert "sensor timestamps" in never_ran.reason
+
+
+def _measured(source: str, start_ns: int, end_ns: int, *, sensor_type: str) -> StreamResult:
+    return StreamResult(
+        source=source,
+        codec_name=None,
+        has_bframes=None,
+        num_samples=2,
+        start_ns=start_ns,
+        end_ns=end_ns,
+        metrics=[],
+        timestamp_source=TimestampSource.SENSOR,
+        sensor_type=sensor_type,
+    )
+
+
+def test_only_cameras_contribute_to_the_session_metrics() -> None:
+    """A once-a-second GPS fix would fail the overlap on sampling alone, so it is not compared."""
+    streams = [
+        _measured("front.mp4", 0, 20_000_000_000, sensor_type=SENSOR_TYPE_CAMERA),
+        _measured("rear.mp4", 0, 20_000_000_000, sensor_type=SENSOR_TYPE_CAMERA),
+        _measured("gps.mcap", 900_000_000, 19_000_000_000, sensor_type=SENSOR_TYPE_GPS),
+    ]
+
+    bounds = contributing_bounds(streams)
+
+    assert [(bound.start_ns, bound.end_ns) for bound in bounds] == [(0, 20_000_000_000)] * 2
+    assert all(result.status is CheckStatus.PASS for result in run_session_metrics(bounds))

@@ -30,7 +30,7 @@ from loguru import logger
 from cosmos_curator.core.sensors.data_integrity.instruments import INSTRUMENTS, NAME_ORDERING, SESSION_INSTRUMENTS
 from cosmos_curator.core.sensors.data_integrity.results import CheckStatus, StreamResult
 from cosmos_curator.next.recipes.data_integrity import processing, store, store_schema
-from cosmos_curator.next.recipes.data_integrity.config import ResolvedDataIntegrityConfig
+from cosmos_curator.next.recipes.data_integrity.config import GpsConfig, ResolvedDataIntegrityConfig
 from cosmos_curator.next.recipes.mp4_index import processing as mp4_index_processing
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import (
@@ -733,3 +733,29 @@ def test_the_configured_attempt_budget_reaches_every_stream(
 def test_the_payload_names_only_datasets_the_driver_can_write(session: pathlib.Path) -> None:
     """The payload's keys and the schemas they are written under are one contract."""
     assert set(_rows(_check(session))) <= set(processing.DATASET_SCHEMAS)
+
+
+def test_a_session_missing_its_gps_is_recorded_as_an_errored_gps_stream(session: pathlib.Path) -> None:
+    """The Ray stage reaches the CLI's verdict: configured GPS that is absent is an unreadable stream."""
+    config = _config(session).model_copy(update={"gps": GpsConfig(globs=("recorder-*/gps.mcap",))})
+
+    record = processing.check_session(
+        {"session_path": str(session)}, config=config, run_id=RUN_ID, created_at=CREATED_AT
+    )
+
+    assert record["streams"] == 3
+    assert record["unreadable"] == 2
+    gps_row = _stream_rows(record)[f"{session}/recorder-*/gps.mcap"]
+    assert (gps_row["selector_type"], gps_row["selector_value"]) == ("mcap_topic", "/gps")
+    assert "no GPS recording matched gps.globs" in str(gps_row["error"])
+
+
+def test_an_empty_session_stays_empty_when_gps_is_configured(tmp_path: pathlib.Path) -> None:
+    """A wrong session path must still count as empty, not as a session missing its GPS."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    config = _config(empty).model_copy(update={"gps": GpsConfig(globs=("recorder-*/gps.mcap",))})
+
+    record = processing.check_session({"session_path": str(empty)}, config=config, run_id=RUN_ID, created_at=CREATED_AT)
+
+    assert (record["streams"], record["unreadable"]) == (0, 0)

@@ -213,7 +213,7 @@ input:
   mp4_index_uri: null       # mp4-index manifest.lance; one named here and unreadable fails the run
 
 checks:
-  expected_hz: null         # null = per-stream header rate, or unavailable (see below)
+  expected_hz: null         # cameras only; null = per-stream header rate, or unavailable (see below)
   batch_size: 0             # timestamps per metric update; 0 feeds the whole array at once
   camera_alignment_fields: [eof_ns]  # clock preference; [eof_ns, edited_pts_ns] allows container PTS
   thresholds:               # shown at their kernel defaults; omit any key to keep it
@@ -237,6 +237,11 @@ execution:                  # all fields optional; shown with defaults
   append_batch_size: 512      # sessions per driver-side append
   progress: false             # Ray Data progress bars
   no_progress_timeout_s: 7200 # how long one session may run before Ray calls it wedged; -1 disables
+
+gps:                        # optional; omit (or null) to check cameras only
+  globs: ["recorder-*/gps.mcap"]  # GPS MCAP files, relative to the session; required in the block
+  topic: /gps               # MCAP topic holding foxglove.LocationFix messages
+  expected_hz: 1.0          # fix rate the rate, gap and jitter checks are judged against
 ```
 
 `execution.no_progress_timeout_s` widens Ray Data's own 30-minute window, which is far too
@@ -259,6 +264,49 @@ Leaving `expected_hz` null is the right default across a heterogeneous dataset, 
 `UNAVAILABLE`, and `run_metrics` builds no rate, gap or jitter metric at all — three of the
 five come back undefined for that stream rather than wrong. That is the `is_defined` null row
 in the exit-status table.
+
+`gps` checks each session's GPS recording beside its cameras. A GPS stream is an MCAP topic
+of `foxglove.LocationFix` messages, opened with the same schema and mapping
+`multimodal-split` uses. It runs the four timing checks (ordering, rate, gap, jitter) and not
+the frame-reordering flag, which a GPS recording has no notion of:
+
+- **Clock.** It is measured on the timestamp inside each message, the receiver's own record
+  of the fix, so its row reports
+  `timestamp_source: sensor`. Messages are read in the order they were written, not
+  sorted by `log_time`, so a clock that steps backwards fails ordering even when
+  `log_time` steps back with it. They are read with `GpsSensor.iter_recorded()`, whose
+  `GpsData` batches check only structure, so the defects this tool counts are kept.
+- **Resampled clips.** A `multimodal-split` GPS clip carries its output grid as each
+  fix's timestamp and tags every fix with `cosmos_curator.sampling` metadata. Measuring
+  it would verify the grid, so a tagged topic is reported as a stream error instead.
+- **Reads.** The file is streamed once in written order, one chunk at a time. GPS
+  recordings are single-topic, so this reads only GPS data. A glob that matched a file
+  holding other topics too would download all of it.
+- **Rate.** MCAP declares no nominal rate, so `gps.expected_hz` stands in for the header
+  rate a video would supply and is recorded as `expected_hz_source: user`. `checks.expected_hz`
+  applies to cameras only.
+- **Discovery.** `gps.globs` is matched independently of `input.stream_globs` and is not
+  counted toward `input.limit`: those exist to pick cameras out of a session that holds
+  copies of them. Only matched files are read, because a session's other MCAP files hold
+  IMU, ego trajectory and LiDAR.
+- **Missing or empty recording.** With `gps` set, a session that has cameras but no file
+  matching `gps.globs` gets an errored GPS stream, sourced as the session joined with the
+  first glob, so the session is `ERROR` rather than passing on its cameras alone. A failed
+  GPS conversion leaves exactly this: no `gps.mcap`, only the converter's failure record.
+  A session with no cameras gets no such stream, so a wrong session path still reads as
+  an empty session. A GPS file with no fixes on its topic is a stream error too, since
+  every check would skip and skipped checks pass. The missing stream's source is a glob,
+  not a file, so its store row is never superseded by the real file's row once the GPS
+  is converted: the store's rollup keeps counting it as an errored stream, so the
+  store's overall status stays `ERROR` until it is re-measured into a fresh root.
+- **Single file.** A session path naming one MCAP file is measured as that GPS stream,
+  as a path naming one video is measured as that camera.
+- **Session metrics.** GPS never contributes to `multi_sensor_spread` or
+  `multi_sensor_overlap`. At one fix a second a healthy GPS stream starts and stops up to a
+  second from the cameras by sampling alone, which fails the 5% overlap limit on sessions
+  that are fine (5.6% on one sampled PhysicalAI session).
+- **Store.** A GPS stream row uses the `mcap_topic` selector with its topic as the value,
+  and leaves `codec_name` and `has_bframes` null; no schema change is involved.
 
 `execution` names the three credential fields explicitly rather than taking the single
 `storage_profile` that `robot-action-split` and `multimodal-split` take, because

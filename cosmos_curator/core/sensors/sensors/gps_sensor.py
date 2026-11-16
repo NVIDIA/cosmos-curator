@@ -46,6 +46,14 @@ from cosmos_curator.core.sensors.utils.mcap import (
 from cosmos_curator.core.sensors.utils.protobuf_mapper import ProtobufRowMapper
 
 DEFAULT_TOPIC = "/gps"
+
+#: Schema and protobuf mapping for ``foxglove.LocationFix`` GPS recordings.
+FOXGLOVE_LOCATION_FIX_SCHEMA_NAME = "foxglove.LocationFix"
+FOXGLOVE_LOCATION_FIX_MAPPING_PATH = (
+    Path(__file__).resolve().parent.parent / "examples" / "foxglove_location_fix_protobuf_mapping.yaml"
+)
+#: Fix metadata key naming how a resampled fix was derived from the recording.
+RESAMPLED_FIX_SAMPLING_KEY = "cosmos_curator.sampling"
 _VECTOR_COLUMNS = 3
 REQUIRED_GPS_MAPPING_FIELDS = frozenset(
     {

@@ -24,6 +24,7 @@ import yaml
 from pydantic import ValidationError
 
 from cosmos_curator.core.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, MAX_PERCENT
+from cosmos_curator.next.core.config import apply_dotted_overrides
 from cosmos_curator.next.recipes.data_integrity import config
 from cosmos_curator.next.utils.uris import normalize_location
 
@@ -67,6 +68,54 @@ def test_the_template_shows_every_setting() -> None:
     }
     assert template["execution"]["s3_profile_name"] is None
     assert yaml.safe_load(config.config_template_yaml()) == template
+
+
+def test_the_template_leaves_gps_off_and_shows_how_to_turn_it_on() -> None:
+    """A template filled in with only sessions must stay camera-only, or every camera-only session errors."""
+    assert config.config_template()["gps"] is None
+    assert "gps: {globs: [recorder-*/gps.mcap]}" in config.config_template_yaml()
+
+
+def test_the_template_comment_turns_gps_on_from_the_command_line() -> None:
+    """The override the template comment shows has to work on the template it ships in."""
+    override = "gps={globs: [recorder-*/gps.mcap]}"
+    assert f"--set '{override}'" in config.config_template_yaml()
+    data = config.config_template()
+
+    apply_dotted_overrides(data, [override])
+
+    resolved = config.ResolvedDataIntegrityConfig.model_validate(data)
+    assert resolved.gps is not None
+    assert resolved.gps.globs == ("recorder-*/gps.mcap",)
+
+
+def test_gps_is_off_unless_configured() -> None:
+    """A config without the block checks cameras only, as before."""
+    assert config.resolve_config_data(_config_data()).gps is None
+
+
+def test_a_gps_block_resolves_with_its_defaults() -> None:
+    """Only the globs are required; topic and rate default to the fleet's recordings."""
+    resolved = config.resolve_config_data(_config_data(gps={"globs": ["recorder-*/gps.mcap"]}))
+
+    assert resolved.gps == config.GpsConfig(globs=("recorder-*/gps.mcap",), topic="/gps", expected_hz=1.0)
+
+
+@pytest.mark.parametrize(
+    "gps",
+    [
+        {},
+        {"globs": []},
+        {"globs": [" "]},
+        {"globs": ["gps.mcap"], "expected_hz": 0},
+        {"globs": ["gps.mcap"], "topic": ""},
+        {"globs": ["gps.mcap"], "unknown": 1},
+    ],
+)
+def test_an_unusable_gps_block_is_rejected(gps: dict[str, Any]) -> None:
+    """A block that could find or judge nothing is refused at load, not mid-run."""
+    with pytest.raises(ValidationError):
+        config.resolve_config_data(_config_data(gps=gps))
 
 
 def test_thresholds_default_to_the_kernel_policy() -> None:

@@ -20,7 +20,7 @@ import pathlib
 import pytest
 
 from cosmos_curator.next.recipes.data_integrity import discovery
-from cosmos_curator.next.recipes.data_integrity.discovery import discover_streams
+from cosmos_curator.next.recipes.data_integrity.discovery import discover_streams, missing_gps_source
 
 
 def _touch(path: pathlib.Path) -> None:
@@ -287,3 +287,97 @@ def test_a_sibling_prefix_sharing_the_session_name_is_not_measured(monkeypatch: 
     found = discover_streams("s3://b/clips/abc123")
 
     assert found == ["s3://b/clips/abc123/recorder-00/front.mp4"]
+
+
+def test_local_gps_globs_add_the_named_mcap_after_the_videos(tmp_path: pathlib.Path) -> None:
+    """GPS is found only where named, and follows the cameras; other MCAP files stay out."""
+    _touch(tmp_path / "recorder-00" / "front.mp4")
+    _touch(tmp_path / "recorder-00" / "gps.mcap")
+    _touch(tmp_path / "recorder-00" / "imu.mcap")
+    _touch(tmp_path / "recorder-10" / "lidar.mcap")
+
+    found = discover_streams(str(tmp_path), gps_globs=("recorder-*/gps.mcap",))
+
+    assert found == [str(tmp_path / "recorder-00" / "front.mp4"), str(tmp_path / "recorder-00" / "gps.mcap")]
+
+
+def test_local_gps_ignores_the_camera_filters(tmp_path: pathlib.Path) -> None:
+    """stream_globs and limit pick cameras out of their copies; they neither drop nor count GPS."""
+    _touch(tmp_path / "recorder-00" / "a.mp4")
+    _touch(tmp_path / "recorder-00" / "b.mp4")
+    _touch(tmp_path / "recorder-00" / "gps.mcap")
+
+    found = discover_streams(
+        str(tmp_path), limit=1, stream_globs=("recorder-*/*.mp4",), gps_globs=("recorder-*/gps.mcap",)
+    )
+
+    assert found == [str(tmp_path / "recorder-00" / "a.mp4"), str(tmp_path / "recorder-00" / "gps.mcap")]
+
+
+def test_without_gps_globs_an_mcap_is_never_a_stream(tmp_path: pathlib.Path) -> None:
+    """Cameras-only is still the default."""
+    _touch(tmp_path / "recorder-00" / "gps.mcap")
+
+    assert discover_streams(str(tmp_path)) == []
+
+
+def test_a_single_video_session_looks_for_no_gps(tmp_path: pathlib.Path) -> None:
+    """A path naming one video is already a selection of one."""
+    _touch(tmp_path / "front.mp4")
+
+    assert discover_streams(str(tmp_path / "front.mp4"), gps_globs=("*.mcap",)) == [str(tmp_path / "front.mp4")]
+
+
+def test_a_single_mcap_session_is_its_own_gps_stream(tmp_path: pathlib.Path) -> None:
+    """A path naming one MCAP file is measured as that file, the way a single video is."""
+    _touch(tmp_path / "gps.mcap")
+
+    assert discover_streams(str(tmp_path / "gps.mcap"), gps_globs=("recorder-*/gps.mcap",)) == [
+        str(tmp_path / "gps.mcap")
+    ]
+
+
+def test_cloud_gps_globs_list_mcap_separately_and_uncapped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The GPS listing asks for MCAP files only, with no cap, and keeps what the globs name."""
+    prefix = "s3://b/clips/u/"
+    calls: list[dict[str, object]] = []
+
+    def _fake_list(listed_prefix: str, **kwargs: object) -> list[str]:
+        calls.append({"prefix": listed_prefix, **kwargs})
+        if kwargs["suffixes"] == discovery.MCAP_SUFFIXES:
+            return [f"{prefix}recorder-00/imu.mcap", f"{prefix}recorder-00/gps.mcap"]
+        return [f"{prefix}recorder-00/front.mp4"]
+
+    monkeypatch.setattr(discovery, "list_storage_objects", _fake_list)
+
+    found = discover_streams(prefix, limit=3, gps_globs=("recorder-*/gps.mcap",))
+
+    assert found == [f"{prefix}recorder-00/front.mp4", f"{prefix}recorder-00/gps.mcap"]
+    gps_call = next(call for call in calls if call["suffixes"] == discovery.MCAP_SUFFIXES)
+    assert gps_call["limit"] == 0
+    assert gps_call["prefix"] == prefix
+
+
+def test_a_session_without_its_gps_names_the_missing_recording() -> None:
+    """With GPS configured and none found, the first glob under the session stands in for it."""
+    assert missing_gps_source(
+        "s3://b/clips/abc/", ["s3://b/clips/abc/front.mp4"], ("recorder-*/gps.mcap", "*.mcap")
+    ) == ("s3://b/clips/abc/recorder-*/gps.mcap")
+
+
+@pytest.mark.parametrize(
+    ("session_path", "sources", "gps_globs"),
+    [
+        ("s3://b/clips/abc", ["s3://b/clips/abc/front.mp4"], ()),
+        ("s3://b/clips/abc", ["s3://b/clips/abc/front.mp4", "s3://b/clips/abc/r/gps.mcap"], ("r/gps.mcap",)),
+        ("s3://b/clips/abc/front.mp4", ["s3://b/clips/abc/front.mp4"], ("*.mcap",)),
+        ("s3://b/clips/abc/gps.mcap", [], ("r/gps.mcap",)),
+        ("s3://b/clips/abc", [], ("r/gps.mcap",)),
+    ],
+    ids=["gps-not-checked", "gps-found", "single-video", "single-mcap", "no-cameras"],
+)
+def test_nothing_is_missing_when_gps_is_unchecked_found_or_not_looked_for(
+    session_path: str, sources: list[str], gps_globs: tuple[str, ...]
+) -> None:
+    """A missing recording is reported only where discovery actually looked for one."""
+    assert missing_gps_source(session_path, sources, gps_globs) is None

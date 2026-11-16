@@ -54,7 +54,12 @@ import time
 from collections.abc import Callable
 from typing import BinaryIO, cast
 
-from cosmos_curator.core.sensors.data_integrity.results import OverallStatus, SessionReport, StreamResult
+from cosmos_curator.core.sensors.data_integrity.results import (
+    SENSOR_TYPE_CAMERA,
+    OverallStatus,
+    SessionReport,
+    StreamResult,
+)
 from cosmos_curator.core.utils.storage.s3_client import resolve_s3_endpoint_url
 from cosmos_curator.core.utils.storage.storage_client import StorageStat
 from cosmos_curator.core.utils.storage.storage_utils import is_remote_path
@@ -367,10 +372,14 @@ def _render_perf(  # noqa: PLR0913 -- one argument per thing measured, all indep
                 f"    stream_ms      = {stream_stats.get('stream_ms', 0.0):.3f}",
                 f"    evaluate_ms    = {stream_stats.get('evaluate_ms', 0.0):.3f}",
                 f"    num_samples    = {stream.num_samples}",
-                f"    has_bframes    = {stream.has_bframes}",
-                f"    codec          = {stream.codec_name}",
             ]
         )
+        if stream.sensor_type == SENSOR_TYPE_CAMERA:
+            lines.extend([f"    has_bframes    = {stream.has_bframes}", f"    codec          = {stream.codec_name}"])
+        else:
+            lines.extend(
+                [f"    sensor         = {stream.sensor_type}", f"    topic          = {stream.selector_value}"]
+            )
     lines.extend([f"  render_ms          = {render_ms:.3f}", f"  total_ms           = {total_ms:.3f}"])
     # Leading newline so the block visually separates from the report above (which ends
     # with "Session overall: <status>\n" in human mode or the closing "}\n" in JSON mode).
@@ -458,6 +467,7 @@ def _run(  # noqa: PLR0913 -- the resolved config plus the per-process concerns 
             stream_idx=args.stream_idx,
             index_lookup=index_lookup,
             alignment_fields=config.checks.camera_alignment_fields,
+            gps=config.gps,
             max_workers=config.execution.stream_concurrency,
             max_attempts=config.execution.stream_attempts,
             cancel=interrupted,

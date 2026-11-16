@@ -13,14 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Discover the video streams that make up a single data-integrity session.
+"""Discover the streams that make up a single data-integrity session.
 
 A session is one recording -- for example a ``clips/<uuid>/`` prefix whose
 per-camera videos live under ``recorder-XX/`` subprefixes. ``discover_streams``
 finds those video files under a session path (a local directory, a cloud prefix,
 or a single file) so the runner can open each as a ``CameraSensor``. Non-video
 session files (rig calibration JSON, upload markers) are ignored by the
-extension filter.
+extension filter. GPS recordings are MCAP files, which a session also uses for
+other sensors, so they are found only where ``gps_globs`` names them.
 
 Discovery recurses, which is why it also takes ``stream_globs``: a session prefix
 that holds copies of its cameras alongside the originals -- a ``__original/`` or
@@ -47,9 +48,17 @@ from cosmos_curator.core.utils.storage_cli import list_storage_objects, storage_
 # sensor library).
 VIDEO_SUFFIXES: tuple[str, ...] = (".mp4", ".mov", ".m4v", ".mkv")
 
+#: GPS file suffixes; found only through ``gps_globs``, since other sensors use MCAP too.
+MCAP_SUFFIXES: tuple[str, ...] = (".mcap",)
+
 
 def _is_video(name: str) -> bool:
     return name.lower().endswith(VIDEO_SUFFIXES)
+
+
+def is_mcap(name: str) -> bool:
+    """Whether ``name`` is an MCAP file (a GPS stream, once discovered)."""
+    return name.lower().endswith(MCAP_SUFFIXES)
 
 
 def _matches_any(relative: str, patterns: tuple[str, ...]) -> bool:
@@ -102,6 +111,122 @@ def _keep_matching(streams: list[str], *, session_path: str, patterns: tuple[str
 
 
 def discover_streams(  # noqa: PLR0913
+    session_path: str,
+    *,
+    limit: int = 0,
+    stream_globs: tuple[str, ...] = (),
+    gps_globs: tuple[str, ...] = (),
+    s3_profile_name: str | None = None,
+    azure_profile_name: str = "default",
+    endpoint_url: str | None = None,
+) -> list[str]:
+    """Discover the video streams, and optionally the GPS streams, under one session path.
+
+    ``stream_globs`` and ``limit`` apply to videos only. A ``session_path`` naming a
+    single video gets no GPS; one naming a single MCAP file is that GPS stream.
+
+    Args:
+        session_path: a session directory or prefix, or a path naming one video or MCAP file.
+        limit: maximum number of videos; ``0`` means no limit.
+        stream_globs: session-relative globs selecting videos; empty selects every video.
+        gps_globs: session-relative globs naming GPS MCAP files, with the same
+            segment-wise semantics as ``stream_globs``. Empty (default) finds no GPS.
+        s3_profile_name: Optional AWS profile for ``s3://`` sources.
+        azure_profile_name: Azure profile for ``az://`` sources.
+        endpoint_url: Optional S3 endpoint override for S3-compatible stores.
+
+    Returns:
+        Video streams in sorted order, then GPS streams in sorted order.
+
+    Raises:
+        FileNotFoundError: If a local ``session_path`` does not exist.
+        ValueError: If ``limit`` is negative.
+
+    """
+    videos = _discover_videos(
+        session_path,
+        limit=limit,
+        stream_globs=stream_globs,
+        s3_profile_name=s3_profile_name,
+        azure_profile_name=azure_profile_name,
+        endpoint_url=endpoint_url,
+    )
+    if not gps_globs:
+        return videos
+    gps = _discover_gps(
+        session_path,
+        gps_globs=gps_globs,
+        s3_profile_name=s3_profile_name,
+        azure_profile_name=azure_profile_name,
+        endpoint_url=endpoint_url,
+    )
+    return videos + gps
+
+
+def missing_gps_source(session_path: str, sources: list[str], gps_globs: tuple[str, ...]) -> str | None:
+    """Name the GPS recording a session should hold but does not, if any.
+
+    A single-file ``session_path`` is exempt, and so is a session with no cameras, so a
+    wrong session path still reads as empty rather than as missing GPS.
+
+    Args:
+        session_path: the session that was listed.
+        sources: what :func:`discover_streams` returned for it.
+        gps_globs: the globs GPS was looked for under; empty means GPS is not checked.
+
+    Returns:
+        The session path joined with the first glob, as the absent stream's source;
+        ``None`` when nothing is missing.
+
+    """
+    if not gps_globs or _is_video(session_path) or is_mcap(session_path):
+        return None
+    if any(is_mcap(source) for source in sources) or not any(_is_video(source) for source in sources):
+        return None
+    return f"{_session_base(session_path)}{gps_globs[0]}"
+
+
+def _discover_gps(
+    session_path: str,
+    *,
+    gps_globs: tuple[str, ...],
+    s3_profile_name: str | None,
+    azure_profile_name: str,
+    endpoint_url: str | None,
+) -> list[str]:
+    """Find the MCAP files matching ``gps_globs``; a path naming one MCAP file returns itself."""
+    if is_remote_path(session_path):
+        if _is_video(session_path):
+            return []
+        if is_mcap(session_path) and storage_object_exists(
+            session_path,
+            s3_profile_name=s3_profile_name,
+            azure_profile_name=azure_profile_name,
+            endpoint_url=endpoint_url,
+        ):
+            return [session_path]
+        listed = list_storage_objects(
+            session_path,
+            s3_profile_name=s3_profile_name,
+            azure_profile_name=azure_profile_name,
+            endpoint_url=endpoint_url,
+            limit=0,
+            suffixes=MCAP_SUFFIXES,
+        )
+        return _keep_matching(sorted(listed), session_path=session_path, patterns=gps_globs)
+    path = pathlib.Path(session_path)
+    if path.is_file() and is_mcap(path.name):
+        return [str(path)]
+    if not path.is_dir():
+        return []
+    return sorted(
+        str(p)
+        for p in path.rglob("*")
+        if p.is_file() and is_mcap(p.name) and _matches_any(p.relative_to(path).as_posix(), gps_globs)
+    )
+
+
+def _discover_videos(  # noqa: PLR0913
     session_path: str,
     *,
     limit: int = 0,

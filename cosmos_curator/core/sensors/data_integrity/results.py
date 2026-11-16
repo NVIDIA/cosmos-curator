@@ -43,6 +43,10 @@ from cosmos_curator.core.sensors.data_integrity.evaluation import EvaluationResu
 from cosmos_curator.core.sensors.data_integrity.metrics import Measurement
 from cosmos_curator.core.sensors.types.types import TimestampSource
 
+#: What kind of sensor a stream is, as carried on :attr:`StreamResult.sensor_type`.
+SENSOR_TYPE_CAMERA = "camera"
+SENSOR_TYPE_GPS = "gps"
+
 
 class CheckStatus(enum.Enum):
     """Per-metric check status, deliberately distinct from :class:`EvaluationStatus`.
@@ -229,8 +233,8 @@ class VideoInfo:
     numbers alone do not say how much they are worth.
     """
 
-    codec_name: str
-    has_bframes: bool
+    codec_name: str | None
+    has_bframes: bool | None
     num_samples: int
     start_ns: int | None
     end_ns: int | None
@@ -252,13 +256,13 @@ class IntegritySensor(Protocol):  # pragma: no cover
     """Structural sensor surface :func:`~.engine.run_metrics` needs (``CameraSensor`` satisfies it)."""
 
     @property
-    def codec_name(self) -> str:
-        """Video codec name (e.g. ``h264``)."""
+    def codec_name(self) -> str | None:
+        """Video codec name (e.g. ``h264``), or ``None`` for a sensor that is not video."""
         ...
 
     @property
-    def has_bframes(self) -> bool:
-        """Whether the stream signals frame reordering (B-frames)."""
+    def has_bframes(self) -> bool | None:
+        """Whether the stream signals frame reordering (B-frames), or ``None`` for a sensor that is not video."""
         ...
 
     @property
@@ -334,7 +338,7 @@ def overall_status(results: list[CheckResult]) -> CheckStatus:
 
 @attrs.define(frozen=True)
 class StreamResult:
-    """Integrity result for a single stream (one video / one camera).
+    """Integrity result for a single stream (one camera video, or one GPS topic).
 
     A stream that failed to open or decode carries ``error`` set and an empty
     ``metrics`` list; its :attr:`status` is then ``ERROR``. Otherwise the status
@@ -365,6 +369,8 @@ class StreamResult:
             Carried so the store can key on it: two runs over one file with
             different ``--stream-idx`` are two streams, and without this they
             would overwrite each other's rows.
+        sensor_type: :data:`SENSOR_TYPE_CAMERA` or :data:`SENSOR_TYPE_GPS`; only
+            cameras join the session-grain metrics.
 
     """
 
@@ -381,6 +387,7 @@ class StreamResult:
     timestamp_source: TimestampSource | None = None
     selector_type: str = identity.DEFAULT_SELECTOR_TYPE
     selector_value: str = identity.DEFAULT_SELECTOR_VALUE
+    sensor_type: str = SENSOR_TYPE_CAMERA
 
     @property
     def status(self) -> OverallStatus:
@@ -392,22 +399,24 @@ class StreamResult:
         return OverallStatus.PASS
 
 
-def stream_result(
+def stream_result(  # noqa: PLR0913 -- one argument per fact the result records
     source: str,
     metrics: list[CheckResult],
     video_info: VideoInfo,
     resolved_cfg: ResolvedConfig,
     *,
+    selector_type: str = identity.DEFAULT_SELECTOR_TYPE,
     selector_value: str = identity.DEFAULT_SELECTOR_VALUE,
+    sensor_type: str = SENSOR_TYPE_CAMERA,
 ) -> StreamResult:
     """Package one successful engine run as a :class:`StreamResult`.
 
     Shared so every entry point describes a checked stream identically -- which is
     what lets them write the same rows to the store.
 
-    ``selector_value`` is the stream index that was opened: ``di`` passes its
-    ``--stream-idx``, while the pipeline takes the default because it opens one stream
-    per file.
+    For a video, ``selector_value`` is the stream index that was opened: ``di`` passes
+    its ``--stream-idx``, while the pipeline takes the default because it opens one
+    stream per file. A GPS stream is selected by its MCAP topic instead.
     """
     return StreamResult(
         source=source,
@@ -420,7 +429,9 @@ def stream_result(
         expected_hz=resolved_cfg.expected_hz,
         expected_hz_source=resolved_cfg.expected_hz_source,
         timestamp_source=video_info.timestamp_source,
+        selector_type=selector_type,
         selector_value=selector_value,
+        sensor_type=sensor_type,
     )
 
 
@@ -436,11 +447,16 @@ def contributing_bounds(streams: Iterable[StreamResult]) -> list[SensorBounds]:
     unreachable stream has neither, and one whose timeline came back empty has no
     bounds -- in both cases there is no interval to compare, which is a different
     finding from a late one and belongs to the stream's own row.
+
+    Only camera streams qualify.
     """
     return [
         SensorBounds(start_ns=stream.start_ns, end_ns=stream.end_ns, timestamp_source=stream.timestamp_source)
         for stream in streams
-        if stream.start_ns is not None and stream.end_ns is not None and stream.timestamp_source is not None
+        if stream.sensor_type == SENSOR_TYPE_CAMERA
+        and stream.start_ns is not None
+        and stream.end_ns is not None
+        and stream.timestamp_source is not None
     ]
 
 

@@ -43,7 +43,9 @@ The sensor library also accepts in-memory timestamp arrays from callers that est
 provenance. `CameraSensor` reports such an array in place of PTS in its bounds, timestamp
 iteration, and sampled-window payload clocks. This API does not prescribe a storage format.
 MCAP `log_time` and `publish_time` alone do not establish acquisition-time provenance, nor
-does an evenly spaced resampling grid.
+does an evenly spaced resampling grid. GPS is the first such source: a `foxglove.LocationFix` payload carries
+the receiver's own fix time, which the recipe measures on and reports as `sensor`, rather than the
+envelope's `log_time` (see [data-integrity-pipeline.md](data-integrity-pipeline.md)).
 
 **When there is no recorded clock.** The default `[eof_ns]` records a per-stream error when
 no usable index provides EOF. Explicitly listing `pts_ns` or `edited_pts_ns` allows container

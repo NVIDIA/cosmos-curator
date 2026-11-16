@@ -25,6 +25,7 @@ machine-readable one via :func:`report_to_dict` / :func:`to_json`.
 import json
 
 from cosmos_curator.core.sensors.data_integrity.results import (
+    SENSOR_TYPE_CAMERA,
     CheckResult,
     OverallStatus,
     SessionReport,
@@ -81,6 +82,9 @@ def report_to_dict(report: SessionReport) -> dict[str, object]:
             {
                 "source": stream.source,
                 "status": stream.status.value,
+                "sensor_type": stream.sensor_type,
+                "selector_type": stream.selector_type,
+                "selector_value": stream.selector_value,
                 "codec_name": stream.codec_name,
                 "has_bframes": stream.has_bframes,
                 "num_samples": stream.num_samples,
@@ -113,9 +117,14 @@ def _render_stream(stream: StreamResult) -> list[str]:
     if stream.error is not None:
         lines.append(f"  ERROR: {stream.error}")
         return lines
+    # A GPS stream has no codec or reordering flag to show; its topic says which stream it is.
+    kind = (
+        f"codec: {stream.codec_name}   has_bframes: {str(stream.has_bframes).lower()}"
+        if stream.sensor_type == SENSOR_TYPE_CAMERA
+        else f"sensor: {stream.sensor_type}   topic: {stream.selector_value}"
+    )
     lines.append(
-        f"  codec: {stream.codec_name}   has_bframes: {str(stream.has_bframes).lower()}   "
-        f"num_samples: {stream.num_samples}   start_ns: {stream.start_ns}   end_ns: {stream.end_ns}"
+        f"  {kind}   num_samples: {stream.num_samples}   start_ns: {stream.start_ns}   end_ns: {stream.end_ns}"
     )
     if stream.expected_hz_source is not None:
         # Same wording as the single-video report so the two outputs stay comparable.

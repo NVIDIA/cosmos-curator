@@ -62,6 +62,7 @@ from cosmos_curator.next.recipes.data_integrity.config import ResolvedDataIntegr
 from cosmos_curator.next.recipes.data_integrity.discovery import discover_streams
 from cosmos_curator.next.recipes.data_integrity.session_runner import (
     InfrastructureError,
+    missing_gps_result,
     run_one_stream,
     session_metrics,
 )
@@ -95,18 +96,20 @@ def discover_session(session_path: str, *, config: ResolvedDataIntegrityConfig) 
     Args:
         session_path: the session to list.
         config: the resolved config, for the per-session stream cap, the stream globs
-            that select which subprefixes of a session hold its streams, and credentials.
+            that select which subprefixes of a session hold its streams, the GPS globs
+            when GPS is checked, and credentials.
 
     Returns:
-        The session's stream sources. A session holding no videos yields an empty
-        list rather than an error: which sessions are empty is a finding about the
-        input, and the caller logs it.
+        The session's stream sources: videos, then any GPS files. A session holding
+        neither yields an empty list rather than an error: which sessions are empty is
+        a finding about the input, and the caller logs it.
 
     """
     return discover_streams(
         session_path,
         limit=config.input.limit or 0,
         stream_globs=config.input.stream_globs,
+        gps_globs=config.gps.globs if config.gps is not None else (),
         s3_profile_name=config.execution.s3_profile_name,
         azure_profile_name=config.execution.azure_profile_name,
         endpoint_url=config.execution.endpoint_url,
@@ -427,6 +430,7 @@ def check_session(
                 raise_infrastructure_errors=True,
                 index_lookup=index_lookup,
                 alignment_fields=config.checks.camera_alignment_fields,
+                gps=config.gps,
             )
         except InfrastructureError as exc:
             # Counted, not recorded: see InfrastructureError for why a row here would
@@ -449,13 +453,28 @@ def check_session(
         ).items():
             rows.setdefault(dataset, []).extend(dataset_rows)
 
+    num_streams = len(sources)
+    missing_gps = missing_gps_result(session_path, sources, config.gps)
+    if missing_gps is not None:
+        num_streams += 1
+        unreadable += 1
+        results.append(missing_gps)
+        for dataset, dataset_rows in build_rows(
+            missing_gps,
+            config=config,
+            run_id=run_id,
+            created_at=created_at,
+            session_path=session_path,
+        ).items():
+            rows.setdefault(dataset, []).extend(dataset_rows)
+
     session_rows = build_session_rows(
         results,
         config=config,
         run_id=run_id,
         created_at=created_at,
         session_path=session_path,
-        num_streams=len(sources),
+        num_streams=num_streams,
         num_unreachable=unreachable,
     )
     for dataset, dataset_rows in session_rows.items():
@@ -463,7 +482,7 @@ def check_session(
 
     return _session_record(
         session_path,
-        streams=len(sources),
+        streams=num_streams,
         unreadable=unreadable,
         failed_metrics=failed_metrics,
         failed_session_metrics=sum(

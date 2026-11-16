@@ -106,11 +106,11 @@ def test_validation_refuses_a_config_that_names_no_store(tmp_path: pathlib.Path)
         DATA_INTEGRITY_KIND.validate(_write_config(tmp_path, store_root=None), [])
 
 
-def test_the_schema_it_publishes_names_the_four_blocks() -> None:
+def test_the_schema_it_publishes_names_every_block() -> None:
     """``pipeline schema`` is what an agent reads to write a config."""
     schema = json.loads(DATA_INTEGRITY_KIND.schema_json())
 
-    assert set(schema["properties"]) == {"schema_version", "kind", "input", "checks", "output", "execution"}
+    assert set(schema["properties"]) == {"schema_version", "kind", "input", "checks", "output", "execution", "gps"}
 
 
 def test_the_kind_ships_no_presets() -> None:

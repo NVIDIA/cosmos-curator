@@ -36,6 +36,7 @@ from google.protobuf.descriptor import Descriptor, FieldDescriptor
 from google.protobuf.message import Message
 
 from cosmos_curator.core.sensors.data.gps_data import GpsData
+from cosmos_curator.core.sensors.sensors.gps_sensor import RESAMPLED_FIX_SAMPLING_KEY
 from cosmos_curator.core.sensors.utils.mcap import (
     McapMessageRecord,
     McapProtobufMessageResolver,
@@ -49,7 +50,6 @@ from cosmos_curator.next.recipes.multimodal_split.mcap_streams import McapTopicW
 #: beside it. Which fixes produced a row is not recoverable from the row itself
 #: once it sits on the grid, and it is what tells a reader whether a position is
 #: a measurement or a derivation, and how far it reached for one.
-SAMPLING_KEY = "cosmos_curator.sampling"
 SOURCE_TIMESTAMP_KEY = "cosmos_curator.source_timestamp_ns"
 SOURCE_BRACKET_KEY = "cosmos_curator.source_bracket_timestamps_ns"
 
@@ -185,7 +185,7 @@ class GpsClipWriter(McapTopicWriter):
         message.longitude = float(aligned.longitude_deg[index])
         message.altitude = float(aligned.altitude_m[index])
 
-        provenance = {SAMPLING_KEY: sampling}
+        provenance = {RESAMPLED_FIX_SAMPLING_KEY: sampling}
         brackets = aligned.source_bracket_timestamps_ns
         if brackets is not None:
             # Interpolated: the two fixes the position was derived between, which

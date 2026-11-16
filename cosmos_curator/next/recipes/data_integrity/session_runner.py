@@ -39,7 +39,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import BinaryIO
+from typing import BinaryIO, NamedTuple
 
 from loguru import logger
 
@@ -50,8 +50,11 @@ from cosmos_curator.core.sensors.data_integrity.engine import (
     validate_non_negative_int,
     validate_positive_int,
 )
+from cosmos_curator.core.sensors.data_integrity.identity import SELECTOR_MCAP_TOPIC, SELECTOR_VIDEO_STREAM
 from cosmos_curator.core.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
 from cosmos_curator.core.sensors.data_integrity.results import (
+    SENSOR_TYPE_CAMERA,
+    SENSOR_TYPE_GPS,
     CheckResult,
     IntegritySensor,
     SessionReport,
@@ -60,7 +63,8 @@ from cosmos_curator.core.sensors.data_integrity.results import (
     stream_result,
 )
 from cosmos_curator.next.recipes.data_integrity.cli_support import cancellable_reader, raise_if_interrupted
-from cosmos_curator.next.recipes.data_integrity.discovery import discover_streams
+from cosmos_curator.next.recipes.data_integrity.config import GpsConfig
+from cosmos_curator.next.recipes.data_integrity.discovery import discover_streams, is_mcap, missing_gps_source
 from cosmos_curator.next.recipes.data_integrity.sources import (
     DEFAULT_ALIGNMENT_FIELDS,
     error_code,
@@ -230,6 +234,7 @@ def run_one_stream(  # noqa: PLR0913
     index_lookup: Mp4IndexLookup | None = None,
     stats: dict[str, float] | None = None,
     alignment_fields: Sequence[str] = DEFAULT_ALIGNMENT_FIELDS,
+    gps: GpsConfig | None = None,
 ) -> StreamResult:
     """Open a single stream and run the integrity metrics, capturing failures as ERROR.
 
@@ -271,6 +276,7 @@ def run_one_stream(  # noqa: PLR0913
         alignment_fields: camera timestamp fields in preference order; see
             :func:`~.sources.run_checks`. A stream with none of them available is
             recorded as an error.
+        gps: GPS settings, used when ``source`` is an MCAP file (keyed by topic, not ``stream_idx``).
 
     Returns:
         The stream's result, carrying ``error`` when it could not be measured.
@@ -284,6 +290,7 @@ def run_one_stream(  # noqa: PLR0913
 
     """
     max_attempts = validate_positive_int("max_attempts", max_attempts)
+    identity = _stream_identity(source, stream_idx=stream_idx, gps=gps)
     attempt = 1
     while True:
         # Both returns below carry ``selector_value``, because the store keys on it: index
@@ -304,6 +311,7 @@ def run_one_stream(  # noqa: PLR0913
                 stream_wrapper=stream_wrapper,
                 index_lookup=index_lookup,
                 alignment_fields=alignment_fields,
+                gps=gps,
             )
         # A session is a batch: one unreadable or malformed stream must not abandon the
         # ones behind it, and the set of exceptions PyAV, botocore, and smart_open can
@@ -350,10 +358,61 @@ def run_one_stream(  # noqa: PLR0913
                 start_ns=None,
                 end_ns=None,
                 metrics=[],
-                error=str(exc),
-                selector_value=str(stream_idx),
+                error=str(exc) or type(exc).__name__,
+                selector_type=identity.selector_type,
+                selector_value=identity.selector_value,
+                sensor_type=identity.sensor_type,
             )
-        return stream_result(source, metrics, video_info, resolved_cfg, selector_value=str(stream_idx))
+        return stream_result(
+            source,
+            metrics,
+            video_info,
+            resolved_cfg,
+            selector_type=identity.selector_type,
+            selector_value=identity.selector_value,
+            sensor_type=identity.sensor_type,
+        )
+
+
+class _StreamIdentity(NamedTuple):
+    """Which stream inside a source this is, and what kind of sensor it is."""
+
+    selector_type: str
+    selector_value: str
+    sensor_type: str
+
+
+def _stream_identity(source: str, *, stream_idx: int, gps: GpsConfig | None) -> _StreamIdentity:
+    """Name the stream inside ``source`` before opening it, so an error row is keyed like a success."""
+    if is_mcap(source) and gps is not None:
+        return _StreamIdentity(SELECTOR_MCAP_TOPIC, gps.topic, SENSOR_TYPE_GPS)
+    return _StreamIdentity(SELECTOR_VIDEO_STREAM, str(stream_idx), SENSOR_TYPE_CAMERA)
+
+
+def missing_gps_result(session_path: str, sources: list[str], gps: GpsConfig | None) -> StreamResult | None:
+    """Return an errored GPS stream for configured GPS the session lacks, or ``None``.
+
+    Public so the Ray pipeline reaches the CLI's verdict.
+    """
+    if gps is None:
+        return None
+    source = missing_gps_source(session_path, sources, gps.globs)
+    if source is None:
+        return None
+    globs = ", ".join(gps.globs)
+    return StreamResult(
+        source=source,
+        codec_name=None,
+        has_bframes=None,
+        num_samples=None,
+        start_ns=None,
+        end_ns=None,
+        metrics=[],
+        error=f"no GPS recording matched gps.globs ({globs}) under {session_path}",
+        selector_type=SELECTOR_MCAP_TOPIC,
+        selector_value=gps.topic,
+        sensor_type=SENSOR_TYPE_GPS,
+    )
 
 
 def session_metrics(streams: list[StreamResult], thresholds: Thresholds = DEFAULT_THRESHOLDS) -> list[CheckResult]:
@@ -395,6 +454,7 @@ def run_session(  # noqa: PLR0913
     index_lookup: Mp4IndexLookup | None = None,
     stats: dict[str, dict[str, float]] | None = None,
     alignment_fields: Sequence[str] = DEFAULT_ALIGNMENT_FIELDS,
+    gps: GpsConfig | None = None,
 ) -> SessionReport:
     """Discover and run integrity metrics over every stream in one session.
 
@@ -446,6 +506,7 @@ def run_session(  # noqa: PLR0913
             lists the session either way.
         alignment_fields: camera timestamp fields in preference order, applied to
             every stream; see :func:`~.sources.run_checks`.
+        gps: when set, also measure the GPS recordings matching its ``globs``.
         stats: optional out-parameter collecting per-phase timings per stream, keyed by
             source. Only streams that were measured get an entry, so a caller can tell
             those apart from streams that errored. Written from worker threads when
@@ -473,6 +534,7 @@ def run_session(  # noqa: PLR0913
         session_path,
         limit=limit,
         stream_globs=stream_globs,
+        gps_globs=gps.globs if gps is not None else (),
         s3_profile_name=s3_profile_name,
         azure_profile_name=azure_profile_name,
         endpoint_url=endpoint_url,
@@ -516,6 +578,7 @@ def run_session(  # noqa: PLR0913
             index_lookup=index_lookup,
             stats=stream_stats,
             alignment_fields=alignment_fields,
+            gps=gps,
         )
         # Keyed on the verdict and not merely on the dict being non-empty: a stream that
         # failed partway through measurement already has the phases it got through, so
@@ -542,4 +605,7 @@ def run_session(  # noqa: PLR0913
         # report stays deterministic regardless of completion order.
         with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="di-stream") as pool:
             streams = list(pool.map(_check, work))
+    missing_gps = missing_gps_result(session_path, sources, gps)
+    if missing_gps is not None:
+        streams.append(missing_gps)
     return SessionReport(session_path=session_path, streams=streams, metrics=session_metrics(streams, thresholds))

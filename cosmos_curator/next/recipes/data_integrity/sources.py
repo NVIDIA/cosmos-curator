@@ -27,6 +27,9 @@ Both entry points build on :func:`run_checks` through the concurrent session run
 (:mod:`.session_runner`): the ``di`` tool (:mod:`.session_cli`) and the Ray Data
 pipeline (:mod:`.pipeline`).
 
+An MCAP source is a GPS stream, handed to :func:`.gps_streams.measure_gps`; the rest
+of this module is about cameras.
+
 Which clock a stream is measured on follows ``checks.camera_alignment_fields``, an
 ordered preference shared with ``multimodal-split``
 (:mod:`cosmos_curator.next.recipes.mp4_index.timestamp_field_selection`). Given an ``mp4-index``
@@ -57,6 +60,9 @@ from cosmos_curator.core.sensors.types.types import DataSource, VideoFrameAlignm
 from cosmos_curator.core.utils.storage.storage_utils import is_remote_path
 from cosmos_curator.core.utils.storage_cli import open_storage_source
 from cosmos_curator.next.recipes.data_integrity import storage_io
+from cosmos_curator.next.recipes.data_integrity.config import GpsConfig
+from cosmos_curator.next.recipes.data_integrity.discovery import is_mcap
+from cosmos_curator.next.recipes.data_integrity.gps_streams import measure_gps
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import (
     CameraAlignmentField,
@@ -329,6 +335,7 @@ def run_checks(  # noqa: PLR0913
     stream_wrapper: Callable[[BinaryIO], BinaryIO] | None = None,
     index_lookup: Mp4IndexLookup | None = None,
     alignment_fields: Sequence[str] = DEFAULT_ALIGNMENT_FIELDS,
+    gps: GpsConfig | None = None,
 ) -> tuple[list[CheckResult], VideoInfo, ResolvedConfig]:
     """Open ``source``, build a sensor over it, and run every metric on it.
 
@@ -367,15 +374,29 @@ def run_checks(  # noqa: PLR0913
             ``stream_idx`` 0, since a manifest row is keyed by file, not by track.
         alignment_fields: camera timestamp fields in preference order (see
             :data:`~cosmos_curator.next.recipes.mp4_index.timestamp_field_selection.CameraAlignmentField`).
+        gps: GPS settings; required when ``source`` is an MCAP file, unused otherwise.
 
     Returns:
         The tuple returned by ``run_metrics``.
 
     Raises:
         ValueError: If no field in ``alignment_fields`` is available for the stream,
-            or if ``alignment_fields`` is empty or names an unknown field.
+            if ``alignment_fields`` is empty or names an unknown field, or if
+            ``source`` is an MCAP file and no ``gps`` config says how to read it.
 
     """
+    if is_mcap(source):
+        if gps is None:
+            msg = f"{source} is an MCAP file, but no gps block is configured to say how to read it"
+            raise ValueError(msg)
+        with open_source(
+            source,
+            s3_profile_name=s3_profile_name,
+            azure_profile_name=azure_profile_name,
+            endpoint_url=endpoint_url,
+            stream_wrapper=stream_wrapper,
+        ) as src:
+            return measure_gps(_as_data_source(src), gps=gps, thresholds=thresholds, batch_size=batch_size, stats=stats)
     fields = _validate_alignment_fields(alignment_fields)
     # A manifest row is keyed by file, not by track, so it only describes the stream
     # the indexer chose. Any other stream_idx is opened instead.

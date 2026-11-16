@@ -30,14 +30,21 @@ from cosmos_curator.core.sensors.data.gps_data import GpsData
 from cosmos_curator.core.sensors.exceptions import AlignmentError, AlignmentFailureReason
 from cosmos_curator.core.sensors.sampling.policy import GpsInterpolationPolicy, NearestTimestampPolicy, NoSamplingPolicy
 from cosmos_curator.core.sensors.sampling.spec import SamplingSpec
-from cosmos_curator.core.sensors.sensors.gps_sensor import DEFAULT_TOPIC, GpsSensor
+from cosmos_curator.core.sensors.sensors.gps_sensor import (
+    DEFAULT_TOPIC,
+    FOXGLOVE_LOCATION_FIX_MAPPING_PATH,
+    FOXGLOVE_LOCATION_FIX_SCHEMA_NAME,
+    GpsSensor,
+)
 from cosmos_curator.core.sensors.sensors.group import SensorGroup
 from tests.cosmos_curator.core.sensors.test_utils import (
+    GpsFix,
     McapSample,
     make_sampling_grid,
     one_window_spec,
     protobuf_descriptor_set_from_proto,
     protobuf_message_class,
+    write_location_fix_mcap,
     write_protobuf_mcap,
 )
 
@@ -1045,3 +1052,36 @@ def test_gps_sensor_rejects_non_protobuf_mapped_channel(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="expected protobuf channel"):
         sensor.read_all()
+
+
+def _location_fix_sensor(path: Path) -> GpsSensor:
+    return GpsSensor(
+        path,
+        topic=DEFAULT_TOPIC,
+        schema_name=FOXGLOVE_LOCATION_FIX_SCHEMA_NAME,
+        protobuf_mapping=FOXGLOVE_LOCATION_FIX_MAPPING_PATH,
+    )
+
+
+def test_shared_location_fix_constants_name_a_mapping_that_exists() -> None:
+    """The constants every consumer opens fleet GPS with point at a real mapping file."""
+    assert FOXGLOVE_LOCATION_FIX_MAPPING_PATH.is_file()
+    assert FOXGLOVE_LOCATION_FIX_SCHEMA_NAME == "foxglove.LocationFix"
+
+
+def test_iter_recorded_reads_a_location_fix_recording_as_written(tmp_path: Path) -> None:
+    """The fleet schema comes through in written order, with backward times and a NaN kept."""
+    second = 1_000_000_000
+    path = write_location_fix_mcap(
+        tmp_path / "gps.mcap",
+        [
+            GpsFix(log_time_ns=10 * second),
+            GpsFix(log_time_ns=9 * second),
+            GpsFix(log_time_ns=11 * second, sensor_time_ns=8 * second, latitude=float("nan")),
+        ],
+    )
+
+    (batch,) = _location_fix_sensor(path).iter_recorded()
+
+    np.testing.assert_array_equal(batch.sensor_timestamps_ns, np.array([10, 9, 8], dtype=np.int64) * second)
+    assert np.isnan(batch.latitude_deg[2])
