@@ -21,6 +21,7 @@ from loguru import logger
 
 from cosmos_curator.next.append import inputs
 from cosmos_curator.next.append.contracts import AppendBindings, AppendSpec
+from cosmos_curator.next.append.selection import SelectionSnapshot
 from cosmos_curator.next.core.recovery_workspace import RecoveryStateError, RecoveryWorkspace
 
 
@@ -32,8 +33,8 @@ class AppendAttempt:
     ``selection`` holds the items this attempt processes and publishes, in ID
     order. A resumed selection keeps its saved items without discovery, leaving
     ``input_items`` and ``remaining_items`` unknown. A workspace exists exactly
-    when items are selected, and its manifest is already durable. Create attempts
-    with ``reconcile_and_select_attempt``.
+    when items are selected, and its snapshot and manifest are already durable.
+    Create attempts with ``reconcile_and_select_attempt``.
     """
 
     dataset: lance.LanceDataset = attrs.field(eq=False, repr=False)
@@ -67,28 +68,24 @@ class AppendAttempt:
         }
 
 
-def _recorded_selection(workspace: RecoveryWorkspace, spec: AppendSpec) -> pa.Table:
+def _recorded_selection(snapshot: SelectionSnapshot, spec: AppendSpec, root: str) -> pa.Table:
     """Decode saved items through the same validator used for discovery."""
-    invalid = f"Invalid item selection in recovery workspace: {workspace.root}. Remove the workspace."
-    items = workspace.manifest.get("selected_items")
-    if (
-        not isinstance(items, list)
-        or not items
-        or any(not isinstance(item, dict) or item.keys() != set(spec.input_fields.names) for item in items)
-    ):
-        raise RecoveryStateError(invalid)
     try:
-        selection = pa.Table.from_pylist(items, schema=spec.input_fields)
-        return inputs.validate_items(selection, spec)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise RecoveryStateError(invalid) from exc
+        return inputs.validate_items(snapshot.table(), spec)
+    except ValueError as exc:
+        msg = (
+            f"Invalid item selection in recovery workspace {root}: {exc}. "
+            "Remove the workspace to discard its staged results."
+        )
+        raise RecoveryStateError(msg) from exc
 
 
 def reconcile_and_select_attempt(bindings: AppendBindings, discover: Callable[[], pa.Table]) -> AppendAttempt:
     """Resume saved work, or clear its verified publication before selecting new items.
 
-    One fixed workspace holds this table and contract's selection. Its manifest
-    is durable before processing starts. A saved selection resumes without
+    One fixed workspace holds this table and contract's selection. Its snapshot,
+    then its manifest, are durable before processing starts; files that no
+    manifest owns are removed first. A saved selection resumes without
     discovery; current rows prove whether it has already published. Cleanup must
     succeed before another selection can reuse the workspace.
 
@@ -101,15 +98,16 @@ def reconcile_and_select_attempt(bindings: AppendBindings, discover: Callable[[]
     id_column = spec.id_column
     storage_profile = bindings.execution.storage_profile
     root = inputs.workspace_root(dataset, bindings)
-    saved_workspace = RecoveryWorkspace.load(root, storage_profile=storage_profile)
+    saved_workspace = RecoveryWorkspace.load_or_clear(root, storage_profile=storage_profile)
     if saved_workspace is not None:
-        selection = _recorded_selection(saved_workspace, spec)
-        if inputs.resolve_workspace(dataset, bindings, selection=selection) != saved_workspace:
+        snapshot = SelectionSnapshot.load(saved_workspace, storage_profile=storage_profile)
+        if inputs.resolve_workspace(dataset, bindings, selection=snapshot) != saved_workspace:
             msg = (
                 f"Recovery workspace does not match its recorded selection and contract: {root}. "
                 "Remove the workspace to discard its staged results."
             )
             raise RecoveryStateError(msg)
+        selection = _recorded_selection(snapshot, spec, root)
         selected = tuple(selection[id_column].to_pylist())
         published = inputs.published_item_ids(dataset, bindings, selected)
         if saved_workspace.resume_or_clear(selected, published, storage_profile=storage_profile):
@@ -126,9 +124,12 @@ def reconcile_and_select_attempt(bindings: AppendBindings, discover: Callable[[]
     pending_items = items.filter(pc.invert(pc.is_in(items[id_column], value_set=known)))
     max_items = bindings.execution.max_items
     selection = pending_items if max_items is None else pending_items.slice(0, max_items)
-    workspace = inputs.resolve_workspace(dataset, bindings, selection=selection) if selection.num_rows else None
-    if workspace is not None:
-        workspace.start(storage_profile=storage_profile)
+    workspace = None
+    if selection.num_rows:
+        snapshot = SelectionSnapshot.from_table(selection)
+        workspace = inputs.resolve_workspace(dataset, bindings, selection=snapshot)
+        snapshot.write(workspace.root, storage_profile=storage_profile)
+        workspace.ensure(storage_profile=storage_profile)
     return AppendAttempt(
         dataset, bindings, selection, workspace, items.num_rows, pending_items.num_rows - selection.num_rows
     )

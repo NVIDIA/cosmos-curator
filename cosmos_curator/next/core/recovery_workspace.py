@@ -28,7 +28,7 @@ from cosmos_curator.next.core.config import CheckpointedExecutionConfig
 from cosmos_curator.next.core.ray_checkpoints import StagedResultsDatasink, installed_checkpoint
 from cosmos_curator.next.utils.arrow_utils import arrow_filesystem, filesystem_path
 from cosmos_curator.next.utils.identity import json_snapshot
-from cosmos_curator.next.utils.storage import download_bytes, remove_prefix, write_if_absent
+from cosmos_curator.next.utils.storage import download_bytes, remove_object, remove_prefix, write_if_absent
 
 _REMEDY = "Remove the workspace to discard its staged results, or use a different staging root."
 
@@ -69,6 +69,23 @@ class RecoveryWorkspace:
             msg = f"Recovery workspace manifest is not an object: {uri}. {_REMEDY}"
             raise RecoveryStateError(msg)
         return cls(root, manifest)
+
+    @classmethod
+    def load_or_clear(cls, root: str, *, storage_profile: str) -> Self | None:
+        """Read the saved manifest, or remove files that no manifest owns and return ``None``.
+
+        Cleanup removes the manifest first, and a selection may write files before
+        its manifest, so an interruption can leave files without one. They belong to
+        no selection, so they are removed before any new work is selected.
+        """
+        workspace = cls.load(root, storage_profile=storage_profile)
+        if workspace is None:
+            try:
+                remove_prefix(root, storage_profile=storage_profile)
+            except OSError as exc:
+                msg = f"Cannot start a new selection until workspace cleanup succeeds: {root}. Retry cleanup."
+                raise OSError(msg) from exc
+        return workspace
 
     @property
     def results(self) -> str:
@@ -128,15 +145,6 @@ class RecoveryWorkspace:
             raise OSError(msg)
         return False
 
-    def start(self, *, storage_profile: str) -> None:
-        """Begin a new selection: clear files left by interrupted cleanup, then create the manifest.
-
-        Cleanup may remove the manifest before the results or checkpoints, so a
-        new selection never inherits them. Saved selections resume without this.
-        """
-        remove_prefix(self.root, storage_profile=storage_profile)
-        self.ensure(storage_profile=storage_profile)
-
     def processing_complete(self, *, storage_profile: str) -> bool:
         """Treat absent, unreadable, or incompatible optimization markers as a miss."""
         try:
@@ -163,6 +171,9 @@ class RecoveryWorkspace:
     def cleanup(self, *, storage_profile: str) -> bool:
         """Remove this validated workspace only after the caller verifies publication."""
         try:
+            # Remove the manifest first: an interrupted cleanup then leaves only files
+            # that no manifest owns, never a manifest whose files are partly gone.
+            remove_object(f"{self.root}/workspace.json", storage_profile=storage_profile)
             remove_prefix(self.root, storage_profile=storage_profile)
         except Exception as exc:  # noqa: BLE001 -- cleanup cannot invalidate canonical results
             logger.warning("Results are canonical, but workspace cleanup failed for {}: {!r}", self.root, exc)

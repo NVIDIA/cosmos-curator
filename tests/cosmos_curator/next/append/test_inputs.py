@@ -14,6 +14,7 @@ import pyarrow as pa
 import pytest
 
 from cosmos_curator.next.append import contracts, inputs
+from cosmos_curator.next.append.selection import SelectionSnapshot
 from cosmos_curator.next.core.lance_transactions import CONTRACT_DIGEST_KEY, KIND_KEY
 from cosmos_curator.next.utils.identity import canonical_digest, canonical_json
 from tests.cosmos_curator.next.append.helpers import ROW_FIELDS, make_items, make_results, publish_attempt, select
@@ -66,9 +67,9 @@ def test_item_id_column_binds_the_table_and_workspace(bindings: contracts.Append
     items = inputs.validate_items(items, spec)
     dataset = inputs.open_target(bindings)
     changed = attrs.evolve(bindings, spec=attrs.evolve(spec, id_column="uri"))
-    assert inputs.resolve_workspace(dataset, changed, selection=items) != inputs.resolve_workspace(
-        dataset, bindings, selection=items
-    )
+    assert inputs.resolve_workspace(
+        dataset, changed, selection=SelectionSnapshot.from_table(items)
+    ) != inputs.resolve_workspace(dataset, bindings, selection=SelectionSnapshot.from_table(items))
     with pytest.raises(ValueError, match="different producer, item ID column, or result contract"):
         inputs.open_target(changed)
 
@@ -157,12 +158,13 @@ def test_recovery_identity_binds_the_selection_and_contract(
     """Selections reuse one path with distinct manifests; another contract or table has its own path."""
     items = inputs.validate_items(items, bindings.spec)
     dataset = inputs.open_target(bindings)
-    workspace = inputs.resolve_workspace(dataset, bindings, selection=items)
+    workspace = inputs.resolve_workspace(dataset, bindings, selection=SelectionSnapshot.from_table(items))
     tuned = attrs.evolve(bindings, execution=bindings.execution.model_copy(update={"rows_per_checkpoint": 7}))
-    assert inputs.resolve_workspace(dataset, tuned, selection=items) == workspace
+    assert inputs.resolve_workspace(dataset, tuned, selection=SelectionSnapshot.from_table(items)) == workspace
     assert workspace.root == inputs.workspace_root(dataset, bindings)
-    assert workspace.manifest["selected_items"] == items.to_pylist()
-    subset = inputs.resolve_workspace(dataset, bindings, selection=items.slice(0, 2))
+    assert SelectionSnapshot.from_table(items).reference.items() <= workspace.manifest.items()
+    assert "selected_items" not in workspace.manifest
+    subset = inputs.resolve_workspace(dataset, bindings, selection=SelectionSnapshot.from_table(items.slice(0, 2)))
     assert subset.root == workspace.root
     assert subset.manifest_digest != workspace.manifest_digest
     assert subset != workspace

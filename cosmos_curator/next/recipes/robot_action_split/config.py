@@ -224,9 +224,9 @@ class RobotActionSplitExecutionConfig(AppendExecutionConfig):
         default=1_000,
         ge=1,
         description=(
-            "Maximum chunks in a new publication selection; saved selections resume unchanged. Each chunk's "
-            "spans are saved in the selection manifest, so this also bounds its size. Lower it to publish "
-            "sooner; null selects every pending chunk. Rerun while remaining_items is nonzero or null."
+            "Maximum chunks in a new publication selection; saved selections resume unchanged. The driver holds "
+            "each selected chunk's spans and saves them in the selection snapshot, so this also bounds both. Lower "
+            "it to publish sooner; null selects every pending chunk. Rerun while remaining_items is nonzero or null."
         ),
     )
     rows_per_fragment: int = Field(

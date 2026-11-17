@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial, update_wrapper
-from typing import Any, cast
+from typing import cast
 
 import attrs
 import lance
@@ -41,14 +41,27 @@ from cosmos_curator.next.utils.arrow_utils import arrow_filesystem, filesystem_p
 _COVERAGE_READ_CONCURRENCY = 32
 
 
-def _read_items(rows: list[dict[str, Any]], schema: pa.Schema) -> Iterator[pa.Table]:
-    yield pa.Table.from_pylist(rows, schema=schema)
+def _task_payload(items: pa.Table) -> bytes:
+    """Serialize one task's items as an Arrow IPC stream, copying only their slice of the selection.
+
+    Exact-size bytes release the stream's spare growth capacity, which would otherwise stay held for every task.
+    """
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, items.schema) as writer:
+        writer.write_table(items)
+    return bytes(sink.getvalue())
+
+
+def _read_items(payload: bytes) -> Iterator[pa.Table]:
+    yield pa.ipc.open_stream(payload).read_all()
 
 
 class SelectionDatasource(Datasource):
     """Expose an attempt's selected items at Ray's native checkpoint-filter boundary.
 
-    Read tasks carry their items' values, so workers read no recovery state.
+    Each read task carries its own items as Arrow IPC bytes, so workers read no
+    recovery state and items keep their exact schema and values. A pickled Arrow
+    slice would carry the whole selection's buffers instead.
     """
 
     def __init__(self, items: pa.Table) -> None:
@@ -57,7 +70,7 @@ class SelectionDatasource(Datasource):
         self._items = items
 
     def estimate_inmemory_data_size(self) -> int:
-        """Estimate the small item records."""
+        """Estimate the in-memory size of the complete work items."""
         return int(self._items.nbytes)
 
     def get_read_tasks(
@@ -73,12 +86,12 @@ class SelectionDatasource(Datasource):
         tasks = []
         for index in range(count):
             start, stop = index * total // count, (index + 1) * total // count
-            rows = self._items.slice(start, stop - start).to_pylist()
+            payload = _task_payload(self._items.slice(start, stop - start))
             tasks.append(
                 ReadTask(
                     # Ray names a read task over 1 MiB by its read_fn.__name__, which a bare partial lacks.
-                    update_wrapper(partial(_read_items, rows, self._items.schema), _read_items),
-                    BlockMetadata(num_rows=len(rows), size_bytes=None, input_files=None, exec_stats=None),
+                    update_wrapper(partial(_read_items, payload), _read_items),
+                    BlockMetadata(num_rows=stop - start, size_bytes=None, input_files=None, exec_stats=None),
                     schema=self._items.schema,
                     per_task_row_limit=per_task_row_limit,
                 )

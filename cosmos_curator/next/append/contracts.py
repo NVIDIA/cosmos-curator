@@ -22,13 +22,6 @@ from cosmos_curator.next.core.ray_checkpoints import VALIDATION_BATCH_SIZE
 from cosmos_curator.next.core.recovery_bindings import RecoveryBindings
 from cosmos_curator.next.utils.identity import canonical_digest, json_snapshot
 
-# Workspace manifests save selected items as JSON scalars.
-_JSON_SCALARS = (pa.types.is_string, pa.types.is_large_string, pa.types.is_integer, pa.types.is_boolean)
-
-
-def _json_scalar(field: pa.Field) -> bool:
-    return any(accepts(field.type) for accepts in _JSON_SCALARS)
-
 
 @attrs.frozen
 class AppendSpec:
@@ -37,8 +30,10 @@ class AppendSpec:
     ``id_column`` names one work item. Checkpoints key on it and every appended
     row carries it, so it is a non-null
     string in all three schemas. ``input_fields`` is the schema of the discovered
-    work items, which processing reads; recovery saves a selection's items as
-    JSON, so their fields are strings, integers, or booleans. ``result_fields``
+    work items, which processing reads; recovery saves a selection's items in
+    Arrow IPC, preserving nested types and floating-point values. Discovered items
+    may carry other metadata, such as a source table's; validation replaces it
+    with the declared schema's. ``result_fields``
     holds one terminal result per item, staged and checkpointed before
     publication. ``output_fields`` is the schema of the rows this producer
     appends; the producer owns the table they form. ``result_contract`` holds only
@@ -99,9 +94,6 @@ class AppendSpec:
             or any(not schema.field(self.id_column).equals(id_field) for schema in schemas)
         ):
             msg = "The item ID must be the same non-null string field in every append schema"
-            raise ValueError(msg)
-        if any(not _json_scalar(field) for field in self.input_fields):
-            msg = "Work item fields must be strings, integers, or booleans"
             raise ValueError(msg)
         self._validate_errors()
 

@@ -26,7 +26,7 @@ from cosmos_curator.next.recipes.video_cut.config import (
     resolve_config_data,
 )
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
-from tests.cosmos_curator.next.append.fresh_cluster import assert_fresh_cluster_resume
+from tests.cosmos_curator.next.append.fresh_cluster import assert_fresh_cluster_resume, checkpoint_first_item
 from tests.cosmos_curator.next.core.helpers import staged_results
 from tests.cosmos_curator.next.fresh_driver import run_in_fresh_driver
 from tests.cosmos_curator.next.recipes.video_cut.conftest import RECIPE
@@ -136,7 +136,7 @@ def test_separate_decode_transport_and_terminal_errors(
     assert all(len(row["spans"]) == (row["error_stage"] is None) for row in rows.values())
 
 
-def assert_transnetv2_resume(config_json: str, log_dir: str, video_path: str) -> None:
+def assert_transnetv2_resume(config_json: str, log_dir: str, video_path: str, phase: str) -> None:
     """Run the shared fresh-cluster scenario through the download, decode, and inference stages."""
     config = _without_gpus(ResolvedVideoCutConfig.model_validate_json(config_json))
     logs = Path(log_dir)
@@ -178,6 +178,9 @@ def assert_transnetv2_resume(config_json: str, log_dir: str, video_path: str) ->
     transnetv2.ray_data_gpu_runtime_env = lambda _: {}
     # The shared retune revalidates, which would restore the GPU reservation.
     recipe = attrs.evolve(RECIPE, retune=partial(_without_gpus, rows_per_checkpoint=3, rows_per_fragment=5))
+    if phase == "checkpoint":
+        checkpoint_first_item(recipe, config, process=pipeline.cut_sources, num_cpus=4)
+        return
     summary = assert_fresh_cluster_resume(recipe, config, process=pipeline.cut_sources, work_logs=work_logs, num_cpus=4)
     assert (summary["appended_rows"], summary["errors"]) == (4, 1)
 
@@ -187,9 +190,11 @@ def test_fresh_cluster_resumes_scene_checkpoints(
     config: ResolvedVideoCutConfig, video_path: Path, tmp_path: Path
 ) -> None:
     """Each scene-cutting stage runs once per source across an interrupted run and a fresh cluster."""
-    run_in_fresh_driver(
-        "tests.cosmos_curator.next.recipes.video_cut.test_ray_transnetv2:assert_transnetv2_resume",
-        _scene_config(config).model_dump_json(),
-        str(tmp_path),
-        str(video_path),
-    )
+    for phase in ("checkpoint", "resume"):
+        run_in_fresh_driver(
+            "tests.cosmos_curator.next.recipes.video_cut.test_ray_transnetv2:assert_transnetv2_resume",
+            _scene_config(config).model_dump_json(),
+            str(tmp_path),
+            str(video_path),
+            phase,
+        )

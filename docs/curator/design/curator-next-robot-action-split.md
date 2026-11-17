@@ -296,10 +296,10 @@ Discovery phases:
 4. **Filter + dedup** — apply `split.*` config (duration bounds, label skip,
    per-episode dedup per subtask label).
 5. **Chunk assembly** — group `SpanWorkItem` objects by `(chunk_mp4_uri, data_parquet_uri)`. Each group is
-   one work item: `chunk_id` digests both URIs, and the group's spans travel as canonical JSON in `spans_json`,
-   which round-trips their float geometry exactly through the selection manifest.
-   `spans_json` is a persisted recovery format: decoding ignores span fields a later version no longer has, and a
-   field added to `SpanWorkItem` needs a default so saved selections still resume.
+   one work item: `chunk_id` digests both URIs, and the group's `spans` are a typed Arrow list of structs.
+   Shared recovery saves the selection in an immutable Arrow IPC snapshot, preserving float geometry exactly.
+   The nested schema participates in recovery compatibility; incompatible span changes get a separate workspace.
+   Workspace format 6 isolates earlier JSON span selections without converting them.
 
 No source media is touched during discovery. A listing failure, or an input root with no shard, fails discovery
 instead of reading as an empty dataset. Overlapping inputs, such as a root listed with one of its shards, discover
@@ -331,7 +331,7 @@ frames per clip on average. Copied frames are bit-exact — no generation loss.
 terminal chunk outcome:
 
 ```text
-cut_chunk(work item: chunk_id, chunk_mp4_uri, data_parquet_uri, spans_json)
+cut_chunk(work item: chunk_id, chunk_mp4_uri, data_parquet_uri, spans)
   │
   ├─ read_bytes(data_parquet_uri)        missing/archived → chunk error "load"
   ├─ parse parquet → action_arrays       unparseable      → chunk error "parquet-parse"
@@ -538,9 +538,9 @@ processing graph, payload durability, and the terminal-error policy.
 
 | Decision | `robot-action-split` |
 | --- | --- |
-| Work item and identity | One source chunk: one view's chunk MP4 and the data parquet holding its episodes, identified by `chunk_id`. Its spans travel in the item as `spans_json`. A chunk downloads once and `cut_plan` cuts its spans `cut_cpus` at a time; per-clip work items would download each chunk once per clip, and grouping clips back into chunks inside the plan needs a Ray Data shuffle whose `map_groups` tasks each process a whole hash partition of chunks. Rows keep `clip_id` as their own identity. |
+| Work item and identity | One source chunk: one view's chunk MP4 and the data parquet holding its episodes, identified by `chunk_id`. Its spans travel in the item as a typed Arrow list of structs in `spans`. A chunk downloads once and `cut_plan` cuts its spans `cut_cpus` at a time; per-clip work items would download each chunk once per clip, and grouping clips back into chunks inside the plan needs a Ray Data shuffle whose `map_groups` tasks each process a whole hash partition of chunks. Rows keep `clip_id` as their own identity. |
 | Durable result and payloads | One `CHUNK_SCHEMA` outcome per chunk, listing every clip. Clip MP4s, action payloads, and sidecars are written to deterministic paths before the outcome returns. Views of one span share one action payload and rewrite identical bytes. |
-| Publication and visibility | Each run publishes one selection of at most `execution.max_items` chunks (default 1,000) atomically; rows are no longer visible every `clips_per_publish_batch` rows. Rerun while `remaining_items` is nonzero or null. `max_items` also bounds the selection manifest, which saves each chunk's spans. |
+| Publication and visibility | Each run publishes one selection of at most `execution.max_items` chunks (default 1,000) atomically; rows are no longer visible every `clips_per_publish_batch` rows. Rerun while `remaining_items` is nonzero or null. `max_items` also bounds the spans the driver holds and saves in the selection snapshot. |
 | Failure policy | Terminal: a missing or archived source object, unparseable data parquet, an unindexable chunk, a completed cut without the exact frames, and action data that cannot be sliced or encoded. A chunk error marks the chunk outcome, which publication counts as a terminal error, and every clip it owes. Cuts and index probes the environment failed, chunk downloads, and payload writes retry or raise; everything else raises and stays retryable. A published terminal error is not retried on a later run; retrying it needs a new output location. |
 | Compatibility and ownership | The table is bound to `owner: robot-action-split`, `id_column: chunk_id`, and the split contract (split settings, `source_dataset`, `action_format`, `video_bitrate`, `output.media_root`, media and action contract versions, `behavior_version`). `media_root` is bound because validation checks that every finished clip's payload URIs sit beneath it, as video-transcode does for its clips; the table and staging locations are not. One producer appends to a table. Tables written before this migration carry no binding and are refused; use a new output location. |
 

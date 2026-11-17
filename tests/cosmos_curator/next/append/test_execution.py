@@ -3,6 +3,7 @@
 
 """Checkpointed processing and append publication stay bound to one selection."""
 
+import pickle
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
@@ -55,6 +56,17 @@ def test_selection_read_tasks_are_named(items: pa.Table) -> None:
     """Ray formats its large-read-task warning with the read function's name."""
     for task in execution.SelectionDatasource(items).get_read_tasks(3):
         assert task.read_fn.__name__ == "_read_items"
+
+
+def test_read_tasks_carry_only_their_own_items() -> None:
+    """Each task ships its slice alone, never the selection's buffers, and reads back with exact schema metadata."""
+    schema = make_items([]).schema.with_metadata({"selection": "kept"})
+    items = pa.Table.from_pylist([{"item_id": f"{i:03d}", "uri": "x" * 1024} for i in range(256)], schema=schema)
+    tasks = execution.SelectionDatasource(items).get_read_tasks(items.num_rows)
+    # One item serializes to about 1.5 KiB; carrying the parent buffers would ship the whole 256 KiB selection.
+    assert max(len(pickle.dumps(task.read_fn)) for task in tasks) < 4096
+    read = pa.concat_tables([table for task in tasks for table in task()])
+    assert read.equals(items, check_metadata=True)
 
 
 @pytest.mark.parametrize("fail_write", [False, True])

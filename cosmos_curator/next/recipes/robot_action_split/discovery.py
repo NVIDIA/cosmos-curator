@@ -31,6 +31,7 @@ Discovery phases
 
 import io
 import json
+import math
 import multiprocessing
 import re
 from collections import Counter
@@ -1122,37 +1123,30 @@ def discover_spans(config: ResolvedRobotActionSplitConfig) -> list[ChunkSpanBatc
 
 # Chunk-level fields a work item carries once rather than in every span.
 _CHUNK_SPAN_FIELDS = frozenset({"chunk_mp4_uri", "data_parquet_uri"})
-# Span fields a saved selection may carry. ``spans_json`` is a persisted recovery format:
-# decoding ignores fields a later SpanWorkItem dropped, and a field added later needs a
-# default so saved selections still decode.
-_SPAN_FIELDS = frozenset(field.name for field in attrs.fields(SpanWorkItem)) - _CHUNK_SPAN_FIELDS
-
-
-def encode_spans(items: list[SpanWorkItem]) -> str:
-    """Render a chunk's spans as canonical JSON, without the chunk-level fields the work item carries."""
-    spans = [attrs.asdict(item, filter=lambda field, _value: field.name not in _CHUNK_SPAN_FIELDS) for item in items]
-    return json.dumps(spans, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def decode_chunk(item: dict[str, Any]) -> ChunkSpanBatch:
     """Rebuild a chunk's spans from one work item in ``contracts.INPUT_SCHEMA``."""
     chunk = {"chunk_mp4_uri": item["chunk_mp4_uri"], "data_parquet_uri": item["data_parquet_uri"]}
-    spans = json.loads(item["spans_json"])
     return ChunkSpanBatch(
         **chunk,
-        items=[
-            SpanWorkItem(**{key: value for key, value in span.items() if key in _SPAN_FIELDS}, **chunk)
-            for span in spans
-        ],
+        items=[SpanWorkItem(**span, **chunk) for span in item["spans"]],
     )
 
 
 def items_table(batches: list[ChunkSpanBatch]) -> pa.Table:
     """Identify each discovered chunk as one work item in ``contracts.INPUT_SCHEMA``.
 
-    Raises ``ValueError`` when two spans share a ``clip_id``: every clip is one
-    row in the clip table, and its consumers join on ``clip_id``.
+    Raises ``ValueError`` for non-finite span geometry or when two spans share
+    a ``clip_id``: every clip is one row in the clip table, and its consumers
+    join on ``clip_id``.
     """
+    for batch in batches:
+        for span in batch.items:
+            geometry = (span.native_fps, span.episode_from_timestamp, *(span.camera_intrinsics or ()))
+            if not all(math.isfinite(value) for value in geometry):
+                msg = f"Span {span.clip_id} requires finite frame rate, timestamp, and camera intrinsics"
+                raise ValueError(msg)
     counts = Counter(item.clip_id for batch in batches for item in batch.items)
     repeated = sorted(clip_id for clip_id, count in counts.items() if count > 1)
     if repeated:
@@ -1166,7 +1160,10 @@ def items_table(batches: list[ChunkSpanBatch]) -> pa.Table:
                 "chunk_id": make_chunk_id(batch.chunk_mp4_uri, batch.data_parquet_uri),
                 "chunk_mp4_uri": batch.chunk_mp4_uri,
                 "data_parquet_uri": batch.data_parquet_uri,
-                "spans_json": encode_spans(batch.items),
+                "spans": [
+                    attrs.asdict(item, filter=lambda field, _value: field.name not in _CHUNK_SPAN_FIELDS)
+                    for item in batch.items
+                ],
             }
             for batch in batches
         ],

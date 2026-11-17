@@ -12,7 +12,7 @@ reading history. Recovery identity binds the selected items and result contract,
 never the Lance version or execution tuning.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 import lance
 import pyarrow as pa
@@ -20,6 +20,7 @@ import pyarrow.compute as pc
 
 from cosmos_curator.core.utils.misc.retry_utils import do_with_retries
 from cosmos_curator.next.append.contracts import AppendBindings, AppendSpec
+from cosmos_curator.next.append.selection import SelectionSnapshot
 from cosmos_curator.next.core.lance_transactions import CONTRACT_DIGEST_KEY, KIND_KEY
 from cosmos_curator.next.core.recovery_workspace import RecoveryWorkspace
 from cosmos_curator.next.utils.identity import canonical_digest, canonical_json
@@ -100,12 +101,30 @@ def open_target(bindings: AppendBindings) -> lance.LanceDataset:
     )
 
 
+def _required_nulls(field: pa.Field, values: pa.ChunkedArray, path: str) -> Iterator[str]:
+    if not field.nullable and values.null_count:
+        yield path
+    if pa.types.is_struct(field.type):
+        present = values.drop_null()
+        for index, child in enumerate(field.type):
+            yield from _required_nulls(child, pc.struct_field(present, index), f"{path}.{child.name}")
+    elif pa.types.is_list(field.type) or pa.types.is_large_list(field.type) or pa.types.is_fixed_size_list(field.type):
+        yield from _required_nulls(field.type.value_field, pc.list_flatten(values), f"{path}[]")
+
+
 def validate_items(items: pa.Table, spec: AppendSpec) -> pa.Table:
-    """Require the declared schema, non-null required fields, and unique IDs; return the items in ID order."""
+    """Require the declared fields, non-null required fields, and unique IDs; return the items in ID order.
+
+    Metadata is not compared: items read from a table, such as another append's
+    output, carry that table's metadata. Validated items take the declared
+    schema, metadata included, so a saved selection is always canonical.
+    """
     if not items.schema.equals(spec.input_fields):
         msg = "Work items do not match the append's input fields"
         raise ValueError(msg)
-    null_fields = [field.name for field in spec.input_fields if not field.nullable and items[field.name].null_count]
+    null_fields = [
+        path for field in spec.input_fields for path in _required_nulls(field, items[field.name], field.name)
+    ]
     if null_fields:
         msg = f"Work item fields must be non-null: {null_fields}"
         raise ValueError(msg)
@@ -113,7 +132,7 @@ def validate_items(items: pa.Table, spec: AppendSpec) -> pa.Table:
     if pc.count_distinct(ids).as_py() != items.num_rows:
         msg = f"Work item {spec.id_column} values must be unique"
         raise ValueError(msg)
-    return items.sort_by(spec.id_column).combine_chunks()
+    return items.cast(spec.input_fields).sort_by(spec.id_column).combine_chunks()
 
 
 def published_item_ids(dataset: lance.LanceDataset, bindings: AppendBindings, item_ids: Sequence[str]) -> set[str]:
@@ -139,7 +158,7 @@ def published_item_ids(dataset: lance.LanceDataset, bindings: AppendBindings, it
 def _namespace_manifest(dataset: lance.LanceDataset, spec: AppendSpec) -> dict[str, object]:
     # Persisted manifest keys: renaming one changes every namespace and orphans saved work.
     return {
-        "workspace_version": 5,
+        "workspace_version": 6,
         "output_uri": dataset.uri,
         "owner": spec.owner,
         "id_column": spec.id_column,
@@ -158,15 +177,14 @@ def workspace_root(dataset: lance.LanceDataset, bindings: AppendBindings) -> str
 
 
 def resolve_workspace(
-    dataset: lance.LanceDataset, bindings: AppendBindings, *, selection: pa.Table
+    dataset: lance.LanceDataset, bindings: AppendBindings, *, selection: SelectionSnapshot
 ) -> RecoveryWorkspace:
-    """Record the selected items in the table and contract's fixed workspace.
+    """Bind the selection snapshot to the table and contract's fixed workspace.
 
-    The manifest saves the selected items, so recovery resumes them even when
-    discovery later finds different items. Each selection reuses the same path
-    after verified publication and cleanup. Table versions and execution tuning
-    do not define compatibility.
+    The manifest records the snapshot's digest, so recovery resumes exactly those
+    items even when discovery later finds different ones. Each selection reuses
+    the same path after verified publication and cleanup. Table versions and
+    execution tuning do not define compatibility.
     """
-    items = selection.to_pylist()
-    manifest = _namespace_manifest(dataset, bindings.spec) | {"selected_items": items}
+    manifest = _namespace_manifest(dataset, bindings.spec) | selection.reference
     return RecoveryWorkspace(workspace_root(dataset, bindings), manifest)

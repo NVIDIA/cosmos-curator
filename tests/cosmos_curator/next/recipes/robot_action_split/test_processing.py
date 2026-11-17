@@ -7,7 +7,6 @@
 covered in ``test_pipeline_integration.py``.
 """
 
-import json
 import pickle
 from collections.abc import Callable
 from functools import partial
@@ -125,9 +124,7 @@ def test_a_span_outside_the_chunk_fails_alone(
 ) -> None:
     """Source data that places a span before the chunk starts fails that clip, not the chunk or the run."""
     item = _main_chunk(config)
-    spans = json.loads(item["spans_json"])
-    spans[1]["episode_from_timestamp"] = -1000.0
-    item["spans_json"] = json.dumps(spans)
+    item["spans"][1]["episode_from_timestamp"] = -1000.0
     monkeypatch.setattr(processing, "cut_plan", _cut)
     outcome = _outcome(item, config)
 

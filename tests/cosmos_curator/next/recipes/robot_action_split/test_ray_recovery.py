@@ -13,7 +13,7 @@ import pytest
 
 from cosmos_curator.next.recipes.robot_action_split import pipeline, processing
 from cosmos_curator.next.recipes.robot_action_split.config import ResolvedRobotActionSplitConfig
-from tests.cosmos_curator.next.append.fresh_cluster import assert_fresh_cluster_resume
+from tests.cosmos_curator.next.append.fresh_cluster import assert_fresh_cluster_resume, checkpoint_first_item
 from tests.cosmos_curator.next.fresh_driver import run_in_fresh_driver
 from tests.cosmos_curator.next.recipes.robot_action_split.conftest import RECIPE
 
@@ -41,11 +41,14 @@ def _cut_and_log(batch: pa.Table, *, config: ResolvedRobotActionSplitConfig, log
     return processing.cut_chunks(batch, config=config)
 
 
-def assert_chunk_resume(config_json: str, log_dir: str) -> None:
-    """Run the shared fresh-cluster scenario with real chunk processing over placeholder media."""
+def assert_chunk_resume(config_json: str, log_dir: str, phase: str) -> None:
+    """Run one phase of the shared fresh-cluster scenario with real chunk processing over placeholder media."""
     config = ResolvedRobotActionSplitConfig.model_validate_json(config_json)
     log = Path(log_dir, "cut.txt")
     pipeline.cut_chunks = partial(_cut_and_log, log=log)  # type: ignore[assignment]
+    if phase == "checkpoint":
+        checkpoint_first_item(RECIPE, config, process=pipeline.cut_clips, num_cpus=4)
+        return
     summary = assert_fresh_cluster_resume(
         RECIPE,
         config,
@@ -62,4 +65,5 @@ def test_fresh_cluster_resumes_chunk_checkpoints(config: ResolvedRobotActionSpli
     """The real plan filters checkpointed chunks on a fresh cluster and publishes through ``run_config``."""
     wrist_chunk = next(Path(config.input.uris[0]).glob("dataset/videos/*wrist/chunk-000/file-000.mp4"))
     wrist_chunk.unlink()
-    run_in_fresh_driver(f"{_MODULE}:assert_chunk_resume", config.model_dump_json(), str(tmp_path))
+    for phase in ("checkpoint", "resume"):
+        run_in_fresh_driver(f"{_MODULE}:assert_chunk_resume", config.model_dump_json(), str(tmp_path), phase)

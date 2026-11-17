@@ -18,6 +18,9 @@ Recipes use this API, imported from its defining modules:
 Everything else is internal to ``run_append``, which runs these steps in order:
 ``attempts`` opens the target through ``inputs``, looks up published item IDs in
 current rows, and resumes saved work or discovers and selects new items.
+``selection`` freezes complete work items as an immutable Arrow IPC snapshot,
+whose digest the manifest records before processing starts. Recovery verifies
+the snapshot and resumes its items without source rediscovery.
 ``execution`` processes inside a checkpoint scope and atomically publishes all
 outcomes through ``commit``. Every item contributes at least one row, including
 empty outcomes and terminal errors, so recovery and diagnostics need no append

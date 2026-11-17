@@ -5,16 +5,18 @@
 
 The conformance suite checks shared recovery without Ray; this scenario checks that a
 recipe's actual Ray Data plan is checkpointable. An ``@pytest.mark.integration`` test
-calls ``run_in_fresh_driver`` from ``tests/cosmos_curator/next/fresh_driver.py`` with a
-module-level function of its test module. That function installs stand-ins for the
-recipe's expensive stages, each recording the item IDs it processes, and calls
-``assert_fresh_cluster_resume`` with the recipe's ``RecipeUnderTest``. The recipe's
-``retune`` must stay schedulable on the scenario's small local cluster.
+calls ``run_in_fresh_driver`` from ``tests/cosmos_curator/next/fresh_driver.py`` twice
+with a module-level function of its test module and a phase argument. That function
+installs stand-ins for the recipe's expensive stages, each recording the item IDs it
+processes, then calls ``checkpoint_first_item`` in the first driver and
+``assert_fresh_cluster_resume`` in the second, with the recipe's ``RecipeUnderTest``.
+The recipe's ``retune`` must stay schedulable on the scenario's small local cluster.
 """
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import attrs
 import lance
@@ -23,11 +25,59 @@ import ray
 from ray.data.context import DataContext
 
 from cosmos_curator.next.append import inputs
-from cosmos_curator.next.append.attempts import reconcile_and_select_attempt
-from cosmos_curator.next.append.execution import ProcessingScope, checkpointed_processing
+from cosmos_curator.next.append.attempts import AppendAttempt, reconcile_and_select_attempt
+from cosmos_curator.next.append.execution import ProcessingScope, checkpointed_processing, run_append
+from cosmos_curator.next.append.selection import SelectionSnapshot
+from cosmos_curator.next.utils.identity import canonical_json
 from tests.cosmos_curator.next.append.conformance import RecipeUnderTest
 from tests.cosmos_curator.next.core.helpers import staged_results
 from tests.cosmos_curator.next.fresh_driver import start_local_cluster
+
+
+def _assert_clean_run(
+    attempt: AppendAttempt, published: lance.LanceDataset, process: Callable[[ProcessingScope], None]
+) -> None:
+    bindings = attempt.bindings
+    clean = run_append(
+        attrs.evolve(bindings, uri=f"{bindings.uri}.clean", staging_root=f"{bindings.staging_root}-clean"),
+        lambda: attempt.selection,
+        start_ray=lambda _: None,
+        process=process,
+    ).dataset
+    columns = bindings.spec.output_fields.names
+    clean_rows = clean.to_table(columns=columns)
+    resumed_rows = published.to_table(columns=columns)
+    assert clean_rows.schema.equals(resumed_rows.schema, check_metadata=True)
+    assert sorted(map(canonical_json, clean_rows.to_pylist())) == sorted(map(canonical_json, resumed_rows.to_pylist()))
+
+
+def checkpoint_first_item(
+    recipe: RecipeUnderTest,
+    config: Any,  # noqa: ANN401 -- each recipe's resolved config
+    *,
+    process: Callable[[ProcessingScope, Any], None],
+    num_cpus: int,
+) -> None:
+    """Select new work and make only its first item's result durable, as if the driver then died.
+
+    Run this in its own driver before ``assert_fresh_cluster_resume``. It removes the
+    processing marker, so the resumed run cannot skip straight to publication.
+    """
+    bindings = recipe.resolve_bindings(config)
+    attempt = reconcile_and_select_attempt(bindings, lambda: recipe.discover(config))
+    workspace = attempt.workspace
+    assert workspace is not None
+    assert len(attempt.selected) > 1, "The scenario interrupts after the first of several selected items"
+    snapshot = SelectionSnapshot.load(workspace, storage_profile=bindings.execution.storage_profile)
+    assert snapshot.table().equals(attempt.selection, check_metadata=True)
+    try:
+        start_local_cluster(num_cpus)
+        with checkpointed_processing(attrs.evolve(attempt, selection=attempt.selection.slice(0, 1))) as processing:
+            process(processing, config)
+        assert DataContext.get_current().checkpoint_config is None
+    finally:
+        ray.shutdown()
+    Path(workspace.completion).unlink()
 
 
 def assert_fresh_cluster_resume(
@@ -37,47 +87,37 @@ def assert_fresh_cluster_resume(
     process: Callable[[ProcessingScope, Any], None],
     work_logs: Callable[[], Mapping[str, Sequence[str]]],
     num_cpus: int,
-    before_resume: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
-    """Interrupt a recipe's Ray plan, resume it on a fresh cluster, and publish through ``run_config``.
+    """Resume what ``checkpoint_first_item`` left in another driver, and publish through ``run_config``.
 
-    1. Processing only the first selected item leaves its result durable and nothing
-       published in Lance.
-    2. After a cluster restart, a disjoint column write, and ``recipe.retune``, recovery
-       keeps the saved selection and workspace. ``before_resume`` may then change recipe
-       state, such as removing media.
+    1. Only the first selected item's result is durable, and nothing is published in Lance.
+    2. After a disjoint column write and ``recipe.retune``, recovery keeps the saved
+       selection and workspace without discovery.
     3. A fresh cluster finishes the selection, and each expensive step ran exactly once per item.
     4. With the processing marker removed, the recipe's own ``run_config`` reprocesses
        nothing, appends once, keeps the disjoint column, and removes the workspace.
+    5. A clean run over the same selection publishes the same rows and payload references.
 
     ``process`` runs the recipe's plan for a scope and config; ``work_logs`` returns the
     item IDs each expensive step has processed so far. Returns the run summary for recipe checks.
     """
     bindings = recipe.resolve_bindings(config)
     id_column = bindings.spec.id_column
-    attempt = reconcile_and_select_attempt(bindings, lambda: recipe.discover(config))
+    discover = Mock(side_effect=AssertionError("A saved selection must resume without discovery"))
+    attempt = reconcile_and_select_attempt(bindings, discover)
     workspace = attempt.workspace
     assert workspace is not None
-    assert len(attempt.selected) > 1, "The scenario interrupts after the first of several selected items"
     try:
-        start_local_cluster(num_cpus)
-        with checkpointed_processing(attrs.evolve(attempt, selection=attempt.selection.slice(0, 1))) as processing:
-            process(processing, config)
-        assert DataContext.get_current().checkpoint_config is None
         staged = staged_results(workspace.results)[id_column].to_pylist()
         assert staged == list(attempt.selected[:1])
         assert inputs.published_item_ids(lance.dataset(bindings.uri), bindings, attempt.selected).isdisjoint(
             attempt.selected
         )
-        # Simulate a crash after some results are durable, before the processing marker.
-        Path(workspace.completion).unlink()
-        ray.shutdown()
-
         lance.dataset(bindings.uri).add_columns(pa.schema([pa.field("disjoint_enrichment", pa.string())]))
         tuned = recipe.retune(config)
-        resumed = reconcile_and_select_attempt(recipe.resolve_bindings(tuned), lambda: recipe.discover(tuned))
+        resumed = reconcile_and_select_attempt(recipe.resolve_bindings(tuned), discover)
         assert (resumed.selected, resumed.workspace) == (attempt.selected, workspace)
-        before_resume()
+        assert resumed.selection.equals(attempt.selection, check_metadata=True)
         start_local_cluster(num_cpus)
         with checkpointed_processing(resumed) as processing:
             process(processing, tuned)
@@ -99,6 +139,8 @@ def assert_fresh_cluster_resume(
         assert not Path(workspace.root).exists()
         assert "disjoint_enrichment" in published.schema.names
         assert inputs.published_item_ids(published, bindings, attempt.selected) >= set(attempt.selected)
+        _assert_clean_run(attempt, published, lambda scope: process(scope, config))
+        discover.assert_not_called()
         return summary
     finally:
         ray.shutdown()

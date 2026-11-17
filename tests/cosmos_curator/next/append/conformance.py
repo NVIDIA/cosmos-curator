@@ -37,6 +37,7 @@ import pytest
 
 from cosmos_curator.next.append import contracts, execution, inputs
 from cosmos_curator.next.append.attempts import reconcile_and_select_attempt
+from cosmos_curator.next.append.selection import SelectionSnapshot
 from cosmos_curator.next.core import recovery_workspace
 from cosmos_curator.next.core.lance_transactions import CONTRACT_DIGEST_KEY, KIND_KEY, iter_transactions
 from cosmos_curator.next.core.recovery_workspace import RecoveryStateError
@@ -364,11 +365,11 @@ class AppendConformance:
         bindings = recipe.resolve_bindings(config)
         items = inputs.validate_items(recipe.discover(config), bindings.spec)
         dataset = inputs.open_target(bindings)
-        workspace = inputs.resolve_workspace(dataset, bindings, selection=items)
+        workspace = inputs.resolve_workspace(dataset, bindings, selection=SelectionSnapshot.from_table(items))
         tuned_config = recipe.retune(config)
         tuned = recipe.resolve_bindings(tuned_config)
         assert recipe.discover(tuned_config).equals(recipe.discover(config))
-        assert inputs.resolve_workspace(dataset, tuned, selection=items) == workspace
+        assert inputs.resolve_workspace(dataset, tuned, selection=SelectionSnapshot.from_table(items)) == workspace
         changed = recipe.resolve_bindings(recipe.recontract(config))
         assert inputs.workspace_root(dataset, changed) != inputs.workspace_root(dataset, bindings)
 
@@ -398,7 +399,9 @@ class AppendConformance:
         ((_, outcome),) = runs.calls
         workspace = outcome.attempt.workspace
         assert workspace is not None
-        workspace.ensure(storage_profile=recipe.resolve_bindings(config).execution.storage_profile)
+        profile = recipe.resolve_bindings(config).execution.storage_profile
+        SelectionSnapshot.from_table(outcome.attempt.selection).write(workspace.root, storage_profile=profile)
+        workspace.ensure(storage_profile=profile)
         monkeypatch.undo()
         _forbid_ray(recipe, monkeypatch)
         monkeypatch.setattr(lance.LanceDataset, "read_transaction", Mock(side_effect=AssertionError("History read")))
@@ -498,3 +501,53 @@ class AppendConformance:
         rerun = recipe.pipeline.run_config(config)
         assert (rerun["selected_items"], rerun["appended_rows"]) == (0, 0)
         assert _appended_rows(lance.dataset(bindings.uri), spec) == _expected_rows(spec, results, item_ids)
+
+    def test_saved_selection_resumes_discovered_items_exactly(self, recipe: RecipeUnderTest, config: object) -> None:
+        """The recipe's discovered items survive the selection snapshot with their exact schema and values."""
+        bindings = recipe.resolve_bindings(config)
+        expected = inputs.validate_items(recipe.discover(config), bindings.spec)
+        attempt = reconcile_and_select_attempt(bindings, lambda: recipe.discover(config))
+        assert attempt.workspace is not None
+        assert attempt.selection.equals(expected, check_metadata=True)
+        snapshot = SelectionSnapshot.load(attempt.workspace, storage_profile=bindings.execution.storage_profile)
+        assert snapshot.table().equals(expected, check_metadata=True)
+        resumed = reconcile_and_select_attempt(bindings, Mock(side_effect=AssertionError("Must resume the selection")))
+        assert resumed.workspace == attempt.workspace
+        assert resumed.selection.equals(expected, check_metadata=True)
+
+    def test_interrupted_cleanup_finishes_without_pending_items(
+        self,
+        recipe: RecipeUnderTest,
+        config: object,
+        results: pa.Table,
+        monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+    ) -> None:
+        """Cleanup retires the manifest first, and the next invocation clears even a partly deleted snapshot."""
+        bindings = recipe.resolve_bindings(config)
+        attempt = reconcile_and_select_attempt(bindings, lambda: recipe.discover(config))
+        workspace = attempt.workspace
+        assert workspace is not None
+        stage_results(attempt, results)
+        _replace_ray(recipe, monkeypatch, results=None)
+
+        def interrupt_cleanup(root: str, **_kwargs: object) -> None:
+            assert not Path(root, "workspace.json").exists()
+            Path(root, "selection.arrow").unlink()
+            msg = "cleanup interrupted after deleting snapshot"
+            raise OSError(msg)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(recovery_workspace, "remove_prefix", interrupt_cleanup)
+            sink = recovery_workspace.logger.add(sys.stderr, level="WARNING")
+            try:
+                summary = recipe.pipeline.run_config(config)
+            finally:
+                recovery_workspace.logger.remove(sink)
+            assert summary["cleanup_complete"] is False
+            assert "workspace cleanup failed" in capfd.readouterr().err
+        assert Path(workspace.root).exists()
+        _forbid_ray(recipe, monkeypatch)
+        summary = recipe.pipeline.run_config(config)
+        assert (summary["selected_items"], summary["cleanup_complete"]) == (0, True)
+        assert not Path(workspace.root).exists()

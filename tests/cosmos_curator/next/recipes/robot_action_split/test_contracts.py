@@ -6,15 +6,18 @@
 from collections.abc import Callable
 from typing import Any
 
+import attrs
 import pyarrow as pa
 import pytest
 
+from cosmos_curator.next.append.selection import SelectionSnapshot
 from cosmos_curator.next.recipes.robot_action_split.bindings import resolve_bindings
 from cosmos_curator.next.recipes.robot_action_split.config import ResolvedRobotActionSplitConfig
 from cosmos_curator.next.recipes.robot_action_split.contracts import (
     CHUNK_SCHEMA,
     CLIP_SCHEMA,
     INPUT_SCHEMA,
+    SPAN_FIELDS,
     expand_chunks,
     make_chunk_id,
     validate_chunk_results,
@@ -83,7 +86,9 @@ def test_work_items_round_trip_span_geometry_exactly(changes: dict[str, Any]) ->
     items = items_table([batch])
 
     assert items.schema.equals(INPUT_SCHEMA)
-    (item,) = items.to_pylist()
+    restored = SelectionSnapshot.from_table(items).table()
+    assert restored.equals(items, check_metadata=True)
+    (item,) = restored.to_pylist()
     assert item["chunk_id"] == make_chunk_id(span.chunk_mp4_uri, span.data_parquet_uri)
     (decoded,) = decode_chunk(item).items
     assert decoded == span
@@ -95,6 +100,16 @@ def test_chunk_identity_names_both_source_files() -> None:
     chunk_id = make_chunk_id("s3://b/videos/v/chunk-000/file-000.mp4", "s3://b/data/chunk-000/file-000.parquet")
     assert chunk_id != make_chunk_id("s3://b/videos/v/chunk-000/file-001.mp4", "s3://b/data/chunk-000/file-000.parquet")
     assert chunk_id != make_chunk_id("s3://b/videos/v/chunk-000/file-000.mp4", "s3://b/data/chunk-000/file-001.parquet")
+
+
+@pytest.mark.parametrize("field", ["native_fps", "episode_from_timestamp", "camera_intrinsics"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_geometry_fails_before_saving_a_selection(field: str, value: float) -> None:
+    """Typed work items retain the discovery validation formerly enforced by JSON serialization."""
+    span = SpanWorkItem(**(_SPAN | {field: [value] if field == "camera_intrinsics" else value}))
+    batch = ChunkSpanBatch(chunk_mp4_uri=span.chunk_mp4_uri, data_parquet_uri=span.data_parquet_uri, items=[span])
+    with pytest.raises(ValueError, match="requires finite"):
+        items_table([batch])
 
 
 def test_valid_outcomes_pass_and_expand_to_one_row_per_clip(
@@ -178,27 +193,9 @@ def test_a_chunk_must_not_repeat_a_clip(results: pa.Table, config: ResolvedRobot
         )
 
 
-# A saved selection's spans, as this format wrote them. ``spans_json`` is persisted in recovery
-# workspaces, so a SpanWorkItem change that cannot decode this breaks resuming in-flight runs.
-_SAVED_SPANS_JSON = (
-    '[{"camera_intrinsics":null,"clip_id":"clip-0","episode_frame_base":0,"episode_from_timestamp":0.0,'
-    '"episode_id":"ep_000","episode_index":0,"frame_end":100,"frame_start":0,"native_fps":24.0,'
-    '"source_id":"source-0","span_group_id":"span-0","subtask_index":0,"subtask_label_resolved":true,'
-    '"subtask_name":"pick up coffee pod","task_description":null,"task_index":0,"task_name":"make coffee",'
-    '"view_name":"observation.images.main"}]'
-)
-
-
-def test_saved_selections_keep_decoding() -> None:
-    """The persisted span format decodes, and a field a later version stopped writing is ignored."""
-    item = {
-        "chunk_id": "chunk-0",
-        "chunk_mp4_uri": "s3://b/videos/chunk-000/file-000.mp4",
-        "data_parquet_uri": "s3://b/data/chunk-000/file-000.parquet",
-        "spans_json": _SAVED_SPANS_JSON,
+def test_nested_schema_covers_every_span_field() -> None:
+    """A new span attribute must be represented in the shared recovery schema."""
+    assert {field.name for field in SPAN_FIELDS} == {field.name for field in attrs.fields(SpanWorkItem)} - {
+        "chunk_mp4_uri",
+        "data_parquet_uri",
     }
-    (span,) = decode_chunk(item).items
-    assert (span.clip_id, span.frame_end, span.chunk_mp4_uri) == ("clip-0", 100, item["chunk_mp4_uri"])
-
-    retired = _SAVED_SPANS_JSON.replace('"camera_intrinsics":null,', '"camera_intrinsics":null,"retired_field":1,')
-    assert decode_chunk(item | {"spans_json": retired}).items == [span]

@@ -39,7 +39,7 @@ from cosmos_curator.next.recipes.video_cut.contracts import make_source_id
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
 from cosmos_curator.next.recipes.video_cut.fixed_stride import plan_sources
 from cosmos_curator.next.utils.media_reader import MediaObjectError
-from tests.cosmos_curator.next.append.fresh_cluster import assert_fresh_cluster_resume
+from tests.cosmos_curator.next.append.fresh_cluster import assert_fresh_cluster_resume, checkpoint_first_item
 from tests.cosmos_curator.next.fresh_driver import run_in_fresh_driver, start_local_cluster
 from tests.cosmos_curator.next.recipes.video_cut.conftest import RECIPE, plan_outcome
 
@@ -191,14 +191,17 @@ def _workspace_root(config: ResolvedVideoCutConfig) -> Path:
     return Path(attempt.workspace.root)
 
 
-def assert_source_resume(config_json: str, log_dir: str) -> None:
-    """Run the shared fresh-cluster scenario with a remote probe that records each source it settles."""
+def assert_source_resume(config_json: str, log_dir: str, phase: str) -> None:
+    """Run one phase of the shared fresh-cluster scenario with a remote probe that records each source it settles."""
     config = ResolvedVideoCutConfig.model_validate_json(config_json)
     log = Path(log_dir, "probed.txt")
 
     fixed_stride.plan_sources = partial(
         _plan_with_probe, probe=partial(_probe, allowed=set(config.input.uris or ()), log=log, failures=0)
     )
+    if phase == "checkpoint":
+        checkpoint_first_item(RECIPE, config, process=pipeline.cut_sources, num_cpus=4)
+        return
     summary = assert_fresh_cluster_resume(
         RECIPE,
         config,
@@ -214,7 +217,8 @@ def assert_source_resume(config_json: str, log_dir: str) -> None:
 @pytest.mark.integration
 def test_fresh_cluster_resumes_source_checkpoints(config: ResolvedVideoCutConfig, tmp_path: Path) -> None:
     """The real plan filters checkpointed sources on a fresh cluster and publishes through ``run_config``."""
-    run_in_fresh_driver(f"{_MODULE}:assert_source_resume", config.model_dump_json(), str(tmp_path))
+    for phase in ("checkpoint", "resume"):
+        run_in_fresh_driver(f"{_MODULE}:assert_source_resume", config.model_dump_json(), str(tmp_path), phase)
 
 
 @pytest.mark.integration

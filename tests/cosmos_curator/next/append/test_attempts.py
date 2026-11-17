@@ -7,7 +7,6 @@ import json
 import sys
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
 from unittest.mock import Mock
 
 import attrs
@@ -18,6 +17,7 @@ from pydantic import ValidationError
 
 from cosmos_curator.next.append import attempts, contracts, inputs
 from cosmos_curator.next.append.config import AppendExecutionConfig
+from cosmos_curator.next.append.selection import SelectionSnapshot
 from cosmos_curator.next.core import recovery_workspace
 from cosmos_curator.next.core.recovery_workspace import RecoveryStateError, RecoveryWorkspace
 from tests.cosmos_curator.next.append.helpers import make_items, make_results, publish_attempt, select, stage_results
@@ -29,7 +29,9 @@ def test_new_selection_holds_every_pending_item(bindings: contracts.AppendBindin
     assert attempt.selected == ("a", "b", "c")
     assert attempt.workspace is not None
     manifest = json.loads(Path(attempt.workspace.root, "workspace.json").read_text(encoding="utf-8"))
-    assert manifest["selected_items"] == [{"item_id": item, "uri": f"{item}.bin"} for item in ("a", "b", "c")]
+    assert "selected_items" not in manifest
+    snapshot = SelectionSnapshot.load(attempt.workspace, storage_profile="default")
+    assert snapshot.table().equals(attempt.selection, check_metadata=True)
     assert attempt.counts() == {"input_items": 3, "selected_items": 3, "remaining_items": 0}
     assert RecoveryWorkspace.load(attempt.workspace.root, storage_profile="default") == attempt.workspace
 
@@ -95,6 +97,7 @@ def test_completed_workspace_is_verified_and_cleaned(
     outcome = publish_attempt(select(bindings, items), results)
     workspace = outcome.attempt.workspace
     assert workspace is not None
+    SelectionSnapshot.from_table(outcome.attempt.selection).write(workspace.root, storage_profile="default")
     workspace.ensure(storage_profile="default")
     monkeypatch.setattr(RecoveryWorkspace, "cleanup", lambda _self, **_kwargs: False)
     discover = Mock(side_effect=AssertionError("Discovery must wait for cleanup"))
@@ -127,7 +130,9 @@ def test_another_selection_cannot_replace_the_active_manifest(
     """Every selection claims the same workspace, so a different manifest cannot create a second one."""
     first = select(bindings, items, max_items=1)
     other = inputs.resolve_workspace(
-        inputs.open_target(bindings), bindings, selection=inputs.validate_items(items, bindings.spec).slice(1)
+        inputs.open_target(bindings),
+        bindings,
+        selection=SelectionSnapshot.from_table(inputs.validate_items(items, bindings.spec).slice(1)),
     )
     assert first.workspace is not None
     assert other.root == first.workspace.root
@@ -160,6 +165,8 @@ def test_partial_cleanup_cannot_leak_results_into_the_next_selection(
 
     with monkeypatch.context() as patch:
         patch.setattr(recovery_workspace, "remove_prefix", interrupt_cleanup)
+        if not manifest_removed:
+            patch.setattr(recovery_workspace, "remove_object", interrupt_cleanup)
         sink = recovery_workspace.logger.add(sys.stderr, level="WARNING")
         try:
             published = publish_attempt(first, make_results(bindings.spec, {"a": [1]}))
@@ -180,50 +187,12 @@ def test_partial_cleanup_cannot_leak_results_into_the_next_selection(
     assert not Path(workspace.results).exists()
     assert not Path(workspace.checkpoints).exists()
     assert not second.processing_complete()
+    assert SelectionSnapshot.load(second.workspace, storage_profile="default").table().equals(second.selection)
     published = publish_attempt(second, make_results(bindings.spec, {"b": [2]}))
     assert published.dataset.to_table(columns=["item_id", "value"]).sort_by("item_id").to_pylist() == [
         {"item_id": "a", "value": 1},
         {"item_id": "b", "value": 2},
     ]
-
-
-def _rewrite_manifest(attempt: attempts.AppendAttempt, **changes: Any) -> None:  # noqa: ANN401
-    assert attempt.workspace is not None
-    path = Path(attempt.workspace.root, "workspace.json")
-    path.write_text(json.dumps({**attempt.workspace.manifest, **changes}), encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    ("selected_items", "message"),
-    [
-        ("all", "Invalid item selection"),
-        ([], "Invalid item selection"),
-        ([{"item_id": "a"}], "Invalid item selection"),
-        ([{"item_id": 1, "uri": "a.bin"}], "Invalid item selection"),
-        ([{"item_id": None, "uri": "a.bin"}], "Invalid item selection"),
-        ([{"item_id": "a", "uri": None}], "Invalid item selection"),
-        (
-            [
-                {"item_id": "c", "uri": "c.bin"},
-                {"item_id": "b", "uri": "b.bin"},
-                {"item_id": "a", "uri": "a.bin"},
-            ],
-            "does not match its recorded selection",
-        ),
-        ([{"item_id": "a", "uri": "a.bin"}, {"item_id": "a", "uri": "a.bin"}], "Invalid item selection"),
-    ],
-    ids=["not-a-list", "empty", "missing-field", "wrong-type", "null-id", "null-uri", "unsorted", "duplicate"],
-)
-def test_invalid_saved_selections_are_preserved(
-    bindings: contracts.AppendBindings, items: pa.Table, selected_items: object, message: str
-) -> None:
-    """A manifest whose selection or path cannot be trusted fails without changing durable state."""
-    attempt = select(bindings, items)
-    _rewrite_manifest(attempt, selected_items=selected_items)
-    with pytest.raises(RecoveryStateError, match=message):
-        select(bindings, items)
-    assert attempt.workspace is not None
-    assert Path(attempt.workspace.root, "workspace.json").exists()
 
 
 def test_pruning_releases_a_completed_workspace_without_history(
@@ -233,6 +202,7 @@ def test_pruning_releases_a_completed_workspace_without_history(
     outcome = publish_attempt(select(bindings, items), results)
     workspace = outcome.attempt.workspace
     assert workspace is not None
+    SelectionSnapshot.from_table(outcome.attempt.selection).write(workspace.root, storage_profile="default")
     workspace.ensure(storage_profile="default")
     outcome.dataset.add_columns(pa.schema([pa.field("extra", pa.string())]))
     outcome.dataset.cleanup_old_versions(older_than=timedelta(seconds=0))

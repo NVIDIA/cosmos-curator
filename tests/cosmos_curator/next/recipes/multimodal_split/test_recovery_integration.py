@@ -17,7 +17,7 @@ from cosmos_curator.next.append import execution
 from cosmos_curator.next.append.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.recipes.multimodal_split import pipeline, recovery
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
-from tests.cosmos_curator.next.append.fresh_cluster import assert_fresh_cluster_resume
+from tests.cosmos_curator.next.append.fresh_cluster import assert_fresh_cluster_resume, checkpoint_first_item
 from tests.cosmos_curator.next.append.helpers import publish_attempt
 from tests.cosmos_curator.next.fresh_driver import run_in_fresh_driver, start_local_cluster
 from tests.cosmos_curator.next.recipes.multimodal_split.test_conformance import pass_recipe
@@ -25,8 +25,8 @@ from tests.cosmos_curator.next.recipes.multimodal_split.test_conformance import 
 _MODULE = "tests.cosmos_curator.next.recipes.multimodal_split.test_recovery_integration"
 
 
-def exercise_native_resume(config_json: str, table: str) -> None:
-    """Qualify each actual processing graph, including an entirely filtered restart."""
+def exercise_native_resume(config_json: str, table: str, phase: str) -> None:
+    """Qualify one phase of each actual processing graph, including an entirely filtered restart."""
     config = ResolvedMultimodalSplitConfig.model_validate_json(config_json)
     log = Path(config.output.path) / f"{table}-work.txt"
     original = pipeline.plan_episodes_batch if table == "session_results" else pipeline.read_session_results
@@ -44,12 +44,22 @@ def exercise_native_resume(config_json: str, table: str) -> None:
         pipeline.read_session_results = record_work
         parent = lance.dataset(recovery.table_uri(config, "session_results"))
         process = partial(pipeline.process_catalog, parent=parent)
+    if phase == "checkpoint":
+        checkpoint_first_item(recipe, config, process=process, num_cpus=4)
+        return
     final_run = recipe.pipeline.run_config
 
     def without_sources(tuned: ResolvedMultimodalSplitConfig):  # noqa: ANN202 -- harness callback
-        shutil.rmtree(config.input.input_path_prefix)
-        shutil.rmtree(config.input.mp4_index_uri)
-        return final_run(tuned)
+        # The filtered restart must not read sources; the clean-run comparison that follows does.
+        sources = [Path(config.input.input_path_prefix), Path(config.input.mp4_index_uri)]
+        hidden = [source.with_name(f"{source.name}.hidden") for source in sources]
+        for source, target in zip(sources, hidden, strict=True):
+            source.rename(target)
+        try:
+            return final_run(tuned)
+        finally:
+            for source, target in zip(sources, hidden, strict=True):
+                target.rename(source)
 
     recipe.pipeline.run_config = without_sources
     assert_fresh_cluster_resume(
@@ -128,7 +138,8 @@ def test_native_append_graph_recovers_on_a_fresh_cluster(
     if table != "session_results":
         _seed_parent(config)
         assert "Failed session" in capfd.readouterr().err
-    run_in_fresh_driver(f"{_MODULE}:exercise_native_resume", config.model_dump_json(), table)
+    for phase in ("checkpoint", "resume"):
+        run_in_fresh_driver(f"{_MODULE}:exercise_native_resume", config.model_dump_json(), table, phase)
     dataset = lance.dataset(pipeline.resolve_bindings(config, table=table).uri)
     assert dataset.count_rows() == {"session_results": 2, "episodes": 4, "errors": 2}[table]
 

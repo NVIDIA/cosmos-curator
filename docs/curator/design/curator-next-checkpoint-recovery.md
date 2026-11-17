@@ -63,7 +63,7 @@ Both kinds build on these recipe-agnostic pieces in `cosmos_curator.next.core`:
 
 | Component | Responsibility |
 | --- | --- |
-| [`RecoveryWorkspace`, `RecoveryStateError`, `checkpoint_writer`](../../../cosmos_curator/next/core/recovery_workspace.py) | Durable recovery state: the manifest, staged results, native checkpoints, and processing marker of one selection; direct loading of the saved selection and `resume_or_clear`, which resumes it or clears it once fully published; best-effort cleanup. `checkpoint_writer` installs one plan's Ray checkpoint and yields the writer that validates, stages, and checkpoints its results, then records the marker. |
+| [`RecoveryWorkspace`, `RecoveryStateError`, `checkpoint_writer`](../../../cosmos_curator/next/core/recovery_workspace.py) | Durable recovery state: the manifest, staged results, native checkpoints, and processing marker of one selection; `load_or_clear`, which loads the saved manifest or removes files no manifest owns; `resume_or_clear`, which resumes the saved selection or clears it once fully published; best-effort cleanup. `checkpoint_writer` installs one plan's Ray checkpoint and yields the writer that validates, stages, and checkpoints its results, then records the marker. |
 | [`installed_checkpoint`, `StagedResultsDatasink`, `read_staged_results`, `VALIDATION_BATCH_SIZE`](../../../cosmos_curator/next/core/ray_checkpoints.py) | Own Ray Data's ambient checkpoint configuration for one plan, write and read staged Arrow IPC files with Ray Data or plain Arrow, and bound terminal-validation batches. |
 | [`find_transaction`, `iter_transactions`, `KIND_KEY`, `CONTRACT_DIGEST_KEY`](../../../cosmos_curator/next/core/lance_transactions.py) | Find publication evidence in the retained history of a pinned Lance snapshot; name the provenance every shared publication records. |
 | [`RecoveryBindings`](../../../cosmos_curator/next/core/recovery_bindings.py) | Resolve a binding's storage credentials and Ray worker storage environment at runtime. |
@@ -136,24 +136,27 @@ in current rows.
 
 | Artifact | Meaning and lifetime |
 | --- | --- |
-| `workspace.json` | Contract and selection manifest, atomically created or compared as equivalent JSON. A mismatch fails without changing the workspace. |
+| `workspace.json` | Contract and selection manifest, atomically created or compared as equivalent JSON. Append manifests record the selection snapshot's SHA-256 digest. A mismatch fails without changing the workspace. |
+| `selection.arrow` | Append work items in their canonical Arrow schema, including nested values and metadata. Written durably before the manifest, verified before resume, and retained until publication is verified. |
 | `results/` | Staged Arrow IPC results needed for publication. |
 | `checkpoints/` | Ray's index of safely written result IDs. Retain it with the corresponding results. |
 | `processing-complete.json` | Optional marker naming the manifest digest, written after processing succeeds, allowing publication retries to skip processing setup. |
 
 `reconcile_and_select_attempt` reads the one saved manifest directly, validates it, and resumes an intact unfinished
 selection before admitting a new one. A published selection is verified against current rows or values, and its
-workspace must be cleaned before a new selection can reuse the path. A new selection first clears any files left by
-interrupted cleanup. A workspace is created only for a nonempty selection, and its manifest is
+workspace must be cleaned before a new selection can reuse the path. Cleanup removes the manifest first, so an
+interrupted cleanup leaves only files that no manifest owns; an invocation that finds no manifest removes them before
+selecting work, even when nothing is pending. A workspace is created only for a nonempty selection, and its manifest is
 durable before processing starts. A partly published selection, an invalid manifest, or changed selected input
 remains an error.
 
 Selection limits, `execution.max_fragments` for enrichment and `execution.max_items` for append, bound only a new
 selection, in ID order, and never change a saved selection's membership. Both default to `None`, which selects all
 pending work. Set a limit to make results visible sooner through smaller selections. For append, a limit also bounds
-the driver's per-item read tasks and manifest entries; a million video-cut items take about 1 GB of driver memory and
-a 170 MB manifest. With a limit, or after resuming a saved selection, rerun while the summary reports remaining or
-unknown work.
+the selection snapshot and the driver's memory. Each per-item read task holds its item as Arrow IPC bytes: about
+1.3 KB per video-cut item, mostly fixed per-task overhead, so a million items take about 1.3 GB, and about 0.6 KB per
+span of a robot-action-split chunk. With a limit, or after resuming a saved selection, rerun while the summary reports
+remaining or unknown work.
 
 These formats assume fresh datasets and workspaces; earlier development formats have no migration path. Future format
 changes must make compatibility explicit. Shared receipt values are digests whose payloads carry their format version,
@@ -462,7 +465,10 @@ checkpoint, atomic append, and cleanup remain owned by `run_append`; see the
 ### Append contract
 
 - `id_column` names one work item and is the same non-null string field in all three schemas.
-- `input_fields` describes discovered items. Their strings, integers, and booleans are saved in the workspace manifest.
+- `input_fields` describes discovered items, including floating-point fields and nested lists/structs. Shared recovery
+  saves them in an immutable Arrow IPC snapshot, preserving their values under the declared schema and its metadata.
+  Discovery may read items from a table, such as another append's output, whose metadata is not compared. Required
+  fields, including nested struct fields and list elements, must be non-null wherever their parent is present.
 - `result_fields` holds one complete terminal result per item and is exposed as `ProcessingScope.result_schema`.
 - `output_fields` describes the producer's canonical rows, which lead the table. Enrichments may add nullable fields.
 - `owner` names the recipe. `result_contract` holds result-defining settings, excluding execution tuning.
@@ -497,28 +503,34 @@ it, in item-ID order. Rerun while `remaining_items` is nonzero or null.
 ### Append selection and recovery identity
 
 The namespace binds table URI, owner, result contract, ID and error columns, and input, result, and output schemas.
-Workspace format 5 isolates earlier layouts, including Parquet staging. One fixed workspace at
-`<staging-prefix>/<contract-namespace>/` records the selected items in its manifest. Subsequent selections reuse that
-path only after verified publication and successful cleanup. Changes to processing, validation, or expansion semantics
-require a result-contract change.
+Workspace format 6 isolates earlier layouts, including selections embedded in JSON manifests; no conversion of
+unfinished older workspaces is supported. One fixed workspace at `<staging-prefix>/<contract-namespace>/` stores the
+selected items in `selection.arrow`. Its small JSON manifest records the namespace, including the serialized schemas,
+and the snapshot's SHA-256 digest. Nested schema changes therefore change recovery compatibility. Subsequent
+selections reuse that path only after verified publication and successful cleanup. Changes to processing, validation,
+or expansion semantics require a result-contract change.
 
-Recovery reads and validates the fixed manifest directly, without listing selection directories:
+A new selection atomically writes the snapshot before its manifest, so an interruption between them leaves only files
+that no manifest owns. Once the manifest exists, recovery verifies the snapshot against its digest and revalidates the
+items before processing; it never substitutes a new discovery for a missing or corrupt snapshot.
+
+Recovery reads and validates the fixed manifest and snapshot directly, without listing selection directories:
 
 | Saved selection | Recovery behavior |
 | --- | --- |
 | No selected item is present in current rows | Resume its recorded items without discovery. |
 | Every selected item is present | The selection is complete; remove its workspace before discovering new work. If cleanup fails, raise an error and retry on a later invocation. |
 | Only some selected items are present | Reject overlapping writers or invalid state; a selection publishes atomically. |
-| An invalid manifest | Fail with `RecoveryStateError` and retain recovery state. |
-| No manifest | Discover pending items. Before saving a new selection, clear any files left by interrupted cleanup. |
+| An invalid manifest or missing/corrupt snapshot | Fail with `RecoveryStateError` and retain recovery state. |
+| No manifest | Remove any files left by interrupted setup or cleanup, then discover pending items. |
 
 This proof depends on one producer, complete atomic selections, and immutable canonical rows. Source outcomes must
 not be deleted. Quiescent history pruning preserves completion, diagnostics, and workspace cleanup. Enrichment retains
 its own history requirements for commit reconciliation.
 
-Cleanup can remove the manifest before failing to delete results or checkpoints. A new selection therefore clears
-the fixed workspace even when no manifest remains, so old staged rows or checkpoint IDs cannot leak into new work.
-Cleanup failure after publication reports `cleanup_complete=false`; the successful append remains visible.
+After verified publication, cleanup removes the manifest before deleting its snapshot, results, and checkpoints, so an
+interrupted cleanup never leaves a manifest whose snapshot is gone. Cleanup failure after publication reports
+`cleanup_complete=false`; the successful append remains visible, and the next invocation removes what is left.
 
 ### Append commits and concurrent writers
 
@@ -676,7 +688,7 @@ Record these decisions in the recipe's contract before replacing its existing re
 | Decision | What the shared mechanism requires |
 | --- | --- |
 | Work item and identity | One stable ID exists at the read boundary and in its complete staged result. Output rows also carry it, but can have a separate row identity: a source produces many spans, or an item produces words distinguished by `word_index`. Do not checkpoint an item after emitting only some of its results. |
-| Durable result and payloads | Emit one complete canonical result per item in `scope.result_schema`; the shared writer stages it unchanged. Large payloads belong in durable, replay-safe external storage before checkpointing; return their references. Discovery records must fit the shared scalar input schema and survive in the selection manifest. |
+| Durable result and payloads | Emit one complete canonical result per item in `scope.result_schema`; the shared writer stages it unchanged. Large payloads belong in durable, replay-safe external storage before checkpointing; return their references. Discovery records must conform to the declared Arrow input schema; shared recovery persists their complete nested values in the selection snapshot. |
 | Publication and visibility | One frozen selection becomes visible atomically. By default it holds every pending item, so nothing is visible until the run publishes; set `execution.max_items` to publish in smaller selections, and arrange later invocations for `remaining_items`. Migrating incremental producers changes when downstream consumers can see results. |
 | Failure policy | Every item has a canonical row, including empty outcomes and terminal errors with diagnostic fields. Retryable failures must propagate without a terminal result. Retrying a published terminal failure needs a deliberate contract extension or a fresh output, not deletion of checkpoints. |
 | Compatibility and ownership | One producer and result contract own the table. Version changes to validation, expansion, or processing semantics; keep execution tuning outside the contract. Preserve immutable source content and table files, and retain required history. |
@@ -700,10 +712,10 @@ These structural differences need a decision before copying video-cut:
   validation sizes count rows, not bytes.
 
 [Robot-action-split](curator-next-robot-action-split.md) has migrated. Its work item is one source chunk, so each chunk
-downloads once; the chunk's discovered spans, whose fields include floats and a list of floats, travel as one JSON
-string, which satisfies the scalar item schema. A chunk stages one result listing its clips, and expansion writes one
-row per clip, successful or failed. A chunk that fails as a whole sets `error_column` on its result and on every clip
-row, so `errors` counts failed chunks.
+downloads once; the chunk's discovered spans travel as a typed list of structs, including floating-point geometry
+and camera intrinsics. Shared Arrow snapshots preserve them without recipe-owned serialization. A chunk stages one
+result listing its clips, and expansion writes one row per clip, successful or failed. A chunk that fails as a whole
+sets `error_column` on its result and on every clip row, so `errors` counts failed chunks.
 
 ## Expansion across Curator Next
 

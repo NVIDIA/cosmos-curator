@@ -16,7 +16,7 @@
 """Chunk work items, chunk outcomes, and canonical clip rows for ``robot-action-split``.
 
 A work item is one source chunk: one view's chunk MP4 and the data parquet holding
-its episodes, with the chunk's discovered spans carried as JSON. Processing stages
+its episodes, with the chunk's discovered spans carried as typed Arrow structs. Processing stages
 one terminal outcome per chunk holding every clip it owes, so a checkpointed chunk
 never has partial clips. ``expand_chunks`` flattens outcomes into one row per clip.
 A clip that could not be produced keeps its row with null ``clip_uri`` and
@@ -49,14 +49,33 @@ EXPANSION_ROWS = 100_000
 # Bounds one terminal error's message as it is staged and reported.
 _ERROR_MESSAGE_CHARS = 8192
 
+SPAN_FIELDS = [
+    pa.field("source_id", pa.string(), nullable=False),
+    pa.field("span_group_id", pa.string(), nullable=False),
+    pa.field("clip_id", pa.string(), nullable=False),
+    pa.field("view_name", pa.string(), nullable=False),
+    pa.field("episode_index", pa.int64(), nullable=False),
+    pa.field("episode_frame_base", pa.int64(), nullable=False),
+    pa.field("frame_start", pa.int64(), nullable=False),
+    pa.field("frame_end", pa.int64(), nullable=False),
+    pa.field("native_fps", pa.float64(), nullable=False),
+    pa.field("episode_from_timestamp", pa.float64(), nullable=False),
+    pa.field("subtask_index", pa.int64(), nullable=False),
+    pa.field("subtask_name", pa.string(), nullable=False),
+    pa.field("task_index", pa.int64(), nullable=False),
+    pa.field("task_name", pa.string(), nullable=False),
+    pa.field("task_description", pa.large_string()),
+    pa.field("subtask_label_resolved", pa.bool_(), nullable=False),
+    pa.field("episode_id", pa.string(), nullable=False),
+    pa.field("camera_intrinsics", pa.list_(pa.field("value", pa.float64(), nullable=False))),
+]
+
 INPUT_SCHEMA = pa.schema(
     [
         pa.field("chunk_id", pa.string(), nullable=False),
         pa.field("chunk_mp4_uri", pa.string(), nullable=False),
         pa.field("data_parquet_uri", pa.string(), nullable=False),
-        # The chunk's discovered spans as canonical JSON: the append input schema
-        # holds only scalars, and JSON round-trips the float geometry exactly.
-        pa.field("spans_json", pa.large_string(), nullable=False),
+        pa.field("spans", pa.list_(pa.field("span", pa.struct(SPAN_FIELDS), nullable=False)), nullable=False),
     ]
 )
 _CHUNK_FIELDS = [INPUT_SCHEMA.field(name) for name in ("chunk_id", "chunk_mp4_uri", "data_parquet_uri")]

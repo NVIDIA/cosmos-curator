@@ -95,7 +95,7 @@ def reconcile_and_select_attempt(enrichment_input: inputs.EnrichmentInput) -> En
     storage_profile = bindings.execution.storage_profile
     pending = inputs.pending_fragment_ids(dataset, bindings)
     root = inputs.workspace_root(dataset, bindings)
-    saved_workspace = RecoveryWorkspace.load(root, storage_profile=storage_profile)
+    saved_workspace = RecoveryWorkspace.load_or_clear(root, storage_profile=storage_profile)
     if saved_workspace is not None:
         selected = _recorded_selection(saved_workspace)
         if inputs.resolve_workspace(dataset, bindings, selected=selected) != saved_workspace:
@@ -112,5 +112,5 @@ def reconcile_and_select_attempt(enrichment_input: inputs.EnrichmentInput) -> En
     selected = tuple(sorted(pending)[: bindings.execution.max_fragments])
     workspace = inputs.resolve_workspace(dataset, bindings, selected=selected) if selected else None
     if workspace is not None:
-        workspace.start(storage_profile=storage_profile)
+        workspace.ensure(storage_profile=storage_profile)
     return EnrichmentAttempt(enrichment_input, pending, selected, workspace)
