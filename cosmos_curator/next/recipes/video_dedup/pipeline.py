@@ -26,6 +26,9 @@
 
 Every run recomputes every verdict: nothing is checkpointed, and the commit is the only point at
 which results become visible. A failed run publishes nothing and is rerun from the start.
+
+The run summary times the count, fit (with its sample), dedup (through the result counts), and
+publication phases, and reports Ray Data's statistics for the dedup plan.
 """
 
 import json
@@ -42,6 +45,8 @@ from loguru import logger
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.next.core.lance_datasource import LanceFragmentDatasource
 from cosmos_curator.next.core.ray_runtime import configure_ray_data_progress, ensure_ray_initialized
+from cosmos_curator.next.core.ray_stats import execution_stats
+from cosmos_curator.next.core.run_report import RunTimer
 from cosmos_curator.next.recipes.video_dedup import clustering, processing, publication
 from cosmos_curator.next.recipes.video_dedup.config import Device, ResolvedVideoDedupConfig
 from cosmos_curator.next.recipes.video_dedup.contracts import EPS_LADDER, ID_COLUMN, DedupContract, resolve_contract
@@ -55,6 +60,8 @@ _FRAGMENTS_PER_TASK = 4
 # (about 3 KiB per 768-d clip) and scores its clusters one at a time.
 _GROUP_PARTITION_ROWS = 250_000
 _MIN_GROUP_PARTITIONS = 16
+# The run's timed phases in order; registering the field and starting Ray are not timed.
+_RUN_PHASES = ("count", "fit", "dedup", "publication")
 
 
 @attrs.frozen
@@ -293,12 +300,19 @@ def _count_results(results: ray.data.Dataset, contract: DedupContract) -> dict[s
 
 
 def run_config(config: ResolvedVideoDedupConfig) -> dict[str, object]:
-    """Recompute every clip's dedup result and publish them all in one Lance update."""
+    """Recompute every clip's dedup result and publish them all in one Lance update.
+
+    The summary's ``phase_seconds`` leaves a phase that did not run null, and its
+    ``processing_stats`` describe the dedup plan, or are null when the table holds
+    no clips or Ray's statistics are unavailable.
+    """
+    timer = RunTimer(phases=_RUN_PHASES)
     contract = resolve_contract(config)
     bindings = publication.publication_bindings(config, contract)
     dataset = publication.register_field(bindings)
     start_ray(config)
-    population = count_population(dataset, contract, config)
+    with timer.phase("count"):
+        population = count_population(dataset, contract, config)
     summary: dict[str, object] = {
         "clips_lance_uri": config.input.clips_lance_uri,
         "read_version": int(dataset.version),
@@ -318,21 +332,34 @@ def run_config(config: ResolvedVideoDedupConfig) -> dict[str, object]:
         )
     if not population.clip_rows:
         logger.info("video-dedup: {} holds no clips; nothing to publish", config.input.clips_lance_uri)
-        return {**summary, "clips_lance_version": int(dataset.version), "duplicate_rows": 0, "clusters": 0}
+        return {
+            **summary,
+            "clips_lance_version": int(dataset.version),
+            "duplicate_rows": 0,
+            "clusters": 0,
+            "phase_seconds": timer.seconds,
+            "processing_stats": None,
+        }
 
-    centroids = fit(dataset, contract, config, population) if population.claimed_rows else None
-    results = deduplicate(dataset, contract, config, population, centroids).materialize()
-    counts = _count_results(results, contract)
+    centroids: clustering.Centroids | None = None
+    if population.claimed_rows:
+        with timer.phase("fit"):
+            centroids = fit(dataset, contract, config, population)
+    with timer.phase("dedup"):
+        results = deduplicate(dataset, contract, config, population, centroids).materialize()
+        counts = _count_results(results, contract)
+    processing_stats = execution_stats(results)
     if counts["rows"] != population.clip_rows or counts["claimed"] != population.claimed_rows:
         msg = (
             f"video-dedup produced {counts['rows']} result(s) claiming {counts['claimed']} clip(s) for "
             f"{population.clip_rows} clip(s) with {population.claimed_rows} successful embedding(s)"
         )
         raise RuntimeError(msg)
-    fragment_ids = tuple(sorted(int(fragment_id) for fragment_id in results.unique("fragment_id")))
-    published = publication.publish(
-        results, dataset=dataset, bindings=bindings, contract=contract, fragment_ids=fragment_ids
-    )
+    with timer.phase("publication"):
+        fragment_ids = tuple(sorted(int(fragment_id) for fragment_id in results.unique("fragment_id")))
+        published = publication.publish(
+            results, dataset=dataset, bindings=bindings, contract=contract, fragment_ids=fragment_ids
+        )
     summary |= {
         "clips_lance_version": int(published.version),
         "clusters": len(centroids.vectors) if centroids is not None else 0,
@@ -341,6 +368,8 @@ def run_config(config: ResolvedVideoDedupConfig) -> dict[str, object]:
         "duplicate_rows": counts["duplicates"],
         "kept_rows": counts["claimed"] - counts["duplicates"],
         "duplicates_by_eps": {str(eps): counts[f"duplicates_at_{eps}"] for eps in EPS_LADDER},
+        "phase_seconds": timer.seconds,
+        "processing_stats": processing_stats,
     }
     logger.info("video-dedup: {}", json.dumps(summary, sort_keys=True))
     return summary

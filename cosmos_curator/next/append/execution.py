@@ -34,6 +34,7 @@ from cosmos_curator.next.append import commit, contracts
 from cosmos_curator.next.append.attempts import AppendAttempt, reconcile_and_select_attempt
 from cosmos_curator.next.core.ray_checkpoints import STAGED_FILE_EXTENSION, read_staged_results, read_staged_table
 from cosmos_curator.next.core.recovery_workspace import CheckpointWriter, RecoveryWorkspace, checkpoint_writer
+from cosmos_curator.next.core.run_report import ProcessingReport, RunTimer, empty_phase_seconds
 from cosmos_curator.next.utils.arrow_utils import arrow_filesystem, filesystem_path
 
 # Staged files the driver reads at once to prove coverage. Each costs an open and
@@ -104,7 +105,8 @@ class ProcessingScope:
     """Both ends of one checkpointed plan from an attempt's selected items to staged results.
 
     Recipes use ``read``, ``write``, and ``result_schema``; ``checkpointed_processing``
-    owns the attempt and the checkpoint writer behind them.
+    owns the attempt and the checkpoint writer behind them. ``run_append``
+    reports the executed plan's ``report``.
     """
 
     _attempt: AppendAttempt
@@ -139,6 +141,11 @@ class ProcessingScope:
         always be published.
         """
         self._writer.write(results)
+
+    @property
+    def report(self) -> ProcessingReport | None:
+        """Return the results the executed plan staged and its per-operator statistics, or ``None`` before it runs."""
+        return self._writer.report
 
 
 @contextmanager
@@ -181,7 +188,9 @@ class AppendOutcome:
     """The table after an attempt, what it appended, and whether its recovery workspace was removed.
 
     ``errors`` counts this selection's terminal errors. Their diagnostics remain
-    in the canonical rows after cleanup and history pruning.
+    in the canonical rows after cleanup and history pruning. ``run_append`` adds
+    each run phase's wall seconds and, when this invocation executed the
+    processing plan, what the plan staged.
     """
 
     attempt: AppendAttempt
@@ -189,15 +198,20 @@ class AppendOutcome:
     cleanup_complete: bool
     appended_rows: int = 0
     errors: int = 0
+    phase_seconds: Mapping[str, float | None] = attrs.field(factory=empty_phase_seconds, eq=False)
+    processing: ProcessingReport | None = attrs.field(default=None, eq=False)
 
     def summary(self) -> dict[str, object]:
         """Report the shared run-summary vocabulary; recipes add their own fields."""
         return {
             **self.attempt.counts(),
+            "processed_items": 0 if self.processing is None else self.processing.rows,
             "appended_rows": self.appended_rows,
             "errors": self.errors,
             "cleanup_complete": self.cleanup_complete,
             "contract_digest": self.attempt.bindings.spec.contract_digest,
+            "phase_seconds": dict(self.phase_seconds),
+            "processing_stats": None if self.processing is None else self.processing.stats,
         }
 
 
@@ -329,12 +343,21 @@ def run_append(
     ``storage_env_vars`` cover the table and staging root. ``process`` builds and
     executes the recipe's plan from ``scope.read`` to ``scope.write``. An attempt
     without selected items starts no Ray. ``execution.max_items`` bounds only a
-    new selection.
+    new selection. The outcome reports each run phase's wall seconds and, when
+    this invocation executed the plan, the item results it staged and Ray's
+    per-operator statistics.
     """
-    attempt = reconcile_and_select_attempt(bindings, discover)
+    timer = RunTimer()
+    with timer.phase("selection"):
+        attempt = reconcile_and_select_attempt(bindings, discover)
+    report = None
     if attempt.selection.num_rows:
-        start_ray(bindings)
+        with timer.phase("ray_start"):
+            start_ray(bindings)
         if not attempt.processing_complete():
-            with checkpointed_processing(attempt) as processing:
+            with timer.phase("processing"), checkpointed_processing(attempt) as processing:
                 process(processing)
-    return publish_append(attempt)
+            report = processing.report
+    with timer.phase("publication"):
+        outcome = publish_append(attempt)
+    return attrs.evolve(outcome, phase_seconds=timer.seconds, processing=report)

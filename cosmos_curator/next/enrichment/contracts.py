@@ -16,6 +16,7 @@ from typing import Any
 import attrs
 import lance
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from cosmos_curator.next.core.lance_datasource import ROW_ADDRESS_FIELDS
 from cosmos_curator.next.core.ray_checkpoints import VALIDATION_BATCH_SIZE
@@ -79,6 +80,14 @@ class EnrichmentSpec:
     fragment. Fragment counts describe physical rows, including skipped rows;
     result IDs are always non-null.
 
+    ``error_column`` optionally names a nullable string output field, or one
+    nested in an output struct such as ``metadata.error_type``, whose value
+    marks a terminal error. Publication counts the selected rows that hold one
+    for the run summary; the diagnostics stay in the published values. Which
+    failures are terminal remains the recipe's decision, and ``validate_batch``
+    still validates them. The column only describes results, so it is not part
+    of recovery identity.
+
     The derived ``result_schema`` holds canonical processing results:
     ``ROW_ADDRESS_FIELDS``, the non-null ID, and the owned output
     fields. The shared writer stages them unchanged; recipes use only the
@@ -91,6 +100,7 @@ class EnrichmentSpec:
     _result_contract_json: str = attrs.field(alias="result_contract", converter=json_snapshot)
     validate_batch: Callable[[pa.RecordBatch], None]
     validate_input: Callable[[lance.LanceDataset], None] | None = None
+    error_column: str | None = None
     result_schema: pa.Schema = attrs.field(init=False, eq=False)
 
     def __attrs_post_init__(self) -> None:
@@ -112,6 +122,7 @@ class EnrichmentSpec:
             msg = "Enrichment input and output names must not overlap reserved row addresses"
             raise ValueError(msg)
         _ownership(self.output_fields)
+        self._validate_error_column()
         # Frozen attrs classes assign derived fields once, through object.__setattr__.
         result = pa.schema(
             [
@@ -121,6 +132,36 @@ class EnrichmentSpec:
             ]
         )
         object.__setattr__(self, "result_schema", result)
+
+    def _validate_error_column(self) -> None:
+        if self.error_column is None:
+            return
+        name, *path = self.error_column.split(".")
+        unknown = "The error column must be an output field or a field nested in an output struct"
+        if name not in self.output_fields.names:
+            raise ValueError(unknown)
+        field = self.output_fields.field(name)
+        for child in path:
+            if not pa.types.is_struct(field.type) or field.type.get_field_index(child) < 0:
+                raise ValueError(unknown)
+            field = field.type.field(child)
+        if not field.nullable or not (pa.types.is_string(field.type) or pa.types.is_large_string(field.type)):
+            msg = "The error column must be a nullable string; null marks a result without a terminal error"
+            raise ValueError(msg)
+
+    def count_errors(self, results: pa.Table) -> int:
+        """Count the result rows whose ``error_column`` holds a terminal error; zero without one.
+
+        ``results`` holds the output fields, such as canonical or staged results.
+        A null parent struct holds no error.
+        """
+        if self.error_column is None:
+            return 0
+        name, *path = self.error_column.split(".")
+        column = results[name].combine_chunks()
+        for child in path:
+            column = pc.struct_field(column, child)
+        return int(len(column) - column.null_count)
 
     @property
     def owner(self) -> str:

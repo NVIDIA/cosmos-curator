@@ -68,6 +68,7 @@ Both kinds build on these recipe-agnostic pieces in `cosmos_curator.next.core`:
 | [`find_transaction`, `iter_transactions`, `KIND_KEY`, `CONTRACT_DIGEST_KEY`](../../../cosmos_curator/next/core/lance_transactions.py) | Find publication evidence in the retained history of a pinned Lance snapshot; name the provenance every shared publication records. |
 | [`RecoveryBindings`](../../../cosmos_curator/next/core/recovery_bindings.py) | Resolve a binding's storage credentials and Ray worker storage environment at runtime. |
 | [`CheckpointedExecutionConfig`](../../../cosmos_curator/next/core/config.py) | Execution settings both kinds share: storage profile, checkpoint group size (`rows_per_checkpoint`), commit attempts, and progress reporting. |
+| [`RunTimer`, `ProcessingReport`](../../../cosmos_curator/next/core/run_report.py), [`execution_stats`](../../../cosmos_curator/next/core/ray_stats.py) | Time each run phase, count the results an executed plan staged, and condense Ray Data's per-operator statistics for the [run summary](#run-summaries). |
 
 Recipes use the API of their kind's package, [`enrichment`](../../../cosmos_curator/next/enrichment/__init__.py) or
 [`append`](../../../cosmos_curator/next/append/__init__.py), whose docstring lists it. Each package has the same
@@ -185,27 +186,60 @@ namespaces and uncommitted Lance files need separate cleanup.
 ### Run summaries
 
 `run_enrichment` and `run_append` return an outcome whose `summary()` reports the shared vocabulary; `summary_message`
-in each kind's `execution` module renders the one-line CLI result. Recipes add their own fields, such as the published
-table as `<table>_lance_uri` and `<table>_lance_version`.
+in each kind's `execution` module renders the one-line CLI result, including the terminal error count. Recipes add
+their own fields, such as the published table as `<table>_lance_uri` and `<table>_lance_version`.
 
 | Field | Kind | Meaning |
 | --- | --- | --- |
 | `cleanup_complete` | Both | Whether this invocation cleaned its workspace. |
 | `contract_digest` | Both | Digest of the result contract, also recorded as the publication's `contract_digest`. |
+| `errors` | Both | Selected rows (enrichment) or items (append) whose declared `error_column` holds a terminal error; diagnostics remain in the table. Zero when the recipe declares no error column. |
+| `phase_seconds` | Both | Wall seconds this invocation spent in each run phase, in order: `selection` (opening the table, discovering append items, reconciling saved work, and choosing new work), `ray_start`, `processing` (the checkpointed plan), and `publication` (preparing, committing, verifying, and cleaning up). A phase that did not run is null. |
+| `processing_stats` | Both | Ray Data's per-operator statistics for the plan this invocation executed; see [reading execution statistics](ray-data.md#reading-execution-statistics). Null when processing did not run here or Ray's statistics were unavailable. |
 | `input_rows` | Enrichment | All rows in the invocation's pinned input. |
 | `selected_rows`, `selected_fragments` | Enrichment | Rows and fragments in the frozen selection this invocation published, including results recovered from checkpoints. |
+| `processed_rows` | Enrichment | Results this invocation's plan staged. Results recovered from checkpoints, and a run whose processing an earlier invocation completed, count zero. |
 | `remaining_rows`, `remaining_fragments` | Enrichment | Rows and fragments still pending from the pinned input after publication. |
 | `field_set` | Enrichment | The output field set, also recorded as the publication's `field`. |
 | `input_items` | Append | The work items this invocation discovered, or null when resuming without discovery. |
 | `selected_items` | Append | Items in the frozen selection this invocation published, including recovered results, empty outcomes, and terminal errors. |
+| `processed_items` | Append | Item results this invocation's plan staged, counted like `processed_rows`. |
 | `remaining_items` | Append | Discovered items still pending, or null when resuming without discovery. Rerun to discover new work. |
 | `appended_rows` | Append | Rows the selection appended, including empty/error outcomes. |
-| `errors` | Append | Number of selected items with a terminal error; diagnostics remain in the table. |
 
 Enrichment counts describe physical rows in fragments, including any null-ID outcome rows skipped by processing.
 Counts exclude later appends. A completed rerun selects nothing. Selected counts include declared terminal errors
 where the recipe allows them; they do not claim fresh inference or successful media processing for every selected row
-or item. Logs include the complete structured summary.
+or item, so read them with `errors`. Logs include the complete structured summary.
+
+The timings and statistics turn a bounded run into a tuning measurement. Bound new work with
+`--set execution.max_fragments=K` for enrichment or `--set execution.max_items=K` for append, run with `--json`, and
+read `phase_seconds`, the processed count, `errors`, and `processing_stats`. Execution settings never change recovery
+compatibility, so an interrupted run resumes under new settings, and its processed count shows only the work its
+checkpoints left. A resumed plan's operators differ from a fresh run's, so tune from fresh bounded runs.
+
+A run publishes what it processes, so rerunning selects the next pending work, which can differ in media size, codec,
+and source. To compare settings, process the same work under each. For enrichment, give each run a Lance shallow clone
+of the same pending table version: a clone copies only metadata and reads the source's data files. Selection takes the
+lowest pending fragment IDs, so the same bound selects the same fragments in every clone, and workspaces are keyed by
+input URI, so clones can share a staging root. For example, to compare video-embed's inference batch sizes:
+
+```bash
+pixi run --as-is python -c 'import lance
+table = lance.dataset("/data/videos/lance")
+for name in ("batch16", "batch32"):
+    table.shallow_clone(f"/data/tuning/{name}.lance", table.version)'
+pixi run --as-is run-pipeline embed.yaml --json --set input.clips_lance_uri=/data/tuning/batch16.lance \
+  --set execution.max_fragments=64 --set execution.inference_batch_size=16
+pixi run --as-is run-pipeline embed.yaml --json --set input.clips_lance_uri=/data/tuning/batch32.lance \
+  --set execution.max_fragments=64 --set execution.inference_batch_size=32
+```
+
+Compare `processed_rows` per `processing` second, and `errors`, between the summaries, and repeat a comparison before
+trusting a small difference. For a table on object storage, pass its storage options to `lance.dataset`. Remove the
+clones when done, and before cleaning up the source's old versions, which can delete files a clone reads. For append,
+run each setting into its own new output table: selection takes pending items in ID order, so the same bound selects
+the same items.
 
 ## Enrichment publication
 
@@ -256,7 +290,12 @@ ID and row addresses through to `write`. `ProcessingScope.selected_rows` counts 
 upper bound on the work that checkpoint filtering and null IDs only lower; video-caption bounds its vLLM replica pool by
 it rather than by a startup snapshot of cluster resources. `validate_batch` receives the ID and output columns, whether
 it is checking existing fragments or staged results. Transcode requires successful clips; embedding and captioning also
-accept declared terminal media errors.
+accept declared terminal media errors. A recipe that accepts terminal errors names the field marking them with the
+spec's optional `error_column`: a nullable string output field, or a field nested in an output struct, such as
+embedding's `<vector>_metadata.error_type`. Preparation counts each fragment's errors in the validated values it
+publishes, and the outcome reports their sum as `errors` without reading the table again. The column only describes
+results, so it stays out of recovery identity, and declaring it does not invalidate saved work. Append, by contrast,
+binds its `error_column` into the workspace namespace.
 
 `run_enrichment` opens the input with `open_enrichment_input(bindings)`, which returns an `EnrichmentInput`: the pinned
 dataset, its bindings, and its validation fingerprint. Shared validation requires globally unique work IDs across
@@ -431,9 +470,10 @@ def run_config(config: ResolvedConfig) -> dict[str, object]:
     }
 ```
 
-The shared publisher owns result grouping, preparation retries, receipts, proof verification, and workspace cleanup.
-Preserve deliberate differences: transcode's actors bound admission of large source downloads, while embed uses tasks
-for clips. Transcode requires successful payloads; embed permits declared terminal errors. Caption and embedding check
+The shared publisher owns result grouping, preparation retries, receipts, proof verification, error counting, and
+workspace cleanup. Preserve deliberate differences: transcode's actors bound admission of large source downloads, while
+embed uses tasks for clips. Transcode requires successful payloads; embed permits terminal errors, declared by its
+`error_column`. Caption and embedding check
 clip readiness from the canonical schema and values. Empty tables and tables containing only source outcomes require
 no processing or completion commit once the clip fields are registered.
 
@@ -552,7 +592,8 @@ Enrichments may add column files without changing producer files. Verification p
 The recipe decides which failures are terminal. With immutable inputs, missing or archived objects and unusable
 content may be terminal. Environment failures, permissions, credentials, missing buckets, throttling, tools, and
 unclassified failures propagate without a result, leaving work recoverable. Retrying a published terminal error needs
-a contract extension or a fresh output.
+a contract extension or a fresh output. The run summary's `errors`, also in the one-line result, is therefore the first
+place a misclassified failure shows: check it on a bounded first run before publishing more.
 
 Diagnostics remain queryable after cleanup, reruns, and history pruning:
 

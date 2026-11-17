@@ -20,7 +20,7 @@ import ray
 from loguru import logger
 from ray.data.block import BlockAccessor
 from ray.data.checkpoint import CheckpointConfig
-from ray.data.datasource import BlockBasedFileDatasink, FileBasedDatasource
+from ray.data.datasource import BlockBasedFileDatasink, FileBasedDatasource, WriteResult
 
 _CHECKPOINT_CONFIG_LOCK = threading.Lock()
 # Terminal-value validation reads staged or published results in Arrow batches of at most this many rows.
@@ -158,7 +158,8 @@ class StagedResultsDatasink(BlockBasedFileDatasink):
 
     Ray applies its two-phase checkpoint to file sinks: a pending checkpoint names
     the file before it is written, and recovery deletes files whose checkpoints
-    never committed.
+    never committed. After the write completes, ``staged_rows`` counts the rows
+    it staged; rows that earlier runs checkpointed never reach it.
     """
 
     def __init__(self, path: str, *, filesystem: pafs.FileSystem, rows_per_file: int) -> None:
@@ -166,10 +167,17 @@ class StagedResultsDatasink(BlockBasedFileDatasink):
         super().__init__(
             path, filesystem=filesystem, min_rows_per_file=rows_per_file, file_format=STAGED_FILE_EXTENSION
         )
+        self.staged_rows = 0
 
     def write_block_to_file(self, block: BlockAccessor, file: pa.NativeFile) -> None:
         """Write the task's combined block."""
         write_staged_table(block.to_arrow(), file)
+
+    def on_write_complete(self, write_result: WriteResult[None]) -> None:
+        """Record the rows every write task staged; Ray calls this once on the driver."""
+        # Ray sums the count with pandas, so convert its NumPy integer for JSON run summaries.
+        self.staged_rows = int(write_result.num_rows)
+        super().on_write_complete(write_result)
 
 
 class StagedResultsDatasource(FileBasedDatasource):

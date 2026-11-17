@@ -86,9 +86,9 @@ Use the recipe's current design notes when changing publication or recovery. To 
    [`enrichment`](enrichment/__init__.py) and [`append`](append/__init__.py) package docstrings list the recipe-facing
    API.
 4. Emit canonical results in `ProcessingScope.result_schema`; the shared writer stages them unchanged. Keep model
-   prerequisites inside `process`. Append recipes declare terminal errors with `AppendSpec.error_column`, and shared
-   publication counts them. Expansion must preserve every item's completion and error details in Lance rows,
-   including an outcome row when an item has no derived records.
+   prerequisites inside `process`. Recipes declare terminal errors with `AppendSpec.error_column` or
+   `EnrichmentSpec.error_column`, and shared publication counts them in the run summary. Expansion must preserve every
+   item's completion and error details in Lance rows, including an outcome row when an item has no derived records.
 5. Subclass the matching conformance suite ([enrichment](../../tests/cosmos_curator/next/enrichment/conformance.py),
    [append](../../tests/cosmos_curator/next/append/conformance.py)), and run the matching fresh-cluster scenario
    ([enrichment](../../tests/cosmos_curator/next/enrichment/fresh_cluster.py),
@@ -136,6 +136,15 @@ Do not permanently size work from a startup resource snapshot or keep required p
 actor memory, or Ray objects. Initialize model and process state for every worker or actor incarnation.
 For large downloads, follow the
 [`curator_io` concurrency guidance](../../docs/curator/design/ray-data.md#large-source-downloads-and-curator_io).
+
+To tune a checkpointed recipe, bound new work with `--set execution.max_fragments=K` or `execution.max_items=K`, run
+with `--json`, and read `phase_seconds`, the processed count, `errors`, and `processing_stats` in the
+[run summary](../../docs/curator/design/curator-next-checkpoint-recovery.md#run-summaries). Each rerun takes the next
+pending work, so compare settings on the same work, such as shallow clones of one pending enrichment table, as the run
+summary section shows; see
+[reading execution statistics](../../docs/curator/design/ray-data.md#reading-execution-statistics). A recipe that
+cannot use the shared runners, such as video-dedup's global pass, reports the same `phase_seconds` from a
+[`RunTimer`](core/run_report.py) over its own phases and `processing_stats` from `execution_stats` on its main plan.
 
 ## Testing and Qualification
 

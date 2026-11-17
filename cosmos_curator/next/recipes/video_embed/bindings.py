@@ -23,6 +23,7 @@ def resolve_bindings(config: ResolvedVideoEmbedConfig) -> EnrichmentBindings:
             result_contract=model.contract,
             validate_batch=partial(validate_terminal_batch, spec=model),
             validate_input=partial(validate_clip_readiness, check_unique_ids=False),
+            error_column=f"{model.metadata_field}.error_type",
         ),
         staging_root=config.output.staging_root_uri,
         execution=config.execution,

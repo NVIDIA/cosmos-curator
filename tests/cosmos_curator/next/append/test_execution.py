@@ -16,11 +16,14 @@ import pyarrow.compute as pc
 import pyarrow.fs as pafs
 import pytest
 from ray.data.context import DataContext
+from ray.data.datasource import WriteResult
 
 from cosmos_curator.next.append import commit, contracts, execution, inputs
+from cosmos_curator.next.core import recovery_workspace
 from cosmos_curator.next.core.lance_transactions import CONTRACT_DIGEST_KEY, KIND_KEY
 from cosmos_curator.next.core.ray_checkpoints import STAGED_FILE_EXTENSION, StagedResultsDatasink, write_staged_table
 from cosmos_curator.next.core.recovery_workspace import RecoveryWorkspace
+from cosmos_curator.next.core.run_report import RUN_PHASES
 from cosmos_curator.next.utils.identity import canonical_digest
 from tests.cosmos_curator.next.append.helpers import (
     make_items,
@@ -69,6 +72,7 @@ def test_read_tasks_carry_only_their_own_items() -> None:
     assert read.equals(items, check_metadata=True)
 
 
+@pytest.mark.usefixtures("no_ray_stats")
 @pytest.mark.parametrize("fail_write", [False, True])
 def test_processing_scope_owns_checkpoint_and_sink(
     bindings: contracts.AppendBindings, items: pa.Table, monkeypatch: pytest.MonkeyPatch, *, fail_write: bool
@@ -136,6 +140,7 @@ def test_processing_reads_one_block_per_selected_item(
     ]
 
 
+@pytest.mark.usefixtures("no_ray_stats")
 def test_processing_validates_results_before_ray_checkpoints_them(
     bindings: contracts.AppendBindings, items: pa.Table, results: pa.Table
 ) -> None:
@@ -230,14 +235,18 @@ def test_publication_records_provenance_and_removes_the_workspace(
         CONTRACT_DIGEST_KEY: canonical_digest({"version": 1}),
     }
     assert Path(attempt.workspace.root).exists() is not cleaned
+    # Publication alone executes no plan and times no phase; ``run_append`` adds both.
     assert outcome.summary() == {
         "input_items": 4,
         "selected_items": 4,
         "remaining_items": 0,
+        "processed_items": 0,
         "appended_rows": 5,
         "errors": 1,
         "cleanup_complete": cleaned,
         "contract_digest": canonical_digest({"version": 1}),
+        "phase_seconds": dict.fromkeys(RUN_PHASES),
+        "processing_stats": None,
     }
     assert execution.summary_message("item-recipe", outcome.summary()) == (
         "item-recipe: published 4 item(s) as 5 row(s) with 1 terminal error(s); 0 item(s) pending"
@@ -292,6 +301,9 @@ def test_run_append_starts_ray_whenever_items_are_selected(
     assert events == ["ray", *processed, "stage"]
     assert (outcome.summary()["appended_rows"], outcome.summary()["errors"]) == (4, 1)
     assert DataContext.get_current().checkpoint_config is None
+    assert _timed_phases(outcome.summary()) == (
+        ["selection", "ray_start", "publication"] if marker else list(RUN_PHASES)
+    )
 
     rerun = execution.run_append(
         bindings,
@@ -300,6 +312,43 @@ def test_run_append_starts_ray_whenever_items_are_selected(
         process=Mock(side_effect=AssertionError("Processing must not run")),
     )
     assert (rerun.summary()["selected_items"], rerun.summary()["errors"]) == (0, 0)
+    assert _timed_phases(rerun.summary()) == ["selection", "publication"]
+
+
+def _timed_phases(summary: dict[str, object]) -> list[str]:
+    """Return the phases a run timed, requiring every run phase to be reported in order."""
+    phases = summary["phase_seconds"]
+    assert isinstance(phases, dict)
+    assert list(phases) == list(RUN_PHASES)
+    assert all(seconds is None or seconds >= 0 for seconds in phases.values())
+    return [phase for phase, seconds in phases.items() if seconds is not None]
+
+
+def test_run_append_reports_the_executed_plan(
+    bindings: contracts.AppendBindings, items: pa.Table, results: pa.Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The summary carries the item results the plan staged, as Ray's write reports them, and its statistics."""
+    stats: dict[str, object] = {"operators": []}
+    monkeypatch.setattr(recovery_workspace, "execution_stats", Mock(return_value=stats))
+    monkeypatch.setattr(execution, "stage_append_fragments", stage_locally)
+    plan = Mock()
+    plan.map_batches.return_value = plan
+    plan.repartition.return_value = plan
+
+    def write(datasink: StagedResultsDatasink, *, processing: execution.ProcessingScope) -> None:
+        # Stand in for Ray: stage the results, then call the driver's datasink once with every task's rows.
+        stage_results(processing._attempt, results, complete=False)
+        datasink.on_write_complete(WriteResult(num_rows=results.num_rows, size_bytes=1, write_returns=[]))
+
+    def process(processing: execution.ProcessingScope) -> None:
+        plan.write_datasink.side_effect = partial(write, processing=processing)
+        processing.write(plan)
+
+    outcome = execution.run_append(bindings, lambda: items, start_ray=lambda _bindings: None, process=process)
+    summary = outcome.summary()
+    assert (summary["processed_items"], summary["processing_stats"]) == (3, stats)
+    recovery_workspace.execution_stats.assert_called_once_with(plan)
+    assert _timed_phases(summary) == list(RUN_PHASES)
 
 
 def test_run_append_limits_only_a_new_selection(

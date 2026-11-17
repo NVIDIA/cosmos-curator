@@ -29,6 +29,7 @@ from cosmos_curator.next.core.lance_datasource import LanceFragmentDatasource
 from cosmos_curator.next.core.lance_transactions import CONTRACT_DIGEST_KEY, KIND_KEY
 from cosmos_curator.next.core.ray_checkpoints import read_staged_results
 from cosmos_curator.next.core.recovery_workspace import CheckpointWriter, RecoveryWorkspace, checkpoint_writer
+from cosmos_curator.next.core.run_report import ProcessingReport, RunTimer, empty_phase_seconds
 from cosmos_curator.next.enrichment import commit, contracts, inputs
 from cosmos_curator.next.enrichment.attempts import EnrichmentAttempt, reconcile_and_select_attempt
 from cosmos_curator.next.enrichment.commit import PreparedFragment
@@ -57,7 +58,8 @@ class ProcessingScope:
     """Both ends of one checkpointed plan from an attempt's selected fragments to staged results.
 
     Recipes use ``read``, ``write``, and ``result_schema``; ``checkpointed_processing``
-    owns the attempt and the checkpoint writer behind them.
+    owns the attempt and the checkpoint writer behind them. ``run_enrichment``
+    reports the executed plan's ``report``.
     """
 
     _attempt: EnrichmentAttempt
@@ -101,6 +103,11 @@ class ProcessingScope:
         """
         self._writer.write(results)
 
+    @property
+    def report(self) -> ProcessingReport | None:
+        """Return the rows the executed plan staged and its per-operator statistics, or ``None`` before it runs."""
+        return self._writer.report
+
 
 @contextmanager
 def checkpointed_processing(attempt: EnrichmentAttempt) -> Iterator[ProcessingScope]:
@@ -127,28 +134,41 @@ def checkpointed_processing(attempt: EnrichmentAttempt) -> Iterator[ProcessingSc
 
 @attrs.frozen
 class EnrichmentOutcome:
-    """The table after an attempt and whether its recovery workspace was removed."""
+    """The table after an attempt, its terminal errors, and whether its recovery workspace was removed.
+
+    ``errors`` counts the selected rows whose ``error_column`` holds a terminal
+    error; their diagnostics remain in the published values. ``run_enrichment``
+    adds each run phase's wall seconds and, when this invocation executed the
+    processing plan, what the plan staged.
+    """
 
     attempt: EnrichmentAttempt
     dataset: lance.LanceDataset = attrs.field(eq=False)
     cleanup_complete: bool
+    errors: int = 0
+    phase_seconds: Mapping[str, float | None] = attrs.field(factory=empty_phase_seconds, eq=False)
+    processing: ProcessingReport | None = attrs.field(default=None, eq=False)
 
     def summary(self) -> dict[str, object]:
         """Report the shared run-summary vocabulary; recipes add their own fields."""
         bindings = self.attempt.input.bindings
         return {
             **self.attempt.counts(),
+            "errors": self.errors,
+            "processed_rows": 0 if self.processing is None else self.processing.rows,
             "cleanup_complete": self.cleanup_complete,
             "field_set": bindings.spec.field_set,
             "contract_digest": bindings.spec.contract_digest,
+            "phase_seconds": dict(self.phase_seconds),
+            "processing_stats": None if self.processing is None else self.processing.stats,
         }
 
 
 def summary_message(kind: str, summary: Mapping[str, object]) -> str:
     """Render the one-line CLI result shared by enrichment recipes."""
     return (
-        f"{kind}: published results for {summary['selected_rows']} of {summary['input_rows']} input row(s); "
-        f"{summary['remaining_fragments']} fragment(s) pending"
+        f"{kind}: published results for {summary['selected_rows']} of {summary['input_rows']} input row(s) "
+        f"with {summary['errors']} terminal error(s); {summary['remaining_fragments']} fragment(s) pending"
     )
 
 
@@ -173,8 +193,10 @@ def publish_enrichment(attempt: EnrichmentAttempt) -> EnrichmentOutcome:
     The shared publisher records the spec's owner as ``kind``, its field set as
     ``field``, and the result contract's ``contract_digest``. It also owns the
     recovery receipt and validation evidence, including during descriptor refresh.
-    An attempt without selected fragments has nothing to publish. Cleanup is
-    best effort and runs only after canonical verification.
+    Preparation counts each fragment's terminal errors in the values it
+    publishes, so the outcome reports them without reading the table again. An
+    attempt without selected fragments has nothing to publish. Cleanup is best
+    effort and runs only after canonical verification.
     """
     enrichment_input = attempt.input
     bindings = enrichment_input.bindings
@@ -189,14 +211,19 @@ def publish_enrichment(attempt: EnrichmentAttempt) -> EnrichmentOutcome:
     workspace = _bound_workspace(attempt)
     execution = bindings.execution
 
+    errors: dict[int, int] = {}
+
     def prepare(version: int, selected: tuple[int, ...]) -> list[PreparedFragment]:
-        return prepare_enrichment_fragments(
+        candidates = prepare_enrichment_fragments(
             workspace.results,
             selected=selected,
             filesystem=arrow_filesystem(workspace.root, storage_profile=execution.storage_profile),
             prepare_fragment=partial(commit.prepare_fragment, bindings=bindings, version=version),
             memory_bytes=int(execution.publication_memory_gib * 1024**3),
         )
+        # A refresh prepares stale fragments again from the same staged results, replacing their counts.
+        errors.update((candidate.fragment_id, candidate.errors) for candidate in candidates)
+        return candidates
 
     published = commit.commit_fragments(
         prepare,
@@ -207,7 +234,7 @@ def publish_enrichment(attempt: EnrichmentAttempt) -> EnrichmentOutcome:
         transaction_properties=shared,
     )
     cleaned = workspace.cleanup(storage_profile=execution.storage_profile)
-    return EnrichmentOutcome(attempt, published, cleaned)
+    return EnrichmentOutcome(attempt, published, cleaned, sum(errors.values()))
 
 
 def run_enrichment(
@@ -226,15 +253,24 @@ def run_enrichment(
     ``storage_env_vars`` cover the table and staging root. ``process`` builds and
     executes the recipe's plan from ``scope.read`` to ``scope.write``. An attempt
     without selected fragments starts no Ray. ``execution.max_fragments`` bounds
-    only a new selection.
+    only a new selection. The outcome reports each run phase's wall seconds and,
+    when this invocation executed the plan, the rows it staged and Ray's
+    per-operator statistics.
     """
-    attempt = reconcile_and_select_attempt(inputs.open_enrichment_input(bindings))
+    timer = RunTimer()
+    with timer.phase("selection"):
+        attempt = reconcile_and_select_attempt(inputs.open_enrichment_input(bindings))
+    report = None
     if attempt.selected:
-        start_ray(bindings)
+        with timer.phase("ray_start"):
+            start_ray(bindings)
         if not attempt.processing_complete():
-            with checkpointed_processing(attempt) as processing:
+            with timer.phase("processing"), checkpointed_processing(attempt) as processing:
                 process(processing)
-    return publish_enrichment(attempt)
+            report = processing.report
+    with timer.phase("publication"):
+        outcome = publish_enrichment(attempt)
+    return attrs.evolve(outcome, phase_seconds=timer.seconds, processing=report)
 
 
 def prepare_enrichment_fragments(

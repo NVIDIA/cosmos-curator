@@ -15,6 +15,7 @@ import lance
 import pyarrow as pa
 import pytest
 
+from cosmos_curator.next.core.run_report import RUN_PHASES
 from cosmos_curator.next.recipes.video_cut import pipeline, transnetv2
 from cosmos_curator.next.recipes.video_cut.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_cut.config import ResolvedVideoCutConfig, resolve_config_data
@@ -34,14 +35,18 @@ def test_summary_adds_the_span_table(
     )
     summary = pipeline.run_config(config)
     dataset = lance.dataset(config.output.spans_lance_uri)
+    assert list(summary.pop("phase_seconds")) == list(RUN_PHASES)
     assert summary == {
         "input_items": 4,
         "selected_items": 4,
         "remaining_items": 0,
+        # The stand-in processing stages results without the shared writer, so it reports no executed plan.
+        "processed_items": 0,
         "appended_rows": 8,
         "errors": 1,
         "cleanup_complete": True,
         "contract_digest": resolve_bindings(config).spec.contract_digest,
+        "processing_stats": None,
         "spans_lance_uri": config.output.spans_lance_uri,
         "spans_lance_version": int(dataset.version),
     }

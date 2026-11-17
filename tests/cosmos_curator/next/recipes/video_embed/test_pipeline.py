@@ -17,6 +17,7 @@ from cosmos_curator.next.recipes.video_embed.config import ResolvedVideoEmbedCon
 from cosmos_curator.next.recipes.video_embed.contracts import ModelSpec
 
 
+@pytest.mark.usefixtures("no_ray_stats")
 def test_plan_reads_clip_ids_and_reserves_io_before_inference(
     config: ResolvedVideoEmbedConfig,
     enrichment_input: EnrichmentInput,

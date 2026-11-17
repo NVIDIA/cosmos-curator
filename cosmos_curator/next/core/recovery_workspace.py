@@ -26,6 +26,8 @@ from loguru import logger
 
 from cosmos_curator.next.core.config import CheckpointedExecutionConfig
 from cosmos_curator.next.core.ray_checkpoints import StagedResultsDatasink, installed_checkpoint
+from cosmos_curator.next.core.ray_stats import execution_stats
+from cosmos_curator.next.core.run_report import ProcessingReport
 from cosmos_curator.next.utils.arrow_utils import arrow_filesystem, filesystem_path
 from cosmos_curator.next.utils.identity import json_snapshot
 from cosmos_curator.next.utils.storage import download_bytes, remove_object, remove_prefix, write_if_absent
@@ -196,37 +198,43 @@ def _stage_results(
     return results
 
 
-@attrs.frozen
+@attrs.define(eq=False)
 class CheckpointWriter:
     """The write end of one checkpointed plan over a workspace, created by ``checkpoint_writer``.
 
-    Processing scopes expose ``result_schema`` and delegate ``write`` here.
+    Processing scopes expose ``result_schema`` and delegate ``write`` here. Once
+    ``write`` executes the plan, ``report`` holds the rows it staged and Ray's
+    statistics for it; until then it is ``None``.
     """
 
     workspace: RecoveryWorkspace
     result_schema: pa.Schema
     validate: Callable[[pa.Table], pa.Table] = attrs.field(repr=False)
     execution: CheckpointedExecutionConfig = attrs.field(repr=False)
-    filesystem: pafs.FileSystem = attrs.field(repr=False, eq=False)
+    filesystem: pafs.FileSystem = attrs.field(repr=False)
+    report: ProcessingReport | None = attrs.field(default=None, init=False, repr=False)
 
     def write(self, results: ray.data.Dataset) -> None:
-        """Group canonical results strictly, validate each group, stage it, then record completion.
+        """Group canonical results strictly, validate each group, stage it, record completion, then report.
 
         Rows must match ``result_schema`` and stage in it unchanged. Ray checkpoints
         a result's ID once its staged file is written, so every row is validated
         first: a checkpointed result can always be published. Publication must
         still prove exact coverage before committing. Validating after the
         repartition, with default remote args, lets Ray fuse it into each group's
-        write task instead of adding a task per plan block.
+        write task instead of adding a task per plan block. After recording
+        completion, ``report`` takes the rows Ray staged and the plan's statistics.
         """
         rows_per_checkpoint = self.execution.rows_per_checkpoint
         stage = partial(_stage_results, result_schema=self.result_schema, validate=self.validate)
         groups = results.repartition(target_num_rows_per_block=rows_per_checkpoint, strict=True)
         publishable = groups.map_batches(stage, batch_format="pyarrow", batch_size=None, zero_copy_batch=True)
-        publishable.write_datasink(
-            StagedResultsDatasink(self.workspace.results, filesystem=self.filesystem, rows_per_file=rows_per_checkpoint)
+        datasink = StagedResultsDatasink(
+            self.workspace.results, filesystem=self.filesystem, rows_per_file=rows_per_checkpoint
         )
+        publishable.write_datasink(datasink)
         self.workspace.record_completion(storage_profile=self.execution.storage_profile)
+        self.report = ProcessingReport(rows=datasink.staged_rows, stats=execution_stats(publishable))
 
 
 @contextmanager

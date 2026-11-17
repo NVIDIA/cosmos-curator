@@ -396,6 +396,7 @@ def _cut_sources(config: ResolvedVideoCutConfig, *, fail: bool) -> AppendAttempt
     return attempt
 
 
+@pytest.mark.usefixtures("no_ray_stats")
 @pytest.mark.parametrize("fail_write", [False, True])
 def test_transnetv2_actor_resources_and_checkpoint_scope(
     config: ResolvedVideoCutConfig, monkeypatch: pytest.MonkeyPatch, *, fail_write: bool

@@ -20,11 +20,12 @@ from cosmos_curator.next.enrichment.config import EnrichmentExecutionConfig
 
 
 def validate_items(batch: pa.RecordBatch) -> None:
-    """Require a non-null result and successful status on every terminal item row."""
-    valid = pc.and_(
-        pc.is_valid(batch.column("result")), pc.equal(pc.struct_field(batch.column("metadata"), "status"), "success")
-    )
-    if not pc.all(pc.fill_null(valid, fill_value=False)).as_py():
+    """Accept a successful result, or a terminal error without one; reject any other item row."""
+    result, metadata = batch.column("result"), batch.column("metadata")
+    status, error = pc.struct_field(metadata, "status"), pc.struct_field(metadata, "error")
+    succeeded = pc.and_(pc.and_(pc.is_valid(result), pc.equal(status, "success")), pc.is_null(error))
+    failed = pc.and_(pc.and_(pc.is_null(result), pc.equal(status, "error")), pc.is_valid(error))
+    if not pc.all(pc.fill_null(pc.or_(succeeded, failed), fill_value=False)).as_py():
         msg = "Invalid test result"
         raise ValueError(msg)
 

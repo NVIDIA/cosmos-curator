@@ -64,21 +64,20 @@ def dataset(enrichment_input: inputs.EnrichmentInput) -> lance.LanceDataset:
 
 @pytest.fixture
 def results(enrichment_input: inputs.EnrichmentInput) -> pa.Table:
-    """Supply valid scalar results at the actual physical addresses."""
-    return pa.Table.from_pylist(
-        [
-            {
-                "fragment_id": fragment.fragment_id,
-                "row_offset": offset,
-                "item_id": item_id,
-                "result": offset,
-                "metadata": {"status": "success"},
-            }
-            for fragment in enrichment_input.dataset.get_fragments()
-            for offset, item_id in enumerate(fragment.to_table(columns=["item_id"])["item_id"].to_pylist())
-        ],
-        schema=enrichment_input.bindings.spec.result_schema,
-    )
+    """Supply valid scalar results at the actual physical addresses, ending with one terminal error."""
+    rows = [
+        {
+            "fragment_id": fragment.fragment_id,
+            "row_offset": offset,
+            "item_id": item_id,
+            "result": offset,
+            "metadata": {"status": "success"},
+        }
+        for fragment in enrichment_input.dataset.get_fragments()
+        for offset, item_id in enumerate(fragment.to_table(columns=["item_id"])["item_id"].to_pylist())
+    ]
+    rows[-1] |= {"result": None, "metadata": {"status": "error", "error": "unreadable"}}
+    return pa.Table.from_pylist(rows, schema=enrichment_input.bindings.spec.result_schema)
 
 
 def _retune(config: ItemConfig) -> ItemConfig:

@@ -43,18 +43,23 @@ PREPARED_SCHEMA = pa.schema(
         ("fragment", pa.large_string()),
         ("source_fragment", pa.large_string()),
         ("fields_modified", pa.list_(pa.int32())),
+        ("errors", pa.int64()),
     ]
 )
 
 
 @attrs.frozen
 class PreparedFragment:
-    """Decoded worker descriptor for one complete fragment's owned column files."""
+    """Decoded worker descriptor for one complete fragment's owned column files.
+
+    ``errors`` counts the fragment's terminal errors in the values it publishes.
+    """
 
     fragment_id: int
     fragment: FragmentMetadata
     source_fragment: FragmentMetadata
     fields_modified: tuple[int, ...]
+    errors: int = 0
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> Self:
@@ -64,6 +69,7 @@ class PreparedFragment:
             fragment=FragmentMetadata.from_json(row["fragment"]),
             source_fragment=FragmentMetadata.from_json(row["source_fragment"]),
             fields_modified=tuple(row["fields_modified"]),
+            errors=row["errors"],
         )
 
 
@@ -73,7 +79,7 @@ def prepare_fragment(
     bindings: EnrichmentBindings,
     version: int,
 ) -> pa.Table:
-    """Validate every address, identity, and value before staging owned columns."""
+    """Validate every address, identity, and value before staging owned columns, and count terminal errors."""
     spec = bindings.spec
     if not batch.schema.equals(spec.result_schema, check_metadata=True):
         msg = "Invalid staged enrichment schema"
@@ -118,6 +124,7 @@ def prepare_fragment(
                 "fragment": json.dumps(metadata.to_json()),
                 "source_fragment": json.dumps(fragment.metadata.to_json()),
                 "fields_modified": modified,
+                "errors": spec.count_errors(values),
             }
         ],
         schema=PREPARED_SCHEMA,

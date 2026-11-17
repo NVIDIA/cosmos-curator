@@ -15,9 +15,9 @@
 
 """Shared fixtures and helpers for the Curator Next test tree.
 
-Holds the single local Ray cluster, the mecka action-artifact builders, and the
-row-address builder, each of which is needed by more than one package below this
-one and so cannot live under any of them.
+Holds the single local Ray cluster, the mecka action-artifact builders, the
+row-address builder, and the statistics stand-in for mocked plans, each of which is
+needed by more than one package below this one and so cannot live under any of them.
 """
 
 import pathlib
@@ -31,6 +31,7 @@ import ray
 from loguru import logger
 from scipy.spatial.transform import Rotation  # type: ignore[import-untyped]
 
+from cosmos_curator.next.core import recovery_workspace
 from cosmos_curator.next.media.action_binary import ACTION_BINARY_SPEC_BY_DATASET, encode_action_bin
 from cosmos_curator.next.utils.lance_utils import ROW_ADDRESS_FRAGMENT_SHIFT
 
@@ -73,6 +74,12 @@ def row_address(fragment_id: int, offset: int) -> int:
     so that they cannot be satisfied by the constant they are checking.
     """
     return (fragment_id << ROW_ADDRESS_FRAGMENT_SHIFT) | offset
+
+
+@pytest.fixture
+def no_ray_stats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report no Ray statistics for a mocked plan, which the checkpoint writer would otherwise summarize."""
+    monkeypatch.setattr(recovery_workspace, "execution_stats", lambda _dataset: None)
 
 
 @pytest.fixture

@@ -12,12 +12,14 @@ import threading
 from collections.abc import Iterator
 from contextlib import suppress
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.fs as pafs
 import pytest
 import ray
 from ray.data.block import BlockAccessor
 from ray.data.checkpoint import CheckpointConfig
+from ray.data.datasource import WriteResult
 
 from cosmos_curator.next.core import ray_checkpoints
 
@@ -349,3 +351,14 @@ def test_the_staged_datasink_writes_a_checkpoint_group_as_one_file(tmp_path: pat
 
     assert ray_checkpoints.read_staged_table(str(path))["label"].to_pylist() == ["x", "y", "z"]
     assert pa.ipc.open_file(str(path)).num_record_batches == 1
+
+
+def test_the_staged_datasink_counts_the_rows_its_write_staged(tmp_path: pathlib.Path) -> None:
+    """Ray reports every write task's rows once on the driver; a sink that never completes counts none."""
+    datasink = ray_checkpoints.StagedResultsDatasink(str(tmp_path), filesystem=pafs.LocalFileSystem(), rows_per_file=5)
+    assert datasink.staged_rows == 0
+    # Ray sums each task's count with pandas, so the total arrives as a NumPy integer.
+    datasink.on_write_complete(WriteResult(num_rows=np.int64(12), size_bytes=96, write_returns=[None, None, None]))
+    assert datasink.staged_rows == 12
+    assert type(datasink.staged_rows) is int
+    assert tmp_path.exists()

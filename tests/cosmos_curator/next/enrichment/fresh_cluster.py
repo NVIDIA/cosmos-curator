@@ -76,6 +76,7 @@ def assert_fresh_cluster_resume(
         assert DataContext.get_current().checkpoint_config is None
         staged = staged_results(workspace.results)[id_column].to_pylist()
         assert sorted(staged) == _selected_ids(dataset, id_column, attempt.selected[:1])
+        assert _staged_rows(processing) == len(staged)
         assert inputs.pending_fragment_ids(lance.dataset(dataset.uri), bindings) == attempt.selected
         # Simulate a crash after some results are durable, before the processing marker.
         Path(workspace.completion).unlink()
@@ -96,6 +97,10 @@ def assert_fresh_cluster_resume(
         assert work, "Stand-ins must record the IDs each expensive step processes"
         assert all(ids == selected_ids for ids in work.values()), work
         assert resumed.processing_complete()
+        # The resumed plan stages only the rows the checkpoint left.
+        assert _staged_rows(processing) == len(selected_ids) - len(
+            _selected_ids(dataset, id_column, attempt.selected[:1])
+        )
 
         Path(workspace.completion).unlink()
         summary = recipe.pipeline.run_config(tuned)
@@ -103,7 +108,12 @@ def assert_fresh_cluster_resume(
         published = lance.dataset(dataset.uri)
         assert published.version == resumed.input.dataset.version + 1
         selected_rows = sum(dataset.get_fragment(fragment_id).count_rows() for fragment_id in attempt.selected)
-        assert (summary["selected_fragments"], summary["selected_rows"]) == (len(attempt.selected), selected_rows)
+        # Everything was checkpointed, so the summary reports no newly processed rows.
+        assert (summary["selected_fragments"], summary["selected_rows"], summary["processed_rows"]) == (
+            len(attempt.selected),
+            selected_rows,
+            0,
+        )
         assert (summary["remaining_rows"], summary["cleanup_complete"]) == (0, True)
         assert not Path(workspace.root).exists()
         assert "disjoint_enrichment" in published.schema.names
@@ -111,3 +121,11 @@ def assert_fresh_cluster_resume(
         return summary
     finally:
         ray.shutdown()
+
+
+def _staged_rows(processing: ProcessingScope) -> int:
+    """Return the rows an executed plan staged, requiring Ray's statistics for the recipe's real operators."""
+    report = processing.report
+    assert report is not None
+    assert report.stats is not None, "Ray's statistics must describe every real recipe plan"
+    return report.rows

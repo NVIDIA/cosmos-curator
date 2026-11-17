@@ -15,12 +15,11 @@ from tests.cosmos_curator.next.enrichment.helpers import make_bindings, validate
 
 @pytest.fixture
 def spec() -> contracts.EnrichmentSpec:
-    """Exercise scalar outputs and nested metadata with the same publisher."""
+    """Exercise scalar outputs and nested metadata, including a nested terminal error, with the same publisher."""
     items = pa.schema([pa.field("item_id", pa.string(), nullable=False), ("uri", pa.string())])
+    metadata = pa.struct([("status", pa.string()), ("error", pa.string())])
     fields = contracts.owned_fields(
-        pa.schema([("result", pa.int64()), ("metadata", pa.struct([("status", pa.string())]))]),
-        owner="item-recipe",
-        field_set="result",
+        pa.schema([("result", pa.int64()), ("metadata", metadata)]), owner="item-recipe", field_set="result"
     )
     return contracts.EnrichmentSpec(
         id_column="item_id",
@@ -28,6 +27,7 @@ def spec() -> contracts.EnrichmentSpec:
         output_fields=fields,
         result_contract={},
         validate_batch=validate_items,
+        error_column="metadata.error",
     )
 
 

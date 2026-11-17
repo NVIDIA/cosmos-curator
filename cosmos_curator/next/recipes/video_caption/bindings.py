@@ -31,6 +31,7 @@ def resolve_bindings(config: ResolvedVideoCaptionConfig) -> EnrichmentBindings:
                 validate_terminal_batch, spec=spec, digest=caption_contract_digest(spec, max_model_len=max_model_len)
             ),
             validate_input=partial(validate_clip_readiness, check_unique_ids=False),
+            error_column=f"{spec.metadata_field_name}.error_type",
         ),
         staging_root=config.output.staging_root_uri,
         execution=config.execution,

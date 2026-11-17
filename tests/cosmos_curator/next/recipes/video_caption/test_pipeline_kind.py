@@ -51,7 +51,7 @@ def test_prepared_run_dispatches_resolved_config(tmp_path: Path, monkeypatch: py
 
     def run_config(config: ResolvedVideoCaptionConfig) -> dict[str, object]:
         seen.append(config)
-        return {"selected_rows": 3, "input_rows": 7, "remaining_fragments": 1}
+        return {"selected_rows": 3, "input_rows": 7, "errors": 1, "remaining_fragments": 1}
 
     monkeypatch.setattr(pipeline, "run_config", run_config)
 
@@ -59,4 +59,6 @@ def test_prepared_run_dispatches_resolved_config(tmp_path: Path, monkeypatch: py
 
     assert seen[0].kind == "video-caption"
     assert output.json_payload["selected_rows"] == 3
-    assert output.message == "video-caption: published results for 3 of 7 input row(s); 1 fragment(s) pending"
+    assert output.message == (
+        "video-caption: published results for 3 of 7 input row(s) with 1 terminal error(s); 1 fragment(s) pending"
+    )

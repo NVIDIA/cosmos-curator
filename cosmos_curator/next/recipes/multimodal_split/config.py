@@ -459,6 +459,14 @@ class MultimodalSplitExecutionConfig(CheckpointedExecutionConfig):
         min_length=1,
         description="Profile name used to build storage clients for reads and writes.",
     )
+    max_items: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Maximum sessions in a new selection; saved selections resume unchanged and catalogs still catch up with "
+            "every published session. None selects every pending session."
+        ),
+    )
     read_buffer_bytes: int | None = Field(
         default=None,
         ge=1,

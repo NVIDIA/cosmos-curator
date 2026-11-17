@@ -14,7 +14,7 @@ import pytest
 from cosmos_curator.next.core import recovery_bindings
 from cosmos_curator.next.core.ray_checkpoints import read_staged_table, write_staged_table
 from cosmos_curator.next.core.recovery_workspace import _stage_results
-from cosmos_curator.next.enrichment import contracts
+from cosmos_curator.next.enrichment import contracts, inputs
 from cosmos_curator.next.utils.identity import canonical_digest
 from tests.cosmos_curator.next.enrichment.helpers import make_bindings
 
@@ -74,6 +74,59 @@ def test_invalid_contracts_fail_at_construction(spec: contracts.EnrichmentSpec, 
     changes, message = invalid[fault]
     with pytest.raises(ValueError, match=message):
         attrs.evolve(spec, **changes)
+
+
+@pytest.mark.parametrize(
+    ("error_column", "message"),
+    [
+        ("uri", "output field or a field nested in an output struct"),
+        ("metadata.missing", "output field or a field nested in an output struct"),
+        ("result.error", "output field or a field nested in an output struct"),
+        ("metadata.", "output field or a field nested in an output struct"),
+        ("metadata", "nullable string"),
+        ("result", "nullable string"),
+        ("metadata.status", "nullable string"),
+    ],
+)
+def test_error_column_names_a_nullable_string_output(
+    spec: contracts.EnrichmentSpec, error_column: str, message: str
+) -> None:
+    """The column marking terminal errors is a nullable string among, or nested in, the owned outputs."""
+    status = pa.field("status", pa.string(), nullable=False)
+    metadata = pa.struct([status, pa.field("error", pa.string())])
+    fields = contracts.owned_fields(
+        pa.schema([("result", pa.int64()), ("metadata", metadata)]), owner="item-recipe", field_set="result"
+    )
+    with pytest.raises(ValueError, match=message):
+        attrs.evolve(spec, output_fields=fields, error_column=error_column)
+    assert attrs.evolve(spec, output_fields=fields, error_column="metadata.error").error_column == "metadata.error"
+
+
+def test_errors_are_counted_from_the_declared_column(spec: contracts.EnrichmentSpec) -> None:
+    """Only rows whose declared error field holds a value count; a null parent struct holds no error."""
+    rows = [
+        {"item_id": "a", "result": 1, "metadata": {"status": "success"}},
+        {"item_id": "b", "result": None, "metadata": {"status": "error", "error": "unreadable"}},
+        {"item_id": "c", "result": None, "metadata": None},
+    ]
+    results = pa.Table.from_pylist(rows, schema=pa.schema([spec.input_fields.field("item_id"), *spec.output_fields]))
+    assert spec.count_errors(results) == 1
+    assert attrs.evolve(spec, error_column=None).count_errors(results) == 0
+
+
+def test_error_column_is_outside_recovery_identity(
+    dataset: lance.LanceDataset, spec: contracts.EnrichmentSpec, tmp_path: Path
+) -> None:
+    """Declaring the error column only changes what publication counts, so saved work and proof still apply."""
+    staging_root = str(tmp_path / "staging")
+    declared = make_bindings(dataset.uri, spec, staging_root=staging_root)
+    undeclared = make_bindings(dataset.uri, attrs.evolve(spec, error_column=None), staging_root=staging_root)
+    selected = (0, 1)
+    assert inputs.resolve_workspace(dataset, declared, selected=selected) == inputs.resolve_workspace(
+        dataset, undeclared, selected=selected
+    )
+    assert inputs.input_fingerprint(dataset, declared) == inputs.input_fingerprint(dataset, undeclared)
+    assert declared.spec.result_schema.equals(undeclared.spec.result_schema, check_metadata=True)
 
 
 def test_staged_lists_read_back_in_their_canonical_types(tmp_path: Path) -> None:

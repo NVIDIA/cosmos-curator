@@ -6,9 +6,9 @@
 Recipes use this API, imported from its defining modules:
 
 - ``contracts``: ``owned_fields`` declares the output fields; ``EnrichmentSpec`` adds the ID,
-  required input, result contract, input readiness, and terminal validation;
-  ``EnrichmentBindings`` binds the spec to one invocation's table, staging root, and
-  execution settings
+  required input, result contract, input readiness, terminal validation, and the
+  optional terminal error column; ``EnrichmentBindings`` binds the spec to one
+  invocation's table, staging root, and execution settings
 - ``execution``: ``run_enrichment``, whose ``process`` callback receives a ``ProcessingScope``
   that reads the selection, bounds work-sized pools by its ``selected_rows``, and writes
   canonical rows in its ``result_schema``, and ``summary_message``

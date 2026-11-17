@@ -163,6 +163,14 @@ Assignment is a float32 GEMM against all centroids on CPU tasks, `rows x k x d` 
 multiply-adds, about 3.8e14 at the same scale with balanced clusters, on GPUs. On an RTX 3500 Ada laptop GPU, e-means
 trained 1M x 768 BF16 vectors into 1,000 clusters in 0.6 s after kernel compilation.
 
+The run summary's `phase_seconds` times the `count`, `fit` (with its sample), `dedup` (through the result counts), and
+`publication` phases; a phase that did not run, such as the fit when nothing is claimed, is null. Its
+`processing_stats` cover the deduplication plan, from the read through the per-cluster dedup; see
+[reading execution statistics](ray-data.md#reading-execution-statistics). On GPUs the dedup tasks report as their own
+`MapBatches(dedup_group)` operator. On CPU, Ray fuses the dedup function into the shuffle's reduce,
+`HashShuffleReduce(...)->MapBatches(dedup_group)`, whose task time then includes it. The fit is one Ray task outside
+that plan, so only its phase covers it.
+
 ## Configuration
 
 ```yaml
@@ -189,8 +197,9 @@ CPU unit tests cover config resolution, the result contract and validation, the 
 reference at several tile sizes (chains, components, ties, the strict threshold), sampling and assignment determinism, a
 CPU e-means fit, and each Ray Data transform on real Lance tables. CPU integration tests run `run_config` on a local Ray
 cluster: one survivor per near-duplicate group with and without sampling, NULL for unclaimed clips, untouched inputs,
-deterministic reruns, appended clips, a table with nothing claimed, and a concurrent caption-style writer. GPU tests
-compare the CUDA kernel with the CPU one, check the BF16 e-means fit, and run the recipe on one GPU.
+deterministic reruns, appended clips, a table with nothing claimed, a concurrent caption-style writer, and the run
+summary's phase timings and dedup statistics. GPU tests compare the CUDA kernel with the CPU one, check the BF16 e-means
+fit, and run the recipe on one GPU.
 
 A benchmark ran the default configuration on 647,093 fixed-stride 10-second clips from 22,067 videos, on one node with
 four GB300 GPUs. The fit used every clip, all 65 clusters stayed live (4,833 to 30,238 clips), and the column

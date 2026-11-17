@@ -59,6 +59,15 @@ def test_recipe_publishes_on_a_local_cluster(
     assert summary["clusters"] >= 1
     assert summary["fit_rows"] == summary["claimed_rows"]  # fewer claimed clips than fit_sample_rows: all are fit
     assert summary["clips_lance_version"] == written.version + 2  # field registration, then one result commit
+    assert list(summary["phase_seconds"]) == ["count", "fit", "dedup", "publication"]
+    assert None not in summary["phase_seconds"].values()
+    # The statistics describe the dedup plan. On CPU, Ray's default shuffle runs the dedup function in its
+    # reduce tasks, one per partition, whose time comes from the workers.
+    dedup = summary["processing_stats"]["operators"][-1]
+    assert dedup["operator"].endswith("MapBatches(dedup_group)"), dedup
+    assert (dedup["rows_in"], dedup["rows_out"]) == (summary["clip_rows"], summary["clip_rows"])
+    assert dedup["tasks"] > 1
+    assert dedup["task_time_s"] > 0
     published = lance.dataset(config.input.clips_lance_uri)
     properties = published.read_transaction(published.version).transaction_properties
     assert properties[KIND_KEY] == "video-dedup"
@@ -128,6 +137,11 @@ def test_pending_only_table_publishes_null_results(
     assert (summary["claimed_rows"], summary["clusters"]) == (0, 0)
     assert summary["clips_lance_version"] == written.version + 2  # field registration, then one result commit
     assert results_by_id(config) == {"a": None, "b": None}
+    # Nothing claimed means no centroids to fit, but the dedup plan still runs to produce the NULL results.
+    phases = summary["phase_seconds"]
+    assert phases["fit"] is None
+    assert None not in (phases["count"], phases["dedup"], phases["publication"])
+    assert summary["processing_stats"] is not None
 
 
 def test_concurrent_writer_of_other_columns_is_preserved(

@@ -178,6 +178,61 @@ callback cancels a surplus pending IO actor only when ready actors have spare ca
 scale-down threshold. Ray still owns the cooldown, minimum pool size, retirement of idle actors, and future scale-up.
 This workaround depends on the pinned Ray executor and actor-pool interfaces; revisit it when upgrading Ray.
 
+### Reading execution statistics
+
+Curator Next recipes report `processing_stats` in their run summary: Ray Data's statistics for the main plan the
+invocation executed, condensed by [`execution_stats`](../../../cosmos_curator/next/core/ray_stats.py). For checkpointed
+recipes that is the processing plan, as their [run summary](curator-next-checkpoint-recovery.md#run-summaries)
+describes; video-dedup reports its deduplication plan. The statistics cover only that plan; the summary's
+`phase_seconds` times the other phases, such as publication. They give the plan's `elapsed_s`, measured on the driver,
+its `spilled_bytes`, and `operators`, one entry per physical operator, upstream first:
+
+| Field | Meaning |
+| --- | --- |
+| `operator` | Ray Data's name for the operator: the function or class a step runs, joined with `->` when Ray fused adjacent steps into one task. |
+| `tasks` | Tasks, or actor calls, that the operator finished, including any that produced no rows. |
+| `rows_in`, `rows_out`, `bytes_out` | What the operator received from upstream operators and produced. A read reports no input rows, and a write outputs one write result per task, so use a write's `rows_in` or the summary's processed count. |
+| `task_time_s` | Total wall time of its tasks, as the workers measured them, which can include waiting for downstream to take their output. Where workers report none, as on a shuffle's map side, the blocks' timings stand in. |
+| `transform_time_s` | The part of task time spent in the operator's transform chain, the step's functions plus Ray Data's batching. The rest goes to fetching inputs and storing outputs. Null where Ray does not time the chain, as in a shuffle. |
+| `mean_concurrency` | Task time over the plan's `elapsed_s`: the number of tasks or actor calls the operator kept running on average over the whole execution. An operator that has work for only part of the plan reads lower. |
+| `submission_backpressure_s` | Time Ray Data's backpressure policies, such as the resource budget or downstream queue limits, would have refused the operator a new task. It accrues over the whole execution, including while the operator has no input waiting. |
+| `output_backpressure_s` | Time Ray stopped taking the operator's outputs because downstream queues or the operator's object store budget were full, as behind a slower step. |
+| `mean_scheduling_s` | Mean time from submission until a task ran, including waiting for resources and fetching inputs. |
+| `peak_task_memory_bytes` | The largest unique set size a task reached. Null where Ray does not sample it, as in a shuffle. |
+| `spilled_bytes` | Object store bytes the operator spilled. |
+
+To find a bottleneck, first check `phase_seconds`; if another phase dominates, these statistics won't explain the run.
+Within the plan, compare each operator's `mean_concurrency` with its limit: the IO slots, GPUs, actor pool size, or CPU
+reservation that bounds how many of its tasks run at once. Task time alone grows with that width, so video-embed's
+downloads, with 16 IO slots per node, can log more task time than inference on four GPUs and still have capacity to
+spare. Tasks waiting for downstream to take their output also stay running, so a step behind a saturated one looks busy,
+but its `output_backpressure_s` shows the wait. In a local test, a step with 0.03 s of work logged 42.5 s of task time
+behind a single actor that worked for 10 s. The operator that limits the plan runs near its limit with little
+`output_backpressure_s`. Low concurrency with high `submission_backpressure_s` points at a reservation or a downstream
+step holding the operator back, but only if it had input waiting. If its upstream operator is the busy one, the operator
+is starved instead. A `transform_time_s` well below `task_time_s` points at input fetches, output handling, or waiting
+for downstream rather than the step's function. Compare `peak_task_memory_bytes` with the step's memory reservation.
+
+Read some fields with care:
+
+- Ray times blocks with each worker's monotonic clock, which differs between nodes, so the report has no per-operator
+  time windows.
+- A sort or shuffle reports according to the dataset's shuffle strategy. Ray's default, `SHUFFLE_V2`, runs map and
+  reduce operators. When their resources match, it fuses the next step, such as `map_groups`' function, into the
+  reduce, whose task time then includes that function; a step with other resources, such as a GPU step, reports as its
+  own operator. The older `HASH_SHUFFLE` and `SORT_SHUFFLE_PULL_BASED`, which multimodal-split and video-transcode
+  select, run one operator with sub-stages whose tasks Ray does not count, so its `tasks` is null, and the next step
+  reports as its own operator.
+- On a resume, Ray adds a `CheckpointFilter` operator whose output rows are the work the checkpoint left. It does not
+  fuse with the read, so a resumed plan's operators differ from a fresh run's. Tune from fresh bounded runs.
+- The figures are end-of-run totals that include warm-up and the tail, and they hold no queue depth, which Ray
+  publishes only as a live metric.
+
+The summarizer reads Ray's developer stats API and attributes of Ray's internal summary types, which change between
+releases: Ray 2.60 replaced 2.59's `udf_time` with a transform-time breakdown. Unreadable statistics never fail a run;
+the summary reports null and the driver logs a warning. Revisit the summarizer when upgrading Ray. Integration tests
+assert every field on real plans, so an incompatible upgrade fails CI instead of silently dropping the statistics.
+
 ### S3-compatible object storage (GCS)
 
 An `s3://` location may resolve through a storage profile to Google Cloud

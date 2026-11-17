@@ -402,6 +402,21 @@ def test_native_passes_key_completion_on_sessions(
     assert pipeline.resolve_bindings(config).spec.error_column == "error_stage"
 
 
+def test_selection_limit_bounds_only_session_work(
+    tmp_path: Path, make_session: Callable[..., Path], make_config: Callable[..., ResolvedMultimodalSplitConfig]
+) -> None:
+    """A session limit is execution tuning; catalogs still catch up with every published session."""
+    root = tmp_path / "input"
+    make_session(root, "s")
+    config = make_config(root, tmp_path / "output")
+    limited = config.model_copy(update={"execution": config.execution.model_copy(update={"max_items": 2})})
+    sessions = pipeline.resolve_bindings(limited)
+    assert sessions.execution.max_items == 2
+    assert sessions.spec.contract_digest == pipeline.resolve_bindings(config).spec.contract_digest
+    for catalog in ("episodes", "errors"):
+        assert pipeline.resolve_bindings(limited, table=catalog).execution.max_items is None
+
+
 def test_canonical_parent_contains_complete_terminal_outcomes(
     tmp_path: Path,
     make_session: Callable[..., Path],

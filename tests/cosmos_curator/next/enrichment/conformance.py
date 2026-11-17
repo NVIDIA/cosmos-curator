@@ -172,6 +172,11 @@ class EnrichmentConformance:
         published = outcome.dataset
         assert summary["field_set"] == bindings.spec.field_set
         assert summary["contract_digest"] == canonical_digest(bindings.spec.result_contract)
+        assert summary["errors"] == bindings.spec.count_errors(results)
+        # The suite publishes results without the shared writer, so no executed plan is reported.
+        assert (summary["processed_rows"], summary["processing_stats"]) == (0, None)
+        assert summary["phase_seconds"] == dict(outcome.phase_seconds)
+        assert all(seconds is not None for seconds in outcome.phase_seconds.values())
         assert published.version == dataset.version + 1
         assert inputs.pending_fragment_ids(published, enrichment_input.bindings) == ()
         for before, after in zip(dataset.get_fragments(), published.get_fragments(), strict=True):
@@ -285,13 +290,16 @@ class EnrichmentConformance:
         monkeypatch.setattr(execution, "prepare_enrichment_fragments", prepare)
         sink = commit.logger.add(sys.stderr, level="WARNING")
         try:
-            published = execution.publish_enrichment(attempt_all(enrichment_input)).dataset
+            outcome = execution.publish_enrichment(attempt_all(enrichment_input))
         finally:
             commit.logger.remove(sink)
+        published = outcome.dataset
         assert preparations == [
             (int(enrichment_input.dataset.version), selected),
             (int(published.version) - 1, (first_id,)),
         ]
+        # The rebuilt fragment's count replaces its first one, so errors count once.
+        assert outcome.errors == spec.count_errors(results)
         assert (
             published.get_fragment(first_id).to_table(columns=["other_writer"])["other_writer"].to_pylist()
             == ["keep"] * rows

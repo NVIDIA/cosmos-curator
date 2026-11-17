@@ -15,11 +15,14 @@ import pyarrow as pa
 import pyarrow.fs as pafs
 import pytest
 from ray.data.context import DataContext
+from ray.data.datasource import WriteResult
 
+from cosmos_curator.next.core import recovery_workspace
 from cosmos_curator.next.core.lance_datasource import LanceFragmentDatasource
 from cosmos_curator.next.core.lance_transactions import CONTRACT_DIGEST_KEY, KIND_KEY
 from cosmos_curator.next.core.ray_checkpoints import StagedResultsDatasink
 from cosmos_curator.next.core.recovery_workspace import RecoveryWorkspace
+from cosmos_curator.next.core.run_report import RUN_PHASES
 from cosmos_curator.next.enrichment import commit, contracts, execution, inputs
 from cosmos_curator.next.enrichment.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.utils.identity import canonical_digest
@@ -191,15 +194,20 @@ def test_publication_removes_the_verified_workspace(
     outcome = publish_attempt(results, attempt)
     assert outcome.dataset.version == enrichment_input.dataset.version + 1
     assert Path(attempt.workspace.root).exists() is not cleaned
+    # Publication alone executes no plan and times no phase; ``run_enrichment`` adds both.
     assert outcome.summary() == {
         "input_rows": 2,
         "selected_rows": 2,
         "remaining_rows": 0,
         "selected_fragments": 2,
         "remaining_fragments": 0,
+        "errors": 0,
+        "processed_rows": 0,
         "cleanup_complete": cleaned,
         "field_set": "result",
         "contract_digest": canonical_digest({"version": 1}),
+        "phase_seconds": dict.fromkeys(RUN_PHASES),
+        "processing_stats": None,
     }
 
 
@@ -226,6 +234,7 @@ def test_nothing_selected_publishes_nothing(
     assert outcome.summary()["selected_rows"] == 0
 
 
+@pytest.mark.usefixtures("no_ray_stats")
 @pytest.mark.parametrize("fail_write", [False, True])
 @pytest.mark.parametrize("include_uri", [False, True])
 def test_processing_scope_owns_checkpoint_and_sink(
@@ -292,6 +301,7 @@ def test_processing_scope_bounds_work_by_the_selection(
     assert enrichment_input.dataset.count_rows() == 2
 
 
+@pytest.mark.usefixtures("no_ray_stats")
 def test_processing_validates_results_before_ray_checkpoints_them(
     enrichment_input: inputs.EnrichmentInput, results: pa.Table, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -347,6 +357,9 @@ def test_run_enrichment_starts_ray_whenever_fragments_are_selected(
     assert events == (["ray", "prepare"] if marker else ["ray", ("process", "item_id"), "prepare"])
     assert outcome.summary()["selected_fragments"] == 2
     assert DataContext.get_current().checkpoint_config is None
+    assert _timed_phases(outcome.summary()) == (
+        ["selection", "ray_start", "publication"] if marker else list(RUN_PHASES)
+    )
 
     rerun = execution.run_enrichment(
         enrichment_input.bindings,
@@ -354,6 +367,69 @@ def test_run_enrichment_starts_ray_whenever_fragments_are_selected(
         process=Mock(side_effect=AssertionError("Processing must not run")),
     )
     assert rerun.summary()["selected_fragments"] == 0
+    assert _timed_phases(rerun.summary()) == ["selection", "publication"]
+
+
+def _timed_phases(summary: dict[str, object]) -> list[str]:
+    """Return the phases a run timed, requiring every run phase to be reported in order."""
+    phases = summary["phase_seconds"]
+    assert isinstance(phases, dict)
+    assert list(phases) == list(RUN_PHASES)
+    assert all(seconds is None or seconds >= 0 for seconds in phases.values())
+    return [phase for phase, seconds in phases.items() if seconds is not None]
+
+
+def test_run_enrichment_reports_the_executed_plan(
+    enrichment_input: inputs.EnrichmentInput, results: pa.Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The summary carries the rows the plan staged, as Ray's write reports them, and its statistics."""
+    stats: dict[str, object] = {"operators": []}
+    monkeypatch.setattr(recovery_workspace, "execution_stats", Mock(return_value=stats))
+    monkeypatch.setattr(execution, "prepare_enrichment_fragments", partial(prepare_results, results))
+    monkeypatch.setattr(DataContext.get_current(), "checkpoint_config", None)
+    plan = Mock()
+    plan.map_batches.return_value = plan
+    plan.repartition.return_value = plan
+    # Ray calls the driver's datasink once with every write task's rows.
+    plan.write_datasink.side_effect = lambda datasink: datasink.on_write_complete(
+        WriteResult(num_rows=2, size_bytes=1, write_returns=[])
+    )
+    outcome = execution.run_enrichment(
+        enrichment_input.bindings, start_ray=lambda _bindings: None, process=lambda processing: processing.write(plan)
+    )
+    summary = outcome.summary()
+    assert (summary["processed_rows"], summary["processing_stats"]) == (2, stats)
+    recovery_workspace.execution_stats.assert_called_once_with(plan)
+    assert _timed_phases(summary) == list(RUN_PHASES)
+
+
+@pytest.mark.parametrize("error_column", ["metadata.error", None])
+def test_errors_count_only_the_published_selection(
+    enrichment_input: inputs.EnrichmentInput,
+    results: pa.Table,
+    monkeypatch: pytest.MonkeyPatch,
+    error_column: str | None,
+) -> None:
+    """Each run counts declared terminal errors in the fragments it published, not in earlier selections."""
+    rows = [
+        row | {"result": None, "metadata": {"status": "error", "error": "unreadable"}} for row in results.to_pylist()
+    ]
+    failed = pa.Table.from_pylist(rows, schema=results.schema)
+    monkeypatch.setattr(execution, "prepare_enrichment_fragments", partial(prepare_results, failed))
+    monkeypatch.setattr(DataContext.get_current(), "checkpoint_config", None)
+    bindings = enrichment_input.bindings
+    bindings = attrs.evolve(
+        bindings,
+        spec=attrs.evolve(bindings.spec, error_column=error_column),
+        execution=bindings.execution.model_copy(update={"max_fragments": 1}),
+    )
+    errors = 1 if error_column else 0
+    for remaining in (1, 0):
+        outcome = execution.run_enrichment(bindings, start_ray=lambda _bindings: None, process=lambda _processing: None)
+        assert execution.summary_message("item-recipe", outcome.summary()) == (
+            f"item-recipe: published results for 1 of 2 input row(s) with {errors} terminal error(s); "
+            f"{remaining} fragment(s) pending"
+        )
 
 
 def test_run_enrichment_limits_only_a_new_selection(

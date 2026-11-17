@@ -27,6 +27,7 @@ from tests.cosmos_curator.next.enrichment.helpers import prepare_results
 from tests.cosmos_curator.next.recipes.video_caption.conftest import clip_rows, write_clips
 
 
+@pytest.mark.usefixtures("no_ray_stats")
 def test_plan_reserves_io_for_fetches_and_bounds_replicas_by_the_selection(
     config: ResolvedVideoCaptionConfig,
     enrichment_input: inputs.EnrichmentInput,

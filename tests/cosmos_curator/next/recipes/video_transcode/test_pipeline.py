@@ -18,6 +18,7 @@ from cosmos_curator.next.recipes.video_transcode import pipeline, processing
 from cosmos_curator.next.recipes.video_transcode.config import ResolvedVideoTranscodeConfig
 
 
+@pytest.mark.usefixtures("no_ray_stats")
 def test_download_admission_is_actor_bound_and_plan_scoped(
     config: ResolvedVideoTranscodeConfig,
     enrichment_input: inputs.EnrichmentInput,

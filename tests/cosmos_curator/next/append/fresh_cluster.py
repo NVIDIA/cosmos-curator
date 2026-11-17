@@ -128,13 +128,20 @@ def assert_fresh_cluster_resume(
         assert work, "Stand-ins must record the item IDs each expensive step processes"
         assert all(ids == list(attempt.selected) for ids in work.values()), work
         assert resumed.processing_complete()
+        # The resumed plan stages only the items the checkpoint left.
+        assert _staged_rows(processing) == len(attempt.selected) - 1
 
         Path(workspace.completion).unlink()
         summary = recipe.pipeline.run_config(tuned)
         assert {step: sorted(ids) for step, ids in work_logs().items()} == work
         published = lance.dataset(bindings.uri)
         assert published.version == resumed.dataset.version + 1
-        assert (summary["selected_items"], summary["remaining_items"]) == (len(attempt.selected), None)
+        # Everything was checkpointed, so the summary reports no newly processed items.
+        assert (summary["selected_items"], summary["remaining_items"], summary["processed_items"]) == (
+            len(attempt.selected),
+            None,
+            0,
+        )
         assert summary["cleanup_complete"] is True
         assert not Path(workspace.root).exists()
         assert "disjoint_enrichment" in published.schema.names
@@ -144,3 +151,11 @@ def assert_fresh_cluster_resume(
         return summary
     finally:
         ray.shutdown()
+
+
+def _staged_rows(processing: ProcessingScope) -> int:
+    """Return the item results an executed plan staged, requiring Ray's statistics for the recipe's real operators."""
+    report = processing.report
+    assert report is not None
+    assert report.stats is not None, "Ray's statistics must describe every real recipe plan"
+    return report.rows

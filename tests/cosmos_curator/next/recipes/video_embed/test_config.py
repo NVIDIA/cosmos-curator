@@ -86,10 +86,13 @@ def test_template_and_lazy_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         lambda config: {
             "input_rows": 4,
             "selected_rows": config.execution.inference_batch_size,
+            "errors": 0,
             "remaining_fragments": 1,
         },
     )
     run = kind.prepare_run(path, set_overrides=["execution.inference_batch_size=3"])
     output = run()
-    assert output.json_payload == {"input_rows": 4, "selected_rows": 3, "remaining_fragments": 1}
-    assert output.message == "video-embed: published results for 3 of 4 input row(s); 1 fragment(s) pending"
+    assert output.json_payload == {"input_rows": 4, "selected_rows": 3, "errors": 0, "remaining_fragments": 1}
+    assert output.message == (
+        "video-embed: published results for 3 of 4 input row(s) with 0 terminal error(s); 1 fragment(s) pending"
+    )

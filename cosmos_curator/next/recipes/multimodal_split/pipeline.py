@@ -91,6 +91,8 @@ def resolve_bindings(config: ResolvedMultimodalSplitConfig, *, table: str = "ses
         **config.execution.model_dump(
             include={"storage_profile", "rows_per_checkpoint", "commit_attempts", "progress"}
         ),
+        # Bound only session work; each run's catalog passes catch up with every published session.
+        max_items=config.execution.max_items if table == "session_results" else None,
         # A parent can contain thousands of episode records; catalogs contain individual records.
         rows_per_fragment=1 if table == "session_results" else CATALOG_BATCH_SIZE,
     )

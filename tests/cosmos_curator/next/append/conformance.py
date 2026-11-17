@@ -178,11 +178,16 @@ class AppendConformance:
             "input_items": len(item_ids),
             "selected_items": len(item_ids),
             "remaining_items": 0,
+            # The suite stages results without the shared writer, so no executed plan is reported.
+            "processed_items": 0,
             "appended_rows": len(expected),
             "errors": errors,
             "cleanup_complete": True,
             "contract_digest": spec.contract_digest,
+            "phase_seconds": dict(outcome.phase_seconds),
+            "processing_stats": None,
         }
+        assert all(seconds is not None for seconds in outcome.phase_seconds.values())
         assert outcome.attempt.workspace is not None
         assert not Path(outcome.attempt.workspace.root).exists()
 

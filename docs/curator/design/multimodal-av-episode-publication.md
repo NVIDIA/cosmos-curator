@@ -494,6 +494,10 @@ Each pass uses `source_id` as its work-item and completion identity. Catalog sel
 nonempty corresponding lists, so every selected item contributes rows. `episodes.lance` retains its success-only
 schema. Both catalogs append new fragments, preserving existing downstream enrichment columns and values.
 
+`execution.max_items` bounds only the first pass's new selections; catalog passes always catch up with every published
+session. The run summary's `phase_seconds`, `processed_items`, and `processing_stats` describe the first pass;
+`elapsed_seconds` covers the whole run, including both catalog passes.
+
 The canonical parent commit completes the session. The recipe run succeeds only after both catalogs have caught up
 to its pinned parent snapshot. Readers can observe a completed parent before its catalog rows; a restart finishes
 catalog publication for existing parents before admitting new media work. A resumed append selection defers discovery,
