@@ -42,6 +42,7 @@ def generate_dockerfile(  # noqa: PLR0913
     nsight: bool = False,
     slim: bool = False,
     redistributable: bool = False,
+    strip_ray_java: bool = False,
 ) -> pathlib.Path:
     """Generate a Dockerfile based on the provided template and parameters.
 
@@ -56,11 +57,15 @@ def generate_dockerfile(  # noqa: PLR0913
         nsight (bool): If True, installs nsight-systems for CUDA profiling. Defaults to False.
         slim (bool): If True, skip pixi install (lockfile + source only). Defaults to False.
         redistributable (bool): If True, build the redistributable image variant. Defaults to False.
+        strip_ray_java (bool): If True, remove Ray's bundled Java runtime in the install layers. Defaults to False.
 
     Returns:
         pathlib.Path: The path to the generated Dockerfile.
 
     """
+    if strip_ray_java and slim:
+        msg = "--strip-ray-java cannot be combined with --slim: slim environments are installed at runtime."
+        raise ValueError(msg)
     if code_paths is None:
         code_paths = []
     env_list = sorted(conda_env_names)
@@ -82,6 +87,7 @@ def generate_dockerfile(  # noqa: PLR0913
         nsight=nsight,
         slim=slim,
         redistributable=redistributable,
+        strip_ray_java=strip_ray_java,
         **attrs.asdict(common_template_params),
     )
     if verbose:

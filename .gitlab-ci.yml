@@ -889,12 +889,13 @@ build_deploy_curator_slim_arch:
 # alongside regular + slim so all three share the exact same apt/Pixi
 # state at build time. On MRs, only built when the image/runtime surface changes
 # (see distributable_rules) or the `build-all-images` label is set.
+# Java stripping is a separate opt-in policy for CI; --redistributable alone retains it.
 build_deploy_curator_distributable_arch:
   extends: .build_curator_arch
   rules: *distributable_rules
   variables:
     BUILD_IMAGE_REPO: ${CURATOR_DISTRIBUTABLE_IMAGE}
-    BUILD_EXTRA_ARGS: "--redistributable"
+    BUILD_EXTRA_ARGS: "--redistributable --strip-ray-java"
 
 build_ci_builder_image_arch:
   stage: build

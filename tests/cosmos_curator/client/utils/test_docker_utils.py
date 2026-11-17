@@ -31,6 +31,30 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 DOCKERFILE_TEMPLATE_PATH = REPO_ROOT / "package" / "cosmos_curator" / "default.dockerfile.jinja2"
 
 
+@pytest.mark.parametrize("redistributable", [False, True])
+@pytest.mark.parametrize("strip_ray_java", [False, True])
+def test_ray_java_cleanup_stays_in_install_layers(
+    tmp_path: Path,
+    *,
+    redistributable: bool,
+    strip_ray_java: bool,
+) -> None:
+    """The independent flag must strip Java before either install layer is committed."""
+    contents = docker_utils.generate_dockerfile(
+        dockerfile_template_path=DOCKERFILE_TEMPLATE_PATH,
+        conda_env_names=["default", "seedvr", "cuml"],
+        dockerfile_output_path=tmp_path / "Dockerfile",
+        redistributable=redistributable,
+        strip_ray_java=strip_ray_java,
+    ).read_text()
+    cleanup = "rm -rf -- .pixi/envs/"
+    cleanup_blocks = [block for block in _run_blocks(contents) if cleanup in block]
+    assert len(cleanup_blocks) == (2 if strip_ray_java else 0)
+    for block in cleanup_blocks:
+        assert block.index("pixi install") < block.index(cleanup) < block.index("pixi clean cache")
+    assert _empty_continuation_lines(contents) == []
+
+
 def _render_dockerfile_path(
     tmp_path: Path,
     *,

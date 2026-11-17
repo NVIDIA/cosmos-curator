@@ -184,6 +184,14 @@ def build(  # noqa: PLR0913
             rich_help_panel="common",
         ),
     ] = False,
+    strip_ray_java: Annotated[
+        bool,
+        Option(
+            "--strip-ray-java/--no-strip-ray-java",
+            help="Remove Ray's bundled Java runtime during environment installation. Requires a full image build.",
+            rich_help_panel="common",
+        ),
+    ] = False,
     extra_code_paths: Annotated[
         str | None,
         Option(
@@ -210,6 +218,10 @@ def build(  # noqa: PLR0913
     _dockerfile_output_path = Path(dockerfile_output_path) if dockerfile_output_path else None
     package_path = _curator_path / Path("package") / Path("cosmos_curator")
     manifest_path = _curator_path / ("distributable/pixi.toml" if redistributable else "pixi.toml")
+
+    if strip_ray_java and slim:
+        logger.error("--strip-ray-java cannot be combined with --slim: slim environments are installed at runtime.")
+        sys.exit(1)
 
     if redistributable and slim:
         logger.error(
@@ -249,6 +261,7 @@ def build(  # noqa: PLR0913
         nsight=nsight,
         slim=slim,
         redistributable=redistributable,
+        strip_ray_java=strip_ray_java,
     )
 
     if dry_run:

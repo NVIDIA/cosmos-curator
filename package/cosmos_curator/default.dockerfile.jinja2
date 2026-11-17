@@ -480,6 +480,8 @@ COPY --chown=1000:1000 --from=opencv-builder /opencv-build/pixi.lock {{code_dir_
 # Redirecting the cache to a mount (different filesystem) breaks hardlinks -- rattler falls
 # back to full copies, duplicating multi-GB packages across every environment (~8GB -> ~21GB).
 # Instead, let rattler use its default on-disk cache and clean it within the same RUN layer.
+# Optional Ray Java stripping unlinks only jars inside each installation RUN;
+# it must not move into a later layer or rewrite files shared by hardlinks.
 RUN cd {{code_dir_str}} && \
 {%- if verbose %}
     echo "=== pixi version ===" && pixi --version && \
@@ -501,7 +503,8 @@ RUN cd {{code_dir_str}} && \
     done && \
     $success && \
     for env in {{ envs | reject('equalto', 'cuml') | join(' ') }}; do \
-        if pixi run --as-is -e "$env" python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('imageio_ffmpeg') else 1)"; then \
+{% if strip_ray_java %}        rm -rf -- .pixi/envs/"$env"/lib/python*/site-packages/ray/jars || exit 1; \
+{% endif %}        if pixi run --as-is -e "$env" python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('imageio_ffmpeg') else 1)"; then \
             echo "[imageio-ffmpeg] present in env '$env'; removing (unused -- we encode via PyAV -- and its bundled ffmpeg binary must not ship)" && \
             pixi run --as-is -e "$env" pip uninstall -y imageio-ffmpeg && \
             if pixi run --as-is -e "$env" python -c "import importlib.util, sys; sys.exit(1 if importlib.util.find_spec('imageio_ffmpeg') else 0)"; then \
@@ -568,7 +571,8 @@ RUN cd {{code_dir_str}} && \
         echo "pixi install attempt $attempt/10 failed, retrying in 3s..." && sleep 3; \
     done && \
     $success && \
-    pixi run --as-is -e cuml python -c "print('pixi as-is smoke ok')" && \
+{% if strip_ray_java %}    rm -rf -- .pixi/envs/cuml/lib/python*/site-packages/ray/jars && \
+{% endif %}    pixi run --as-is -e cuml python -c "print('pixi as-is smoke ok')" && \
     pixi clean cache -y
 {% endif %}{# cuml #}
 
