@@ -82,6 +82,7 @@ def test_gps_data_accepts_all_optional_fields() -> None:
         pdop=np.array([1.2, 1.3], dtype=np.float64),
         pdop_valid=np.ones(2, dtype=np.bool_),
         host_timestamps_ns=np.array([95, 215], dtype=np.int64),
+        log_times_ns=np.array([100, 220], dtype=np.int64),
         utc_timestamps_ns=np.array([1_700_000_000_000_000_000, 1_700_000_000_100_000_000], dtype=np.int64),
         sequence_counter=np.array([7, 8], dtype=np.uint64),
     )
@@ -243,6 +244,7 @@ def test_gps_data_arrays_are_readonly() -> None:
         pdop=np.array([1.2, 1.3], dtype=np.float64),
         pdop_valid=np.ones(2, dtype=np.bool_),
         host_timestamps_ns=np.array([95, 215], dtype=np.int64),
+        log_times_ns=np.array([100, 220], dtype=np.int64),
         utc_timestamps_ns=np.array([1_700_000_000_000_000_000, 1_700_000_000_100_000_000], dtype=np.int64),
         sequence_counter=np.array([7, 8], dtype=np.uint64),
     )
@@ -271,6 +273,7 @@ def test_gps_data_arrays_are_readonly() -> None:
         gps_data.pdop,
         gps_data.pdop_valid,
         gps_data.host_timestamps_ns,
+        gps_data.log_times_ns,
         gps_data.utc_timestamps_ns,
         gps_data.sequence_counter,
     ]
@@ -379,6 +382,7 @@ def test_gps_data_rejects_invalid_optional_fields(
         ("vdop", np.array([0.9], dtype=np.float64)),
         ("pdop", np.array([1.2], dtype=np.float64)),
         ("host_timestamps_ns", np.array([95], dtype=np.int64)),
+        ("log_times_ns", np.array([100], dtype=np.int64)),
         ("utc_timestamps_ns", np.array([1_700_000_000_000_000_000], dtype=np.int64)),
         ("sequence_counter", np.array([7], dtype=np.uint64)),
         ("source_bracket_timestamps_ns", np.array([[100, 100]], dtype=np.int64)),

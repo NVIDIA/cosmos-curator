@@ -134,6 +134,7 @@ class GpsData:
     pdop_valid: npt.NDArray[np.bool_] | None = None
 
     host_timestamps_ns: npt.NDArray[np.int64] | None = None
+    log_times_ns: npt.NDArray[np.int64] | None = None
     utc_timestamps_ns: npt.NDArray[np.int64] | None = None
     sequence_counter: npt.NDArray[np.uint64] | None = None
     source_bracket_timestamps_ns: npt.NDArray[np.int64] | None = None
@@ -165,6 +166,7 @@ class GpsData:
 | `vdop` / `vdop_valid` | `np.float64` / `np.bool_` | `(N,)` | unitless | Optional vertical dilution of precision plus per-row validity. Provide both arrays or neither. |
 | `pdop` / `pdop_valid` | `np.float64` / `np.bool_` | `(N,)` | unitless | Optional position dilution of precision plus per-row validity. Provide both arrays or neither. |
 | `host_timestamps_ns` | `np.int64` | `(N,)` | ns | Optional host/container receive timestamps, distinct from source measurement timestamps. |
+| `log_times_ns` | `np.int64` | `(N,)` | ns | Optional MCAP `log_time` of each source message. `GpsSensor` fills it on every read; nearest alignment carries the selected fix's value and interpolation leaves it `None`. |
 | `utc_timestamps_ns` | `np.int64` | `(N,)` | ns | Optional UTC timestamp reported by the receiver, converted to nanoseconds when available. |
 | `sequence_counter` | `np.uint64` | `(N,)` | unitless | Optional source sequence counter when available. |
 | `source_bracket_timestamps_ns` | `np.int64` | `(N, 2)` | ns | Optional provenance for derived interpolation rows: canonical lower and upper source times. The left time must be less than or equal to the right time, and the pair must contain the row's `align_timestamps_ns` value. Both columns hold the same time for an exact source match. Nearest and raw source rows set this to `None`. |
@@ -281,6 +283,7 @@ with no ordering rule at construction.
 | `vdop` / `vdop_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; good values are finite and nonnegative. |
 | `pdop` / `pdop_valid` | Optional paired `np.float64` and `np.bool_` arrays, shape `(N,)`; provide both or neither; good values are finite and nonnegative. |
 | `host_timestamps_ns` | Optional `np.int64`, shape `(N,)`. |
+| `log_times_ns` | Optional `np.int64`, shape `(N,)`; no ordering rule. |
 | `utc_timestamps_ns` | Optional `np.int64`, shape `(N,)`; unavailable source sentinels should be normalized at parser boundaries. |
 | `sequence_counter` | Optional `np.uint64`, shape `(N,)`; no generic monotonicity rule because wrap, gaps, and reset behavior are source-specific. |
 

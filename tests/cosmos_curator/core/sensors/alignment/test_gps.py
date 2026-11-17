@@ -42,6 +42,7 @@ def _source_gps_data() -> GpsData:
         hdop=np.array([0.1, 0.2, 0.4], dtype=np.float64),
         hdop_valid=np.array([True, True, True], dtype=np.bool_),
         host_timestamps_ns=np.array([2_100, 2_200, 2_400], dtype=np.int64),
+        log_times_ns=np.array([3_100, 3_200, 3_400], dtype=np.int64),
     )
 
 
@@ -110,6 +111,8 @@ def test_nearest_selects_exact_earlier_later_and_reused_source_rows() -> None:
     np.testing.assert_allclose(result.hdop, [0.1, 0.1, 0.2, 0.2, 0.4])
     assert result.host_timestamps_ns is not None
     np.testing.assert_array_equal(result.host_timestamps_ns, [2_100, 2_100, 2_200, 2_200, 2_400])
+    assert result.log_times_ns is not None
+    np.testing.assert_array_equal(result.log_times_ns, [3_100, 3_100, 3_200, 3_200, 3_400])
     assert result.source_bracket_timestamps_ns is None
 
 
@@ -296,6 +299,7 @@ def test_interpolation_exact_valid_fix_uses_degenerate_bracket() -> None:
     np.testing.assert_allclose(result.altitude_m, [1.0])
     np.testing.assert_array_equal(result.source_bracket_timestamps_ns, [[100, 100]])
     assert result.host_timestamps_ns is None
+    assert result.log_times_ns is None
 
 
 def test_interpolation_uses_clip_halo_fixes_at_both_boundaries() -> None:

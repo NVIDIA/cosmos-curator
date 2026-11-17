@@ -216,6 +216,7 @@ def align_gps_nearest(
         pdop=_select(source.pdop, indices),
         pdop_valid=_select(source.pdop_valid, indices),
         host_timestamps_ns=_select(source.host_timestamps_ns, indices),
+        log_times_ns=_select(source.log_times_ns, indices),
         utc_timestamps_ns=_select(source.utc_timestamps_ns, indices),
         sequence_counter=_select(source.sequence_counter, indices),
     )

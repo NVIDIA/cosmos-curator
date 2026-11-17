@@ -816,6 +816,39 @@ def test_iter_recorded_keeps_written_order_when_both_clocks_step_back(tmp_path: 
     np.testing.assert_array_equal(batch.sensor_timestamps_ns, np.array([10, 30, 20]) * 1_000_000)
 
 
+def test_reads_carry_each_message_log_time_beside_its_payload_time(tmp_path: Path) -> None:
+    """log_times_ns is the MCAP envelope clock, kept apart from the payload's own timestamp."""
+    path = tmp_path / "log_times.mcap"
+    _write_custom_gps_mcap(
+        path,
+        [
+            McapSample(log_time_ns=12_000_000, data=_custom_gps_payload(sensor_time_us=10_000)),
+            McapSample(log_time_ns=11_000_000, data=_custom_gps_payload(sensor_time_us=20_000)),
+        ],
+    )
+    sensor = _custom_gps_sensor(path)
+
+    (recorded,) = sensor.iter_recorded()
+    whole = sensor.read_all()
+
+    assert recorded.log_times_ns is not None
+    np.testing.assert_array_equal(recorded.log_times_ns, [12_000_000, 11_000_000])
+    np.testing.assert_array_equal(recorded.sensor_timestamps_ns, [10_000_000, 20_000_000])
+    assert whole.log_times_ns is not None
+    np.testing.assert_array_equal(whole.log_times_ns, [11_000_000, 12_000_000])
+
+
+def test_an_empty_read_carries_an_empty_log_time_column(tmp_path: Path) -> None:
+    """An empty topic still reports the column, so consumers need not special-case it."""
+    path = tmp_path / "empty_log_times.mcap"
+    _write_custom_gps_mcap(path, [])
+
+    empty = _custom_gps_sensor(path).read_all()
+
+    assert empty.log_times_ns is not None
+    assert empty.log_times_ns.shape == (0,)
+
+
 def test_iter_recorded_keeps_defective_values_and_optional_scalars(tmp_path: Path) -> None:
     """NaN and out-of-range fixes marked valid, and a negative DOP, reach the consumer as recorded."""
     path = tmp_path / "defects.mcap"
@@ -852,7 +885,14 @@ def test_iter_recorded_batches_concatenate_to_the_one_shot_read(tmp_path: Path) 
 
     assert [len(batch.align_timestamps_ns) for batch in batches] == [2, 2, 1]
     whole = sensor.read_all()
-    for field in ("align_timestamps_ns", "sensor_timestamps_ns", "latitude_deg", "longitude_deg", "altitude_m"):
+    for field in (
+        "align_timestamps_ns",
+        "sensor_timestamps_ns",
+        "log_times_ns",
+        "latitude_deg",
+        "longitude_deg",
+        "altitude_m",
+    ):
         np.testing.assert_array_equal(
             np.concatenate([getattr(batch, field) for batch in batches]), getattr(whole, field)
         )

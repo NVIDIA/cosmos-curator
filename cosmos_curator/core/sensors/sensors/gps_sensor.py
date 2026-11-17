@@ -149,8 +149,9 @@ def _optional_int64_array(
 def _gps_data_from_samples(
     samples: list[DecodedGpsSample],
     mapped_optional_scalar_names: Collection[str],
+    log_times_ns: list[int],
 ) -> GpsData:
-    """Build a ``GpsData`` batch from decoded GPS samples, keeping their values and order as decoded."""
+    """Build a ``GpsData`` batch from decoded GPS samples and their MCAP ``log_time`` values."""
     align_timestamps_ns = np.array([sample.align_timestamp_ns for sample in samples], dtype=np.int64)
     sensor_timestamps_ns = np.array([sample.sensor_timestamp_ns for sample in samples], dtype=np.int64)
     hdop, hdop_valid = _optional_scalar_arrays(
@@ -216,6 +217,7 @@ def _gps_data_from_samples(
         pdop=pdop,
         pdop_valid=pdop_valid,
         host_timestamps_ns=_optional_int64_array(samples, "host_timestamp_ns"),
+        log_times_ns=np.array(log_times_ns, dtype=np.int64),
     )
 
 
@@ -250,6 +252,7 @@ def _empty_gps_data(
         pdop=empty_float if "pdop" in mapped_optional_scalar_names else None,
         pdop_valid=empty_bool if "pdop" in mapped_optional_scalar_names else None,
         host_timestamps_ns=host_timestamps_ns,
+        log_times_ns=empty_ts,
     )
 
 
@@ -353,6 +356,7 @@ class GpsSensor:
     ) -> GpsData:
         """Decode all GPS samples whose MCAP log times fall in a half-open range."""
         samples: list[DecodedGpsSample] = []
+        log_times_ns: list[int] = []
         for schema, channel, message in self._mcap.iter_messages(
             reader,
             start_ns,
@@ -360,10 +364,11 @@ class GpsSensor:
             log_time_order=True,
         ):
             samples.append(self._decode_message(schema, channel, message))
+            log_times_ns.append(int(message.log_time))
 
         if not samples:
             return self._get_empty_gps_data()
-        return _gps_data_from_samples(samples, self._mapped_optional_scalar_names)
+        return _gps_data_from_samples(samples, self._mapped_optional_scalar_names, log_times_ns)
 
     def iter_recorded(self, batch_size: int = 0) -> Iterator[GpsData]:
         """Yield ``GpsData`` batches in recorded order, no sorting.
@@ -386,13 +391,15 @@ class GpsSensor:
     def _iter_recorded(self, batch_size: int) -> Iterator[GpsData]:
         """Decode and yield recorded-order batches; see :meth:`iter_recorded`."""
         samples: list[DecodedGpsSample] = []
+        log_times_ns: list[int] = []
         for schema, channel, message in self._mcap.iter_messages_in_written_order():
             samples.append(self._decode_message(schema, channel, message))
+            log_times_ns.append(int(message.log_time))
             if batch_size and len(samples) >= batch_size:
-                yield _gps_data_from_samples(samples, self._mapped_optional_scalar_names)
-                samples = []
+                yield _gps_data_from_samples(samples, self._mapped_optional_scalar_names, log_times_ns)
+                samples, log_times_ns = [], []
         if samples:
-            yield _gps_data_from_samples(samples, self._mapped_optional_scalar_names)
+            yield _gps_data_from_samples(samples, self._mapped_optional_scalar_names, log_times_ns)
 
     def read_all(self) -> GpsData:
         """Decode every message on the topic into one batch, sorted by MCAP ``log_time``."""

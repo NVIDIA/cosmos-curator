@@ -96,6 +96,7 @@ class _HasGpsBatchFields(Protocol):
     pdop: npt.NDArray[np.float64] | None
     pdop_valid: npt.NDArray[np.bool_] | None
     host_timestamps_ns: npt.NDArray[np.int64] | None
+    log_times_ns: npt.NDArray[np.int64] | None
     utc_timestamps_ns: npt.NDArray[np.int64] | None
     sequence_counter: npt.NDArray[np.uint64] | None
     source_bracket_timestamps_ns: npt.NDArray[np.int64] | None
@@ -180,6 +181,7 @@ def _batch_lengths(
         "pdop",
         "pdop_valid",
         "host_timestamps_ns",
+        "log_times_ns",
         "utc_timestamps_ns",
         "sequence_counter",
         "source_bracket_timestamps_ns",
@@ -311,6 +313,11 @@ class GpsData:
         validator=optional_bool_array,
     )
     host_timestamps_ns: npt.NDArray[np.int64] | None = attrs.field(
+        default=None,
+        converter=as_optional_readonly_view,
+        validator=optional_int64_array,
+    )
+    log_times_ns: npt.NDArray[np.int64] | None = attrs.field(
         default=None,
         converter=as_optional_readonly_view,
         validator=optional_int64_array,
