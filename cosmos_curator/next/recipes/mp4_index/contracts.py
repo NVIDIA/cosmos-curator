@@ -19,19 +19,12 @@ Each video's frame index and boxes live in an index artifact
 (:mod:`cosmos_curator.core.sensors.mp4.index_artifact`); the manifest holds summaries and its location.
 """
 
-import contextlib
-import os
-import pathlib
 import posixpath
-import uuid
-from collections.abc import Iterator
-from typing import IO, Any, Final, Literal, NamedTuple
+from typing import Final, Literal, NamedTuple
 
 import pyarrow as pa
-from pyarrow import ipc
 
 from cosmos_curator.next.utils.identity import canonical_digest
-from cosmos_curator.next.utils.local_uri import local_media_path, uri_scheme
 
 KIND = "mp4-index"
 
@@ -158,125 +151,3 @@ ERROR_SCHEMA = pa.schema(
         pa.field("attempted_at", pa.timestamp("us", tz="UTC"), nullable=False),
     ]
 )
-
-
-# Deprecated sidecar helpers, kept temporarily for callers outside this recipe that still read and
-# write moov/moof sidecars. This recipe uses index artifacts instead. Remove these once no caller
-# remains. ``smart_open`` is imported inside each helper so that importing this module, and with it
-# the recipe config, does not require it.
-
-
-@contextlib.contextmanager
-def _atomic_local_write(local_path: pathlib.Path) -> Iterator[pathlib.Path]:
-    """Yield a same-directory temp path; replace *local_path* with it on clean exit, discard it otherwise.
-
-    ``smart_open``'s ``s3://`` backend is crash-safe for free (a multipart upload only completes
-    on ``close()``); a local write isn't -- writing straight to *local_path* and getting killed
-    partway leaves a truncated file at the path a later reader trusts as complete, indistinguishable
-    from a genuinely corrupt source. Renaming a same-directory temp file on success instead leaves
-    an orphaned temp file on failure, never a partial *local_path* -- same directory, not a shared
-    system temp dir, so the rename is same-filesystem (atomic), not an interruptible cross-filesystem copy.
-    """
-    local_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = local_path.with_name(f".{local_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
-    try:
-        yield temp_path
-        temp_path.replace(local_path)
-    except BaseException:
-        temp_path.unlink(missing_ok=True)
-        raise
-
-
-@contextlib.contextmanager
-def _open_sidecar_for_write(path: str, *, transport_params: dict[str, Any] | None = None) -> Iterator[IO[bytes]]:
-    """Open *path* for a single atomic write, local or ``s3://``.
-
-    A malformed URI that claims to be local (``file:/`` single-slash, an unencoded ``#``) still
-    raises -- only a genuinely different scheme routes through ``smart_open`` directly; conflating
-    the two would treat a broken local path as remote instead of failing loudly. The remote branch
-    goes through ``smart_open``, not ``pathlib.Path``/plain ``open()``: ``pathlib.Path("s3://bucket/key")``
-    doesn't raise or recognize the scheme, it silently treats the whole URI as a literal local
-    relative path.
-    """
-    import smart_open  # noqa: PLC0415
-
-    if uri_scheme(path) in ("", "file"):
-        with (
-            _atomic_local_write(local_media_path(path)) as temp_path,
-            smart_open.open(str(temp_path), "wb", transport_params=transport_params) as handle,
-        ):
-            yield handle
-        return
-    with smart_open.open(path, "wb", transport_params=transport_params) as handle:
-        yield handle
-
-
-def write_arrow_sidecar(
-    rows: list[dict[str, object]], schema: pa.Schema, path: str, *, transport_params: dict[str, Any] | None = None
-) -> None:
-    """Write *rows* to *path* as a single Arrow IPC file under *schema*, local or ``s3://``."""
-    table = pa.Table.from_pylist(rows, schema=schema)
-    with (
-        _open_sidecar_for_write(path, transport_params=transport_params) as handle,
-        ipc.new_file(handle, table.schema) as writer,
-    ):
-        writer.write_table(table)
-
-
-def read_arrow_sidecar(path: str, *, transport_params: dict[str, Any] | None = None) -> pa.Table:
-    """Read one Arrow IPC sidecar back from *path*, whole -- these files are never scanned partially."""
-    import smart_open  # noqa: PLC0415
-
-    with smart_open.open(path, "rb", transport_params=transport_params) as handle:
-        data = handle.read()
-    with ipc.open_file(pa.BufferReader(data)) as reader:
-        return reader.read_all()
-
-
-def write_bytes_sidecar(data: bytes, path: str, *, transport_params: dict[str, Any] | None = None) -> None:
-    """Write *data* verbatim to *path*, local or ``s3://`` -- no envelope, no schema."""
-    with _open_sidecar_for_write(path, transport_params=transport_params) as handle:
-        handle.write(data)
-
-
-def read_bytes_sidecar(path: str, *, transport_params: dict[str, Any] | None = None) -> bytes:
-    """Read one bytes sidecar back from *path*, whole -- these files are never scanned partially."""
-    import smart_open  # noqa: PLC0415
-
-    with smart_open.open(path, "rb", transport_params=transport_params) as handle:
-        return handle.read()
-
-
-def read_video_record(table: pa.Table, *, row_index: int = 0) -> tuple[pa.Table, dict[str, Any]]:
-    """Unwrap one video record's frame columns without copying their Arrow value buffers.
-
-    Accepts projected or chunked Arrow tables with ``metadata`` and ``frames`` columns, including
-    slices of a Lance scan. Metadata alone is converted to Python; frame values remain Arrow-native.
-    Frame columns must match their declared types; incompatible stored types are never cast.
-    """
-    from cosmos_curator.core.sensors.mp4.index_artifact import FRAME_INDEX_SCHEMA  # noqa: PLC0415
-
-    metadata = table.column("metadata")[row_index]
-    frames = table.column("frames")[row_index]
-    if not metadata.is_valid or not frames.is_valid:
-        msg = "Video metadata and frames must be present"
-        raise ValueError(msg)
-    values = frames.values
-    if values.null_count:
-        msg = "Frame records must not be null"
-        raise ValueError(msg)
-    frame_fields = [values.type.field(name) for name in FRAME_INDEX_SCHEMA.names]
-    # Validate before constructing the table: Arrow could otherwise cast compatible
-    # types, concealing an incompatible stored representation or lost precision.
-    for field, expected in zip(frame_fields, FRAME_INDEX_SCHEMA, strict=True):
-        if field.type != expected.type:
-            msg = f"Frame column {field.name!r} must have type {expected.type}, got {field.type}"
-            raise ValueError(msg)
-    frame_table = pa.Table.from_arrays(
-        [values.field(field.name) for field in frame_fields], schema=pa.schema(frame_fields)
-    )
-    metadata_row = metadata.as_py()
-    if len(frame_table) != metadata_row["frame_count"]:
-        msg = "Frame count disagrees with video metadata"
-        raise ValueError(msg)
-    return frame_table, metadata_row
