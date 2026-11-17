@@ -284,6 +284,13 @@ ngcsdk = "*" # not available on conda-forge
 pyasn1 = ">=0.6.5" # CVE remediation: 0.6.5 fixes CVE-2026-119194/119195/119196/119197 (cuml env; same floor as core)
 pylance = ">=14.0.2,<15.0.0" # conda-forge package is too old
 
+# e-means clustering for video-dedup (faiss.contrib.e_means), first released in faiss 1.16.0.
+# conda-forge stops at 1.14.3, so take the PyPI wheel. On GPUs e-means runs through torch and
+# Triton and never calls faiss's GPU code, so the CPU build is the one to install there too; the
+# faiss-gpu wheels would add a CUDA 12 (or >=13.2) runtime beside torch's 13.0 stack.
+[feature.faiss.pypi-dependencies]
+faiss-cpu = "==1.16.0"
+
 [feature.transformers.dependencies]
 transformers = ">=5.11.0,<6.0.0" # native Cosmos3 support requires recent Transformers v5
 
@@ -428,8 +435,8 @@ pypcd4 = "*" # direct import in hesai_lidar_parser; declare, don't inherit
 tools = ["tools"]
 cluster = ["tools", "cluster"]
 cuml = ["core", "cuml", "tracing"]
-default = ["core", "runtime", "vllm", "media", "transformers", "tracing", "profiling", "sensors"]
-dev = ["tools", "cluster", "core", "media", "transformers", "tracing", "profiling", "dev", "sensors"]
+default = ["core", "runtime", "vllm", "media", "transformers", "faiss", "tracing", "profiling", "sensors"]
+dev = ["tools", "cluster", "core", "media", "transformers", "faiss", "tracing", "profiling", "dev", "sensors"]
 # The only environment that decodes video and still solves for osx-arm64, which is the
 # point of it: a tool whose reason to exist is iterating on a scan without a cluster is
 # not much use if it only installs where a cluster would run.

@@ -47,6 +47,8 @@ This directory collects documentation for Cosmos Curator. It is organized by the
   atomic publication across all selected clip fragments.
 - [Curator Next Video Embedding](design/curator-next-video-embed.md) - model-card Cosmos-Embed1 inference and atomic
   publication across all clip fragments.
+- [Curator Next Video Deduplication](design/curator-next-video-dedup.md) - SemDeDup over Cosmos-Embed1 vectors,
+  clustered by e-means and published as one nullable column.
 - [Curator Next Incremental Curation](design/curator-next-incremental-curation.md) - a canonical Lance clip table that
   grows through split fragments and dynamically added curation columns.
 - [Deterministic Work Sharding](design/curator-next-sharding.md) - splitting one logical run into independently launched

@@ -182,6 +182,9 @@ ngcsdk = "*"
 pyasn1 = ">=0.6.5"
 pylance = ">=14.0.2,<15.0.0"
 
+[feature.faiss.pypi-dependencies]
+faiss-cpu = "==1.16.0"
+
 [feature.transformers.dependencies]
 transformers = ">=5.11.0,<6.0.0"
 
@@ -258,7 +261,7 @@ pypcd4 = "*"
 
 [environments]
 cuml = ["core", "cuml", "tracing"]
-default = ["core", "runtime", "vllm", "media", "transformers", "tracing", "profiling", "sensors"]
+default = ["core", "runtime", "vllm", "media", "transformers", "faiss", "tracing", "profiling", "sensors"]
 legacy-transformers = ["core", "media", "legacy-transformers", "tracing", "profiling"]
 model-download = ["linux", "core", "tracing"]
 paddle-ocr = ["linux", "core", "media", "paddle-ocr", "tracing", "profiling"]

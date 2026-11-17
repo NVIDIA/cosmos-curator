@@ -203,6 +203,7 @@ def test_pipeline_template_help_lists_caption_judge() -> None:
         "robot-action-split",
         "video-caption",
         "video-cut",
+        "video-dedup",
         "video-embed",
         "video-transcode",
         "video_split",
@@ -225,7 +226,7 @@ def test_pipeline_template_rejects_unknown_kind_as_json() -> None:
             "caption_judge, curate, data-integrity, embeddings, mp4-index, multimodal-caption, multimodal-embedding, "
             "multimodal-split, "
             "robot-action-caption, robot-action-split, video-caption, video-cut, "
-            "video-embed, video-transcode, video_split"
+            "video-dedup, video-embed, video-transcode, video_split"
         ),
     }
 

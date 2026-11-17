@@ -245,7 +245,7 @@ def prepare_enrichment_fragments(
     prepare_fragment: Callable[[pa.Table], pa.Table],
     memory_bytes: int,
 ) -> list[PreparedFragment]:
-    """Prepare selected whole fragments and collect only their compact descriptors.
+    """Prepare selected whole fragments from the staged results and collect only their compact descriptors.
 
     The publisher binds validation and a pinned Lance version to ``prepare_fragment``.
     A publication retry can select only stale fragments from the same staged results.
@@ -255,9 +255,29 @@ def prepare_enrichment_fragments(
         # recipe's resources or storage environment.
         msg = "Start Ray with the recipe's runtime before publishing selected fragments"
         raise RuntimeError(msg)
-    staged = read_staged_results(results_uri, filesystem=filesystem)
-    staged = staged.filter(expr=col("fragment_id").is_in(list(selected)))
-    prepared = staged.groupby("fragment_id", num_partitions=len(selected)).map_groups(
+    return prepare_selected_fragments(
+        read_staged_results(results_uri, filesystem=filesystem),
+        selected=selected,
+        prepare_fragment=prepare_fragment,
+        memory_bytes=memory_bytes,
+    )
+
+
+def prepare_selected_fragments(
+    results: ray.data.Dataset,
+    *,
+    selected: tuple[int, ...],
+    prepare_fragment: Callable[[pa.Table], pa.Table],
+    memory_bytes: int,
+) -> list[PreparedFragment]:
+    """Prepare selected whole fragments from canonical results and collect only their compact descriptors.
+
+    One task per fragment runs ``prepare_fragment`` on its rows. ``commit.commit_fragments`` asks
+    again for fragments a concurrent writer made stale, so ``results`` must be cheap to read again:
+    staged files, or a materialized dataset.
+    """
+    selected_results = results.filter(expr=col("fragment_id").is_in(list(selected)))
+    prepared = selected_results.groupby("fragment_id", num_partitions=len(selected)).map_groups(
         cast("Any", prepare_fragment),
         batch_format="pyarrow",
         num_cpus=1,

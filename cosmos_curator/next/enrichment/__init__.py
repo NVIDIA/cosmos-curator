@@ -25,6 +25,11 @@ evidence lookup and durable recovery state come from ``cosmos_curator.next.core`
 Each table and result contract reuses one fixed workspace; verified publication
 and cleanup must finish before another selection starts.
 
+A recipe that recomputes a whole column on every run and needs no recovery, such as video-dedup,
+skips ``run_enrichment`` and calls the publication pieces directly: ``inputs.register_fields``,
+``execution.prepare_selected_fragments`` with ``commit.prepare_fragment``, and
+``commit.commit_fragments``.
+
 Adopting recipes subclass the conformance suite in
 ``tests/cosmos_curator/next/enrichment/conformance.py`` and run the fresh-cluster scenario in
 ``tests/cosmos_curator/next/enrichment/fresh_cluster.py``; their docstrings list what a
