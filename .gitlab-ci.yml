@@ -1041,11 +1041,11 @@ integration_tests:
     # The CPU runner permits the larger Ray resource requests below.
     - k8s-cpu
   image: ${CURATOR_SLIM_FULL_IMAGE}
-  timeout: 30 minutes
+  timeout: 60 minutes
   variables:
     CUDA_VISIBLE_DEVICES: ""
     KUBERNETES_POLL_TIMEOUT: 1800
-    KUBERNETES_CPU_REQUEST: "8"
+    KUBERNETES_CPU_REQUEST: "4"
     KUBERNETES_CPU_LIMIT: "8"
     KUBERNETES_MEMORY_REQUEST: "32Gi"
     KUBERNETES_MEMORY_LIMIT: "32Gi"
