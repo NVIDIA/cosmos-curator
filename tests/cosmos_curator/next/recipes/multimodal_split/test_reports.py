@@ -18,6 +18,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split.reports import (
     failure,
@@ -25,6 +27,15 @@ from cosmos_curator.next.recipes.multimodal_split.reports import (
     write_clip_manifest,
     write_plan_errors,
 )
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["/", "file:///", "file://localhost/", "s3://example-bucket/a%2Fb//prefix/"],
+)
+def test_report_locations_preserve_roots_and_literal_names(prefix: str) -> None:
+    """Diagnostic paths use the same storage root as clip media and episode tables."""
+    assert plan_error_uri(prefix, "session-000") == f"{prefix}errors/session-000/span_planner.json"
 
 
 def test_write_plan_errors_writes_nothing_for_a_clean_session(tmp_path: Path) -> None:

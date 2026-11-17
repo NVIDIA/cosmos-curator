@@ -30,6 +30,7 @@ from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split.uris import clip_dir_uri
 from cosmos_curator.next.utils.storage import write_media
+from cosmos_curator.next.utils.uris import join_location
 
 _ERRORS_PREFIX = "errors"
 # Named for the stage that wrote it, so a directory of them says which step of a
@@ -58,7 +59,7 @@ def log_failures(failures: list[dict[str, Any]]) -> None:
 
 def plan_error_uri(output_path: str, session_id: str) -> str:
     """Return where a session's planning failures are written, for a reader with the ID."""
-    return f"{output_path.rstrip('/')}/{_ERRORS_PREFIX}/{session_id}/{_PLAN_ERROR_NAME}"
+    return join_location(output_path, f"{_ERRORS_PREFIX}/{session_id}/{_PLAN_ERROR_NAME}")
 
 
 def write_plan_errors(

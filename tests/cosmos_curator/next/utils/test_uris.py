@@ -6,7 +6,30 @@
 import pytest
 
 from cosmos_curator.core.utils.storage.s3_validation import MAX_S3_KEY_LENGTH_BYTES
-from cosmos_curator.next.utils.uris import normalize_s3_uri
+from cosmos_curator.next.utils.uris import join_location, normalize_s3_uri
+
+
+@pytest.mark.parametrize(
+    ("root", "expected"),
+    [
+        ("/", "/camera.mp4"),
+        ("file:///", "file:///camera.mp4"),
+        ("file://localhost/", "file://localhost/camera.mp4"),
+        ("s3://example-bucket", "s3://example-bucket/camera.mp4"),
+        ("s3://example-bucket/a%2Fb//run/", "s3://example-bucket/a%2Fb//run/camera.mp4"),
+        ("relative/a%2Fb//run/", "relative/a%2Fb//run/camera.mp4"),
+    ],
+)
+def test_join_location_preserves_roots_and_literal_names(root: str, expected: str) -> None:
+    """Joining preserves file roots, escapes, and interior separators."""
+    assert join_location(root, "camera.mp4") == expected
+
+
+@pytest.mark.parametrize("session_id", ["run#1", "run?1", "run\t1", "run\n1", "run\r1"])
+def test_join_location_preserves_discovered_s3_names(session_id: str) -> None:
+    """Discovered session names are literal S3 keys, not URI decorations."""
+    root = f"s3://example-bucket/{session_id}"
+    assert join_location(root, "camera.mp4") == f"{root}/camera.mp4"
 
 
 @pytest.mark.parametrize("key", ["a.mp4", "/a.mp4", "a.mp4/", "a%2Fb//c.mp4", "run=2026-09-18/a.mp4"])

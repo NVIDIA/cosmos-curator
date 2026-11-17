@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from cosmos_curator.core.utils.storage.s3_validation import validate_configured_s3_location
 from cosmos_curator.next.core.config import CheckpointedExecutionConfig, apply_dotted_overrides
 from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import CameraAlignmentField
+from cosmos_curator.next.utils.uris import join_location
 
 _MODEL_CONFIG = ConfigDict(frozen=True, strict=True, extra="forbid")
 _NS_PER_SECOND = 1_000_000_000
@@ -403,12 +404,7 @@ class MultimodalSplitOutputConfig(BaseModel):
     @property
     def episodes_lance_uri(self) -> str:
         """Return the fixed canonical episode-table location beneath the output root."""
-        if "://" not in self.path:
-            return f"{self.path.rstrip('/')}/episodes.lance"
-        # Preserve URI root separators: stripping the whole ``file:///`` string
-        # would turn the filesystem root into the relative-looking ``file:``.
-        parsed = urlsplit(self.path)
-        return parsed._replace(path=f"{parsed.path.rstrip('/')}/episodes.lance").geturl()
+        return join_location(self.path, "episodes.lance")
 
     @field_validator("path")
     @classmethod
@@ -645,8 +641,7 @@ def _validate_location(location: str, *, strip_trailing_slash: bool) -> str:
         )
         raise ValueError(msg)
 
-    parsed = urlsplit(normalized)
-    if parsed.query or parsed.fragment:
+    if "?" in normalized or "#" in normalized:
         # ``?`` and ``#`` are URI delimiters, so ``urlsplit`` drops everything from
         # the first one onwards out of ``path``. Both are legal in POSIX directory
         # names and S3 keys, so an unencoded one does not fail: it silently names a
@@ -658,6 +653,7 @@ def _validate_location(location: str, *, strip_trailing_slash: bool) -> str:
             f"Percent-encode them as %3F and %23, or pass the location as a plain path instead of a URI"
         )
         raise ValueError(msg)
+    parsed = urlsplit(normalized)
     if scheme == "file":
         if parsed.netloc not in {"", "localhost"} or not parsed.path:
             msg = f"Unsupported local file URI: {location}"

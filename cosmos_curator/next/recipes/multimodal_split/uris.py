@@ -15,6 +15,8 @@
 
 """Construct URIs for session and clip artifacts."""
 
+from cosmos_curator.next.utils.uris import join_location
+
 SESSIONS_PREFIX = "sessions"
 
 
@@ -25,7 +27,7 @@ def slashed(location: str) -> str:
 
 def resolve_sensor_uri(session_uri: str, uri_pattern: str) -> str:
     """Join a sensor's session-relative pattern onto a session URI."""
-    return f"{session_uri.rstrip('/')}/{uri_pattern}"
+    return join_location(session_uri, uri_pattern)
 
 
 def clip_media_uri(clip_dir: str, sensor_key: str, suffix: str = ".mp4") -> str:
@@ -35,4 +37,4 @@ def clip_media_uri(clip_dir: str, sensor_key: str, suffix: str = ".mp4") -> str:
 
 def clip_dir_uri(output_path: str, session_id: str, clip_id: str) -> str:
     """Return the directory holding one clip's artifacts."""
-    return f"{output_path.rstrip('/')}/{SESSIONS_PREFIX}/{session_id}/{clip_id}"
+    return join_location(output_path, f"{SESSIONS_PREFIX}/{session_id}/{clip_id}")

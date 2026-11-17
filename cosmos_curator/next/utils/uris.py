@@ -36,3 +36,11 @@ def normalize_location(value: str) -> str:
     if uri_scheme(value) == "s3":
         return normalize_s3_uri(value).rstrip("/")
     return str(local_media_path(value).expanduser().resolve())
+
+
+def join_location(root: str, name: str) -> str:
+    """Append a relative name, preserving URI roots and literal path characters."""
+    scheme, separator, path = root.partition("://")
+    if separator:
+        return f"{scheme}{separator}{path.rstrip('/')}/{name}"
+    return f"{root.rstrip('/')}/{name}"

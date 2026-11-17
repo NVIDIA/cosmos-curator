@@ -231,18 +231,42 @@ def test_an_unencoded_delimiter_is_rejected_in_the_session_id_list_path() -> Non
         )
 
 
-def test_a_percent_encoded_delimiter_is_the_supported_spelling() -> None:
-    """Percent-encoding is how a URI names a directory containing '#'."""
-    config = MultimodalSplitInputConfig(mp4_index_uri="/index.lance", input_path_prefix="file:///data/my%23dir")
+@pytest.mark.parametrize(
+    "location", ["file:///tmp/my#", "file:///tmp/my?", "s3://example-bucket/my#", "s3://example-bucket/my?"]
+)
+@pytest.mark.parametrize("field", ["input_path_prefix", "session_id_list_path", "mp4_index_uri"])
+def test_empty_uri_delimiters_are_rejected_in_input_locations(location: str, field: str) -> None:
+    """Empty query and fragment markers must not disappear during normalization."""
+    fields = {"input_path_prefix": "/recordings", "mp4_index_uri": "/index.lance", field: location}
+    with pytest.raises(ValidationError, match="unencoded"):
+        MultimodalSplitInputConfig(**fields)
 
-    assert config.input_path_prefix == "file:///data/my%23dir"
+
+@pytest.mark.parametrize(
+    "location", ["file:///tmp/my#", "file:///tmp/my?", "s3://example-bucket/my#", "s3://example-bucket/my?"]
+)
+def test_empty_uri_delimiters_are_rejected_in_output_locations(location: str) -> None:
+    """Reject output URIs that would otherwise silently select a different directory."""
+    with pytest.raises(ValidationError, match="unencoded"):
+        MultimodalSplitOutputConfig(path=location)
 
 
-def test_a_plain_local_path_may_contain_a_delimiter_character() -> None:
-    """Only URIs reinterpret '#'; a bare path is passed through to the filesystem."""
-    config = MultimodalSplitInputConfig(mp4_index_uri="/index.lance", input_path_prefix="/data/my#dir")
+@pytest.mark.parametrize("suffix", ["%23dir", "%3Fdir", "%23", "%3F"])
+def test_a_percent_encoded_delimiter_is_the_supported_spelling(suffix: str) -> None:
+    """Percent-encoding is how a URI names a directory containing '#' or '?'."""
+    location = f"file:///data/my{suffix}"
+    config = MultimodalSplitInputConfig(mp4_index_uri="/index.lance", input_path_prefix=location)
 
-    assert config.input_path_prefix == "/data/my#dir"
+    assert config.input_path_prefix == location
+
+
+@pytest.mark.parametrize("suffix", ["#dir", "?dir", "#", "?"])
+def test_a_plain_local_path_may_contain_a_delimiter_character(suffix: str) -> None:
+    """Only URIs reinterpret '#' and '?'; bare paths pass through to the filesystem."""
+    location = f"/data/my{suffix}"
+    config = MultimodalSplitInputConfig(mp4_index_uri="/index.lance", input_path_prefix=location)
+
+    assert config.input_path_prefix == location
 
 
 @pytest.mark.parametrize(
