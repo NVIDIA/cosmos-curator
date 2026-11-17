@@ -14,6 +14,7 @@
 # limitations under the License.
 """Tests for generic protobuf-to-row-object mapper utilities."""
 
+import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import Any
 import attrs
 import pytest
 import yaml
+from foxglove_schemas_protobuf.LocationFix_pb2 import LocationFix
 from foxglove_schemas_protobuf.PoseInFrame_pb2 import PoseInFrame
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.message import Message
@@ -1155,3 +1157,140 @@ def test_protobuf_row_mapper_maps_decoded_message() -> None:
 def _cast_mapping(value: object) -> dict[str, object]:
     assert isinstance(value, dict)
     return value
+
+
+@dataclass(frozen=True)
+class _MetadataValidityRow:
+    position_valid: tuple[bool, bool, bool]
+
+
+@pytest.mark.parametrize("value", ["true", "false", "", "TRUE", " true", None])
+def test_metadata_validity_group(value: str | None) -> None:
+    """Apply exact metadata comparisons to all position components."""
+    mapper = ProtobufRowMapper(
+        {
+            "fields": {
+                "position_valid": {
+                    "group": ['metadata["position_valid"]'] * 3,
+                    "type": "bool",
+                    "valid_when": {"equals": "true"},
+                }
+            }
+        },
+        target_cls=_MetadataValidityRow,
+        message_cls=LocationFix,
+    )
+    message = LocationFix()
+    message.metadata.add(key="unrelated", value="true")
+    if value is not None:
+        message.metadata.add(key="position_valid", value=value)
+    assert mapper(message).position_valid == (value == "true",) * 3
+    if value == "true":
+        message.metadata.add(key="position_valid", value="false")
+        with pytest.raises(ValueError, match=r"duplicate key.*position_valid"):
+            mapper(message)
+
+
+@pytest.mark.parametrize("key", ["receiver.status", 'a"b', "a[b]", ""])
+def test_metadata_scalar_lookup_with_escaped_key(key: str) -> None:
+    """Decode quoted keys without treating their punctuation as path syntax."""
+    mapper = ProtobufRowMapper(
+        {
+            "fields": {
+                "hdop": {"default": 1.0},
+                "hdop_valid": {
+                    "from": f"metadata[{json.dumps(key)}]",
+                    "type": "bool",
+                    "valid_when": {"equals": "valid"},
+                },
+                "sensor_timestamp_ns": {"from": "timestamp", "type": "protobuf_timestamp"},
+            }
+        },
+        target_cls=_OptionalValidityRow,
+        message_cls=LocationFix,
+    )
+    message = LocationFix()
+    message.timestamp.seconds = 1
+    message.metadata.add(key=key, value="valid")
+    assert mapper(message).hdop_valid is True
+
+
+@pytest.mark.parametrize(
+    "source", ["metadata[0]", "metadata['valid']", 'metadata["valid"].value', 'metadata["valid"][]']
+)
+def test_metadata_selector_rejects_malformed_paths(source: str) -> None:
+    """Reject indexing and unsupported selector expressions."""
+    with pytest.raises(ValueError, match="invalid key selector"):
+        ProtobufRowMapper(
+            {
+                "fields": {
+                    "position_valid": {
+                        "group": [source] * 3,
+                        "type": "bool",
+                        "valid_when": {"equals": "true"},
+                    }
+                }
+            },
+            target_cls=_MetadataValidityRow,
+            message_cls=LocationFix,
+        )
+
+
+@pytest.mark.parametrize("source", ['latitude["valid"]', 'timestamp["valid"]', 'position_covariance["valid"]'])
+def test_metadata_selector_requires_key_value_messages(source: str) -> None:
+    """Require repeated messages with string key/value fields."""
+    with pytest.raises(ValueError, match="requires repeated messages"):
+        ProtobufRowMapper(
+            {
+                "fields": {
+                    "position_valid": {
+                        "group": [source] * 3,
+                        "type": "bool",
+                        "valid_when": {"equals": "true"},
+                    }
+                }
+            },
+            target_cls=_MetadataValidityRow,
+            message_cls=LocationFix,
+        )
+
+
+def test_metadata_selector_requires_predicate_and_disallows_root() -> None:
+    """Restrict selectors to explicit validity source predicates."""
+    for spec, error in [
+        ({"fields": {"position_valid": {"group": ['metadata["valid"]'] * 3, "type": "bool"}}}, "require type"),
+        ({"root": 'metadata["valid"]', "fields": {}}, "root does not support"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            ProtobufRowMapper(spec, target_cls=_MetadataValidityRow, message_cls=LocationFix)
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_metadata_nested_source(*, present: bool) -> None:
+    """Select metadata inside a present or absent parent message."""
+    descriptor = descriptor_pb2.FileDescriptorProto(
+        name=f"metadata_nested_{present}.proto", package=f"metadata_test_{present}", syntax="proto3"
+    )
+    descriptor.dependency.append(LocationFix.DESCRIPTOR.file.name)
+    envelope = descriptor.message_type.add(name="Envelope")
+    envelope.field.add(name="fix", number=1, type=_FIELD.TYPE_MESSAGE, type_name=".foxglove.LocationFix")
+    pool = descriptor_pool.Default()
+    pool.Add(descriptor)
+    message_cls = message_factory.GetMessageClass(pool.FindMessageTypeByName(f"metadata_test_{present}.Envelope"))
+    message = message_cls()
+    if present:
+        message.fix.metadata.add(key="valid", value="yes")
+    mapper = ProtobufRowMapper(
+        {
+            "fields": {
+                "position_valid": {
+                    "group": ['fix.metadata["valid"]'] * 3,
+                    "type": "bool",
+                    "valid_when": {"equals": "yes"},
+                }
+            }
+        },
+        target_cls=_MetadataValidityRow,
+        message_cls=message_cls,
+    )
+    assert mapper(message).position_valid == (present,) * 3

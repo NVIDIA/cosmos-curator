@@ -19,8 +19,8 @@
 #
 # The Foxglove writer only emits usable position fixes, so every output position
 # component is marked valid. LocationFix covariance, heading, velocity, and
-# metadata remain intentionally unmapped until their sensor-library contracts
-# are defined.
+# metadata remain unmapped in this valid-only example. For metadata-based
+# validity, see foxglove_location_fix_metadata_validity_mapping.yaml.
 
 fields:
   sensor_timestamp_ns:

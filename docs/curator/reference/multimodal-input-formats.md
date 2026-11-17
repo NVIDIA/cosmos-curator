@@ -162,6 +162,14 @@ Before producing MCAP inputs for a recipe:
 - Bind protobuf channels to their schema descriptors and write MCAP summary/chunk indexes
   for recipe access.
 
+For LocationFix messages carrying a position validity flag in metadata, use the
+[metadata validity mapping](../../../cosmos_curator/core/sensors/examples/foxglove_location_fix_metadata_validity_mapping.yaml).
+It selects `metadata["position_valid"]` by key and compares its string value exactly
+with `"true"` for all three position components. These names are writer conventions.
+Missing or nonmatching values mark the position invalid; duplicate matching keys raise
+an error. Key selectors work in `from` and `group` with `type: bool` and
+`valid_when.equals`; they require repeated messages with string `key` and `value` fields.
+
 ### Validate a protobuf mapping
 
 The [mapping validator](../../../cosmos_curator/core/sensors/scripts/validate_protobuf_mapping.py)

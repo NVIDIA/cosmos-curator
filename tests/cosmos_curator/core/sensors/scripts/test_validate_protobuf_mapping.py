@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from foxglove_schemas_protobuf.LocationFix_pb2 import LocationFix
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.message import Message
 from mcap.reader import make_reader
@@ -32,6 +33,8 @@ from cosmos_curator.core.sensors.scripts.validate_protobuf_mapping import (
     main,
     validate_protobuf_mapping,
 )
+from cosmos_curator.core.sensors.sensors.gps_sensor import DecodedGpsSample
+from cosmos_curator.core.sensors.utils.protobuf_mapper import ProtobufRowMapper
 from tests.cosmos_curator.core.sensors.test_utils import (
     McapSample,
     protobuf_descriptor_set_from_proto,
@@ -519,3 +522,63 @@ def test_validation_api_accepts_nested_root() -> None:
 
     assert result.is_valid
     assert "  Root: fix" in result.summary_lines
+
+
+def test_validate_metadata_selector_rejects_numeric_comparand() -> None:
+    """Metadata strings require an explicitly quoted string comparand."""
+    result = validate_protobuf_mapping(
+        {
+            "fields": {
+                "sensor_timestamp_ns": {"from": "timestamp", "type": "protobuf_timestamp"},
+                "position_valid": {
+                    "group": ['metadata["position_valid"]'] * 3,
+                    "type": "bool",
+                    "valid_when": {"equals": 1},
+                },
+            }
+        },
+        target_cls=DecodedGpsSample,
+        message_cls=LocationFix,
+    )
+    assert not result.is_valid
+    assert any("incompatible" in problem for problem in result.problems)
+
+
+def test_metadata_map_rejected_before_decoding() -> None:
+    """Reject map containers during both standalone and mapper descriptor validation."""
+    file_descriptor = descriptor_pb2.FileDescriptorProto(name="metadata_map.proto", syntax="proto3")
+    fix = file_descriptor.message_type.add(name="Fix")
+    entry = fix.nested_type.add(name="MetadataEntry")
+    entry.options.map_entry = True
+    entry.field.add(name="key", number=1, type=_FIELD.TYPE_STRING)
+    entry.field.add(name="value", number=2, type=_FIELD.TYPE_STRING)
+    fix.field.add(
+        name="metadata", number=1, type=_FIELD.TYPE_MESSAGE, type_name=".Fix.MetadataEntry", label=_FIELD.LABEL_REPEATED
+    )
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(file_descriptor)
+    message_cls = message_factory.GetMessageClass(pool.FindMessageTypeByName("Fix"))
+    message = message_cls()
+    message.metadata["position_valid"] = "true"
+
+    @dataclass(frozen=True)
+    class ValidityRow:
+        valid: bool
+
+    spec = {
+        "fields": {
+            "valid": {
+                "from": 'metadata["position_valid"]',
+                "type": "bool",
+                "valid_when": {"equals": "true"},
+            }
+        }
+    }
+    result = validate_protobuf_mapping(spec, target_cls=ValidityRow, message_cls=message_cls)
+    assert not result.is_valid
+    assert any("does not support protobuf maps" in problem for problem in result.problems)
+    with pytest.raises(ValueError, match="does not support protobuf maps"):
+        ProtobufRowMapper(spec, target_cls=ValidityRow, message_cls=message_cls)
+    mapper = ProtobufRowMapper(spec, target_cls=ValidityRow)
+    with pytest.raises(ValueError, match="does not support protobuf maps"):
+        mapper(message)

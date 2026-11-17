@@ -30,6 +30,7 @@ from cosmos_curator.core.sensors.data.gps_data import GpsData
 from cosmos_curator.core.sensors.exceptions import AlignmentError, AlignmentFailureReason
 from cosmos_curator.core.sensors.sampling.policy import GpsInterpolationPolicy, NearestTimestampPolicy, NoSamplingPolicy
 from cosmos_curator.core.sensors.sampling.spec import SamplingSpec
+from cosmos_curator.core.sensors.scripts.validate_protobuf_mapping import main as validate_mapping_main
 from cosmos_curator.core.sensors.sensors.gps_sensor import (
     DEFAULT_TOPIC,
     FOXGLOVE_LOCATION_FIX_MAPPING_PATH,
@@ -1092,6 +1093,62 @@ def test_gps_sensor_rejects_non_protobuf_mapped_channel(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="expected protobuf channel"):
         sensor.read_all()
+
+
+def test_gps_metadata_validity_mapping(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Preserve mapped validity through decoding, batching, and sampling."""
+    mapping = _FOXGLOVE_LOCATION_FIX_MAPPING_PATH.with_name("foxglove_location_fix_metadata_validity_mapping.yaml")
+    path = tmp_path / "metadata.mcap"
+    samples = []
+    for index, value in enumerate(["true", "false", None]):
+        message = LocationFix(latitude=37.0, longitude=-122.0, altitude=10.0)
+        message.timestamp.seconds = index + 1
+        if value is not None:
+            message.metadata.add(key="position_valid", value=value)
+        samples.append(McapSample(log_time_ns=(index + 1) * 1_000_000_000, data=message.SerializeToString()))
+    _write_custom_gps_mcap(
+        path,
+        samples,
+        topic=DEFAULT_TOPIC,
+        schema_name=_FOXGLOVE_LOCATION_FIX_SCHEMA_NAME,
+        schema_data=_foxglove_location_fix_descriptor_set().SerializeToString(),
+    )
+    sensor = GpsSensor(path, schema_name=_FOXGLOVE_LOCATION_FIX_SCHEMA_NAME, protobuf_mapping=mapping)
+    assert (
+        validate_mapping_main(
+            [
+                "--target",
+                "gps",
+                "--topic",
+                DEFAULT_TOPIC,
+                "--mapping",
+                str(mapping),
+                "--mcap",
+                str(path),
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr()
+    assert "PASS: mapping is structurally valid." in output.out
+    assert 'metadata["position_valid"] [string]' in output.out
+    assert output.err == ""
+    expected = np.array([[True] * 3, [False] * 3, [False] * 3])
+    np.testing.assert_array_equal(sensor.read_all().position_valid, expected)
+    recorded = np.concatenate([batch.position_valid for batch in sensor.iter_recorded(batch_size=2)])
+    np.testing.assert_array_equal(recorded, expected)
+
+    spec = SamplingSpec(
+        grid=make_sampling_grid(
+            timestamps_ns=np.array([1_000_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000], dtype=np.int64),
+            stride_ns=3_000_000_000,
+            duration_ns=3_000_000_000,
+        )
+    )
+    nearest = list(sensor.sample(spec, policy=NearestTimestampPolicy()))
+    np.testing.assert_array_equal(nearest[0].position_valid, expected)
+    with pytest.raises(AlignmentError):
+        list(sensor.sample(spec, policy=GpsInterpolationPolicy()))
 
 
 def _location_fix_sensor(path: Path) -> GpsSensor:

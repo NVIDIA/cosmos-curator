@@ -15,7 +15,9 @@
 """YAML-built protobuf-to-row-object mappers."""
 
 import dataclasses
+import json
 import math
+import re
 import types
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -83,6 +85,8 @@ def validate_valid_when_source(mapping: FieldMapping, source_name: str, source_t
         return
 
     comparand = mapping.valid_when_equals
+    if source_type == FieldDescriptor.TYPE_STRING and isinstance(comparand, str):
+        return
     if source_type == FieldDescriptor.TYPE_BOOL and isinstance(comparand, bool):
         return
     if (
@@ -92,7 +96,9 @@ def validate_valid_when_source(mapping: FieldMapping, source_name: str, source_t
     ):
         return
 
-    if source_type == FieldDescriptor.TYPE_BOOL:
+    if source_type == FieldDescriptor.TYPE_STRING:
+        expected = "a string equals value"
+    elif source_type == FieldDescriptor.TYPE_BOOL:
         expected = "a bool 'equals' value"
     elif source_type in PROTOBUF_NUMERIC_TYPES:
         expected = "a non-bool numeric or enum 'equals' value"
@@ -308,11 +314,13 @@ def resolve_descriptor_path(
             raise ValueError(msg)
         current = field.message_type
 
-    terminal = segments[-1]
+    terminal, key = _key_selector(segments[-1])
     field = current.fields_by_name.get(terminal)
     if field is None:
         msg = f"{context} references unknown protobuf field {terminal!r} in path {path!r}"
         raise ValueError(msg)
+    if key is not None:
+        return _key_value_field(field, context, path)
     if field.is_repeated and not allow_terminal_repeated:
         msg = f"{context} path {path!r} references unsupported repeated protobuf field {terminal!r}"
         raise ValueError(msg)
@@ -320,6 +328,24 @@ def resolve_descriptor_path(
         msg = f"{context} path {path!r} references unsupported repeated protobuf message field {terminal!r}"
         raise ValueError(msg)
     return field
+
+
+def _key_value_field(field: FieldDescriptor, context: str, path: str) -> FieldDescriptor:
+    """Require a repeated string key/value message and return its value descriptor."""
+    if field.is_repeated and field.message_type is not None:
+        if field.message_type.GetOptions().map_entry:
+            msg = f"{context} path {path!r} does not support protobuf maps; use repeated key/value messages"
+            raise ValueError(msg)
+        pair_fields = field.message_type.fields_by_name
+        if all(
+            name in pair_fields
+            and pair_fields[name].type == FieldDescriptor.TYPE_STRING
+            and not pair_fields[name].is_repeated
+            for name in ("key", "value")
+        ):
+            return pair_fields["value"]
+    msg = f"{context} path {path!r} requires repeated messages with singular string key and value fields"
+    raise ValueError(msg)
 
 
 def _parse_field_mappings(
@@ -395,6 +421,7 @@ def parse_one_mapping(target_name: str, raw_mapping: object) -> FieldMapping:
         (source, None if _validate_mcap_source(source, context) else path_segments(source, context))
         for source in source_names
     )
+    _validate_key_selector_mapping(sources, value_type, valid_when_equals, context)
     field_mapping = FieldMapping(
         target_name=target_name,
         sources=sources,
@@ -410,6 +437,20 @@ def parse_one_mapping(target_name: str, raw_mapping: object) -> FieldMapping:
             default=_convert_value(field_mapping.default, field_mapping),
         )
     return field_mapping
+
+
+def _validate_key_selector_mapping(
+    sources: tuple[tuple[str, tuple[str, ...] | None], ...],
+    value_type: str | None,
+    valid_when_equals: object,
+    context: str,
+) -> None:
+    """Keep key lookups restricted to explicit validity predicates."""
+    if any(path is not None and _key_selector(path[-1])[1] is not None for _, path in sources) and (
+        value_type != "bool" or valid_when_equals is MISSING
+    ):
+        msg = f"{context} key selectors require type 'bool' and valid_when.equals"
+        raise ValueError(msg)
 
 
 def _validate_mcap_source(source_name: str, context: str) -> bool:
@@ -521,7 +562,7 @@ def _source_field_value(
         return mcap_logtime_ns, False
 
     value, is_repeated = _resolve_path(root, source_path)
-    if value is MISSING:
+    if value is MISSING and _key_selector(source_path[-1])[1] is None:
         msg = f"fields.{target_name} path {source_name!r} was not found in protobuf message"
         raise ValueError(msg)
     return value, is_repeated
@@ -531,22 +572,53 @@ def _resolve_path(root: object, path_segments: tuple[str, ...]) -> tuple[object,
     """Read a descriptor-validated path while preserving message presence."""
     current = cast("Message", root)
     for index, segment in enumerate(path_segments):
-        field = current.DESCRIPTOR.fields_by_name[segment]
+        field_name, key = _key_selector(segment)
+        if key is not None:
+            matches = [pair.value for pair in getattr(current, field_name) if pair.key == key]
+            if len(matches) > 1:
+                msg = f"source path {'.'.join(path_segments)!r} contains duplicate key {key!r}"
+                raise ValueError(msg)
+            return (matches[0] if matches else MISSING), False
+        field = current.DESCRIPTOR.fields_by_name[field_name]
         if field.is_repeated:
-            return getattr(current, segment), True
-        if field.message_type is not None and not current.HasField(segment):
+            return getattr(current, field_name), True
+        if field.message_type is not None and not current.HasField(field_name):
             return MISSING, False
-        value = getattr(current, segment)
+        value = getattr(current, field_name)
         if index == len(path_segments) - 1:
             return value, False
         current = cast("Message", value)
     return current, False
 
 
+def _key_selector(segment: str) -> tuple[str, str | None]:
+    """Split a validated terminal selector into its field and decoded key."""
+    if "[" not in segment:
+        return segment, None
+    field_name, key_literal = segment.split("[", 1)
+    return field_name, cast("str", json.loads(key_literal[:-1]))
+
+
 def path_segments(path: str, context: str) -> tuple[str, ...]:
-    """Split and validate a dot-separated protobuf field path."""
+    """Parse dotted fields with an optional terminal double-quoted key selector."""
     if not isinstance(path, str) or not path:
         msg = f"{context} path must be a non-empty string"
+        raise ValueError(msg)
+    match = re.fullmatch(r'([^\[\]]+)\[("(?:[^"\\]|\\.)*")\]', path)
+    if match is not None:
+        field_path, key_literal = match.groups()
+        if context == "root":
+            msg = "root does not support key selectors"
+            raise ValueError(msg)
+        try:
+            json.loads(key_literal)
+        except ValueError as e:
+            msg = f"{context} path {path!r} contains an invalid string key"
+            raise ValueError(msg) from e
+        segments = path_segments(field_path, context)
+        return (*segments[:-1], f"{segments[-1]}[{key_literal}]")
+    if "[" in path or "]" in path:
+        msg = f"{context} path {path!r} contains an invalid key selector"
         raise ValueError(msg)
     segments = tuple(path.split("."))
     if any(not segment for segment in segments):

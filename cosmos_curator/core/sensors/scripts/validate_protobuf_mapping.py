@@ -283,7 +283,16 @@ class _ValidationCollector:
                 return f"{source_name} [unresolved]"
             source_type = source_field.type
         try:
-            _validate_source_type(mapping, source_name, source_type)
+            if mapping.value_type == "protobuf_timestamp":
+                if (
+                    source_field is None
+                    or source_field.message_type is None
+                    or source_field.message_type.full_name != "google.protobuf.Timestamp"
+                ):
+                    msg = f"{location} source {source_name!r} requires google.protobuf.Timestamp"
+                    _invalid(msg)
+            else:
+                _validate_source_type(mapping, source_name, source_type)
         except ValueError as e:
             self.add_problem(location, e)
         if source_field is not None and source_field.is_repeated:
