@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Canonical camera-only episode records for ``multimodal-split``."""
+"""Canonical multimodal episode records."""
 
 from dataclasses import dataclass
 from typing import Any
@@ -88,7 +88,7 @@ EPISODE_SCHEMA = pa.schema(
 
 @dataclass(frozen=True)
 class EpisodeFacts:
-    """Shared facts carried by every camera outcome for one episode."""
+    """Shared facts carried by every sensor outcome for one episode."""
 
     episode_id: str
     split_clip_id: str
@@ -110,7 +110,7 @@ def build_episode_record(
     camera_media: list[dict[str, Any]],
     sensor_media: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build one canonical row, enforcing the timestamp grid and camera contracts."""
+    """Build a canonical row, validating the timestamp grid, nonempty cameras, and unique sensor keys."""
     if facts.timestamp_source not in (TimestampSource.SENSOR, TimestampSource.CONTAINER_PTS):
         msg = (
             f"Canonical multimodal episodes require sensor or container-PTS timestamps, "
@@ -166,11 +166,6 @@ def build_episode_record(
         "camera_media": ordered,
         "sensor_media": ordered_sensors,
     }
-
-
-def episode_table(rows: list[dict[str, Any]]) -> pa.Table:
-    """Cast canonical episode mappings to the exact publisher-owned schema."""
-    return pa.Table.from_pylist(rows, schema=EPISODE_SCHEMA)
 
 
 def resolve_camera_media(record: dict[str, Any], camera_key: str) -> dict[str, Any]:

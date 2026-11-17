@@ -83,27 +83,6 @@ SENSOR_TYPE_CAMERA = "camera"
 #: topic rather than from a camera index. Says nothing about how they are cut.
 MCAP_SENSOR_TYPES: frozenset[str] = frozenset({"egotrajectory", "gps", "imu"})
 
-#: Kinds cut by copying records at the rate they were recorded. With
-#: ``ALIGNED_SENSOR_TYPES`` this partitions ``MCAP_SENSOR_TYPES``, and the
-#: splitter refuses a kind in neither rather than guessing how to cut it.
-#:
-#: An egotrajectory is recorded at 100 Hz and consumed at that rate -- lidar
-#: motion compensation wants a pose at each point's own instant, not at a video
-#: frame's. Resampling onto the clip grid would throw away two thirds of it
-#: before any consumer saw it, so the clip carries what the sensor recorded and
-#: ``core.sensors.alignment.ego_trajectory`` derives poses from that when a
-#: consumer wants them on a grid.
-#:
-#: IMU is here for a sharper version of the same reason: at ~100-200 Hz,
-#: nearest/interpolate (``ALIGNED_SENSOR_TYPES``'s two policies) would each
-#: throw away all but one or two samples per grid interval, and neither
-#: recovers what a consumer actually wants from an inertial stream -- a pose
-#: delta integrated over the interval, not a point sample of one. That
-#: integration is ``core.sensors.sensors.preintegrated_imu_sensor``'s job,
-#: deliberately deferred to whenever a consumer needs it against whatever grid
-#: it needs it on, rather than frozen into this clip against this one.
-COPIED_SENSOR_TYPES: frozenset[str] = frozenset({"egotrajectory", "imu"})
-
 #: Kinds cut by placing samples on the clip's grid, the same grid the cameras
 #: are resampled onto.
 #:
@@ -186,12 +165,7 @@ class MultimodalSplitClipConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_clip_geometry(self) -> Self:
-        """Reject fractional frame counts unless whole-session mode is enabled.
-
-        Raises:
-            ValueError: If ``duration_s * sampling_fps`` is not an integer.
-
-        """
+        """Reject fractional frame counts unless whole-session mode is enabled."""
         if self.whole_session:
             return self
         frames_per_clip = Decimal(str(self.duration_s)) * self.sampling_fps
@@ -415,7 +389,7 @@ class MultimodalSplitSensorConfig(BaseModel):
 
 
 class MultimodalSplitOutputConfig(BaseModel):
-    """Output root for camera artifacts, diagnostics, and canonical episodes."""
+    """Output root for sensor artifacts, diagnostics, and canonical episodes."""
 
     model_config = _MODEL_CONFIG
 
@@ -630,10 +604,9 @@ def resolve_config(
 
 
 def _validate_location(location: str, *, strip_trailing_slash: bool) -> str:
-    """Canonicalize a local path, ``file://`` URI, or ``s3://`` URI.
+    """Validate a local path or file:// or s3:// URI and normalize URI schemes.
 
-    ``strip_trailing_slash`` applies to prefixes, whose trailing slashes are not
-    meaningful, but never to object names such as the session ID list file.
+    Optionally strip trailing path slashes for prefixes; preserve object names otherwise.
     """
     if not location or not location.strip():
         msg = "Storage locations cannot be empty"
@@ -692,33 +665,13 @@ def _validate_location(location: str, *, strip_trailing_slash: bool) -> str:
 
 
 def _validate_s3_location(location: str) -> str:
-    """Run the storage layer's own bucket and key validation at config time.
-
-    Checking here moves failures from the middle of a run to
-    ``cosmos-curator pipeline validate``. The shared helper also adds the
-    config-only rejection of ``*`` and ``?``; ``S3Prefix`` must accept those
-    characters because listings can return real object keys containing them.
-    """
+    """Validate the configured S3 bucket and key, rejecting wildcard locations."""
     validate_configured_s3_location(location)
     return location
 
 
 def _reject_parent_segments(location: str, path: str) -> None:
-    """Reject ``..`` segments, which no reader here can agree on how to resolve.
-
-    Locally, ``..`` after a symlink means two different directories at once: the
-    kernel resolves the link first, so ``os.scandir`` lists the link target's
-    parent, while ``os.path.abspath`` cancels the segment lexically and names the
-    link's own parent. Discovery needs both -- it lists with one and builds
-    ``session_uri`` with the other -- so a prefix like ``/data/latest/..`` would
-    emit URIs under a directory whose children were never listed.
-
-    In S3 there is no divergence but no meaning either: keys are opaque, so
-    ``..`` is a literal name component rather than a parent reference.
-
-    Neither reading is worth guessing at, and an absolute path always says what
-    was meant, so ``..`` is rejected before any listing happens.
-    """
+    """Reject storage locations containing .. path segments."""
     if _PARENT_SEGMENT in path.split("/"):
         msg = (
             f"Storage location {location!r} contains a '..' segment. "
@@ -729,13 +682,7 @@ def _reject_parent_segments(location: str, path: str) -> None:
 
 
 def _strip_trailing_slash(location: str) -> str:
-    """Drop trailing slashes from the location itself, never from its scheme.
-
-    Stripping the whole string would turn ``s3://`` into ``s3:`` and ``file:///``
-    into ``file:``. Neither is recognized as a remote path afterwards, so both
-    would silently degrade into a path relative to the driver's working
-    directory instead of failing.
-    """
+    """Strip trailing path slashes while preserving URI authorities and filesystem roots."""
     scheme, separator, _ = location.partition("://")
     if not separator:
         return location.rstrip("/") or "/"

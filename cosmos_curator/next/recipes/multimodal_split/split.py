@@ -47,9 +47,6 @@ from cosmos_curator.next.recipes.multimodal_split.config import (
     MultimodalSplitSensorConfig,
     ResolvedMultimodalSplitConfig,
 )
-from cosmos_curator.next.recipes.multimodal_split.cpu_video_encode import (
-    encode_frames_to_path as encode_frames_to_path,  # noqa: PLC0414 -- shared encoder entry point
-)
 from cosmos_curator.next.recipes.multimodal_split.gps_streams import GpsClipWriter
 from cosmos_curator.next.recipes.multimodal_split.grids import sampling_grid_ns, sampling_spec
 from cosmos_curator.next.recipes.multimodal_split.mcap_streams import McapSpanWriter, SpanCut

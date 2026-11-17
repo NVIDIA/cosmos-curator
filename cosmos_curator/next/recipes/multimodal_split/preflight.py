@@ -14,18 +14,7 @@
 # limitations under the License.
 
 
-"""Prove a run can read its input and write its output, before it starts one.
-
-Cheap, and in the driver. Credentials that are missing or wrong otherwise
-surface as a failure per session inside Ray: a thousand sessions all recording
-the same cause, a run that reports zero clips and exits successfully, and a
-report tree to read before anyone can say what went wrong.
-
-Nothing here branches on a scheme. ``get_storage_client`` answers ``None`` for a
-local path and a client for a remote one, which is the same discriminator the
-rest of this recipe uses, and S3 and Azure offer the operations below under one
-signature.
-"""
+"""Check input readability and output writability before processing."""
 
 import uuid
 
@@ -42,13 +31,9 @@ _PROBE_PREFIX = ".multimodal-split-preflight"
 
 
 def check_readable(location: str, *, storage_profile: str = "default") -> None:
-    """Raise unless *location* can be read with the credentials this run will use.
+    """Require a local directory or a listable remote input prefix using the configured credentials.
 
-    Listing one object rather than stating the prefix: object storage has no
-    prefix to stat, and a single-page list proves the two things that matter --
-    that credentials resolve and that the prefix is reachable.
-
-    Whether anything is *in* it is discovery's question, not this one.
+    An empty remote prefix is allowed. Wrap failures in RuntimeError with the location.
     """
     try:
         # Inside the try: resolving a client is where a missing credential file
@@ -69,12 +54,9 @@ def check_readable(location: str, *, storage_profile: str = "default") -> None:
 
 
 def check_writable(location: str, *, storage_profile: str = "default") -> None:
-    """Raise unless *location* can be written with the credentials this run will use.
+    """Verify output writability by writing and deleting a probe.
 
-    Writes a probe object and removes it, because permission to write is not
-    something object storage will answer any other way. A failure to remove it
-    is logged rather than raised: by then the thing this set out to prove is
-    proven, and refusing the run over a leftover byte would be the wrong trade.
+    Wrap write failures in RuntimeError; log cleanup failures without rejecting the run.
     """
     probe_name = f"{_PROBE_PREFIX}-{uuid.uuid4().hex}"
     probe = f"{location.rstrip('/')}/{probe_name}"

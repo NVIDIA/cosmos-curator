@@ -25,6 +25,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory, timestamp_pb2
+from mcap.writer import CompressionType
 from mcap.writer import Writer as McapWriter
 
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
@@ -160,8 +161,10 @@ def _write_copied_sensor_mcap(
     gap: tuple[int, int] | None,
     chunked: bool,
     extra_topic: str | None,
+    channel_metadata: dict[str, str] | None = None,
+    compression: CompressionType = CompressionType.ZSTD,
 ) -> Path:
-    """Write one COPIED_SENSOR_TYPES sensor's MCAP -- the shared mechanics behind make_ego_mcap/make_imu_mcap.
+    """Write an egotrajectory or IMU MCAP.
 
     Written with the upstream MCAP writer rather than the recipe's own, because
     this stands in for what a recorder produced: the recipe reads these files and
@@ -183,11 +186,13 @@ def _write_copied_sensor_mcap(
     path = session / uri_pattern
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as handle:
-        writer = McapWriter(handle, chunk_size=10_000, use_chunking=chunked)
+        writer = McapWriter(handle, chunk_size=10_000, use_chunking=chunked, compression=compression)
         writer.start(library="test recorder")
         schema_id = writer.register_schema(name=schema_name, encoding="test-schema", data=b"schema-bytes")
         channels = {
-            name: writer.register_channel(schema_id=schema_id, topic=name, message_encoding="test-bytes")
+            name: writer.register_channel(
+                schema_id=schema_id, topic=name, message_encoding="test-bytes", metadata=channel_metadata or {}
+            )
             for name in ([topic] if extra_topic is None else [topic, extra_topic])
         }
         for index in range(count):
@@ -226,6 +231,8 @@ def make_ego_mcap() -> Callable[..., Path]:
         gap: tuple[int, int] | None = None,
         chunked: bool = True,
         extra_topic: str | None = None,
+        channel_metadata: dict[str, str] | None = None,
+        compression: CompressionType = CompressionType.ZSTD,
     ) -> Path:
         return _write_copied_sensor_mcap(
             session,
@@ -238,6 +245,8 @@ def make_ego_mcap() -> Callable[..., Path]:
             gap=gap,
             chunked=chunked,
             extra_topic=extra_topic,
+            channel_metadata=channel_metadata,
+            compression=compression,
         )
 
     return build
@@ -245,15 +254,7 @@ def make_ego_mcap() -> Callable[..., Path]:
 
 @pytest.fixture
 def make_imu_mcap() -> Callable[..., Path]:
-    """Return a builder for a session's IMU MCAP -- see _write_copied_sensor_mcap for the mechanics.
-
-    Same shape as ``make_ego_mcap`` and for the same reason: IMU is a copied
-    sensor too (see config.py's ``COPIED_SENSOR_TYPES`` docstring -- nearest
-    neighbor/interpolate would each discard nearly every sample of a ~100-200 Hz
-    inertial stream, and what a consumer actually wants is a pose delta
-    integrated over the interval, not a point sample of one; that integration is
-    deferred, not done here).
-    """
+    """Return a builder for an IMU MCAP with recorded-rate samples."""
 
     def build(
         session: Path,
@@ -296,7 +297,9 @@ GPS_TOPIC = "/gps"
 _FIELD = descriptor_pb2.FieldDescriptorProto
 
 
-def _location_fix_descriptor_set(*, timestamp_as_int: bool = False, singular_metadata: bool = False) -> bytes:
+def _location_fix_descriptor_set(
+    *, timestamp_as_int: bool = False, singular_metadata: bool = False, missing_metadata: bool = False
+) -> bytes:
     """Build the LocationFix descriptor set the fixture MCAPs carry."""
     file_proto = descriptor_pb2.FileDescriptorProto(
         name="location_fix.proto",
@@ -325,13 +328,14 @@ def _location_fix_descriptor_set(*, timestamp_as_int: bool = False, singular_met
     fix_proto.field.add(name="frame_id", number=2, type=_FIELD.TYPE_STRING, label=_FIELD.LABEL_OPTIONAL)
     for number, name in ((3, "latitude"), (4, "longitude"), (5, "altitude")):
         fix_proto.field.add(name=name, number=number, type=_FIELD.TYPE_DOUBLE, label=_FIELD.LABEL_OPTIONAL)
-    fix_proto.field.add(
-        name="metadata",
-        number=10,
-        type=_FIELD.TYPE_MESSAGE,
-        label=_FIELD.LABEL_OPTIONAL if singular_metadata else _FIELD.LABEL_REPEATED,
-        type_name=".foxglove.KeyValuePair",
-    )
+    if not missing_metadata:
+        fix_proto.field.add(
+            name="metadata",
+            number=10,
+            type=_FIELD.TYPE_MESSAGE,
+            label=_FIELD.LABEL_OPTIONAL if singular_metadata else _FIELD.LABEL_REPEATED,
+            type_name=".foxglove.KeyValuePair",
+        )
 
     timestamp_proto = descriptor_pb2.FileDescriptorProto()
     timestamp_proto.ParseFromString(timestamp_pb2.DESCRIPTOR.serialized_pb)
@@ -372,15 +376,19 @@ def make_gps_mcap() -> Callable[..., Path]:
         # reach the case a name-only check would wave through.
         timestamp_as_int: bool = False,
         singular_metadata: bool = False,
+        missing_metadata: bool = False,
         # Offset the payload timestamp from log_time, which is what a converter
         # that transforms one and not the other produces.
         payload_skew_ns: int = 0,
         # Indices whose fix repeats the previous fix's time, which alignment cannot
         # bracket or pick between.
         repeated: frozenset[int] = frozenset(),
+        channel_metadata: dict[str, str] | None = None,
     ) -> Path:
         descriptor = _location_fix_descriptor_set(
-            timestamp_as_int=timestamp_as_int, singular_metadata=singular_metadata
+            timestamp_as_int=timestamp_as_int,
+            singular_metadata=singular_metadata,
+            missing_metadata=missing_metadata,
         )
         pool = descriptor_pool.DescriptorPool()
         for file_descriptor in descriptor_pb2.FileDescriptorSet.FromString(descriptor).file:
@@ -395,7 +403,10 @@ def make_gps_mcap() -> Callable[..., Path]:
             writer.start(library="test recorder")
             schema_id = writer.register_schema(name="foxglove.LocationFix", encoding="protobuf", data=descriptor)
             channel_id = writer.register_channel(
-                schema_id=schema_id, topic=topic_override or topic, message_encoding="protobuf"
+                schema_id=schema_id,
+                topic=topic_override or topic,
+                message_encoding="protobuf",
+                metadata=channel_metadata or {},
             )
             for index in range(count):
                 if index in dropped:

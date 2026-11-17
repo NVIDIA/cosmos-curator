@@ -23,11 +23,12 @@ from cosmos_curator.next.recipes.multimodal_split.grids import clip_duration_ns
 from cosmos_curator.next.utils.identity import canonical_digest
 
 # Bump when output media semantics or layout change, so incompatible artifacts get new clip IDs.
-MEDIA_CONTRACT_VERSION = 6
+MEDIA_CONTRACT_VERSION = 7
 
 # Bump when logical episode identity rules change, so incompatible identities stay distinct.
 EPISODE_IDENTITY_VERSION = 1
 
+# 7: preserve source MCAP channel metadata in copied and GPS clips.
 # 6: each camera's `.mp4.moov` payload became its `.mp4.index.arrow` index artifact, which its
 # output index row names in place of the nested metadata and frames.
 # 5: clip.whole_session joined the contract, because it decides whether a span

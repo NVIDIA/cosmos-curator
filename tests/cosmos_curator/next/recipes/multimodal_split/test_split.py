@@ -1261,13 +1261,7 @@ def test_an_imu_clip_is_written_per_span_and_catalogued(
     make_imu_mcap: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
 ) -> None:
-    """IMU goes through the exact same copy path as egotrajectory -- COPIED_SENSOR_TYPES, not a new writer.
-
-    One targeted check that the dispatch actually routes ``sensor_type="imu"``
-    through correctly (right filename, right catalogued type, no grid
-    artifacts), not a full duplicate of egotrajectory's suite: the mechanism
-    underneath ``_ego_clips`` is identical either way.
-    """
+    """Write and catalogue one IMU clip per span, without camera index artifacts."""
     root = tmp_path / "recordings"
     session = make_session(root, "session-000")
     make_imu_mcap(session)
@@ -1549,7 +1543,8 @@ def test_a_cut_clip_carries_the_bytes_and_schema_it_arrived_with(
     """
     root = tmp_path / "recordings"
     session = make_session(root, "session-000")
-    ego = make_ego_mcap(session)
+    channel_metadata = {"frame_id": "vehicle", "sensor_model": "pose-recorder"}
+    ego = make_ego_mcap(session, channel_metadata=channel_metadata)
     config = make_config(root, tmp_path / "media", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
 
     with ego.open("rb") as stream:
@@ -1559,6 +1554,7 @@ def test_a_cut_clip_carries_the_bytes_and_schema_it_arrived_with(
                 schema.encoding,
                 schema.data,
                 channel.message_encoding,
+                channel.metadata,
                 message.data,
                 message.publish_time,
                 message.sequence,
@@ -1576,6 +1572,7 @@ def test_a_cut_clip_carries_the_bytes_and_schema_it_arrived_with(
                     schema.encoding,
                     schema.data,
                     channel.message_encoding,
+                    channel.metadata,
                     message.data,
                     message.publish_time,
                     message.sequence,
@@ -1669,7 +1666,8 @@ def test_gps_lands_on_the_same_grid_the_cameras_do(
     """
     root = tmp_path / "recordings"
     session = make_session(root, "session-000")
-    make_gps_mcap(session)
+    channel_metadata = {"frame_id": "gps_link", "datum": "WGS84"}
+    make_gps_mcap(session, channel_metadata=channel_metadata)
     config = make_config(
         root, tmp_path / "media", gps_sensors={"gps": "gps/gps.mcap"}, sampling=sampling, duration_s=1.0
     )
@@ -1678,6 +1676,9 @@ def test_gps_lands_on_the_same_grid_the_cameras_do(
 
     assert [outcome["status"] for outcome in outcomes] == ["success"] * 3
     for outcome in outcomes:
+        with Path(str(outcome["media_location"])).open("rb") as stream:
+            messages = list(mcap_make_reader(stream).iter_messages())
+        assert all(channel.metadata == channel_metadata for _schema, channel, _message in messages)
         rows = _rows(outcome["media_location"])
         grid = sampling_grid_ns(
             Span(start_ns=int(outcome["start_ns"]), end_ns=int(outcome["exclusive_end_ns"])), config
@@ -1852,22 +1853,13 @@ def test_a_source_message_without_the_fields_gps_rows_need_is_refused_once(
     make_session: Callable[..., Path],
     make_gps_mcap: Callable[..., Path],
 ) -> None:
-    """Naming the missing field beats an AttributeError raised once per clip.
-
-    The writer fills named position fields, so a producer whose message lacks one
-    cannot be written at all. Finding that out when the sensor opens reports it
-    once, against the sensor, rather than once per clip as an unclassified fault.
-    """
+    """Reject GPS schemas with missing or incorrectly shaped required fields."""
     root = tmp_path / "recordings"
     session = make_session(root, "session-000")
 
-    missing = make_gps_mcap(session, uri_pattern="a.mcap").read_bytes()
-    with pytest.raises(ValueError, match=r"carries no heading field"):
-        GpsClipWriter(
-            missing,
-            "/gps",
-            required_fields=(("heading", FieldDescriptor.TYPE_DOUBLE, FieldDescriptor.LABEL_OPTIONAL, ()),),
-        )
+    missing = make_gps_mcap(session, uri_pattern="a.mcap", missing_metadata=True).read_bytes()
+    with pytest.raises(ValueError, match=r"carries no metadata field"):
+        GpsClipWriter(missing, "/gps")
 
     # Spelled right, shaped wrong. A check that only looked at names would wave
     # these through and fail identically once per clip, which is the whole thing

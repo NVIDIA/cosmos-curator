@@ -3,7 +3,8 @@
 
 """Session completion requires compatible, durable terminal outcomes."""
 
-from collections.abc import Callable
+import io
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -11,6 +12,11 @@ import av
 import lance
 import pyarrow as pa
 import pytest
+from mcap.data_stream import RecordBuilder
+from mcap.reader import make_reader
+from mcap.records import Chunk
+from mcap.stream_reader import StreamReader
+from mcap.writer import CompressionType
 
 from cosmos_curator.core.sensors.data.streaming_camera_data import StreamingCameraData
 from cosmos_curator.next.append.attempts import reconcile_and_select_attempt
@@ -19,10 +25,13 @@ from cosmos_curator.next.recipes.multimodal_split import pipeline, recovery
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.discovery import discover_candidate_sessions
 from cosmos_curator.next.recipes.multimodal_split.identities import make_episode_id, make_source_id
+from cosmos_curator.next.recipes.multimodal_split.mcap_streams import McapSpanWriter, SpanCut
 from cosmos_curator.next.recipes.multimodal_split.plan import plan_episodes_batch
 from cosmos_curator.next.recipes.multimodal_split.processing import EpisodeSplitter
 from cosmos_curator.next.recipes.multimodal_split.publication import ASSEMBLY_RESULT_SCHEMA
 from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError, terminal_failure
+
+from .conftest import DEVICE_ORIGIN_NS
 
 
 @pytest.mark.parametrize(
@@ -139,6 +148,94 @@ def _local_result(config: ResolvedMultimodalSplitConfig) -> tuple[pa.Table, pa.T
     splitter = EpisodeSplitter(config=config)
     assembled = pa.concat_tables(list(splitter(plans)))
     return recovery.assemble_session(assembled), assembled
+
+
+def test_corrupt_middle_mcap_chunk_preserves_success_and_completes_remaining_errors(
+    tmp_path: Path,
+    make_session: Callable[..., Path],
+    make_ego_mcap: Callable[..., Path],
+    make_config: Callable[..., ResolvedMultimodalSplitConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """A broken source iterator retains earlier clips and reports its original error for the rest."""
+    from tests.cosmos_curator.next.append.helpers import replace_ray  # noqa: PLC0415
+
+    root = tmp_path / "input"
+    session = make_session(root, "s", frames=120, origin_ns=DEVICE_ORIGIN_NS + 500_000_000)
+    source = make_ego_mcap(session, count=601, compression=CompressionType.NONE)
+    payload = source.read_bytes()
+    summary = make_reader(io.BytesIO(payload)).get_summary()
+    assert summary is not None
+    assert len(summary.chunk_indexes) >= 3
+    chunk_index = summary.chunk_indexes[1]
+    chunk = next(
+        record
+        for record in StreamReader(io.BytesIO(payload), emit_chunks=True).records
+        if isinstance(record, Chunk) and record.message_start_time == chunk_index.message_start_time
+    )
+    # Keep offsets and the summary valid; leave a message opcode without its header inside the middle chunk.
+    padding_size = len(chunk.data) - 10
+    chunk.data = b"\x00" + padding_size.to_bytes(8, "little") + bytes(padding_size) + b"\x05"
+    chunk.uncompressed_crc = 0
+    builder = RecordBuilder()
+    chunk.write(builder)
+    replacement = builder.end()
+    assert len(replacement) == chunk_index.chunk_length
+    offset = chunk_index.chunk_start_offset
+    source.write_bytes(payload[:offset] + replacement + payload[offset + chunk_index.chunk_length :])
+    config = make_config(root, tmp_path / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
+
+    result, _ = _local_result(config)
+
+    parent = result.to_pylist()[0]
+    assert parent["status"] == "complete"
+    assert len(parent["expected_episode_ids"]) == 4
+    assert len(parent["episodes"]) == 1
+    assert len(parent["errors"]) == 3
+    assert {error["category"] for error in parent["errors"]} == {"EndOfFile"}
+    assert {error["sensor_key"] for error in parent["errors"]} == {"ego"}
+    assert {row["episode_id"] for row in [*parent["episodes"], *parent["errors"]]} == set(
+        parent["expected_episode_ids"]
+    )
+    replace_ray(pipeline, monkeypatch, results=result)
+    assert pipeline.run_config(config)["failures"] == 3
+    assert pipeline.run_config(config)["selected_items"] == 0
+    assert lance.dataset(config.output.episodes_lance_uri).count_rows() == 1
+    assert lance.dataset(recovery.table_uri(config, "errors")).count_rows() == 3
+    diagnostics = capfd.readouterr().err
+    assert "EndOfFile" in diagnostics
+    assert "StopIteration" not in diagnostics
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, MemoryError, OSError])
+def test_unclassified_mcap_iterator_failures_propagate(
+    tmp_path: Path,
+    make_session: Callable[..., Path],
+    make_ego_mcap: Callable[..., Path],
+    make_config: Callable[..., ResolvedMultimodalSplitConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    error_type: type[Exception],
+) -> None:
+    """A source iterator's programming, resource, or infrastructure failure cannot complete the session."""
+    root = tmp_path / "input"
+    session = make_session(root, "s", frames=120)
+    make_ego_mcap(session, count=401)
+    config = make_config(root, tmp_path / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
+    original = McapSpanWriter.iter_spans
+    error = error_type("injected MCAP iterator failure")
+
+    def fail_after_first_cut(writer: McapSpanWriter, spans: Sequence[Span]) -> Iterator[SpanCut]:
+        yield from original(writer, spans[:1])
+        raise error
+
+    monkeypatch.setattr(McapSpanWriter, "iter_spans", fail_after_first_cut)
+    with pytest.raises(error_type) as caught:
+        _local_result(config)
+    assert caught.value is error
+    assert list(Path(config.output.path).rglob("ego.mcap"))
+    assert "Failed session" not in capfd.readouterr().err
 
 
 @pytest.mark.parametrize("error_type", [MemoryError, OSError, RuntimeError, ValueError])

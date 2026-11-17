@@ -785,13 +785,7 @@ def test_a_topic_on_an_mcap_sensor_is_accepted() -> None:
 
 
 def test_an_imu_sensor_is_copied_like_egotrajectory() -> None:
-    """IMU joins egotrajectory in COPIED_SENSOR_TYPES -- both are mcap_sensors, neither takes sampling.
-
-    Not ALIGNED_SENSOR_TYPES: nearest/interpolate would each discard nearly
-    every sample of a ~100-200 Hz inertial stream, and what a consumer wants
-    is a pose delta integrated over the interval, not a point sample of one --
-    see config.py's own note on COPIED_SENSOR_TYPES.
-    """
+    """IMU uses MCAP configuration without a sampling policy."""
     config = _resolved(
         sensors={
             "front": {"sensor_type": "camera", "uri_pattern": "front.mp4"},

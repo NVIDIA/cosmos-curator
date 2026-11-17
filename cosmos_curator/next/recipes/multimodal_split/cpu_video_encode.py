@@ -13,26 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Write decoded RGB frames to an MP4.
-
-This is the frame-wise counterpart to :mod:`cosmos_curator.next.media.ffmpeg`,
-which cuts spans out of an existing file. A recipe that has already selected
-frames onto a sampling grid cannot cut spans -- the frames it wants are not a
-contiguous range of the source -- so it hands the pixels over instead.
-
-It lives in this recipe rather than in ``next.media`` because it encodes through
-PyAV and takes ``libopenh264``'s settings directly. Promoting it to shared code
-is a decision for whoever needs a second caller, not for the first one.
-
-``cpu`` names the intent rather than a hard limit: the signature takes an encoder
-name, so nothing here refuses a GPU one. It is spelled this way to leave room for
-a GPU sibling, matching the ``CpuVideoDecoder``/``GpuVideoDecoder`` split the
-sensor library already uses on the decode side.
-
-Frames are consumed one at a time from an iterable, never collected. A caller
-that batches its decode to bound peak memory would lose that bound if this
-materialized the clip.
-"""
+"""Stream decoded RGB frames into MP4 files."""
 
 from collections import deque
 from collections.abc import Generator, Iterable, Iterator
@@ -65,25 +46,11 @@ def encode_frames_to_path(  # noqa: PLR0913 -- the encode settings are one flat 
     faststart: bool,
     decode_pool: ThreadPoolExecutor | None = None,
 ) -> int:
-    """Encode nonempty RGB frames as an MP4.
+    """Stream RGB frames to an MP4 and return the encoded frame count.
 
-    Args:
-        frames: RGB frames of identical shape ``(H, W, 3)`` and ``uint8`` dtype.
-        path: Destination file, removed if encoding fails.
-        fps: whole frames per second of the written timeline.
-        encoder: FFmpeg video encoder name.
-        bitrate: FFmpeg target video bitrate, such as ``4M``.
-        gop_size: frames between keyframes.
-        faststart: write the MP4 index ahead of the media rather than after it.
-        decode_pool: Single-thread executor for two-frame prefetch; requires frames with independent storage.
-
-    Returns:
-        The number of frames written.
-
-    Raises:
-        ValueError: if no frames are supplied, or a frame's shape or dtype does
-            not match the first one.
-
+    Require nonempty uint8 frames of identical shape (H, W, 3); otherwise raise ValueError.
+    decode_pool must be single-threaded; two-frame prefetch requires independently owned frame storage.
+    Remove the destination if encoding fails.
     """
     try:
         with (

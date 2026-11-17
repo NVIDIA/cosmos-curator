@@ -57,7 +57,7 @@ def _canonical_key_set(row: dict[str, Any], field: str, episode_id: object, labe
 
 
 def _shared_fact_tuple(row: dict[str, Any]) -> tuple[object, ...]:
-    """Return every episode fact that all camera outcomes must share."""
+    """Return the episode facts that all sensor outcomes must share."""
     return (
         int(row["record_schema_version"]),
         int(row["media_contract_version"]),
@@ -123,7 +123,7 @@ def assemble_sensor_outcomes(batch: pa.Table) -> pa.Table:  # noqa: C901, PLR091
         msg = "Episode assembly requires one consistent planning expectation"
         raise ValueError(msg)
     expected = controls[0]
-    if expected["status"] not in {"expected", "manifest_failure"}:
+    if expected["status"] != "expected":
         msg = f"Invalid episode expectation status: {expected['status']}"
         raise ValueError(msg)
     expected_facts = _shared_fact_tuple(expected)
@@ -159,7 +159,7 @@ def assemble_sensor_outcomes(batch: pa.Table) -> pa.Table:  # noqa: C901, PLR091
             )
         )
         expected = {**expected, "failures_json": json.dumps(errors)}
-    if missing or expected["status"] == "manifest_failure" or any(row["status"] == "failure" for row in outcomes):
+    if missing or any(row["status"] == "failure" for row in outcomes):
         return _assembly_table(_dropped_row(expected, [*outcomes, expected]))
     camera_media: list[dict[str, Any]] = []
     sensor_media: list[dict[str, Any]] = []

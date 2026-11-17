@@ -399,8 +399,15 @@ class EpisodeSplitter:
             for plan in work["episode_plans"]:
                 yield _failed(work, plan["episode"], error, "split_sensor")
             return
-        for plan in work["episode_plans"]:
+        for position, plan in enumerate(work["episode_plans"]):
             entry = plan["episode"]
+            if cuts is not None:
+                try:
+                    cut = next(cuts)
+                except Exception as error:  # noqa: BLE001 -- a failed iterator cannot advance for later spans
+                    for pending in work["episode_plans"][position:]:
+                        yield _failed(work, pending["episode"], error, "split_sensor")
+                    return
             try:
                 data = (
                     split.aligned_clip_payload(
@@ -412,7 +419,7 @@ class EpisodeSplitter:
                         config=self.config,
                     )
                     if cuts is None
-                    else split.mcap_clip_payload(writer, next(cuts))
+                    else split.mcap_clip_payload(writer, cut)
                 )
                 destination = clip_media_uri(
                     clip_dir_uri(self.config.output.path, entry["source_session_id"], entry["clip_id"]),

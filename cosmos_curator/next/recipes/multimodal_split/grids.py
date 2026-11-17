@@ -13,12 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Clip geometry: how a session is tiled and how a clip's grid is built.
-
-Shared by planning, which decides which spans exist, and splitting, which
-samples them. Neither owns it: a span and the grid inside it are the same
-arithmetic whichever stage is asking.
-"""
+"""Plan clip spans and sampling grids in source-clock nanoseconds."""
 
 from decimal import Decimal
 
@@ -37,13 +32,9 @@ _MIN_TIMESTAMPS_FOR_A_GAP = 2
 
 
 def plan_clip_spans(*, start_ns: int, end_ns: int, duration_ns: int) -> tuple[Span, ...]:
-    """Tile ``[start_ns, end_ns)`` into contiguous, full-length clip spans.
+    """Tile [start_ns, end_ns) into contiguous, non-overlapping full-length spans.
 
-    Clips do not overlap and no trailing partial clip is kept, so the stride and
-    the minimum length are both the clip duration. Spans are returned on the
-    camera's own timeline rather than relative to it, because every later step --
-    the sampling grid, the descriptors, the diagnostics -- speaks in source
-    timestamps.
+    Return spans in source-clock nanoseconds and drop any partial tail.
     """
     if end_ns < start_ns:
         msg = f"end_ns must be greater than or equal to start_ns, got {start_ns=} {end_ns=}"
@@ -58,12 +49,10 @@ def plan_clip_spans(*, start_ns: int, end_ns: int, duration_ns: int) -> tuple[Sp
 
 
 def timeline_end_ns(timestamps_ns: npt.NDArray[np.int64]) -> int:
-    """Return the exclusive end of what the camera recorded.
+    """Return the exclusive end of a nonempty camera timeline, in nanoseconds.
 
-    The last entry is the final frame's timestamp, but a frame occupies the
-    period after it, so a camera's coverage runs one period past. Tiling to the last
-    timestamp instead discards a whole clip whenever that coverage lands within
-    one frame period of a clip multiple, which is every fixed-length chunk.
+    Infer coverage from the mean inter-frame period. A single timestamp ends
+    one nanosecond after that timestamp.
     """
     if timestamps_ns.size < _MIN_TIMESTAMPS_FOR_A_GAP:
         return int(timestamps_ns[-1]) + 1
@@ -77,11 +66,9 @@ def timeline_end_ns(timestamps_ns: npt.NDArray[np.int64]) -> int:
 
 
 def sampling_spec(span: Span, config: ResolvedMultimodalSplitConfig) -> SamplingSpec:
-    """Build the clip's grid as a single sampling window over the whole span.
+    """Build one sampling window over the clip span.
 
-    Window bounds decide which grid timestamps are handed over together; they do
-    not restrict which source frames may serve them, so one window per clip is a
-    batching choice and not a selection one.
+    Window bounds restrict grid timestamps, not the source frames available for selection.
     """
     start_ns, exclusive_end_ns, timestamps_ns = make_ts_grid(
         span.start_ns,
@@ -99,12 +86,7 @@ def sampling_spec(span: Span, config: ResolvedMultimodalSplitConfig) -> Sampling
 
 
 def clip_duration_ns(config: ResolvedMultimodalSplitConfig) -> int:
-    """Return the clip duration in the integer nanoseconds every later step uses.
-
-    Through ``Decimal`` rather than float, matching how the config validated the
-    same value: ``65.693362 * 1e9`` is ``65693361999.99999`` in binary floating
-    point, which would put every span boundary one nanosecond early.
-    """
+    """Return the validated clip duration as integer nanoseconds."""
     return int(Decimal(str(config.clip.duration_s)) * _NS_PER_SECOND)
 
 

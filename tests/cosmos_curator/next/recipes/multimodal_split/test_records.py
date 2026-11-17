@@ -32,7 +32,6 @@ from cosmos_curator.next.recipes.multimodal_split.records import (
     SENSOR_MEDIA_STRUCT,
     EpisodeFacts,
     build_episode_record,
-    episode_table,
     resolve_camera_media,
 )
 
@@ -103,7 +102,7 @@ def test_episode_schema_is_exact_and_nested_items_are_non_nullable() -> None:
 def test_record_builder_sorts_cameras_and_camera_resolution_is_exact() -> None:
     """Storage order is canonical while consumers must still name their camera."""
     record = build_episode_record(_facts(), [_camera("left", "2"), _camera("front", "1")])
-    table = episode_table([record])
+    table = pa.Table.from_pylist([record], schema=EPISODE_SCHEMA)
 
     assert table.schema == EPISODE_SCHEMA
     assert [camera["camera_key"] for camera in record["camera_media"]] == ["front", "left"]
@@ -196,7 +195,7 @@ def test_sensor_media_is_stored_in_a_canonical_order() -> None:
     )
 
     assert [sensor["sensor_key"] for sensor in record["sensor_media"]] == ["ego", "imu"]
-    assert episode_table([record]).schema == EPISODE_SCHEMA
+    assert pa.Table.from_pylist([record], schema=EPISODE_SCHEMA).schema == EPISODE_SCHEMA
 
 
 def test_a_duplicate_sensor_key_is_refused() -> None:

@@ -13,40 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""URI joining for the ``multimodal-split`` recipe.
-
-Where a session's artifacts live, expressed as string joins. Nothing here opens
-anything: a URI is a name, and resolving one to bytes is storage's job.
-"""
+"""Construct URIs for session and clip artifacts."""
 
 SESSIONS_PREFIX = "sessions"
 
 
 def slashed(location: str) -> str:
-    """Return *location* ending in one slash, so a listing cannot spill into a sibling.
-
-    Object storage matches a prefix as a raw string: listing ``sessions/foo``
-    also finds ``sessions/foo-bar/...``, so a prefix holding nothing would
-    answer with a sibling's contents.
-    """
+    """Return location with a trailing slash."""
     return location if location.endswith("/") else f"{location}/"
 
 
 def resolve_sensor_uri(session_uri: str, uri_pattern: str) -> str:
-    """Join a camera's session-relative pattern onto a session URI."""
+    """Join a sensor's session-relative pattern onto a session URI."""
     return f"{session_uri.rstrip('/')}/{uri_pattern}"
 
 
 def clip_media_uri(clip_dir: str, sensor_key: str, suffix: str = ".mp4") -> str:
-    """Return one sensor's media inside a clip's directory.
-
-    The clip id is the moment and the file name is the view, so this is where
-    the two meet. A reader holding both can construct the path rather than
-    listing the directory to find out what a view is called.
-
-    The suffix is the container, which differs by sensor: a camera's clip is an
-    MP4 and a trajectory's is an MCAP, and both sit under the same clip id.
-    """
+    """Return <clip_dir>/<sensor_key><suffix>."""
     return f"{clip_dir}/{sensor_key}{suffix}"
 
 

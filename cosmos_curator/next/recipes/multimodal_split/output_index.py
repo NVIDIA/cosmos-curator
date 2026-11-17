@@ -64,7 +64,7 @@ OUTPUT_INDEX_SCHEMA = pa.schema(
 
 
 def output_index_uri(media_location: str) -> str:
-    """Return this camera's one-row manifest without cross-camera commit contention."""
+    """Return the URI of this camera's one-row index manifest."""
     return f"{media_location}.index.lance"
 
 
@@ -101,7 +101,7 @@ def find_output_index(media_location: str, *, uri: str, storage_profile: str) ->
 
 
 def index_descriptor(table: pa.Table, *, uri: str) -> dict[str, Any]:
-    """Bind a camera receipt to its MP4 and exact index contents."""
+    """Describe an MP4 and its exact index contents."""
     return {
         "media_size_bytes": table["media_size_bytes"][0].as_py(),
         "media_sha256": table["media_sha256"][0].as_py(),

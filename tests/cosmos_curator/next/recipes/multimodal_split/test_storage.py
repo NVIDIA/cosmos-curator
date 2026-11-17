@@ -110,20 +110,6 @@ def test_remote_profile_failure_propagates_without_local_fallback(
     assert caught.value is error
 
 
-@pytest.mark.parametrize("authority", ["", "localhost"])
-def test_file_uri_error_reports_are_listed(tmp_path: Path, authority: str) -> None:
-    """Verify failure reports are listed through supported local file URIs."""
-    output_path = tmp_path / "media"
-    report_path = output_path / "errors" / "session-000" / "span_planner.json"
-    report_path.parent.mkdir(parents=True)
-    report_path.write_text("{}", encoding="utf-8")
-    location = output_path.as_uri() if not authority else f"file://{authority}{output_path}"
-
-    reports = storage_module.list_error_reports(location)
-
-    assert reports == [f"{location}/errors/session-000/span_planner.json"]
-
-
 @pytest.mark.parametrize(
     ("path", "pattern", "expected"),
     [

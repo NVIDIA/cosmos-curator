@@ -354,13 +354,7 @@ def test_an_imu_sensor_plans_alongside_egotrajectory(
     make_imu_mcap: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
 ) -> None:
-    """Two copied MCAP sensors plan independently, each correctly typed.
-
-    IMU shares egotrajectory's whole code path (COPIED_SENSOR_TYPES, generic
-    open_mcap_sensors) -- what's worth a dedicated check is that a session
-    naming both at once tags each plan row with its own sensor_type rather
-    than one clobbering the other.
-    """
+    """Plan egotrajectory and IMU sources with distinct sensor types."""
     root = tmp_path / "recordings"
     session = make_session(root, "session-000")
     ego = make_ego_mcap(session)

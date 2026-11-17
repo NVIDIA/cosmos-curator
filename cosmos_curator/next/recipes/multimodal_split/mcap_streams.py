@@ -13,17 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cutting one session-long MCAP topic into a clip's worth at a time.
+"""Read MCAP topic bounds and cut spans without decoding message payloads.
 
-Records are copied, never decoded: the source schema is written through as the
-bytes it arrived as, and each message keeps its own payload. So a topic is
-sliceable without anything here knowing what its messages mean -- the same code
-serves a Curator schema and a Foxglove one, and a schema nobody has written a
-mapping for yet still cuts correctly.
-
-That is also what makes a clip's MCAP readable by whatever reads the session's.
-A consumer opens the clip with the code it already has, because the schema
-travelled with the messages.
+Preserve the source topic, schema, channel metadata, payloads, timestamps, and sequence numbers.
 """
 
 import io
@@ -53,17 +45,16 @@ McapMessage = tuple[Schema | None, Channel, Message]
 
 
 def _log_time(message: McapMessage) -> int:
-    """Return the envelope time the cut is made on, which is never the payload's."""
+    """Return the MCAP envelope log time in nanoseconds."""
     return int(message[2].log_time)
 
 
 @dataclass(frozen=True)
 class SpanCut:
-    """One span's messages, selected but not yet written.
+    """Messages for a half-open span, with an optional preceding message.
 
-    Selection and writing are separate so the caller can name the destination
-    from facts the cutter does not have -- a clip id -- without the cutter
-    taking a second pass to find the messages again.
+    body contains messages in [start_ns, end_ns); leading is the last message
+    strictly before start_ns, or None.
     """
 
     span: Span
@@ -79,16 +70,9 @@ _NO_END = 2**63 - 1
 
 
 def resolve_topic(summary: Summary | None, configured: str | None) -> str:
-    """Return the topic to cut, defaulting to the only one the file carries.
+    """Return the configured topic, or the sole topic in the summary.
 
-    A recorder writes one sensor per MCAP, so naming the topic is usually
-    restating what the file already says. It stays configurable for a producer
-    that packs several onto one file, and is required there: picking one of
-    several would silently drop the rest.
-
-    Raises:
-        ValueError: If the file has no channels, or has several and none was named.
-
+    Require a summary and an explicit topic when multiple topics exist.
     """
     if summary is None:
         msg = "MCAP has no summary, so its topics cannot be listed without reading it whole"
@@ -106,33 +90,17 @@ def resolve_topic(summary: Summary | None, configured: str | None) -> str:
 
 
 def read_bounds(stream: io.BufferedIOBase, configured_topic: str | None) -> tuple[int, int]:
-    """Return the first and last message times on the topic, in nanoseconds.
-
-    Two indexed seeks on a chunked file, so this stays flat as a session grows:
-    a three-hour recording answers for about the same bytes as a twenty-second
-    one. Planning uses it to decide coverage without reading a topic it is not
-    going to cut.
-    """
+    """Return inclusive first and last log times for the selected topic, in nanoseconds."""
     reader = make_reader(cast("BinaryIO", stream))
     topic = resolve_topic(reader.get_summary(), configured_topic)
     return load_start_end_ns(reader, topic)
 
 
 class McapTopicWriter:
-    """Holds one buffered MCAP open, and writes files carrying its topic's schema.
-
-    Buffered rather than streamed. Windowed reads against a remote object re-fetch
-    a chunk for every span that touches it, and these files are small enough to
-    hold whole where a camera is not, so the object is fetched once and every span
-    is served from memory.
-
-    Shared by the two ways a sensor becomes a clip -- cutting records out of the
-    source, and writing rows derived from it -- because both produce a file whose
-    schema and topic are the source's, and only what goes in the messages differs.
-    """
+    """Read a buffered MCAP and preserve its topic, schema, and channel metadata for clip writers."""
 
     def __init__(self, mcap_bytes: bytes, configured_topic: str | None) -> None:
-        """Open one whole MCAP, resolving the topic its output will carry."""
+        """Open the MCAP bytes and resolve the output topic and schema."""
         self._reader = make_reader(io.BytesIO(mcap_bytes))
         summary = self._reader.get_summary()
         if summary is None:
@@ -153,41 +121,19 @@ class McapTopicWriter:
                 data=schema.data,
                 message_encoding=channel.message_encoding,
             ),
+            channel_metadata=channel.metadata,
             library=_LIBRARY,
         )
 
 
 class McapSpanWriter(McapTopicWriter):
-    """Cuts one buffered MCAP topic into a file per span."""
-
-    def __init__(self, mcap_bytes: bytes, configured_topic: str | None) -> None:
-        """Open one whole MCAP for cutting, and note whether it can be seeked."""
-        super().__init__(mcap_bytes, configured_topic)
-        # Whether a reverse seek is available at all. Without chunk indexes the
-        # mcap reader falls back to a non-seeking scan that drops ``reverse``
-        # silently and yields ascending, so a reverse lookup would return the
-        # earliest message rather than the latest. ``load_start_end_ns`` branches
-        # on the same fact for the same reason.
-        summary = self._reader.get_summary()
-        self._seekable = bool(summary is not None and summary.chunk_indexes)
+    """Cut a buffered MCAP topic into a file per span."""
 
     def iter_spans(self, spans: Sequence[Span]) -> Iterator[SpanCut]:
-        """Select every span's messages in one forward pass over the topic.
+        """Select messages for ascending, non-overlapping spans in one forward pass.
 
-        One pass, not one indexed lookup per span, for the reason the camera
-        splitter walks a video once: a chunk holds far more messages than a clip,
-        so seeking per clip decompresses the same chunk once for every clip that
-        lands in it. Without chunk indexes it is worse, because each lookup
-        rescans from the start of the file, making the cost quadratic in the
-        number of clips.
-
-        Spans must be ascending and non-overlapping, which is what the planner
-        tiles. The cursor only moves forward, so a span behind it would silently
-        come back empty.
-
-        A failure cutting one span is the caller's to handle and does not stop
-        the pass: the caller decides whether a clip that could not be written
-        ends the sensor.
+        Each cut contains messages inside [start_ns, end_ns) and the last preceding
+        message, if present. Source-read exceptions propagate and terminate the iterator.
         """
         previous: McapMessage | None = None
         messages = iter_messages_log_time_ns(self._reader, self.topic, 0, _NO_END)
@@ -215,20 +161,9 @@ class McapSpanWriter(McapTopicWriter):
                 previous = body[-1]
 
     def write_cut(self, cut: SpanCut, dest: Path) -> tuple[int, int]:
-        """Write one cut span to *dest*; return how many messages, and how many are its own.
+        """Write a cut's half-open body and optional preceding message to dest.
 
-        Half-open on the bounds the cameras were cut on, plus the one message
-        immediately before ``start`` where a recording has one.
-
-        That bracket is what makes a clip answerable at its own first instant. A
-        consumer asking for a value at exactly ``start`` needs a sample at or
-        before it, and a strict half-open cut leaves the first sample strictly
-        after.
-
-        One message, not a duration, because one is what bracketing an instant
-        takes. The cost is that adjacent clips share a message, so a consumer
-        concatenating clips has to drop it -- which is why the count of the
-        clip's own messages is returned beside the total.
+        Return (total messages written, messages inside the span).
         """
         selected = ([cut.leading] if cut.leading is not None else []) + cut.body
         stats = write_mcap_messages(

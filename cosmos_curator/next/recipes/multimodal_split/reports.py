@@ -56,11 +56,6 @@ def log_failures(failures: list[dict[str, Any]]) -> None:
         )
 
 
-def errors_prefix(output_path: str) -> str:
-    """Return the output prefix containing planning reports."""
-    return f"{output_path.rstrip('/')}/{_ERRORS_PREFIX}"
-
-
 def plan_error_uri(output_path: str, session_id: str) -> str:
     """Return where a session's planning failures are written, for a reader with the ID."""
     return f"{output_path.rstrip('/')}/{_ERRORS_PREFIX}/{session_id}/{_PLAN_ERROR_NAME}"

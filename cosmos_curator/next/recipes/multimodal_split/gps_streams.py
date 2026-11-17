@@ -13,21 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Writing a clip's GPS rows in the schema its session was recorded in.
-
-A GPS clip is not a cut of the source the way a trajectory clip is. The source
-arrives at 1 Hz against a 30 Hz grid, so the grid is denser than the fixes and
-every row is placed rather than copied -- selected from the nearest fix, or
-derived between the two that bracket it.
-
-The rows go back in the source's own schema, encoded against the descriptor the
-source MCAP carries, so a clip opens with whatever already reads the session and
-nothing here needs a compiled protobuf. That is a schema the writer is handed,
-not a schema it understands: the position fields it fills are named here, so a
-producer whose message spells them differently needs this module changed. What it
-buys is that the clip and the session are the same message type, and a field this
-module does not fill is simply absent from a clip's rows rather than wrong.
-"""
+"""Write sampled GPS positions and sampling provenance in the source MCAP schema."""
 
 from pathlib import Path
 
@@ -94,18 +80,10 @@ def _describe_mismatch(descriptor: Descriptor, required: tuple[str, int, int, tu
 
 
 class GpsClipWriter(McapTopicWriter):
-    """Writes aligned GPS rows using the schema and topic of the source MCAP.
+    """Write aligned GPS rows with sampling provenance using the source schema, topic, and channel metadata."""
 
-    Positions are written as aligned, with no quality checks.
-    """
-
-    def __init__(
-        self,
-        mcap_bytes: bytes,
-        configured_topic: str | None,
-        required_fields: tuple[tuple[str, int, int, tuple[str, ...]], ...] = _REQUIRED_FIELDS,
-    ) -> None:
-        """Resolve the source's topic, schema and message class once per session."""
+    def __init__(self, mcap_bytes: bytes, configured_topic: str | None) -> None:
+        """Resolve the source topic, schema, and protobuf message type; validate the required fields."""
         super().__init__(mcap_bytes, configured_topic)
         resolver = McapProtobufMessageResolver(self.schema_name, schema_label="GPS protobuf")
         message_cls = resolver.resolve_from_summary(self._reader, self.topic)
@@ -114,7 +92,7 @@ class GpsClipWriter(McapTopicWriter):
             raise ValueError(msg)
         mismatches = [
             reason
-            for required in required_fields
+            for required in _REQUIRED_FIELDS
             if (reason := _describe_mismatch(message_cls.DESCRIPTOR, required)) is not None
         ]
         if mismatches:
@@ -123,27 +101,7 @@ class GpsClipWriter(McapTopicWriter):
         self._message_cls = message_cls
 
     def verify_log_time_matches_payload(self) -> None:
-        """Refuse a source whose envelope and payload disagree about when a fix happened.
-
-        A message's MCAP ``log_time`` and the timestamp inside its payload are the
-        same instant recorded twice: when the receiver observed the fix. Not when
-        the recorder received it -- that is ``publish_time``, which trails by a
-        sensor-specific transport latency and is deliberately a different number.
-
-        Planning bounds a clip window from ``log_time`` and alignment runs on the
-        payload's, so a converter that lets them diverge makes the window and the
-        samples describe different clocks. Every clip then fails with something
-        that reads like missing data rather than a broken converter.
-
-        Checked once when the sensor opens rather than per clip, and against every
-        message rather than the first: a per-sample mapping error shows up part way
-        through a recording, not at its head.
-
-        Raises:
-            ValueError: If any message's payload timestamp differs from its
-                ``log_time``, naming the first one and the size of the gap.
-
-        """
+        """Raise ValueError if any GPS payload timestamp differs from its MCAP log_time, in nanoseconds."""
         for _schema, _channel, message in self._reader.iter_messages(topics=self.topic, log_time_order=True):
             fix = self._message_cls.FromString(message.data)
             payload_ns = fix.timestamp.seconds * 1_000_000_000 + fix.timestamp.nanos
@@ -156,12 +114,9 @@ class GpsClipWriter(McapTopicWriter):
                 raise ValueError(msg)
 
     def write_rows(self, aligned: GpsData, sampling: str, dest: Path) -> int:
-        """Write one message per grid row; return how many.
+        """Write one message per grid row and return the message count.
 
-        ``log_time`` is the grid timestamp, which is what the row is *for* and
-        what makes row *i* here the same instant as frame *i* of the video. The
-        payload's own timestamp carries it too, matching the source, where the
-        two agree.
+        Set payload, log_time, and publish_time timestamps to the grid timestamp.
         """
         records = [
             McapMessageRecord(

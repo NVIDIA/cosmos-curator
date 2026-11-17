@@ -325,7 +325,7 @@ def plan_dataset(
 
 
 def clip_dataset(plans: ray.data.Dataset, config: ResolvedMultimodalSplitConfig) -> ray.data.Dataset:
-    """Stream four-episode groups into actors that return assembled metadata."""
+    """Stream episode groups into splitter actors that return assembled metadata."""
     resources = config.execution.create_episode
     return plans.repartition(target_num_rows_per_block=1, strict=True).map_batches(
         EpisodeSplitter,

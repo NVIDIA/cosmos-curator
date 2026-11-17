@@ -236,8 +236,10 @@ The manifest's `source_session_id` retains the original source session ID.
 Its `video_id` identifies the individual output MP4.
 `index_sha256` hashes the complete single-row index as compact, sorted UTF-8 JSON with binary values encoded
 as hexadecimal strings and non-finite numbers rejected. Logical values determine the hash; Arrow chunking, null
-buffers, and Lance serialization do not; the artifact's bytes enter it through `index_artifact_sha256`. Media contract
-version 6 replaces the `.moov` payload with the index artifact and requires a fresh output root for older artifacts.
+buffers, and Lance serialization do not; the artifact's bytes enter it through `index_artifact_sha256`.
+Media contract version 6 replaces the `.moov` payload with the index artifact.
+Media contract version 7 also preserves source MCAP channel metadata in copied and GPS clips.
+Older media contracts require a fresh output root.
 
 A restart validates and reuses completed receipts without re-encoding. An attempt interrupted before index commit
 can replay media/header writes and index publication. Existing payloads are checked with a streaming SHA-256 comparison;
