@@ -25,9 +25,10 @@ azure-storage-blob = "*"
 brotli-python = ">=1.2.1"
 cattrs = "*"
 certifi = ">=2026.10.18"
-dnspython = ">=2.9.0"
+dnspython = ">=2.9.2"
 easydict = "*"
 fastapi = ">=0.115,<0.137"
+filelock = ">=4.2.1"
 huggingface_hub = "*"
 jinja2 = "*"
 loguru = "*"
@@ -107,6 +108,7 @@ PyNvVideoCodec = ">=2.0.4"
 timm = "*"
 paddlepaddle = { version = "==3.2.*", index = "https://www.paddlepaddle.org.cn/packages/stable/cpu/" }
 paddleocr = "==2.10.*"
+soupsieve = ">=4.0.0"
 
 [feature.runtime.target.linux-aarch64.dependencies]
 cuda-nvvm-tools = "13.0.*"
@@ -230,6 +232,7 @@ libgl = "*"
 
 [feature.paddle-ocr.target.linux-64.pypi-dependencies]
 paddleocr = "*"
+soupsieve = ">=4.0.0"
 
 [feature.tracing.dependencies]
 importlib-metadata = "<8.8.0"

@@ -30,9 +30,10 @@ azure-storage-blob = "*"
 brotli-python = ">=1.2.1" # CVE remediation: 1.2.1 fixes CVE-2026-111497; conda name for pypi "brotli" (pulled in by urllib3's conda recipe); conda dep so the conda solve doesn't pin a lower version out from under it
 cattrs = "*"
 certifi = ">=2026.10.18" # CVE remediation: 2026.10.18 fixes GHSA-6q48-6c7w-9gw2; conda dep (not pypi) so the conda solve doesn't pin a lower version out from under it
-dnspython = ">=2.9.0" # CVE remediation: 2.9.0 fixes CVE-2026-114605; conda dep (not pypi) so the conda solve doesn't pin a lower version out from under it
+dnspython = ">=2.9.2" # CVE remediation: 2.9.2 fixes CVE-2026-114605, CVE-2026-128089; conda dep (not pypi) so the conda solve doesn't pin a lower version out from under it
 easydict = "*"
 fastapi = ">=0.115,<0.137" # NVCF imports FastAPI directly; vLLM requires fastapi[standard]<0.137
+filelock = ">=4.2.1" # CVE remediation: 4.2.1 fixes CVE-2026-112940; conda dep (not pypi) so the conda solve doesn't pin a lower version out from under it
 huggingface_hub = "*"
 jinja2 = "*"
 loguru = "*"
@@ -99,6 +100,7 @@ platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 [feature.tools.dependencies]
 aiohttp = ">=3.14.4" # CVE remediation: 3.14.4 fixes CVE-2026-111064, CVE-2026-111066, GHSA-2g87-pp6c-29x5; same floor as core, tools/cluster don't pull in core
 certifi = ">=2026.10.18" # CVE remediation: 2026.10.18 fixes GHSA-6q48-6c7w-9gw2; same floor as core, tools/cluster don't pull in core
+filelock = ">=4.2.1" # CVE remediation: 4.2.1 fixes CVE-2026-112940; same floor as core, tools/cluster don't pull in core
 multidict = ">=6.6.3,<7" # mirror pyproject.toml's own pin (line 37) into the conda solve; tools/cluster don't pull in core
 openssl = ">=3.6.5,<4.0a0" # CVE remediation: same floor as core; tools/cluster don't pull in core
 pre-commit = "==4.2.0"
@@ -194,6 +196,7 @@ PyNvVideoCodec = ">=2.0.4" # not available on conda-forge. Floor only: vLLM pins
 timm = "*" # conda-forge package pulls in torchvision, which is behind; torch is pinned by vllm/vllm-omni
 paddlepaddle = { version = "==3.2.*", index = "https://www.paddlepaddle.org.cn/packages/stable/cpu/"} # CPU-only; no CUDA runtime conflict with torch (unlike paddlepaddle-gpu)
 paddleocr = "==2.10.*"
+soupsieve = ">=4.0.0" # CVE remediation: 4.0.0 fixes CVE-2026-126190, CVE-2026-126191; only reaches the lock via paddleocr -> beautifulsoup4, so the floor lives here rather than in core
 
 [feature.runtime.target.linux-aarch64.dependencies]
 # Add CUDA toolchain packages on aarch64 -- these are automatic dependencies on linux-64.
@@ -347,6 +350,7 @@ libgl = "*" # paddleocr -> opencv-python needs libGL.so.1
 
 [feature.paddle-ocr.target.linux-64.pypi-dependencies]
 paddleocr = "*"
+soupsieve = ">=4.0.0" # CVE remediation: same floor as runtime; this env does not include runtime, so paddleocr -> beautifulsoup4 resolved 2.9.2 without it
 
 
 # Distributed tracing (OpenTelemetry).
