@@ -1,18 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for robot-action-split config resolution."""
+"""Tests for robot-action-split config resolution and its pipeline kind."""
 
+import json
 from pathlib import Path
 
 import pytest
 import yaml
 from pydantic import ValidationError
 
-from cosmos_curator.next.recipes.robot_action_split.config import (
-    ResolvedRobotActionSplitConfig,
-    resolve_config,
-)
+from cosmos_curator.next.recipes.robot_action_split import pipeline
+from cosmos_curator.next.recipes.robot_action_split.config import ResolvedRobotActionSplitConfig
+from cosmos_curator.next.recipes.robot_action_split.pipeline_kind import PIPELINE_KIND
 
 
 def test_shared_dotted_overrides_apply_before_validation(tmp_path: Path) -> None:
@@ -36,7 +36,7 @@ def test_shared_dotted_overrides_apply_before_validation(tmp_path: Path) -> None
         encoding="utf-8",
     )
 
-    config = resolve_config(
+    config = ResolvedRobotActionSplitConfig.resolve(
         config_path,
         overrides=["execution.progress=true", "split.max_duration_s=null"],
     )
@@ -176,7 +176,7 @@ def test_no_progress_timeout_is_positive_or_disabled(timeout: float, *, valid: b
 def test_tracked_examples_resolve(example: str) -> None:
     """Published example configs stay runnable against the current schema."""
     repo_root = Path(__file__).resolve().parents[5]
-    assert resolve_config(repo_root / example).kind == "robot-action-split"
+    assert PIPELINE_KIND.validate(repo_root / example, ()) == {"ok": True}
 
 
 def test_act2_actions_require_a_registered_dataset() -> None:
@@ -198,3 +198,52 @@ def test_video_bitrate_is_an_ffmpeg_rate(bitrate: str, *, valid: bool) -> None:
     else:
         with pytest.raises(ValidationError, match="video_bitrate"):
             ResolvedRobotActionSplitConfig.model_validate(raw)
+
+
+def test_template_leaves_derived_settings_unset(tmp_path: Path) -> None:
+    """Changing the output root and profile in a template updates their derived settings."""
+    template = PIPELINE_KIND.template_yaml()
+    template_config = PIPELINE_KIND.template_config()
+    assert yaml.safe_load(template) == template_config
+    assert "storage_profile" not in template_config["input"]
+    assert {"lance_uri", "staging_root_uri"}.isdisjoint(template_config["output"])
+
+    template_path = tmp_path / "template.yaml"
+    template_path.write_text(template, encoding="utf-8")
+    overrides = ["output.media_root=s3://test-bucket/other/", "execution.storage_profile=writer"]
+    rendered = json.loads(PIPELINE_KIND.render(template_path, overrides))
+    assert rendered["output"]["lance_uri"] == "s3://test-bucket/other/lance/clips.lance"
+    assert rendered["output"]["staging_root_uri"] == "s3://test-bucket/other/staging/robot-action-split"
+    assert rendered["input"]["storage_profile"] == "writer"
+
+
+def test_run_reports_failed_clips_after_the_append_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preparing resolves without running; the run message adds failed clips to the shared append summary."""
+    summary = {
+        "selected_items": 4,
+        "appended_rows": 9,
+        "errors": 1,
+        "remaining_items": 2,
+        "failed_clips": 3,
+        "failed_clips_by_stage": {"cut": 3},
+    }
+    seen: list[ResolvedRobotActionSplitConfig] = []
+
+    def run_config(config: ResolvedRobotActionSplitConfig) -> dict[str, object]:
+        seen.append(config)
+        return summary
+
+    monkeypatch.setattr(pipeline, "run_config", run_config)
+    config_path = tmp_path / "robot-action-split.yaml"
+    config_path.write_text(yaml.safe_dump(_minimal_raw()), encoding="utf-8")
+
+    prepared = PIPELINE_KIND.prepare_run(config_path, set_overrides=["execution.max_items=4"])
+    assert seen == []
+    output = prepared()
+
+    assert [config.execution.max_items for config in seen] == [4]
+    assert output.json_payload == summary
+    assert output.message == (
+        "robot-action-split: published 4 item(s) as 9 row(s) with 1 terminal error(s); 2 item(s) pending; "
+        "3 clip(s) failed"
+    )

@@ -13,105 +13,52 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Config-backed pipeline-kind surface for Curator Next ``data-integrity``.
+"""Pipeline kind for Curator Next ``data-integrity``.
 
-Every import is deferred into the callable that needs it, so registering this kind
-costs the CLI nothing: neither Ray nor ``lance`` loads until an operation asks for
-them.
+Only the run imports the Ray Data pipeline, so ``pipeline template``, ``validate``,
+``render`` and ``schema`` load neither Ray nor ``lance``. The kind's model is
+``DataIntegrityPipelineConfig``: the Ray-free ``di`` tool shares this ``kind`` and may
+leave ``output.store_root`` null, but a pipeline run may not, so every config operation
+here refuses a config the run could not use.
 """
 
-from collections.abc import Sequence
-from pathlib import Path
-
-from cosmos_curator.next.core.pipeline_kind import PipelineKind, PipelinePreset, PipelineRunOutput, PreparedPipelineRun
-
-
-def _template_yaml() -> str:
-    from cosmos_curator.next.recipes.data_integrity.config import config_template_yaml  # noqa: PLC0415
-
-    return config_template_yaml()
+from cosmos_curator.next.core.config_kind import ConfigPipelineKind, ConfigTemplate
+from cosmos_curator.next.core.pipeline_kind import PipelineRunOutput
+from cosmos_curator.next.recipes.data_integrity.config import DataIntegrityPipelineConfig
 
 
-def _template_payload() -> dict[str, object]:
-    from cosmos_curator.next.recipes.data_integrity.config import config_template_payload  # noqa: PLC0415
+def _run(config: DataIntegrityPipelineConfig) -> PipelineRunOutput:
+    from cosmos_curator.next.recipes.data_integrity.pipeline import run_config  # noqa: PLC0415
 
-    return config_template_payload()
-
-
-def _validate(config: Path, overrides: Sequence[str]) -> dict[str, object]:
-    from cosmos_curator.next.recipes.data_integrity.config import (  # noqa: PLC0415
-        require_store_root,
-        resolve_config,
+    summary = run_config(config)
+    # Findings are reported, never encoded in the exit status: a completed run
+    # exits 0 however many streams failed their thresholds.
+    message = (
+        f"data-integrity: run {summary['run_id']} committed {summary['streams']} stream(s) "
+        f"from {summary['sessions']} session(s); {summary['unreadable']} unreadable, "
+        f"{summary['failed_metrics']} failed metric(s)"
     )
-
-    # Checked here as well as in _prepare_run so `pipeline validate` cannot pass a config
-    # that `run-pipeline` then refuses.
-    require_store_root(resolve_config(config, overrides=overrides))
-    return {"ok": True}
-
-
-def _render(config: Path, overrides: Sequence[str]) -> str:
-    from cosmos_curator.next.recipes.data_integrity.config import (  # noqa: PLC0415
-        resolve_config,
-        resolved_config_to_json,
-    )
-
-    return resolved_config_to_json(resolve_config(config, overrides=overrides))
+    # Only mentioned when there are any, unlike the counts above, which an operator
+    # reads on every run. The unreachable and unlisted counts have no such branch:
+    # a run that reaches this line has none, or it would have raised.
+    if summary["empty_sessions"]:
+        message += f"; {summary['empty_sessions']} session(s) held no streams"
+    return PipelineRunOutput(json_payload=summary, message=message)
 
 
-def _schema_json() -> str:
-    from cosmos_curator.next.recipes.data_integrity.config import config_schema_json  # noqa: PLC0415
-
-    return config_schema_json()
-
-
-def _list_presets() -> list[PipelinePreset]:
-    return []
-
-
-def _prepare_run(
-    config: Path,
-    *,
-    set_overrides: list[str],
-) -> PreparedPipelineRun:
-    from cosmos_curator.next.recipes.data_integrity.config import (  # noqa: PLC0415
-        require_store_root,
-        resolve_config,
-    )
-
-    # Resolved before the closure is returned, so a bad config fails here rather than
-    # after Ray has started.
-    resolved = resolve_config(config, overrides=set_overrides)
-    require_store_root(resolved)
-
-    def run() -> PipelineRunOutput:
-        from cosmos_curator.next.recipes.data_integrity.pipeline import run_config  # noqa: PLC0415
-
-        summary = run_config(resolved)
-        # Findings are reported, never encoded in the exit status: a completed run
-        # exits 0 however many streams failed their thresholds.
-        message = (
-            f"data-integrity: run {summary['run_id']} committed {summary['streams']} stream(s) "
-            f"from {summary['sessions']} session(s); {summary['unreadable']} unreadable, "
-            f"{summary['failed_metrics']} failed metric(s)"
-        )
-        # Only mentioned when there are any, unlike the counts above, which an operator
-        # reads on every run. The unreachable and unlisted counts have no such branch:
-        # a run that reaches this line has none, or it would have raised.
-        if summary["empty_sessions"]:
-            message += f"; {summary['empty_sessions']} session(s) held no streams"
-        return PipelineRunOutput(json_payload=summary, message=message)
-
-    return run
-
-
-DATA_INTEGRITY_KIND = PipelineKind(
-    name="data-integrity",
-    template_yaml=_template_yaml,
-    template_payload=_template_payload,
-    validate=_validate,
-    render=_render,
-    schema_json=_schema_json,
-    list_presets=_list_presets,
-    prepare_run=_prepare_run,
+PIPELINE_KIND = ConfigPipelineKind(
+    model=DataIntegrityPipelineConfig,
+    template=ConfigTemplate(
+        description=(
+            "Measure data-integrity metrics across many sessions with Ray Data and persist "
+            "the measurements and verdicts into one Lance store root."
+        ),
+        example={
+            "input": {"sessions": ["s3://example-bucket/clips/0a1b2c/"]},
+            "checks": {"camera_alignment_fields": ["eof_ns", "edited_pts_ns"]},
+            "output": {"store_root": "s3://example-bucket/di_store/"},
+        },
+        required=("input.sessions|input.session_list_uri|input.session_roots",),
+    ),
+    run=_run,
 )

@@ -34,7 +34,8 @@ from cosmos_curator.core.sensors.data_integrity.instruments import (
     SESSION_INSTRUMENTS,
 )
 from cosmos_curator.next.recipes.data_integrity import pipeline, store
-from cosmos_curator.next.recipes.data_integrity.config import TOOL_NAME, resolve_config_data
+from cosmos_curator.next.recipes.data_integrity.config import TOOL_NAME, DataIntegrityPipelineConfig
+from cosmos_curator.next.recipes.data_integrity.pipeline_kind import PIPELINE_KIND
 
 #: The two surviving sessions hold four streams between them -- one unreadable, and
 #: one that only the recursive listing of ``b`` reaches, since the nested session
@@ -76,10 +77,9 @@ def dataset(tmp_path: pathlib.Path, h264_video: Callable[..., bytes]) -> pathlib
 
 
 def _config_data(dataset: pathlib.Path, store_root: pathlib.Path, **execution: Any) -> dict[str, Any]:  # noqa: ANN401
-    """Config naming all three session paths of the fixture dataset."""
+    """Use the shipped example with local session and store paths."""
     return {
-        "schema_version": 1,
-        "kind": "data-integrity",
+        **PIPELINE_KIND.template_config(),
         "input": {
             "sessions": [
                 str(dataset / "a"),
@@ -88,9 +88,6 @@ def _config_data(dataset: pathlib.Path, store_root: pathlib.Path, **execution: A
             ]
         },
         "output": {"store_root": str(store_root)},
-        # Encoded clips carry no recorder clock, so these runs opt into container PTS
-        # rather than recording every readable stream as missing its EOF timestamps.
-        "checks": {"camera_alignment_fields": ["eof_ns", "edited_pts_ns"]},
         "execution": {"append_batch_size": 2, **execution},
     }
 
@@ -98,7 +95,7 @@ def _config_data(dataset: pathlib.Path, store_root: pathlib.Path, **execution: A
 @pytest.fixture
 def summary(dataset: pathlib.Path, tmp_path: pathlib.Path) -> dict[str, object]:
     """Run the pipeline once, since every store assertion reads the same run."""
-    return pipeline.run_config(resolve_config_data(_config_data(dataset, tmp_path / "di-store")))
+    return pipeline.run_config(DataIntegrityPipelineConfig.resolve_data(_config_data(dataset, tmp_path / "di-store")))
 
 
 @pytest.mark.integration
@@ -255,7 +252,7 @@ def test_a_failing_session_metric_reaches_the_store(
     store_root = tmp_path / "di-store"
 
     summary = pipeline.run_config(
-        resolve_config_data(
+        DataIntegrityPipelineConfig.resolve_data(
             {
                 "schema_version": 1,
                 "kind": "data-integrity",
@@ -330,7 +327,7 @@ def test_the_run_widens_rays_no_progress_window_to_the_configured_one(
         lambda **kwargs: captured.update(kwargs),
     )
 
-    pipeline.run_config(resolve_config_data(_config_data(dataset, tmp_path / "di-store")))
+    pipeline.run_config(DataIntegrityPipelineConfig.resolve_data(_config_data(dataset, tmp_path / "di-store")))
 
     assert captured["no_progress_timeout_s"] == 2 * 60 * 60
 
@@ -348,7 +345,9 @@ def test_an_operator_can_widen_the_no_progress_window_further(
         lambda **kwargs: captured.update(kwargs),
     )
 
-    pipeline.run_config(resolve_config_data(_config_data(dataset, tmp_path / "di-store", no_progress_timeout_s=-1)))
+    pipeline.run_config(
+        DataIntegrityPipelineConfig.resolve_data(_config_data(dataset, tmp_path / "di-store", no_progress_timeout_s=-1))
+    )
 
     assert captured["no_progress_timeout_s"] == -1
 
@@ -370,7 +369,7 @@ def test_a_stale_session_path_costs_the_run_its_exit_status_but_not_its_rows(
     config["input"]["sessions"].append(stale)
 
     with pytest.raises(pipeline.IncompleteRunError, match="could not be listed") as raised:
-        pipeline.run_config(resolve_config_data(config))
+        pipeline.run_config(DataIntegrityPipelineConfig.resolve_data(config))
 
     assert stale in str(raised.value)
     runs = store.read_runs(str(store_root))
@@ -404,7 +403,7 @@ def test_an_unreachable_stream_costs_the_run_its_exit_status_but_adds_no_row(
     store_root = tmp_path / "di-store"
 
     with pytest.raises(pipeline.IncompleteRunError, match="could not be reached"):
-        pipeline.run_config(resolve_config_data(_config_data(dataset, store_root)))
+        pipeline.run_config(DataIntegrityPipelineConfig.resolve_data(_config_data(dataset, store_root)))
 
     runs = store.read_runs(str(store_root))
     rows = store.read_streams(str(store_root))
@@ -433,7 +432,7 @@ def test_a_run_that_could_list_nothing_at_all_commits_nothing(tmp_path: pathlib.
 
     with pytest.raises(ValueError, match="could not be listed"):
         pipeline.run_config(
-            resolve_config_data(
+            DataIntegrityPipelineConfig.resolve_data(
                 {
                     "schema_version": 1,
                     "kind": "data-integrity",
@@ -465,7 +464,7 @@ def test_a_run_that_measured_nothing_names_every_reason_it_did_not(tmp_path: pat
 
     with pytest.raises(ValueError, match="nothing measured across 2 session") as raised:
         pipeline.run_config(
-            resolve_config_data(
+            DataIntegrityPipelineConfig.resolve_data(
                 {
                     "schema_version": 1,
                     "kind": "data-integrity",
@@ -501,7 +500,7 @@ def test_a_configured_mp4_index_that_holds_nothing_fails_before_anything_is_list
     )
 
     with pytest.raises(ValueError, match="holds no mp4-index manifest") as raised:
-        pipeline.run_config(resolve_config_data(config_data))
+        pipeline.run_config(DataIntegrityPipelineConfig.resolve_data(config_data))
 
     assert str(manifest) in str(raised.value)
     assert _nothing_readable(store_root)
@@ -556,7 +555,7 @@ def test_a_session_that_holds_no_streams_is_reported_without_failing_the_run(
     config = _config_data(dataset, tmp_path / "di-store")
     config["input"]["sessions"].append(str(dataset / "c"))
 
-    summary = pipeline.run_config(resolve_config_data(config))
+    summary = pipeline.run_config(DataIntegrityPipelineConfig.resolve_data(config))
 
     assert summary["empty_sessions"] == 1
     assert summary["streams"] == NUM_STREAMS
@@ -578,7 +577,7 @@ def test_sessions_holding_no_streams_fail_without_committing(tmp_path: pathlib.P
 
     with pytest.raises(ValueError, match="no video streams"):
         pipeline.run_config(
-            resolve_config_data(
+            DataIntegrityPipelineConfig.resolve_data(
                 {
                     "schema_version": 1,
                     "kind": "data-integrity",

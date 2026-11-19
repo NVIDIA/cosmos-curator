@@ -32,8 +32,6 @@ from cosmos_curator.next.recipes.video_cut.config import (
     ExecutionConfig,
     FixedStrideConfig,
     ResolvedVideoCutConfig,
-    resolve_config,
-    resolve_config_data,
 )
 from cosmos_curator.next.recipes.video_cut.contracts import make_source_id
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
@@ -129,7 +127,7 @@ def run_attempt(config_path: str, allowed: str, faults: str) -> None:
     and the summary is written beside the config.
     """
     path = Path(config_path)
-    config = resolve_config(path)
+    config = ResolvedVideoCutConfig.resolve(path)
     allowed_uris = set(json.loads(allowed))
     injected = json.loads(faults)
     if config.input.root_uri is not None:
@@ -230,7 +228,7 @@ def test_probe_retries_never_checkpoint_an_inconclusive_failure(
     uri = "s3://test-bucket/long.mp4"
     raw = config.model_dump(mode="json")
     raw["input"]["uris"] = [uri]
-    config = resolve_config_data(raw, overrides=["execution.rows_per_checkpoint=1"])
+    config = ResolvedVideoCutConfig.resolve_data(raw, overrides=["execution.rows_per_checkpoint=1"])
     exhausted = probe_failures == 4
     fails_with = "injected FFprobe failure" if exhausted else None
     _attempt(config, tmp_path, "probe", (uri,), probe_failures=probe_failures, fails_with=fails_with)
@@ -250,7 +248,7 @@ def test_interrupted_publication_resumes_without_media_work_and_matches_a_clean_
     config: ResolvedVideoCutConfig, tmp_path: Path
 ) -> None:
     """Staged but uncommitted fragments are rebuilt from checkpoints; a root discovery resumes explicit URIs."""
-    config = resolve_config_data(
+    config = ResolvedVideoCutConfig.resolve_data(
         config.model_dump(mode="json"), overrides=["execution.rows_per_checkpoint=1", "execution.rows_per_fragment=4"]
     )
     _attempt(
@@ -272,7 +270,9 @@ def test_interrupted_publication_resumes_without_media_work_and_matches_a_clean_
     (tmp_path / "listed-sources.json").write_text(json.dumps(list(expected_uris)))
     raw = config.model_dump(mode="json")
     raw["input"] = {"root_uri": "s3://test-bucket/"}
-    resumed = resolve_config_data(raw, overrides=["execution.rows_per_checkpoint=2", "execution.rows_per_fragment=5"])
+    resumed = ResolvedVideoCutConfig.resolve_data(
+        raw, overrides=["execution.rows_per_checkpoint=2", "execution.rows_per_fragment=5"]
+    )
     _attempt(resumed, tmp_path, "resumed", ())
     assert not workspace.exists()
     summary = _summary(tmp_path, "resumed")
@@ -283,7 +283,7 @@ def test_interrupted_publication_resumes_without_media_work_and_matches_a_clean_
     assert sorted(fragment.count_rows() for fragment in recovered.get_fragments()) == [3, 5]
     assert sorted((tmp_path / "probes.txt").read_text().splitlines()) == sorted(expected_uris)
 
-    reference = resolve_config_data(
+    reference = ResolvedVideoCutConfig.resolve_data(
         resumed.model_dump(mode="json"),
         overrides=[
             f"output.spans_lance_uri={tmp_path / 'reference.lance'}",
@@ -337,7 +337,7 @@ def test_full_sized_fragments_pack_source_plans(
     """Two 60k-span plans pack into 100k/20k fragments within and across staged files."""
     raw = config.model_dump(mode="json")
     raw["input"] = {"uris": ["s3://test-bucket/large-1.mp4", "s3://test-bucket/large-2.mp4"]}
-    config = resolve_config_data(
+    config = ResolvedVideoCutConfig.resolve_data(
         raw,
         overrides=[f"execution.rows_per_checkpoint={rows_per_checkpoint}", "execution.rows_per_fragment=100000"],
     )
@@ -356,7 +356,7 @@ def test_empty_and_error_only_sources_publish_and_resume(config: ResolvedVideoCu
     """A selection without spans still publishes durable outcomes through Ray."""
     raw = config.model_dump(mode="json")
     raw["input"] = {"uris": ["s3://test-bucket/short.mp4", "s3://test-bucket/error.mp4"]}
-    config = resolve_config_data(raw)
+    config = ResolvedVideoCutConfig.resolve_data(raw)
     _attempt(config, tmp_path, "empty", config.input.uris or ())
     summary = _summary(tmp_path, "empty")
     assert (summary["selected_items"], summary["appended_rows"], summary["errors"]) == (2, 2, 1)

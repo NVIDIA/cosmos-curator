@@ -252,7 +252,7 @@ model:
 
 `input.clips_lance_uri` defaults to `<media_root>/lance`, and `output.staging_root_uri` defaults to
 `<media_root>/staging/video-caption`. The staging location is visible to every Ray worker and survives Ray head loss.
-`cosmos-curator pipeline template video-caption` shows execution defaults. Run on managed Ray through the usual entry:
+`cosmos-curator pipeline schema video-caption` shows execution defaults. Run on managed Ray with the following command.
 
 ```bash
 cosmos-curator slurm ray submit CLUSTER_CONFIG -- pixi run --as-is run-pipeline RECIPE_CONFIG

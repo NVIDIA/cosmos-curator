@@ -149,7 +149,7 @@ def test_reader_index_views_decode_bframes_with_original_pixels_and_clocks(
     data = fixtures.BFRAME_CLIP.read_bytes()
     media.write_bytes(data)
     config = make_config(root, tmp_path / "output", camera_alignment_fields={"front": [clock]})
-    index_config = ResolvedMp4IndexConfig.resolve_config_data(
+    index_config = ResolvedMp4IndexConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "mp4-index",

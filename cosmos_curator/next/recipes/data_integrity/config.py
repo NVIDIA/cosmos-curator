@@ -32,48 +32,37 @@ Deliberately Ray-free: the CLI, ``pipeline template`` and ``pipeline validate`` 
 resolve a config without starting a cluster.
 """
 
-import copy
-import json
-from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, Self, cast
+from typing import Literal, Self
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.core.sensors.data_integrity.instruments import MAX_PERCENT, Thresholds
-from cosmos_curator.next.core.config import apply_dotted_overrides
+from cosmos_curator.next.core.config import ConfigSection, RecipeConfig
 from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import CameraAlignmentField
 from cosmos_curator.next.utils.uris import normalize_location
 
-_YAML_SUFFIXES = frozenset({".yaml", ".yml"})
-_MODEL_CONFIG = ConfigDict(frozen=True, strict=True, extra="forbid")
-
 SchemaVersion = Literal[1]
+#: The kind name, hyphenated, which is also the registered name and the CLI's kind
+#: argument. The underscored spelling is a different kind and is not accepted.
 DataIntegrityKind = Literal["data-integrity"]
 
-#: The kind name, hyphenated, used in ``kind:``, as the CLI's kind argument, and as the
-#: registered name. The underscored spelling is a different kind and is not accepted.
-KIND_NAME = "data-integrity"
-
 #: What the store's ``run.lance`` row and ``manifest.json`` record as the writer,
-#: alongside ``di`` / ``di-reevaluate``.
-TOOL_NAME = KIND_NAME
+#: alongside ``di`` / ``di-reevaluate``: the kind name.
+TOOL_NAME = "data-integrity"
 
 #: The value Ray Data reads as "do not watch for progress at all", and so the one
 #: non-positive ``no_progress_timeout_s`` this config accepts.
 _NO_PROGRESS_TIMEOUT_DISABLED: float = -1.0
 
 
-class DataIntegrityInputConfig(BaseModel):
+class DataIntegrityInputConfig(ConfigSection):
     """Which sessions the run covers, as any combination of three forms.
 
     Combinable rather than exclusive because they answer different questions -- a
     dataset root plus a handful of extra sessions is a normal thing to want, and the
     union is deduplicated anyway (see :func:`.sessions.expand_sessions`).
     """
-
-    model_config = _MODEL_CONFIG
 
     sessions: tuple[str, ...] = Field(
         default=(),
@@ -83,12 +72,15 @@ class DataIntegrityInputConfig(BaseModel):
     session_list_uri: str | None = Field(
         default=None,
         min_length=1,
-        description="File of session paths, one per line or as a JSON array.",
+        description="File of session paths, one per line or as a JSON array: a local path or an s3:// object.",
         examples=["s3://example-bucket/manifests/sessions.txt"],
     )
     session_roots: tuple[str, ...] = Field(
         default=(),
-        description="Dataset roots whose child prefixes name sessions.",
+        description=(
+            "Dataset roots whose child prefixes name sessions: local directories or s3:// prefixes, "
+            "since an az:// root cannot be expanded."
+        ),
         examples=[["s3://example-bucket/clips/"]],
     )
     session_depth: int = Field(
@@ -152,7 +144,7 @@ class DataIntegrityInputConfig(BaseModel):
         return self
 
 
-class ThresholdsConfig(BaseModel):
+class ThresholdsConfig(ConfigSection):
     """The pass/fail policy, mirroring the kernel's :class:`Thresholds` defaults.
 
     Restated as a Pydantic model rather than reused because ``Thresholds`` is an attrs
@@ -161,18 +153,53 @@ class ThresholdsConfig(BaseModel):
     is the kernel's policy.
     """
 
-    model_config = _MODEL_CONFIG
-
-    max_strict_violations: int = Field(default=0, ge=0)
-    max_rate_deviation_percent: float = Field(default=5.0, ge=0.0, allow_inf_nan=False)
-    max_gaps: int = Field(default=0, ge=0)
-    max_jitter_percent: float = Field(default=10.0, ge=0.0, allow_inf_nan=False)
-    allow_frame_reordering: bool = False
+    max_strict_violations: int = Field(
+        default=0,
+        ge=0,
+        description="Max backward or duplicate timestamp steps per stream; 0 means strictly increasing.",
+    )
+    max_rate_deviation_percent: float = Field(
+        default=5.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Max deviation of a stream's mean sample period from the expected period, in percent.",
+    )
+    max_gaps: int = Field(
+        default=0,
+        ge=0,
+        description="Max inferred gaps per stream; an interval of 1.5 expected periods or more is a gap.",
+    )
+    max_jitter_percent: float = Field(
+        default=10.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Max sample-interval jitter per stream: the intervals' standard deviation, in percent of the "
+            "expected period."
+        ),
+    )
+    allow_frame_reordering: bool = Field(
+        default=False,
+        description="Pass streams flagged for frame reordering (B-frames); false fails frame_reordering_present.",
+    )
     # Session-grain, judging the rig rather than one stream. Here rather than only on the
     # single-session tool because a pipeline run measures sessions too, and a policy it
     # cannot state is a policy it is stuck with.
-    max_sensor_spread_ns: int = Field(default=1_000_000_000, ge=0)
-    max_non_overlap_percent: float = Field(default=5.0, ge=0.0, le=MAX_PERCENT, allow_inf_nan=False)
+    max_sensor_spread_ns: int = Field(
+        default=1_000_000_000,
+        ge=0,
+        description=(
+            "Session grain: max nanoseconds between the session's sensors starting, or stopping, whichever is "
+            "worse. The default is a placeholder; set it from what the rigs actually do."
+        ),
+    )
+    max_non_overlap_percent: float = Field(
+        default=5.0,
+        ge=0.0,
+        le=MAX_PERCENT,
+        allow_inf_nan=False,
+        description="Session grain: max percent of the session during which some sensor was not recording.",
+    )
 
     def to_thresholds(self) -> Thresholds:
         """Convert to the kernel policy object the instruments and store take."""
@@ -187,15 +214,13 @@ class ThresholdsConfig(BaseModel):
         )
 
 
-class DataIntegrityChecksConfig(BaseModel):
+class DataIntegrityChecksConfig(ConfigSection):
     """What the metrics measure and how their results are judged.
 
     Only the knobs ``run_checks`` already takes. This is not the check-declaration
     format that ``data-integrity-design.md`` leaves open, and the name should not be
     read as a position on it.
     """
-
-    model_config = _MODEL_CONFIG
 
     expected_hz: float | None = Field(
         default=None,
@@ -220,12 +245,16 @@ class DataIntegrityChecksConfig(BaseModel):
             "Camera timestamp preference order; each stream is measured on the first one available to it, "
             "and a stream with none of them is recorded as an error. An indexed stream reads only its "
             "mp4-index record. EOF/SOF/MOE require mp4-index; other streams can read pts_ns / "
-            "edited_pts_ns from their container. Add edited_pts_ns to measure "
-            "streams without sensor timestamps on container PTS."
+            "edited_pts_ns from their container. Under the default [eof_ns], a stream with no recorder EOF "
+            "clock (no usable mp4-index row with eof_ns) is an error; use [eof_ns, edited_pts_ns] to measure "
+            "such streams on container PTS instead."
         ),
         examples=[["eof_ns"], ["eof_ns", "edited_pts_ns"]],
     )
-    thresholds: ThresholdsConfig = Field(default_factory=ThresholdsConfig)
+    thresholds: ThresholdsConfig = Field(
+        default_factory=ThresholdsConfig,
+        description="Pass/fail limits; a measurement at or below its limit passes.",
+    )
 
     @field_validator("camera_alignment_fields", mode="before")
     @classmethod
@@ -243,10 +272,8 @@ class DataIntegrityChecksConfig(BaseModel):
         return fields
 
 
-class GpsConfig(BaseModel):
+class GpsConfig(ConfigSection):
     """Check each session's GPS recording (an MCAP topic of ``foxglove.LocationFix``) alongside its cameras."""
-
-    model_config = _MODEL_CONFIG
 
     globs: tuple[str, ...] = Field(
         min_length=1,
@@ -283,23 +310,21 @@ class GpsConfig(BaseModel):
         return globs
 
 
-class DataIntegrityOutputConfig(BaseModel):
+class DataIntegrityOutputConfig(ConfigSection):
     """Where the run's rows land, or nothing at all.
 
     ``store_root`` is optional because the Ray-free ``di`` tool prints a report and may
     persist nothing: ``store_cli.persist_run`` defers its ``lance`` / ``pyarrow`` import
     so a run that asked for no store never loads either, which is what keeps that tool
     usable without them. A pipeline run has no such option -- the store is its only
-    durable output -- so ``pipeline_kind`` requires a non-null value before Ray starts.
+    durable output -- so :class:`DataIntegrityPipelineOutputConfig` requires it.
     """
-
-    model_config = _MODEL_CONFIG
 
     store_root: str | None = Field(
         default=None,
         description=(
-            "Local directory or s3:// prefix the run's rows are written to; null persists "
-            "nothing, which only the Ray-free tool may do."
+            "Local directory or s3:// prefix the run's rows are written to; az:// is not supported. "
+            "Null persists nothing: the di tool then only prints its report."
         ),
         examples=["s3://example-bucket/di_store/"],
     )
@@ -307,9 +332,8 @@ class DataIntegrityOutputConfig(BaseModel):
     @field_validator("store_root")
     @classmethod
     def _validate_store_root(cls, store_root: str | None) -> str | None:
-        # Only the shape is checked here. Whether a null is *allowed* depends on which
-        # executor is about to run, which this model cannot see -- both share one
-        # ``kind`` -- so that lives in pipeline_kind instead.
+        # Only the shape is checked here. Whether a null is *allowed* depends on the
+        # executor, so the pipeline's subclass requires the root by its type instead.
         if store_root is None:
             return None
         # The store is written last, so a root that cannot be written must fail before
@@ -336,7 +360,7 @@ class DataIntegrityOutputConfig(BaseModel):
         return str(Path(value).expanduser())
 
 
-class DataIntegrityExecutionConfig(BaseModel):
+class DataIntegrityExecutionConfig(ConfigSection):
     """Credentials and concurrency: nothing here changes a stored verdict.
 
     The three credential fields are named individually rather than folded into one
@@ -349,11 +373,30 @@ class DataIntegrityExecutionConfig(BaseModel):
     lists its session and then measures it, so listing is not separately schedulable.
     """
 
-    model_config = _MODEL_CONFIG
-
-    s3_profile_name: str | None = Field(default=None, min_length=1)
-    azure_profile_name: str = Field(default="default", min_length=1)
-    endpoint_url: str | None = Field(default=None, min_length=1)
+    s3_profile_name: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "AWS named profile for every s3:// read and the store; null uses boto3's default credential "
+            "chain. An AWS profile, not a Curator storage profile."
+        ),
+    )
+    azure_profile_name: str = Field(
+        default="default",
+        min_length=1,
+        description=(
+            "Profile in the Azure credentials file (COSMOS_AZURE_PROFILE_PATH, default "
+            "/dev/shm/azure_creds_file) for az:// sessions and streams."
+        ),
+    )
+    endpoint_url: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "S3 endpoint override for S3-compatible storage; null falls back to AWS_ENDPOINT_URL_S3 or "
+            "AWS_ENDPOINT_URL, then the AWS default."
+        ),
+    )
     # One task per session, each decoding its streams in sequence on one CPU, so this
     # is how many sessions are in flight at once. A plain default rather than one
     # derived from the live cluster: the helpers that would size it are private to the
@@ -361,7 +404,7 @@ class DataIntegrityExecutionConfig(BaseModel):
     session_concurrency: int = Field(
         default=8,
         ge=1,
-        description="Concurrent session-measurement tasks.",
+        description="Concurrent session-measurement tasks. Pipeline runs only.",
     )
     # The other axis: streams in flight *within* one session. The Ray path leaves this
     # at 1 and parallelises across sessions instead, because a session is its unit of
@@ -370,19 +413,37 @@ class DataIntegrityExecutionConfig(BaseModel):
     stream_concurrency: int = Field(
         default=1,
         ge=1,
-        description="Streams measured concurrently within one session; 1 keeps them on the calling thread.",
+        description=(
+            "Streams the di tool measures concurrently within its session; 1 keeps them on the calling "
+            "thread. A pipeline run measures each session's streams in sequence and runs sessions "
+            "concurrently instead."
+        ),
     )
-    # Attempts per stream when the failure looks like a transport hiccup. Retried in the
-    # worker rather than by Ray: nothing escapes the map function, so Ray's own map retry
-    # never sees a failure here. Honoured by both executors, so one config cannot mean
-    # three attempts under Ray and one under `di`; what exhausting them *means* does
-    # differ, because only a pipeline run asks for unreachable streams to be raised
-    # rather than reported -- see session_runner.InfrastructureError.
-    stream_attempts: int = Field(default=3, ge=1)
-    # Sessions per driver-side append. Bounds how much row payload the driver holds at
-    # once, and how many Lance fragments a run leaves behind.
-    append_batch_size: int = Field(default=512, ge=1)
-    progress: bool = False
+    # Retried in the worker rather than by Ray: nothing escapes the map function, so Ray's
+    # own map retry never sees a failure here. Honoured by both executors, so one config
+    # cannot mean three attempts under Ray and one under `di`; what exhausting them
+    # *means* does differ, because only a pipeline run asks for unreachable streams to be
+    # raised rather than reported -- see session_runner.InfrastructureError.
+    stream_attempts: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            "Attempts per stream when a read fails with a transient transport error, such as a timeout or "
+            "a reset connection; other failures are not retried."
+        ),
+    )
+    append_batch_size: int = Field(
+        default=512,
+        ge=1,
+        description=(
+            "Sessions per driver-side store append, bounding the row payload the driver holds at once and "
+            "the Lance fragments a run leaves behind. Pipeline runs only."
+        ),
+    )
+    progress: bool = Field(
+        default=False,
+        description="Show Ray Data progress bars. Pipeline runs only; di has its own --progress flag.",
+    )
     no_progress_timeout_s: float = Field(
         default=2 * 60 * 60,
         description=(
@@ -411,142 +472,59 @@ class DataIntegrityExecutionConfig(BaseModel):
         return timeout_s
 
 
-class ResolvedDataIntegrityConfig(BaseModel):
-    """Canonical v1 execution contract for Curator Next ``data-integrity``."""
+class ResolvedDataIntegrityConfig(RecipeConfig):
+    """Canonical v1 contract for Curator Next ``data-integrity``, as the Ray-free ``di`` tool reads it.
 
-    model_config = _MODEL_CONFIG
+    The pipeline reads the same files through :class:`DataIntegrityPipelineConfig`,
+    which differs only in requiring a store.
+    """
 
     schema_version: SchemaVersion
     kind: DataIntegrityKind
-    input: DataIntegrityInputConfig
+    input: DataIntegrityInputConfig = Field(
+        description=(
+            "Sessions to check: any combination of sessions, session_list_uri and session_roots, at least "
+            "one of them non-empty. Their union is deduplicated, a session nested inside another is measured "
+            "as part of it, and an expansion yielding zero sessions is an error. The single-session di tool "
+            "takes only sessions, with exactly one entry."
+        ),
+    )
     checks: DataIntegrityChecksConfig = Field(default_factory=DataIntegrityChecksConfig)
     # Defaulted now that ``store_root`` is optional, so a ``di`` config that only wants a
     # report on stdout need not carry an ``output`` block at all. A pipeline config still
-    # must name a store; ``pipeline_kind`` enforces that rather than this model.
+    # must name a store, which DataIntegrityPipelineConfig requires.
     output: DataIntegrityOutputConfig = Field(default_factory=DataIntegrityOutputConfig)
     execution: DataIntegrityExecutionConfig = Field(default_factory=DataIntegrityExecutionConfig)
     gps: GpsConfig | None = Field(
         default=None,
-        description="Also check each session's GPS recording; null checks cameras only.",
+        description=(
+            "Also check each session's GPS recording; null checks cameras only. To check GPS, set e.g. "
+            "gps: {globs: [recorder-*/gps.mcap]}, or --set 'gps={globs: [recorder-*/gps.mcap]}'. A session "
+            "with cameras but no matching GPS file errors."
+        ),
     )
 
 
-_TEMPLATE_BASE: dict[str, Any] = {
-    "schema_version": 1,
-    "kind": KIND_NAME,
-    "input": {"sessions": ["s3://example-bucket/clips/0a1b2c/"]},
-    "output": {"store_root": "s3://example-bucket/di_store/"},
-}
-_TEMPLATE = ResolvedDataIntegrityConfig.model_validate(_TEMPLATE_BASE).model_dump(mode="json")
-_TEMPLATE_PREAMBLE = """\
-# All supported settings and their defaults are shown. Unchanged settings may be removed.
-# `input` accepts any combination of `sessions`, `session_list_uri` and `session_roots`;
-# at least one must be non-empty, and an expansion yielding zero sessions is an error.
-# The single-session `di` tool takes only `sessions`, with exactly one entry.
-# `output.store_root` must be a local directory or an s3:// prefix; az:// is not supported.
-# It may be null only for `di`, which then prints its report without persisting anything;
-# a pipeline run requires it, since the store is the only thing such a run leaves behind.
-# `checks.camera_alignment_fields` defaults to [eof_ns]: a stream with no recorder EOF clock
-# (no usable mp4-index row with eof_ns) is recorded as an error.
-# Use [eof_ns, edited_pts_ns] to measure such streams on container PTS instead.
-# `gps` is null (cameras only). To check GPS, set e.g. `gps: {globs: [recorder-*/gps.mcap]}`,
-# or `--set 'gps={globs: [recorder-*/gps.mcap]}'` (a dotted `gps.globs` cannot descend into null).
-# A session with cameras but no matching GPS file errors.
-"""
+class DataIntegrityPipelineOutputConfig(DataIntegrityOutputConfig):
+    """The pipeline's output, whose store is required: the committed rows are a run's whole output."""
 
-
-def require_store_root(config: ResolvedDataIntegrityConfig) -> str:
-    """Return the store root, rejecting the null only the Ray-free ``di`` tool may have.
-
-    ``output.store_root`` is optional in the model because both executors share one
-    ``kind``, leaving no discriminator a field validator could key on. A pipeline run has
-    no report to fall back on -- the committed rows are its entire output -- so a null
-    there would measure a whole dataset and record none of it.
-
-    Lives here rather than in ``pipeline_kind`` because ``pipeline.run_config`` needs it
-    too: ``python -m ...pipeline`` reaches the run without going through the kind, and
-    the narrowed return type is what lets the run treat the root as a plain ``str``.
-    """
-    if config.output.store_root is None:
-        msg = "output.store_root is required for a pipeline run; it is the run's only durable output"
-        raise ValueError(msg)
-    return config.output.store_root
-
-
-def load_config_data(config_path: str | Path) -> dict[str, Any]:
-    """Load a JSON/YAML config as a top-level mapping."""
-    path = Path(config_path)
-    if not path.exists():
-        msg = f"Pipeline config file not found: {path}"
-        raise FileNotFoundError(msg)
-    try:
-        with path.open(encoding="utf-8") as config_file:
-            loaded = yaml.safe_load(config_file) if path.suffix.lower() in _YAML_SUFFIXES else json.load(config_file)
-    except (json.JSONDecodeError, yaml.YAMLError) as exc:
-        msg = f"Failed to parse config {path}: {exc}"
-        raise ValueError(msg) from exc
-    if not isinstance(loaded, dict):
-        msg = f"Config file must contain a mapping at the top level, got {type(loaded).__name__}: {path}"
-        raise TypeError(msg)
-    return cast("dict[str, Any]", loaded)
-
-
-def resolve_config(
-    config_path: str | Path,
-    *,
-    overrides: Sequence[str] = (),
-) -> ResolvedDataIntegrityConfig:
-    """Load, override, and validate one config file."""
-    return resolve_config_data(load_config_data(config_path), overrides=overrides)
-
-
-def resolve_config_data(
-    raw_data: Mapping[str, Any],
-    *,
-    overrides: Sequence[str] = (),
-) -> ResolvedDataIntegrityConfig:
-    """Apply dotted YAML-valued overrides and return canonical typed config."""
-    data = copy.deepcopy(dict(raw_data))
-    apply_dotted_overrides(data, overrides)
-    return ResolvedDataIntegrityConfig.model_validate(data)
-
-
-def resolved_config_to_json(config: ResolvedDataIntegrityConfig, *, indent: int = 2) -> str:
-    """Render canonical resolved JSON."""
-    return json.dumps(config.model_dump(mode="json"), indent=indent, ensure_ascii=False) + "\n"
-
-
-def config_schema_json(*, indent: int = 2) -> str:
-    """Return JSON Schema for v1 configs."""
-    return json.dumps(ResolvedDataIntegrityConfig.model_json_schema(), indent=indent, ensure_ascii=False) + "\n"
-
-
-def config_template() -> dict[str, Any]:
-    """Return a complete editable config template with every default."""
-    return copy.deepcopy(_TEMPLATE)
-
-
-def config_template_yaml() -> str:
-    """Render the complete template as annotated YAML."""
-    return _TEMPLATE_PREAMBLE + yaml.safe_dump(config_template(), sort_keys=False)
-
-
-def config_template_payload() -> dict[str, Any]:
-    """Return structured template metadata for agents."""
-    return {
-        "kind": KIND_NAME,
-        "description": (
-            "Measure data-integrity metrics across many sessions with Ray Data and persist "
-            "the measurements and verdicts into one Lance store root."
+    store_root: str = Field(
+        description=(
+            "Local directory or s3:// prefix the run's rows are written to; az:// is not supported. "
+            "Required, since the store is the only thing a pipeline run leaves behind."
         ),
-        "required_fields": [
-            {"path": "schema_version", "example": 1},
-            {"path": "kind", "example": KIND_NAME},
-            {
-                "path": "input.sessions|input.session_list_uri|input.session_roots",
-                "example": ["s3://example-bucket/clips/0a1b2c/"],
-            },
-            {"path": "output.store_root", "example": "s3://example-bucket/di_store/"},
-        ],
-        "config": config_template(),
-    }
+        examples=["s3://example-bucket/di_store/"],
+    )
+
+
+class DataIntegrityPipelineConfig(ResolvedDataIntegrityConfig):
+    """The ``data-integrity`` pipeline's config: the shared contract with a required store.
+
+    Both executors share one ``kind``, so the store requirement cannot key on a
+    discriminator; the pipeline resolves its configs with this model instead. A null
+    store would measure a whole dataset and record none of it, so the schema,
+    ``pipeline validate``, ``pipeline render``, and the run all refuse one, while the
+    ``di`` tool still accepts the same file through ``ResolvedDataIntegrityConfig``.
+    """
+
+    output: DataIntegrityPipelineOutputConfig

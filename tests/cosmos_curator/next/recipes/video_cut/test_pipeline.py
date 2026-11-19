@@ -18,7 +18,7 @@ import pytest
 from cosmos_curator.next.core.run_report import RUN_PHASES
 from cosmos_curator.next.recipes.video_cut import pipeline, transnetv2
 from cosmos_curator.next.recipes.video_cut.bindings import resolve_bindings
-from cosmos_curator.next.recipes.video_cut.config import ResolvedVideoCutConfig, resolve_config_data
+from cosmos_curator.next.recipes.video_cut.config import ResolvedVideoCutConfig
 from cosmos_curator.next.recipes.video_cut.contracts import SPAN_SCHEMA, make_source_id, source_result
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
 from tests.cosmos_curator.next.append.helpers import replace_ray, select, stage_results
@@ -67,7 +67,7 @@ def test_completed_transnetv2_plans_publish_without_weights(
     """A fresh driver publishes completed plans without inference prerequisites."""
     settings = config.model_dump(mode="json")
     settings["split"] = {"method": "transnetv2"}
-    config = resolve_config_data(settings)
+    config = ResolvedVideoCutConfig.resolve_data(settings)
     bindings = resolve_bindings(config)
     assert config.input.uris is not None
     attempt = select(bindings, discover_items(config))

@@ -1,74 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Lazy generic CLI adapter for visual Cosmos-Embed1 enrichment."""
+"""Pipeline kind for visual Cosmos-Embed1 enrichment."""
 
-from collections.abc import Sequence
-from pathlib import Path
-
-from cosmos_curator.next.core.pipeline_kind import PipelineKind, PipelinePreset, PipelineRunOutput, PreparedPipelineRun
-
-
-def _template_yaml() -> str:
-    from cosmos_curator.next.recipes.video_embed.config import config_template_yaml  # noqa: PLC0415
-
-    return config_template_yaml()
+from cosmos_curator.next.core.config_kind import ConfigPipelineKind, ConfigTemplate
+from cosmos_curator.next.core.pipeline_kind import PipelineRunOutput
+from cosmos_curator.next.recipes.video_embed.config import ResolvedVideoEmbedConfig
 
 
-def _template_payload() -> dict[str, object]:
-    from cosmos_curator.next.recipes.video_embed.config import config_template_payload  # noqa: PLC0415
+def _run(config: ResolvedVideoEmbedConfig) -> PipelineRunOutput:
+    from cosmos_curator.next.enrichment.execution import summary_message  # noqa: PLC0415
+    from cosmos_curator.next.recipes.video_embed.pipeline import run_config  # noqa: PLC0415
 
-    return config_template_payload()
-
-
-def _validate(config: Path, overrides: Sequence[str]) -> dict[str, object]:
-    from cosmos_curator.next.recipes.video_embed.config import resolve_config  # noqa: PLC0415
-
-    resolve_config(config, overrides=overrides)
-    return {"ok": True}
+    summary = run_config(config)
+    return PipelineRunOutput(json_payload=summary, message=summary_message("video-embed", summary))
 
 
-def _render(config: Path, overrides: Sequence[str]) -> str:
-    from cosmos_curator.next.recipes.video_embed.config import (  # noqa: PLC0415
-        resolve_config,
-        resolved_config_to_json,
-    )
-
-    return resolved_config_to_json(resolve_config(config, overrides=overrides))
-
-
-def _schema_json() -> str:
-    from cosmos_curator.next.recipes.video_embed.config import config_schema_json  # noqa: PLC0415
-
-    return config_schema_json()
-
-
-def _list_presets() -> list[PipelinePreset]:
-    return []
-
-
-def _prepare_run(config: Path, *, set_overrides: list[str]) -> PreparedPipelineRun:
-    from cosmos_curator.next.recipes.video_embed.config import resolve_config  # noqa: PLC0415
-
-    resolved = resolve_config(config, overrides=set_overrides)
-
-    def run() -> PipelineRunOutput:
-        from cosmos_curator.next.enrichment.execution import summary_message  # noqa: PLC0415
-        from cosmos_curator.next.recipes.video_embed.pipeline import run_config  # noqa: PLC0415
-
-        summary = run_config(resolved)
-        return PipelineRunOutput(json_payload=summary, message=summary_message("video-embed", summary))
-
-    return run
-
-
-VIDEO_EMBED_KIND = PipelineKind(
-    name="video-embed",
-    template_yaml=_template_yaml,
-    template_payload=_template_payload,
-    validate=_validate,
-    render=_render,
-    schema_json=_schema_json,
-    list_presets=_list_presets,
-    prepare_run=_prepare_run,
+PIPELINE_KIND = ConfigPipelineKind(
+    model=ResolvedVideoEmbedConfig,
+    template=ConfigTemplate(
+        description="Embed transcoded clips with Cosmos-Embed1 and atomically enrich their Lance rows.",
+        example={"input": {"media_root": "s3://example-bucket/curated/videos"}},
+    ),
+    run=_run,
 )

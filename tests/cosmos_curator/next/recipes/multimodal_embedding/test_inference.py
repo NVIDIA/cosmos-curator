@@ -28,7 +28,7 @@ from ray.data import ActorPoolStrategy
 from cosmos_curator.core.utils import environment
 from cosmos_curator.next.core.ray_autoscaling import ReleasePendingDownloadActors
 from cosmos_curator.next.recipes.multimodal_embedding import inference
-from cosmos_curator.next.recipes.multimodal_embedding.config import resolve_config_data
+from cosmos_curator.next.recipes.multimodal_embedding.config import ResolvedMultimodalEmbeddingConfig
 from cosmos_curator.next.recipes.multimodal_embedding.contracts import (
     embedding_contract_digest,
     resolve_model,
@@ -417,7 +417,7 @@ def test_ray_mapping_separates_io_and_gpu_resources(
     decode_concurrency: int | Literal["auto"],
 ) -> None:
     """IO reservations stay separate from a GPU pool bounded by pending work."""
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -564,7 +564,7 @@ def test_ray_production_plan_preserves_episode_vectors(
         _source(second, episode_id="b"),
         _source(tmp_path / "unsupported.mp4", episode_id="long", duration_ns=120_000_000_000),
     ]
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",

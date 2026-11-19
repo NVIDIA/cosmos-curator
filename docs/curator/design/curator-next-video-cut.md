@@ -318,8 +318,9 @@ output:
 Output paths default to `<media_root>/lance` and `<media_root>/staging/video-cut`, with overrides through
 `output.spans_lance_uri` and `output.staging_root_uri`.
 
-Defaults are ten-second spans at ten-second strides, retaining tails of at least two seconds. The generated template
-and schema describe the remaining settings. Config validation and rendering perform no source discovery.
+Defaults are ten-second spans at ten-second strides, retaining tails of at least two seconds.
+`cosmos-curator pipeline schema video-cut` describes the settings for each cutting method.
+Config validation and rendering perform no source discovery.
 
 Outputs may use S3 or local/shared paths accessible to every Ray process. Workers require FFprobe.
 

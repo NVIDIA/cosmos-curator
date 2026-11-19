@@ -1,5 +1,43 @@
 # Changelog
 
+## Latest
+
+### Breaking Changes
+
+- Derive Curator Next pipeline kinds from recipe config models. `PipelineKind` is now a protocol
+  rather than a dataclass of callbacks, and each recipe exports its kind as `PIPELINE_KIND` instead
+  of a name such as `VIDEO_CUT_KIND`. `PipelinePreset`, `make_mp4_pipeline_kind`, and each recipe's
+  config helpers, such as `resolve_config`, `resolved_config_to_json`, `config_schema_json`, and
+  `config_template_yaml`, are removed. Existing config files still work. To migrate a recipe that
+  lives outside this repository, follow
+  [Configuration and CLI](cosmos_curator/next/AGENTS.md#configuration-and-cli); video-cut's
+  [`pipeline_kind.py`](cosmos_curator/next/recipes/video_cut/pipeline_kind.py) is the short example.
+  - Subclass `RecipeConfig` for the top-level config and `ConfigSection` for nested sections.
+    `schema_version` and `kind` are single-value `Literal` fields with no default.
+  - Replace `resolve_config(path, overrides=...)` with `Model.resolve(path, overrides=...)`, and
+    `resolve_config_data(mapping)` with `Model.resolve_data(mapping)`.
+  - Build `PIPELINE_KIND` with `ConfigPipelineKind` from the model, a `ConfigTemplate` whose
+    example is the smallest runnable config, and a `run` function that imports the pipeline lazily.
+  - Register the kind in `BUILTIN_PIPELINE_KINDS` as a `"module:PIPELINE_KIND"` string.
+    `PipelineKindRegistry` now takes these references and imports a module only when its kind is
+    selected.
+  - For an MP4 indexing variant, subclass `Mp4IndexRunConfig` with its own `kind` literal.
+- Remove `cosmos-curator pipeline presets list` and `presets show`. No Curator Next recipe defined
+  presets. Legacy `video_split` configs still accept preset references, and `render` shows the
+  expanded values.
+
+### Changed
+
+- `pipeline template` prints a small editable example for each Curator Next recipe. Use
+  `pipeline schema` to discover settings and `pipeline render` to save a config with all
+  resolved values pinned. The YAML and `template --json` use the same public field names.
+- `template --json` derives required inputs from the model and includes recipe-specific hints for
+  alternatives and runtime inputs. For `video-caption`, the required `model` section accepts
+  `{}` to use the default variant.
+- The `mp4-index` example uses a session and camera layout the default indexer can identify.
+  The `data-integrity` example allows container presentation timestamps for cameras without
+  an MP4 index. Omitting the clock setting from a config still selects recorded EOF timestamps.
+
 ## [2.10.0]
 
 ### Released

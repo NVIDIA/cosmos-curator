@@ -44,10 +44,7 @@ from cosmos_curator.next.legacy.caption_fragment_recovery.workspace import (
     resolve_workspace,
     workspace_manifest_exists,
 )
-from cosmos_curator.next.recipes.multimodal_embedding.config import (
-    ResolvedMultimodalEmbeddingConfig,
-    resolve_config,
-)
+from cosmos_curator.next.recipes.multimodal_embedding.config import ResolvedMultimodalEmbeddingConfig
 from cosmos_curator.next.recipes.multimodal_embedding.contracts import (
     CameraEmbeddingPlan,
     EmbeddingRunPlan,
@@ -91,11 +88,8 @@ def _terminal_counts(dataset: lance.LanceDataset, attempt: CaptionAttempt, metad
     return {"terminal_counts": counts, "error_codes": errors}
 
 
-def run_config(config: ResolvedMultimodalEmbeddingConfig) -> dict[str, Any]:  # noqa: C901 -- finite selection, staging and publication
+def run_config(config: ResolvedMultimodalEmbeddingConfig) -> dict[str, Any]:
     """Embed selected camera videos with one pipeline and one result commit."""
-    if config.selection.retry_errors:
-        msg = "selection.retry_errors is not supported yet. To recompute published errors, use a new output.result_key."
-        raise ValueError(msg)
     uri, profile = config.input.episodes_lance_uri, config.execution.storage_profile
     storage_options = get_lance_storage_options(uri, profile_name=profile)
     dataset = lance.dataset(uri, storage_options=storage_options)
@@ -249,7 +243,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("config", help="Path to a JSON/YAML multimodal-embedding config")
     parser.add_argument("--set", dest="overrides", action="append", default=[], metavar="PATH=VALUE")
     args = parser.parse_args(argv)
-    run_config(resolve_config(args.config, overrides=args.overrides))
+    run_config(ResolvedMultimodalEmbeddingConfig.resolve(args.config, overrides=args.overrides))
     return 0
 
 

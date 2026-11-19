@@ -136,18 +136,28 @@ produce one run. Everything it composes is public, though — see [Persistence](
 
 ### How config-backed recipes run today
 
-A recipe registers a `PipelineKind` (`cosmos_curator/next/core/pipeline_kind.py`) by adding
-it to the `BUILTIN_PIPELINE_KINDS` registry in
-[builtin_pipeline_kinds.py](../../../cosmos_curator/pipelines/builtin_pipeline_kinds.py)
-— one import and one tuple entry, in one file. `PipelineKindRegistry` indexes kinds by name
-and rejects duplicates, and both CLI entry points resolve a kind through it.
+A recipe registers its kind by adding one `module:attribute` reference to the
+`BUILTIN_PIPELINE_KINDS` registry in
+[builtin_pipeline_kinds.py](../../../cosmos_curator/pipelines/builtin_pipeline_kinds.py) — for
+this recipe, `cosmos_curator.next.recipes.data_integrity.pipeline_kind:PIPELINE_KIND`.
+`PipelineKindRegistry` (`cosmos_curator/next/core/pipeline_kind.py`) imports a kind's module
+only when that kind is selected and checks that the kind declares the name it is registered
+under, and both CLI entry points resolve a kind through it.
 
-`PipelineKind` is a frozen dataclass of a name plus seven callables, all of them reachable.
-`pipeline template` / `validate` / `render` / `schema` call the first five, `pipeline presets
-list` calls `list_presets` on every registered kind, and `prepare_run` is the run path:
-`pipeline_runtime.main` reads the config's `kind`, fetches that kind, calls
-`prepare_run(config, set_overrides=...)` for a deferred `PreparedPipelineRun`, and invokes it
-to get a `PipelineRunOutput` carrying a JSON payload and a one-line message.
+A kind is a name plus six operations: `template_yaml`, `template_payload`, `validate`,
+`render`, `schema_json` and `prepare_run`. Next recipes build theirs with `ConfigPipelineKind`
+(`cosmos_curator/next/core/config_kind.py`), which derives all of them from the recipe's
+config model. The name comes from its `kind` literal. The template prints the recipe's
+validated example, the schema documents the settings, and rendering a config expands its
+defaults. The recipe supplies the model, the example inputs, and a `run` function.
+Every rule a run needs lives in the model, and
+`validate`, `render` and `prepare_run` all resolve the config through it, so they refuse the
+same configs; that is why this recipe's model is `DataIntegrityPipelineConfig` (see [Config
+Contract](#config-contract)). `pipeline template` / `validate` / `render` / `schema` call the
+first five, and `prepare_run` is the run path: `pipeline_runtime.main` reads the config's
+`kind`, fetches that kind, calls `prepare_run(config, set_overrides=...)` for a deferred
+`PreparedPipelineRun`, and invokes it to get a `PipelineRunOutput` carrying a JSON payload
+and a one-line message.
 
 The `kind` string is matched exactly — `load_pipeline_kind_name` returns it verbatim and the
 registry looks it up unchanged — so hyphen and underscore are different kinds rather than two
@@ -182,11 +192,10 @@ output is store rows.
 
 The recipe lives beside the DI code it drives, under
 `cosmos_curator/next/recipes/data_integrity/`. The original, now removed `video-split` provided
-the precedent: a Ray Data pipeline under `next/` whose `pipeline_kind.py` deferred every
-import so the CLI stayed Ray-free, with `run_config(resolved) -> dict` as the shape
-`prepare_run` wrapped. It refused an input selection that realized nothing rather than
-publishing an empty result — the same rule this recipe applies to an empty session
-expansion.
+the precedent: a Ray Data pipeline under `next/` whose `pipeline_kind.py` imported Ray only to
+run, so the CLI stayed Ray-free, with `run_config(resolved) -> dict` as the shape the run
+wrapped. It refused an input selection that realized nothing rather than publishing an empty
+result — the same rule this recipe applies to an empty session expansion.
 
 The Ray conventions are already in `next/core/ray_runtime.py`: `ensure_ray_initialized`,
 `configure_ray_data_progress` and `configure_ray_data_stability`, called in that order at the
@@ -204,7 +213,7 @@ schema_version: 1
 kind: data-integrity
 
 input:
-  sessions: []              # explicit session paths
+  sessions: [s3://example-bucket/clips/0a1b2c/]  # explicit session paths
   session_list_uri: null    # file of session paths: one per line, or a JSON array
   session_roots: []         # dataset roots to expand into session paths
   session_depth: 1          # prefix levels below each root that name a session
@@ -233,6 +242,7 @@ execution:                  # all fields optional; shown with defaults
   azure_profile_name: default
   endpoint_url: null
   session_concurrency: 8      # concurrent session-measurement tasks
+  stream_concurrency: 1       # streams di measures at once; a pipeline task measures them in sequence
   stream_attempts: 3          # attempts per stream when the failure looks transient
   append_batch_size: 512      # sessions per driver-side append
   progress: false             # Ray Data progress bars
@@ -243,6 +253,13 @@ gps:                        # optional; omit (or null) to check cameras only
   topic: /gps               # MCAP topic holding foxglove.LocationFix messages
   expected_hz: 1.0          # fix rate the rate, gap and jitter checks are judged against
 ```
+
+`cosmos-curator pipeline template data-integrity` checks cameras in `input.sessions` and
+writes to `output.store_root`. Its clock preference is `[eof_ns, edited_pts_ns]`, so a
+first run can measure ordinary MP4s using container presentation times without building an
+index. To require recorded EOF timestamps, supply `input.mp4_index_uri` and use
+`[eof_ns]`, the model default. Add the `gps` block to check GPS files as well.
+`cosmos-curator pipeline schema data-integrity` documents every setting.
 
 `execution.no_progress_timeout_s` widens Ray Data's own 30-minute window, which is far too
 short here: one task measures a session's streams in sequence, emitting nothing until the
@@ -321,6 +338,14 @@ difference has to be handled.
 unauthenticated store, so the config rejects one while resolving — because the store is
 written last, and a typo should not cost a whole session. Both entry points share that one
 check, in `DataIntegrityOutputConfig`. Reading *sessions* from `az://` is unaffected.
+
+A null `store_root` is valid on `ResolvedDataIntegrityConfig`, because `di` shares this `kind`
+and may report without persisting. A pipeline run may not, and one `kind` gives a field
+validator nothing to tell the two apart by, so the pipeline resolves its configs with
+`DataIntegrityPipelineConfig`, the same model with `output.store_root` required. The schema,
+`pipeline validate`, `pipeline render`, and `run-pipeline` all refuse a null root before Ray
+starts, and so does a run started through `python -m ...pipeline`, which resolves with the
+same model.
 
 ### Input Contract
 
@@ -850,7 +875,7 @@ grades one.
 A run that covered its input returns `{"run_id", "sessions", "streams", "unreadable",
 "unreachable", "unlisted_sessions", "empty_sessions", "failed_metrics",
 "failed_session_metrics", "store_root"}`, which
-the kind's `prepare_run` wraps in a `PipelineRunOutput` — the dict as `json_payload`, plus a
+the kind's `run` wraps in a `PipelineRunOutput` — the dict as `json_payload`, plus a
 one-line `message` naming the run id, the stream count and the findings. Findings are counted
 there, never encoded in the exit status. `unreachable` and `unlisted_sessions` are always zero
 in that payload, since a run reaching it has none; when they are not, the same counts arrive
@@ -864,18 +889,18 @@ New, under `cosmos_curator/next/recipes/data_integrity/`:
 
 | File | Contents |
 | --- | --- |
-| `config.py` | Pydantic models (frozen, strict, `extra="forbid"`), `kind: data-integrity`, `load_config` / `resolve_config` with dotted overrides |
+| `config.py` | Strict, frozen Pydantic models for `kind: data-integrity`. Field descriptions in `ResolvedDataIntegrityConfig` and its sections supply the schema. `DataIntegrityPipelineConfig` requires a store root for pipeline runs. The `di` tool can use the base model without a store. Both accept dotted overrides through `.resolve` and `.resolve_data`. |
 | `sessions.py` | `expand_sessions(input_config, *, execution)` for the three input forms, over the shared child-prefix listers |
 | `processing.py` | `check_session(record, *, config, run_id, created_at) -> dict`, the Ray UDF, over `discover_session(session_path, *, config) -> list[str]`; nothing raises, and every outcome is a column |
 | `pipeline.py` | driver `run_config(config) -> dict` plus an argparse `main()`, and `IncompleteRunError`; the only module that imports Ray |
-| `pipeline_kind.py` | `DATA_INTEGRITY_KIND = PipelineKind(name="data-integrity", ...)`, all seven callables, `list_presets` returning `[]`; every import deferred into its callable (`noqa: PLC0415`) and `_prepare_run` resolving the config before returning the closure, mirroring `video_split/pipeline_kind.py` |
+| `pipeline_kind.py` | `PIPELINE_KIND = ConfigPipelineKind(...)`: the `DataIntegrityPipelineConfig` model, the template's example inputs, and a `_run` that imports the pipeline lazily (`noqa: PLC0415`) and builds the run message; template, validation, rendering and schema are derived from the model, and `prepare_run` resolves the config before returning the run |
 
 Modified: `store.py` (the two renames above), `session_runner.py` (`_run_one_stream` promoted
 to `run_one_stream`, plus `max_attempts`, `raise_infrastructure_errors`, `InfrastructureError`
 and `is_infrastructure_error`), `store_schema.py` (the `tool` comment at `:155`,
 one word), `core/utils/storage/s3_client.py` and `storage_utils.py` (the two hoisted listers),
 `next/recipes/multimodal_split/discovery.py` (repointed at them), and
-`pipelines/builtin_pipeline_kinds.py` (one import, one tuple entry). The two
+`pipelines/builtin_pipeline_kinds.py` (one `module:attribute` entry). The two
 composition-root tests that pin the registered names —
 `tests/cosmos_curator/pipelines/test_builtin_pipeline_kinds.py` and
 `test_pipeline_app.py`, which spells the same list into an error message — change with it.
@@ -1008,19 +1033,19 @@ Under `tests/cosmos_curator/next/recipes/data_integrity/`:
 
 | Test | Asserts |
 | --- | --- |
-| `test_config.py` | resolution, dotted overrides, template completeness, and the rejections: an empty input block, an `az://` or bucketless store root, a deeper `session_depth`, the underscored kind |
+| `test_config.py` | resolution, dotted overrides, the pipeline model's required store root, and the rejections: an empty input block, an `az://` or bucketless store root, a deeper `session_depth`, the underscored kind |
 | `test_sessions.py` | all three input forms, S3 roots against a fake lister; empty expansion raises; overlapping roots and repeated entries collapse to distinct sessions; a nested session is dropped while a session merely sharing a name prefix is not |
 | `test_processing.py` | a session yields a row per stream it holds, plus five measurement and five evaluation rows for each readable one, and its own `session.lance` row with two session measurements and two session verdicts; a failing session metric is counted in `failed_session_metrics`; an unreadable stream yields a stream row carrying `error` without costing its siblings; an empty session yields counters, a session row and `SKIPPED` session rows, but no stream row; an unlistable session is reported as `listing_error` rather than raised, persisting its `session.lance` row with `error` set and nothing beneath it; a mode-`000` video -- a real read failure under a listing that succeeds, not an injected exception -- is counted as *unreachable*, since the open raises `PermissionError`, and so leaves no stream row; committed through the real Lance store, a complete run that fails a three-camera session on a late camera followed by a rerun that cannot reach it rolls up `ERROR` rather than `PASS`, keeps the rerun's per-stream rows, and a later complete run restores `FAIL` with every run's session row kept; every record carries every column, at one type |
 | `test_pipeline.py` | local Ray over two sessions with one corrupt file: exit 0, exactly one committed `run_id`, each session's `session_path` present on its own rows, findings persisted, and the coverage counters zero; a third session path nested inside one of them is measured once, under the session enclosing it; a stale session path alongside good ones raises `IncompleteRunError` *after* the good sessions are committed and readable; a run where nothing could be listed commits nothing; an unreachable stream under sessions that all list cleanly raises `IncompleteRunError` while leaving the store's row count and the run row's `num_streams` unchanged, and records `num_unreachable` on that session's row; a session holding no streams is counted without failing the run; a failing session metric reaches the store and is counted in the run's `failed_session_metrics`; a run that measured nothing names every cause it had rather than the first, over both a mixed run and the message itself; an unwritable store root fails the run |
-| `test_pipeline_kind.py` | the kind's seven callables, and a subprocess guard that registering it imports neither Ray nor Lance |
+| `test_pipeline_kind.py` | The example permits container timestamps on unindexed cameras. The schema and config operations require a pipeline store root. The run message reports findings while allowing the run to succeed. |
 | `test_store.py` (extend) | a caller can assemble a run from the public builders, `append_rows` and `commit_run` |
 | `test_session_runner.py` (extend) | `max_attempts` defaults to one attempt, retries a transport error, and never retries a malformed file or a missing path; an interrupt cuts the backoff short instead of waiting it out; and, under `raise_infrastructure_errors`, an unreachable stream raises with its source and cause while a genuinely missing or corrupt one still gets a verdict |
 
-Plus the registered-name tuples in `test_builtin_pipeline_kinds.py` and `test_pipeline_app.py`,
-which spell the same list into an error message. Upstream,
-`test_importing_composition_root_defers_config_and_runtime_modules` already pins that
-registering a kind does not drag its config and runtime modules into the CLI's import graph,
-which is what keeps the Ray-free guard true from the other side.
+In `test_builtin_pipeline_kinds.py`, `test_every_recipe_kind_is_registered` checks the registry against
+the recipe exports on disk. The CLI uses the registered names in its help and unknown-kind errors.
+`test_importing_composition_root_pulls_in_no_third_party_dependency` covers lazy imports.
+`test_next_kind_templates_are_runnable_and_documented` validates each printed template, and
+`test_config_operations_load_only_client_packages` checks the host dependency boundary.
 
 The boundary is this recipe's own seams. `run_checks`, the instruments and the evaluators
 are already covered by the kernel and recipe suites and are not re-tested here.

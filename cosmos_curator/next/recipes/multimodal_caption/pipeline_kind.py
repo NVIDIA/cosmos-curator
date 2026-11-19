@@ -1,79 +1,38 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Config-backed pipeline kind for ``multimodal-caption``."""
+"""Pipeline kind for ``multimodal-caption``."""
 
-from collections.abc import Sequence
-from pathlib import Path
-
-from cosmos_curator.next.core.pipeline_kind import PipelineKind, PipelinePreset, PipelineRunOutput, PreparedPipelineRun
-
-
-def _template_yaml() -> str:
-    from cosmos_curator.next.recipes.multimodal_caption.config import config_template_yaml  # noqa: PLC0415
-
-    return config_template_yaml()
+from cosmos_curator.next.core.config_kind import ConfigPipelineKind, ConfigTemplate
+from cosmos_curator.next.core.pipeline_kind import PipelineRunOutput
+from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
 
 
-def _template_payload() -> dict[str, object]:
-    from cosmos_curator.next.recipes.multimodal_caption.config import config_template_payload  # noqa: PLC0415
+def _run(config: ResolvedMultimodalCaptionConfig) -> PipelineRunOutput:
+    from cosmos_curator.next.recipes.multimodal_caption.pipeline import run_config  # noqa: PLC0415
 
-    return config_template_payload()
-
-
-def _validate(config: Path, overrides: Sequence[str]) -> dict[str, object]:
-    from cosmos_curator.next.recipes.multimodal_caption.config import resolve_config  # noqa: PLC0415
-
-    resolve_config(config, overrides=overrides)
-    return {"ok": True}
-
-
-def _render(config: Path, overrides: Sequence[str]) -> str:
-    from cosmos_curator.next.recipes.multimodal_caption.config import (  # noqa: PLC0415
-        resolve_config,
-        resolved_config_to_json,
+    summary = run_config(config)
+    return PipelineRunOutput(
+        json_payload=summary,
+        message=(
+            f"multimodal-caption: {summary['published_fragments']} fragment(s) published, "
+            f"{summary['skipped_complete_fragments']} complete fragment(s) skipped"
+        ),
     )
 
-    return resolved_config_to_json(resolve_config(config, overrides=overrides))
 
-
-def _schema_json() -> str:
-    from cosmos_curator.next.recipes.multimodal_caption.config import config_schema_json  # noqa: PLC0415
-
-    return config_schema_json()
-
-
-def _list_presets() -> list[PipelinePreset]:
-    return []
-
-
-def _prepare_run(config: Path, *, set_overrides: list[str]) -> PreparedPipelineRun:
-    from cosmos_curator.next.recipes.multimodal_caption.config import resolve_config  # noqa: PLC0415
-
-    resolved = resolve_config(config, overrides=set_overrides)
-
-    def run() -> PipelineRunOutput:
-        from cosmos_curator.next.recipes.multimodal_caption.pipeline import run_config  # noqa: PLC0415
-
-        summary = run_config(resolved)
-        return PipelineRunOutput(
-            json_payload=summary,
-            message=(
-                f"multimodal-caption: {summary['published_fragments']} fragment(s) published, "
-                f"{summary['skipped_complete_fragments']} complete fragment(s) skipped"
-            ),
-        )
-
-    return run
-
-
-MULTIMODAL_CAPTION_KIND = PipelineKind(
-    name="multimodal-caption",
-    template_yaml=_template_yaml,
-    template_payload=_template_payload,
-    validate=_validate,
-    render=_render,
-    schema_json=_schema_json,
-    list_presets=_list_presets,
-    prepare_run=_prepare_run,
+PIPELINE_KIND = ConfigPipelineKind(
+    model=ResolvedMultimodalCaptionConfig,
+    template=ConfigTemplate(
+        description=(
+            "Caption one explicitly selected complete camera MP4 per canonical episode, optionally augmented with "
+            "Ego-trajectory context."
+        ),
+        example={
+            "input": {"episodes_lance_uri": "s3://example-bucket/curated/multimodal-split/episodes.lance"},
+            "context": {"variant": "video_only", "camera_key": "front_wide"},
+            "inference": {"prompt": {"mode": "default"}},
+        },
+    ),
+    run=_run,
 )

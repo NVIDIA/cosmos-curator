@@ -13,116 +13,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lazy CLI registration, config resolution, and execution for ``multimodal-split``."""
+"""Pipeline kind for planning AV sessions and creating complete multimodal episodes."""
 
-from collections.abc import Sequence
-from pathlib import Path
-from typing import Any
-
-from cosmos_curator.next.core.pipeline_kind import PipelineKind, PipelinePreset, PipelineRunOutput, PreparedPipelineRun
+from cosmos_curator.next.core.config_kind import ConfigPipelineKind, ConfigTemplate
+from cosmos_curator.next.core.pipeline_kind import PipelineRunOutput
+from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 
 
-def _template_yaml() -> str:
-    from cosmos_curator.next.recipes.multimodal_split.config import config_template_yaml  # noqa: PLC0415
+def _run(config: ResolvedMultimodalSplitConfig) -> PipelineRunOutput:
+    from cosmos_curator.next.recipes.multimodal_split.pipeline import run_config  # noqa: PLC0415
 
-    return config_template_yaml()
-
-
-def _template_payload() -> dict[str, Any]:
-    import yaml  # noqa: PLC0415
-
-    return {
-        "kind": "multimodal-split",
-        "description": "Plan AV sessions and independently create complete multimodal episodes.",
-        "required_fields": [
-            {"path": "schema_version", "example": 1},
-            {"path": "kind", "example": "multimodal-split"},
-            {"path": "input.input_path_prefix", "example": "s3://example-bucket/recordings"},
-            {"path": "input.mp4_index_uri", "example": "s3://example-bucket/mp4-index/manifest.lance"},
-            {
-                "path": "sensors",
-                "example": {
-                    "front": {"sensor_type": "camera", "uri_pattern": "*/camera_front.mp4"},
-                    "ego": {"sensor_type": "egotrajectory", "uri_pattern": "*/egotrajectory.mcap"},
-                    "imu": {"sensor_type": "imu", "uri_pattern": "*/imu.mcap"},
-                    "gps": {
-                        "sensor_type": "gps",
-                        "uri_pattern": "*/gps.mcap",
-                        "sampling": "interpolate",
-                    },
-                },
-            },
-            {"path": "output.path", "example": "s3://example-bucket/media"},
-        ],
-        "config": yaml.safe_load(_template_yaml()),
-    }
-
-
-def _validate(config: Path, overrides: Sequence[str]) -> dict[str, object]:
-    from cosmos_curator.next.recipes.multimodal_split.config import resolve_config  # noqa: PLC0415
-
-    resolve_config(config, overrides=list(overrides))
-    return {"ok": True}
-
-
-def _render(config: Path, overrides: Sequence[str]) -> str:
-    import json  # noqa: PLC0415
-
-    from cosmos_curator.next.recipes.multimodal_split.config import resolve_config  # noqa: PLC0415
-
-    resolved = resolve_config(config, overrides=list(overrides))
-    return json.dumps(resolved.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n"
-
-
-def _schema_json() -> str:
-    import json  # noqa: PLC0415
-
-    from cosmos_curator.next.recipes.multimodal_split.config import (  # noqa: PLC0415
-        ResolvedMultimodalSplitConfig,
+    summary = run_config(config)
+    return PipelineRunOutput(
+        json_payload=summary,
+        message=(
+            f"multimodal-split: published {summary['episodes_newly_published']} new episode(s), "
+            f"recorded terminal data errors for {summary['episodes_dropped']} episode(s), and wrote "
+            f"{summary['camera_clips_written']} camera clip(s) and "
+            f"{summary['sensor_clips_written']} sensor clip(s) from {summary['sessions']} session(s) to "
+            f"{summary['episodes_lance_uri']} at Lance v{summary['episodes_lance_version']}, with "
+            f"{summary['failures']} failure(s)."
+        ),
     )
 
-    return json.dumps(ResolvedMultimodalSplitConfig.model_json_schema(), indent=2, ensure_ascii=False) + "\n"
 
-
-def _list_presets() -> list[PipelinePreset]:
-    return []
-
-
-def _prepare_run(
-    config: Path,
-    *,
-    set_overrides: list[str],
-) -> PreparedPipelineRun:
-    from cosmos_curator.next.recipes.multimodal_split.config import resolve_config  # noqa: PLC0415
-
-    resolved = resolve_config(config, overrides=set_overrides)
-
-    def run() -> PipelineRunOutput:
-        from cosmos_curator.next.recipes.multimodal_split.pipeline import run_config  # noqa: PLC0415
-
-        summary = run_config(resolved)
-        return PipelineRunOutput(
-            json_payload=summary,
-            message=(
-                f"multimodal-split: published {summary['episodes_newly_published']} new episode(s), "
-                f"recorded terminal data errors for {summary['episodes_dropped']} episode(s), and wrote "
-                f"{summary['camera_clips_written']} camera clip(s) and "
-                f"{summary['sensor_clips_written']} sensor clip(s) from {summary['sessions']} session(s) to "
-                f"{summary['episodes_lance_uri']} at Lance v{summary['episodes_lance_version']}, with "
-                f"{summary['failures']} failure(s)."
-            ),
-        )
-
-    return run
-
-
-MULTIMODAL_SPLIT_KIND = PipelineKind(
-    name="multimodal-split",
-    template_yaml=_template_yaml,
-    template_payload=_template_payload,
-    validate=_validate,
-    render=_render,
-    schema_json=_schema_json,
-    list_presets=_list_presets,
-    prepare_run=_prepare_run,
+PIPELINE_KIND = ConfigPipelineKind(
+    model=ResolvedMultimodalSplitConfig,
+    template=ConfigTemplate(
+        description="Plan AV sessions and independently create complete multimodal episodes.",
+        example={
+            "input": {
+                "input_path_prefix": "s3://example-bucket/recordings",
+                "mp4_index_uri": "s3://example-bucket/mp4-index/manifest.lance",
+            },
+            "sensors": {"front": {"sensor_type": "camera", "uri_pattern": "*/camera_front.mp4"}},
+            "output": {"path": "s3://example-bucket/media"},
+        },
+    ),
+    run=_run,
 )

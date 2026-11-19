@@ -1,15 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the multimodal-caption pipeline-kind adapter."""
+"""Tests for the multimodal-caption pipeline kind."""
 
+import json
 from pathlib import Path
 
-from cosmos_curator.next.recipes.multimodal_caption.pipeline_kind import MULTIMODAL_CAPTION_KIND
+import pytest
+
+from cosmos_curator.next.recipes.multimodal_caption import pipeline
+from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
+from cosmos_curator.next.recipes.multimodal_caption.pipeline_kind import PIPELINE_KIND
 
 
-def test_pipeline_kind_validates_and_renders_public_config(tmp_path: Path) -> None:
-    """The lightweight adapter exposes the public config operations."""
+def test_pipeline_kind_validates_renders_and_runs_public_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The kind exposes the public config operations and hands the resolved config to the pipeline."""
     config = tmp_path / "caption.yaml"
     config.write_text(
         f"""schema_version: 1
@@ -28,9 +35,25 @@ output:
         encoding="utf-8",
     )
 
-    assert MULTIMODAL_CAPTION_KIND.validate(config, ()) == {"ok": True}
-    assert '"kind": "multimodal-caption"' in MULTIMODAL_CAPTION_KIND.render(config, ())
+    assert PIPELINE_KIND.validate(config, ()) == {"ok": True}
+    rendered = json.loads(PIPELINE_KIND.render(config, ("output.tag_camera_key=true",)))
+    assert rendered["kind"] == "multimodal-caption"
+    assert rendered["output"]["tag_camera_key"] is True
     assert {
         "path": "context.camera_key",
         "example": "front_wide",
-    } in MULTIMODAL_CAPTION_KIND.template_payload()["required_fields"]
+    } in PIPELINE_KIND.template_payload()["required_fields"]
+
+    seen: list[ResolvedMultimodalCaptionConfig] = []
+    summary = {"published_fragments": 2, "skipped_complete_fragments": 1}
+
+    def run(resolved: ResolvedMultimodalCaptionConfig) -> dict[str, object]:
+        seen.append(resolved)
+        return summary
+
+    monkeypatch.setattr(pipeline, "run_config", run)
+    output = PIPELINE_KIND.prepare_run(config, set_overrides=["execution.inference_batch_size=4"])()
+
+    assert output.json_payload == summary
+    assert output.message == "multimodal-caption: 2 fragment(s) published, 1 complete fragment(s) skipped"
+    assert seen == [ResolvedMultimodalCaptionConfig.resolve(config, overrides=["execution.inference_batch_size=4"])]

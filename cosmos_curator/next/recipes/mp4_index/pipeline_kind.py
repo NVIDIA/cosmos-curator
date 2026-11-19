@@ -13,65 +13,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lazy CLI adapters for MP4 indexing recipes."""
+"""Pipeline kind for MP4 metadata and frame-index extraction."""
 
-from collections.abc import Sequence
-from importlib import import_module
-from pathlib import Path
-from typing import cast
-
-from cosmos_curator.next.core.pipeline_kind import PipelineKind, PipelinePreset, PipelineRunOutput, PreparedPipelineRun
+from cosmos_curator.next.core.config_kind import ConfigPipelineKind, ConfigTemplate
+from cosmos_curator.next.core.pipeline_kind import PipelineRunOutput
+from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 
 
-def make_mp4_pipeline_kind(*, name: str, config_module: str, pipeline_module: str) -> PipelineKind:
-    """Bind MP4 config callbacks and a deferred runtime without importing either at registration."""
+def _run(config: ResolvedMp4IndexConfig) -> PipelineRunOutput:
+    from cosmos_curator.next.recipes.mp4_index.pipeline import run_config  # noqa: PLC0415
 
-    def template_yaml() -> str:
-        return cast("str", import_module(config_module).config_template_yaml())
-
-    def template_payload() -> dict[str, object]:
-        return cast("dict[str, object]", import_module(config_module).config_template_payload())
-
-    def validate(config: Path, overrides: Sequence[str]) -> dict[str, object]:
-        import_module(config_module).resolve_config(config, overrides=overrides)
-        return {"ok": True}
-
-    def render(config: Path, overrides: Sequence[str]) -> str:
-        module = import_module(config_module)
-        return cast("str", module.resolved_config_to_json(module.resolve_config(config, overrides=overrides)))
-
-    def schema_json() -> str:
-        return cast("str", import_module(config_module).config_schema_json())
-
-    def list_presets() -> list[PipelinePreset]:
-        return []
-
-    def prepare_run(config: Path, *, set_overrides: list[str]) -> PreparedPipelineRun:
-        resolved = import_module(config_module).resolve_config(config, overrides=set_overrides)
-
-        def run() -> PipelineRunOutput:
-            summary = cast("dict[str, object]", import_module(pipeline_module).run_config(resolved))
-            return PipelineRunOutput(
-                json_payload=summary,
-                message=f"{name}: {summary['videos_extracted']} video(s) indexed, {summary['videos_failed']} error(s)",
-            )
-
-        return run
-
-    return PipelineKind(
-        name=name,
-        template_yaml=template_yaml,
-        template_payload=template_payload,
-        validate=validate,
-        render=render,
-        schema_json=schema_json,
-        list_presets=list_presets,
-        prepare_run=prepare_run,
+    summary = run_config(config)
+    return PipelineRunOutput(
+        json_payload=summary,
+        message=f"mp4-index: {summary['videos_extracted']} video(s) indexed, {summary['videos_failed']} error(s)",
     )
 
 
-MP4_INDEX_KIND = make_mp4_pipeline_kind(
-    name="mp4-index",
-    config_module="cosmos_curator.next.recipes.mp4_index.config",
-    pipeline_module="cosmos_curator.next.recipes.mp4_index.pipeline",
+PIPELINE_KIND = ConfigPipelineKind(
+    model=ResolvedMp4IndexConfig,
+    template=ConfigTemplate(
+        description=(
+            "Discover source video files, write one index artifact (metadata, frame index, moov/moof) per "
+            "fragmented or non-fragmented MP4, reusing a current artifact, and publish per-video summaries "
+            "and artifact locations to Lance."
+        ),
+        example={
+            "input": {
+                "uris": ["s3://example-bucket/raw/session-01/unit-00/front.mp4"],
+                "container_kind": "nonfragmented",
+            },
+            "output": {"path": "s3://example-bucket/mp4-index"},
+        },
+        required=("input.uris|input.path_prefix+input.globs",),
+    ),
+    run=_run,
 )

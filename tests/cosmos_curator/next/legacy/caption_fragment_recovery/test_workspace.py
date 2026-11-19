@@ -23,12 +23,12 @@ from cosmos_curator.next.legacy.caption_fragment_recovery.workspace import (
     resolve_workspace,
     workspace_manifest_exists,
 )
-from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig, resolve_config_data
+from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig
 from cosmos_curator.next.recipes.video_caption.contracts import CaptionModelSpec, normalized_caption_contract
 
 
 def _config(media_root: Path, staging_root: Path | str) -> ResolvedVideoCaptionConfig:
-    return resolve_config_data(
+    return ResolvedVideoCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-caption",

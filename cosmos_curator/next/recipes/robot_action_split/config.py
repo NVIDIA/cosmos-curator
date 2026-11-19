@@ -15,21 +15,16 @@
 
 """Typed config and deterministic resolution for Curator Next ``robot-action-split``."""
 
-import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Literal, Self
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.next.append.config import AppendExecutionConfig
-from cosmos_curator.next.core.config import apply_dotted_overrides
-from cosmos_curator.next.recipes.robot_action_split.contracts import ACTION_CONTRACT_VERSION, MEDIA_CONTRACT_VERSION
+from cosmos_curator.next.core.config import ConfigSection, RecipeConfig
+from cosmos_curator.next.recipes.robot_action_split.identities import ACTION_CONTRACT_VERSION, MEDIA_CONTRACT_VERSION
 from cosmos_curator.next.utils.uris import normalize_s3_uri
-
-_YAML_SUFFIXES = frozenset({".yaml", ".yml"})
-_MODEL_CONFIG = ConfigDict(frozen=True, strict=True, extra="forbid")
 
 RobotActionSplitKind = Literal["robot-action-split"]
 SchemaVersion = Literal[1]
@@ -39,10 +34,8 @@ ActionFormat = Literal["bin", "pickle"]
 _NO_PROGRESS_TIMEOUT_DISABLED = -1.0
 
 
-class RobotActionSplitInputConfig(BaseModel):
+class RobotActionSplitInputConfig(ConfigSection):
     """Source dataset roots and dataset identity."""
-
-    model_config = _MODEL_CONFIG
 
     uris: tuple[str, ...] = Field(
         min_length=1,
@@ -52,7 +45,11 @@ class RobotActionSplitInputConfig(BaseModel):
     )
     source_dataset: str = Field(
         min_length=1,
-        description="Registered dataset name; selects the ActionBinarySpec for .bin serialization.",
+        description=(
+            "Dataset name, recorded on every clip and in its action ID. With output.action_format bin it must be "
+            "registered in cosmos_curator/next/media/action_binary.py, which selects its ActionBinarySpec for .bin "
+            "serialization; set output.action_format: pickle otherwise."
+        ),
         examples=["my_dataset_name"],
     )
     limit: int | None = Field(
@@ -78,10 +75,8 @@ class RobotActionSplitInputConfig(BaseModel):
     )
 
 
-class SpanFilterConfig(BaseModel):
+class SpanFilterConfig(ConfigSection):
     """Subtask span filter and per-episode dedup settings."""
-
-    model_config = _MODEL_CONFIG
 
     min_duration_s: float = Field(default=4.0, gt=0.0, description="Drop spans shorter than this.")
     max_duration_s: float | None = Field(default=20.0, description="Drop spans longer than this. null = no cap.")
@@ -126,14 +121,16 @@ class SpanFilterConfig(BaseModel):
     )
 
 
-class RobotActionSplitOutputConfig(BaseModel):
+class RobotActionSplitOutputConfig(ConfigSection):
     """Durable output locations and format settings."""
-
-    model_config = _MODEL_CONFIG
 
     media_root: str = Field(
         min_length=1,
-        description="Root for clip MP4s, action payloads, and JSON sidecars.",
+        description=(
+            "Root for clip MP4s, action payloads, and JSON sidecars. lance_uri defaults to "
+            "<media_root>/lance/clips.lance and staging_root_uri to <media_root>/staging/robot-action-split; set "
+            "either to override it."
+        ),
         examples=["s3://example-bucket/robot_clips/"],
     )
     lance_uri: str = Field(
@@ -212,6 +209,15 @@ class RobotActionSplitExecutionConfig(AppendExecutionConfig):
     while ``rows_per_fragment`` counts clip rows.
     """
 
+    storage_profile: str = Field(
+        default="default",
+        min_length=1,
+        description=(
+            "Credential profile for the clip table, the staging root, and the clip, action, and sidecar payloads. "
+            "input.storage_profile, which reads the source datasets, defaults to it; set that when the sources live "
+            "in a different object store than the outputs."
+        ),
+    )
     rows_per_checkpoint: int = Field(
         default=8,
         ge=1,
@@ -272,16 +278,19 @@ class RobotActionSplitExecutionConfig(AppendExecutionConfig):
         return value
 
 
-class ResolvedRobotActionSplitConfig(BaseModel):
+class ResolvedRobotActionSplitConfig(RecipeConfig):
     """Canonical v1 execution contract for Curator Next ``robot-action-split``."""
-
-    model_config = _MODEL_CONFIG
 
     schema_version: SchemaVersion
     kind: RobotActionSplitKind
     input: RobotActionSplitInputConfig
     split: SpanFilterConfig = Field(default_factory=SpanFilterConfig)
-    output: RobotActionSplitOutputConfig
+    output: RobotActionSplitOutputConfig = Field(
+        description=(
+            "Clip media and the Lance clip table. The table is bound to the split settings, input.source_dataset, "
+            "media_root, action_format, and video_bitrate: changing any of them needs a new lance_uri."
+        )
+    )
     execution: RobotActionSplitExecutionConfig = Field(default_factory=RobotActionSplitExecutionConfig)
 
     @model_validator(mode="before")
@@ -347,42 +356,3 @@ class ResolvedRobotActionSplitConfig(BaseModel):
             "split": self.split.model_dump(mode="json"),
             "media_root": self.output.media_root,
         }
-
-
-def load_config(config_path: str | Path) -> ResolvedRobotActionSplitConfig:
-    """Load and validate a ``robot-action-split`` config file."""
-    path = Path(config_path)
-    if not path.exists():
-        msg = f"Config file not found: {path}"
-        raise FileNotFoundError(msg)
-    with path.open(encoding="utf-8") as f:
-        raw = yaml.safe_load(f) if path.suffix.lower() in _YAML_SUFFIXES else json.load(f)
-    return ResolvedRobotActionSplitConfig.model_validate(raw)
-
-
-def resolve_config(
-    config_path: str | Path,
-    overrides: tuple[str, ...] | list[str] = (),
-) -> ResolvedRobotActionSplitConfig:
-    """Load a config file and apply ``--set`` overrides before validation.
-
-    Each override has the form ``"path.to.key=value"`` where *value* is
-    parsed with ``yaml.safe_load`` so numeric and boolean literals are
-    converted to native types automatically.
-
-    Example::
-
-        resolve_config("config.yaml", overrides=["split.min_duration_s=3.0"])
-    """
-    path = Path(config_path)
-    if not path.exists():
-        msg = f"Config file not found: {path}"
-        raise FileNotFoundError(msg)
-    with path.open(encoding="utf-8") as f:
-        loaded: object = yaml.safe_load(f) if path.suffix.lower() in _YAML_SUFFIXES else json.load(f)
-    if not isinstance(loaded, dict):
-        msg = f"Config file must contain a mapping at the top level, got {type(loaded).__name__}: {path}"
-        raise TypeError(msg)
-    raw: dict[str, Any] = loaded
-    apply_dotted_overrides(raw, overrides)
-    return ResolvedRobotActionSplitConfig.model_validate(raw)

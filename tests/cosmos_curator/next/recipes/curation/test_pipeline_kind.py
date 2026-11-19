@@ -13,30 +13,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the ``curate`` pipeline-kind adapter's promises to its callers.
+"""Tests for the ``curate`` pipeline kind's promises to its callers.
 
 ``prepare_run`` resolves the config NOW and imports the runtime LATER. Both
 halves are contracts rather than optimizations: resolving eagerly is what lets
 the generic runtime tell a config fault from a run fault by where it arose, and
-deferring the runtime import is what keeps lance, ray and cuml off the path of a
-plain ``--help``.
+deferring the runtime import is what keeps lance, ray and cuml off the path of
+``pipeline template`` and ``pipeline validate``.
 
-The template and the payload are pinned here because they are the adapter's
-promises to a human and to a script respectively, and neither has another
-surface that would notice it drifting.
+The schema documents the selection rules and the run payload reports their outcome.
 """
 
+import json
 import pathlib
 
 import pytest
 import yaml
 
 from cosmos_curator.next.recipes.curation.pipeline import CurateResult, MergeStats
-from cosmos_curator.next.recipes.curation.pipeline_kind import CURATE_KIND, _run_message, _run_payload
-
-from .conftest import RunChild
-
-_RUNTIME_MODULE = "cosmos_curator.next.recipes.curation.pipeline"
+from cosmos_curator.next.recipes.curation.pipeline_kind import PIPELINE_KIND, _run_message, _run_payload
 
 
 def _write_config(directory: pathlib.Path, **overrides: object) -> pathlib.Path:
@@ -62,42 +57,26 @@ def test_a_bad_config_fails_at_prepare_time_rather_than_at_run_time(tmp_path: pa
     config_path = _write_config(tmp_path, dedup_eps=0.0)
 
     with pytest.raises(ValueError, match="dedup_eps"):
-        CURATE_KIND.prepare_run(config_path, set_overrides=[])
+        PIPELINE_KIND.prepare_run(config_path, set_overrides=[])
 
 
-def test_preparing_a_run_does_not_import_the_curate_runtime(tmp_path: pathlib.Path, run_child: RunChild) -> None:
-    """``prepare_run`` returns without importing the module that holds lance and ray.
+def test_the_template_inherits_the_weights_and_the_schema_explains_their_identity() -> None:
+    """Changing the fusion weights changes the rule a table version was selected under."""
+    weights = json.loads(PIPELINE_KIND.schema_json())["properties"]["weights"]
 
-    Probed in a subprocess because this test session has already imported the
-    runtime module for the other curation tests, which would make an in-process
-    assertion unfailable. ``run_child`` owns anchoring that child to this checkout.
-    """
-    config_path = _write_config(tmp_path)
-    probe = (
-        "import pathlib, sys;"
-        "from cosmos_curator.next.recipes.curation.pipeline_kind import CURATE_KIND;"
-        f"CURATE_KIND.prepare_run(pathlib.Path({str(config_path)!r}), set_overrides=[]);"
-        f"print({_RUNTIME_MODULE!r} in sys.modules)"
-    )
-
-    result = run_child(probe)
-
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "False"
+    assert "weights" not in PIPELINE_KIND.template_config()
+    assert "are not comparable" in weights["description"]
+    assert "under review" in weights["description"]
 
 
-def test_the_shipped_template_is_accepted_by_validate(tmp_path: pathlib.Path) -> None:
-    """``template`` emits a config that ``validate`` accepts.
-
-    The documented launch path is template, then edit, then validate, so a
-    template that cannot survive its own next step breaks the first thing an
-    operator does. The template is a hand-written string, which is what makes
-    this reachable at all.
-    """
-    config_path = tmp_path / "curate.yaml"
-    config_path.write_text(CURATE_KIND.template_yaml(), encoding="utf-8")
-
-    assert CURATE_KIND.validate(config_path, []) == {"ok": True}
+def test_the_example_target_is_optional() -> None:
+    """Showing a target count in the example leaves it optional for tools."""
+    assert "target" in PIPELINE_KIND.template_config()
+    assert [field["path"] for field in PIPELINE_KIND.template_payload()["required_fields"]] == [
+        "schema_version",
+        "kind",
+        "clips_lance_uri",
+    ]
 
 
 def _result(**overrides: object) -> CurateResult:

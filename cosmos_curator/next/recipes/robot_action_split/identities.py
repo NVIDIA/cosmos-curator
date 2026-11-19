@@ -15,8 +15,21 @@
 
 """Stable SHA-256 identifiers for ``robot-action-split`` entities."""
 
-from cosmos_curator.next.recipes.robot_action_split.contracts import ACTION_CONTRACT_VERSION, MEDIA_CONTRACT_VERSION
 from cosmos_curator.next.utils.identity import canonical_digest
+
+# Defined here rather than in contracts, so the config model, which binds both into the
+# clip table's split contract, imports neither pyarrow nor the storage stack.
+
+# Versions the generated MP4 byte contract and its matching clip identity.
+# Bump when non-configurable cut semantics change such that the same span_group_id
+# would produce different MP4 bytes (e.g. smart-cut -> full-reencode switch).
+# Metadata-only Lance or sidecar field changes do not move this version.
+MEDIA_CONTRACT_VERSION = 1
+
+# Bump when the action binary format or field layout changes in a way that would
+# produce different bytes for the same span/dataset (e.g. ACT2 header version bump,
+# field reordering, or dtype change).
+ACTION_CONTRACT_VERSION = 1
 
 
 def make_source_id(dataset_root_uri: str) -> str:

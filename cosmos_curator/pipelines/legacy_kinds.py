@@ -22,11 +22,29 @@ also makes their eventual removal explicit: delete this module and its two
 registry entries along with the ``ray_data`` tree.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
-from cosmos_curator.next.core.pipeline_kind import PipelineKind, PipelinePreset, PipelineRunOutput, PreparedPipelineRun
+from cosmos_curator.next.core.pipeline_kind import PipelineRunOutput, PreparedPipelineRun
+
+
+class _RunPreparer(Protocol):
+    def __call__(self, config: Path, *, set_overrides: Sequence[str]) -> PreparedPipelineRun: ...
+
+
+@dataclass(frozen=True)
+class _LegacyPipelineKind:
+    """A ``PipelineKind`` assembled from per-operation callbacks."""
+
+    name: str
+    template_yaml: Callable[[], str]
+    template_payload: Callable[[], dict[str, object]]
+    validate: Callable[[Path, Sequence[str]], dict[str, object]]
+    render: Callable[[Path, Sequence[str]], str]
+    schema_json: Callable[[], str]
+    prepare_run: _RunPreparer
 
 
 def _video_split_template_yaml() -> str:
@@ -67,24 +85,10 @@ def _video_split_schema_json() -> str:
     return user_video_split_schema_json()
 
 
-def _video_split_list_presets() -> list[PipelinePreset]:
-    from cosmos_curator.pipelines.ray_data.video_split.config import list_video_split_presets  # noqa: PLC0415
-
-    return [
-        {
-            "section": preset["section"],
-            "name": preset["name"],
-            "qualified_name": preset["qualified_name"],
-            "fragment": preset["fragment"],
-        }
-        for preset in list_video_split_presets()
-    ]
-
-
 def _video_split_prepare_run(
     config: Path,
     *,
-    set_overrides: list[str],
+    set_overrides: Sequence[str],
 ) -> PreparedPipelineRun:
     from cosmos_curator.pipelines.ray_data.video_split.config import resolve_video_split_config  # noqa: PLC0415
 
@@ -140,14 +144,10 @@ def _caption_judge_schema_json() -> str:
     return user_caption_judge_schema_json()
 
 
-def _caption_judge_list_presets() -> list[PipelinePreset]:
-    return []
-
-
 def _caption_judge_prepare_run(
     config: Path,
     *,
-    set_overrides: list[str],
+    set_overrides: Sequence[str],
 ) -> PreparedPipelineRun:
     from cosmos_curator.pipelines.ray_data.caption_judge.config import resolve_caption_judge_config  # noqa: PLC0415
 
@@ -180,24 +180,22 @@ def _caption_judge_prepare_run(
     return run
 
 
-VIDEO_SPLIT_LEGACY_KIND = PipelineKind(
+VIDEO_SPLIT_LEGACY_KIND = _LegacyPipelineKind(
     name="video_split",
     template_yaml=_video_split_template_yaml,
     template_payload=_video_split_template_payload,
     validate=_video_split_validate,
     render=_video_split_render,
     schema_json=_video_split_schema_json,
-    list_presets=_video_split_list_presets,
     prepare_run=_video_split_prepare_run,
 )
 
-CAPTION_JUDGE_KIND = PipelineKind(
+CAPTION_JUDGE_KIND = _LegacyPipelineKind(
     name="caption_judge",
     template_yaml=_caption_judge_template_yaml,
     template_payload=_caption_judge_template_payload,
     validate=_caption_judge_validate,
     render=_caption_judge_render,
     schema_json=_caption_judge_schema_json,
-    list_presets=_caption_judge_list_presets,
     prepare_run=_caption_judge_prepare_run,
 )

@@ -45,7 +45,6 @@ from cosmos_curator.next.recipes.curation.config import (
     ModalityWeights,
     SelectionTarget,
     contract_fingerprint,
-    resolve_config,
 )
 from cosmos_curator.next.recipes.curation.fairness import canonicalization_contract
 from cosmos_curator.next.recipes.curation.vectors import BLOCK_DIMS
@@ -370,7 +369,7 @@ class TestConfigEnvelope:
             encoding="utf-8",
         )
 
-        resolved = resolve_config(config_path, overrides=["target.target_fraction=0.25"])
+        resolved = CurateConfig.resolve(config_path, overrides=["target.target_fraction=0.25"])
 
         assert resolved.target.target_fraction == 0.25
 
@@ -388,38 +387,7 @@ class TestConfigEnvelope:
         )
 
         with pytest.raises(ValidationError, match="must sum to 1"):
-            resolve_config(config_path, overrides=["weights.subtask=0.9"])
-
-    def test_a_malformed_file_fails_as_a_value_error_not_as_the_parser_s_own_type(self, tmp_path: Path) -> None:
-        """An unparseable config raises ValueError rather than a yaml or json exception.
-
-        Every surface that presents config faults cleanly catches ValueError, so a
-        parser's own exception type would escape as an unhandled error. The routed
-        CLI path cannot show this -- it parses the file once already, to read
-        ``kind``, and wraps the fault there -- so only a direct caller of this
-        resolver is exposed, which is the path the recipe README documents.
-        """
-        config_path = tmp_path / "curate.yaml"
-        config_path.write_text('clips_lance_uri: "unclosed\n', encoding="utf-8")
-
-        with pytest.raises(ValueError, match="not well-formed"):
-            resolve_config(config_path)
-
-    def test_a_top_level_list_is_a_config_fault_not_a_type_error(self, tmp_path: Path) -> None:
-        """A YAML sequence at the root must surface as ValueError like parser faults."""
-        config_path = tmp_path / "curate.yaml"
-        config_path.write_text("- not a mapping\n", encoding="utf-8")
-
-        with pytest.raises(ValueError, match="mapping at the top level"):
-            resolve_config(config_path)
-
-    def test_a_directory_path_is_a_config_fault_not_is_a_directory_error(self, tmp_path: Path) -> None:
-        """A directory config path must raise ValueError, not IsADirectoryError from open()."""
-        config_dir = tmp_path / "curate.yaml"
-        config_dir.mkdir()
-
-        with pytest.raises(ValueError, match="Config path must be a file"):
-            resolve_config(config_dir)
+            CurateConfig.resolve(config_path, overrides=["weights.subtask=0.9"])
 
 
 class TestRunIdentity:

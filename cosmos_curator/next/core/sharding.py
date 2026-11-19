@@ -30,12 +30,12 @@ document.
 
 from typing import Self
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import Field, model_validator
 
-from cosmos_curator.core.utils.config.pydantic_config import STRICT_CONFIG_MODEL_CONFIG
+from cosmos_curator.next.core.config import ConfigSection
 
 
-class ShardConfig(BaseModel):
+class ShardConfig(ConfigSection):
     """One job's execution scope over a stable work-unit universe.
 
     Both fields are required so the pair is atomic: a half-configured scope would
@@ -52,8 +52,6 @@ class ShardConfig(BaseModel):
         index: Zero-based index of the shard this job owns.
 
     """
-
-    model_config = STRICT_CONFIG_MODEL_CONFIG
 
     count: int = Field(ge=1, description="Total shards the work universe is divided into.")
     index: int = Field(ge=0, description="Zero-based index of the shard this job owns.")

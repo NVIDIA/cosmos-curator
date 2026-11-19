@@ -14,7 +14,7 @@ from cosmos_curator.next.enrichment.inputs import EnrichmentInput, open_enrichme
 from cosmos_curator.next.recipes.video_cut.contracts import SPAN_SCHEMA, make_source_id, make_span_id
 from cosmos_curator.next.recipes.video_transcode import pipeline
 from cosmos_curator.next.recipes.video_transcode.bindings import resolve_bindings
-from cosmos_curator.next.recipes.video_transcode.config import ResolvedVideoTranscodeConfig, resolve_config_data
+from cosmos_curator.next.recipes.video_transcode.config import ResolvedVideoTranscodeConfig
 from cosmos_curator.next.recipes.video_transcode.contracts import make_clip_id
 from tests.cosmos_curator.next.enrichment.conformance import RecipeUnderTest
 
@@ -22,7 +22,7 @@ from tests.cosmos_curator.next.enrichment.conformance import RecipeUnderTest
 @pytest.fixture
 def config(tmp_path: Path) -> ResolvedVideoTranscodeConfig:
     """Use local media and one-span durability for recovery tests."""
-    return resolve_config_data(
+    return ResolvedVideoTranscodeConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-transcode",

@@ -15,7 +15,6 @@
 
 """Validation and file-resolution tests for the direct-``clips.lance`` embedding-recipe config."""
 
-import re
 from pathlib import Path
 
 import pytest
@@ -23,7 +22,7 @@ import yaml
 from pydantic import ValidationError
 
 from cosmos_curator.next.embeddings.schemas import ACTION_DIM
-from cosmos_curator.next.recipes.embeddings.config import _MIN_PCA_SAMPLE_SIZE, Modality, resolve_config
+from cosmos_curator.next.recipes.embeddings.config import _MIN_PCA_SAMPLE_SIZE, EmbeddingPipelineConfig, Modality
 
 from .conftest import DEFAULT_CLIPS_URI, EmbeddingsConfigFactory
 
@@ -232,22 +231,6 @@ def test_action_read_concurrency_equal_to_batch_size_accepted(
     assert cfg.action.read_concurrency == cfg.action.batch_size
 
 
-def test_a_missing_config_file_is_reported_by_path(tmp_path: Path) -> None:
-    """The operator gets the path they typed, not a parser error."""
-    absent = tmp_path / "absent.yaml"
-    with pytest.raises(FileNotFoundError, match=re.escape(f"Config file not found: {absent}")):
-        resolve_config(absent)
-
-
-def test_a_non_mapping_config_is_rejected(tmp_path: Path) -> None:
-    """A YAML list or scalar at the top level fails before Pydantic sees it."""
-    path = tmp_path / "config.yaml"
-    path.write_text("- not-a-mapping\n", encoding="utf-8")
-
-    with pytest.raises(TypeError, match="mapping at the top level"):
-        resolve_config(path)
-
-
 def test_the_wrong_kind_is_rejected(tmp_path: Path) -> None:
     """The discriminator must match, so a misrouted config fails loudly."""
     path = tmp_path / "config.yaml"
@@ -260,7 +243,7 @@ def test_the_wrong_kind_is_rejected(tmp_path: Path) -> None:
     # matching only "kind", would also pass if the field were deleted outright:
     # extra="forbid" echoes the unknown key's name back in the error.
     with pytest.raises(ValidationError, match="Input should be 'embeddings'"):
-        resolve_config(path)
+        EmbeddingPipelineConfig.resolve(path)
 
 
 def test_a_future_schema_version_is_rejected(tmp_path: Path) -> None:
@@ -275,14 +258,14 @@ def test_a_future_schema_version_is_rejected(tmp_path: Path) -> None:
     # "schema_version" would still pass if the field were deleted, because
     # extra="forbid" reports the now-unknown key under that same name.
     with pytest.raises(ValidationError, match="Input should be 1"):
-        resolve_config(path)
+        EmbeddingPipelineConfig.resolve(path)
 
 
 def test_overrides_are_parsed_as_yaml_scalars_not_strings(tmp_path: Path) -> None:
     """The config is strict, so a --set value must arrive as an int, not "2"."""
     path = _write_config(tmp_path)
 
-    resolved = resolve_config(path, overrides=["max_fragments=2"])
+    resolved = EmbeddingPipelineConfig.resolve(path, overrides=["max_fragments=2"])
 
     assert resolved.max_fragments == 2
 
@@ -291,7 +274,7 @@ def test_an_override_may_target_a_nested_key_that_is_absent(tmp_path: Path) -> N
     """Tuning one modality knob must not require its whole block to be written out."""
     path = _write_config(tmp_path)
 
-    resolved = resolve_config(path, overrides=["image.read_concurrency=8"])
+    resolved = EmbeddingPipelineConfig.resolve(path, overrides=["image.read_concurrency=8"])
 
     assert resolved.image.read_concurrency == 8
 
@@ -306,7 +289,7 @@ def test_an_override_is_validated_by_the_same_cross_field_rule_as_a_written_valu
     path = _write_config(tmp_path)
 
     with pytest.raises(ValidationError, match="must not exceed batch_size"):
-        resolve_config(path, overrides=["image.read_concurrency=1000"])
+        EmbeddingPipelineConfig.resolve(path, overrides=["image.read_concurrency=1000"])
 
 
 def test_an_integer_override_satisfies_a_float_field_under_strict_validation(tmp_path: Path) -> None:
@@ -319,7 +302,7 @@ def test_an_integer_override_satisfies_a_float_field_under_strict_validation(tmp
     """
     path = _write_config(tmp_path)
 
-    resolved = resolve_config(path, overrides=["text.num_gpus=0"])
+    resolved = EmbeddingPipelineConfig.resolve(path, overrides=["text.num_gpus=0"])
 
     assert resolved.text.num_gpus == 0.0
 
@@ -330,12 +313,12 @@ def test_malformed_overrides_are_rejected(tmp_path: Path, override: str) -> None
     path = _write_config(tmp_path)
 
     with pytest.raises(ValueError, match="--set override"):
-        resolve_config(path, overrides=[override])
+        EmbeddingPipelineConfig.resolve(path, overrides=[override])
 
 
 def test_the_resolved_config_is_frozen(tmp_path: Path) -> None:
     """The executing contract cannot drift after resolution."""
-    resolved = resolve_config(_write_config(tmp_path))
+    resolved = EmbeddingPipelineConfig.resolve(_write_config(tmp_path))
 
     with pytest.raises(ValidationError, match="frozen"):
         resolved.max_fragments = 3

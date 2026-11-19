@@ -14,7 +14,7 @@ import numpy.typing as npt
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.next.recipes.video_dedup.config import ResolvedVideoDedupConfig, resolve_config_data
+from cosmos_curator.next.recipes.video_dedup.config import ResolvedVideoDedupConfig
 from cosmos_curator.next.recipes.video_dedup.contracts import DedupContract, resolve_contract
 from cosmos_curator.next.recipes.video_embed.contracts import ModelSpec
 from cosmos_curator.next.recipes.video_transcode.contracts import CLIP_SCHEMA
@@ -25,7 +25,7 @@ VARIANT = "224p"
 
 def dedup_config(root: Path, *overrides: str) -> ResolvedVideoDedupConfig:
     """Resolve a CPU config with clusters small enough for a few hundred clips."""
-    return resolve_config_data(
+    return ResolvedVideoDedupConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-dedup",

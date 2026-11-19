@@ -21,7 +21,7 @@ class AppendExecutionConfig(CheckpointedExecutionConfig):
         description=(
             "Maximum work items in a new publication selection; saved selections resume unchanged. None selects "
             "every pending item. A limit publishes in smaller selections and bounds the driver's per-item read "
-            "tasks and workspace manifest."
+            "tasks and workspace manifest; rerun while the summary's remaining_items is nonzero or null."
         ),
     )
     rows_per_fragment: int = Field(default=100_000, ge=1, description="Appended rows per Lance fragment.")

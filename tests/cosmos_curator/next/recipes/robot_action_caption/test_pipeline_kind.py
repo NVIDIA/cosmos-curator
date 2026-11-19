@@ -3,7 +3,7 @@
 
 """The generic-CLI surface, exercised without a GPU, a model, or a clip table.
 
-Every callback on the kind is reachable from ``cosmos-curator pipeline`` before
+Every operation on the kind is reachable from ``cosmos-curator pipeline`` before
 anything is staged, so all of them must work against a config file alone. That is
 what these tests hold: the config operations touch no storage, and the run
 operation is split so that resolution happens when the command is prepared while
@@ -19,7 +19,6 @@ execution waits for the prepared callable.
 and reserves GPUs, none of which the adapter's own behaviour depends on.
 """
 
-import json
 from collections.abc import Callable
 from pathlib import Path
 
@@ -27,13 +26,11 @@ import pytest
 import yaml
 
 from cosmos_curator.next.recipes.robot_action_caption import pipeline
-from cosmos_curator.next.recipes.robot_action_caption.config import (
-    KIND_NAME,
-    ResolvedRobotActionCaptionConfig,
-    resolve_config_data,
-)
+from cosmos_curator.next.recipes.robot_action_caption.config import ResolvedRobotActionCaptionConfig
 from cosmos_curator.next.recipes.robot_action_caption.pipeline import CaptionRunResult
-from cosmos_curator.next.recipes.robot_action_caption.pipeline_kind import ROBOT_ACTION_CAPTION_KIND
+from cosmos_curator.next.recipes.robot_action_caption.pipeline_kind import PIPELINE_KIND
+
+KIND_NAME = "robot-action-caption"
 
 ConfigFile = Callable[[], Path]
 
@@ -95,51 +92,6 @@ def _result(*, published_rows: int, error_rows: int = 3, truncated_rows: int = 4
     )
 
 
-def test_the_kind_is_registered_under_its_config_discriminator() -> None:
-    """The CLI resolves a config's ``kind`` field straight to this adapter."""
-    from cosmos_curator.pipelines.builtin_pipeline_kinds import BUILTIN_PIPELINE_KINDS  # noqa: PLC0415
-
-    assert BUILTIN_PIPELINE_KINDS.get(KIND_NAME) is ROBOT_ACTION_CAPTION_KIND
-
-
-def test_validate_accepts_a_minimal_config(config_file: ConfigFile) -> None:
-    """Validation runs on the config alone, with no table and no weights present."""
-    assert ROBOT_ACTION_CAPTION_KIND.validate(config_file(), ()) == {"ok": True}
-
-
-def test_render_returns_the_resolved_config_as_json(config_file: ConfigFile) -> None:
-    """The rendered form is the canonical config, which is what an operator archives."""
-    rendered = json.loads(ROBOT_ACTION_CAPTION_KIND.render(config_file(), ()))
-
-    assert rendered["kind"] == KIND_NAME
-
-
-def test_render_applies_a_dotted_override(config_file: ConfigFile) -> None:
-    """An override reaches the resolved config, so ``--set`` is not silently dropped."""
-    rendered = json.loads(ROBOT_ACTION_CAPTION_KIND.render(config_file(), ("execution.inference_concurrency=8",)))
-
-    assert rendered["execution"]["inference_concurrency"] == 8
-
-
-def test_the_schema_describes_the_resolved_config_model() -> None:
-    """The published schema is the one the resolver enforces, not a hand-written copy."""
-    assert json.loads(ROBOT_ACTION_CAPTION_KIND.schema_json())["title"] == "ResolvedRobotActionCaptionConfig"
-
-
-def test_the_template_is_itself_a_valid_config() -> None:
-    """The template is offered as a starting point, so it has to resolve unedited."""
-    template = ROBOT_ACTION_CAPTION_KIND.template_payload()["config"]
-
-    assert resolve_config_data(template).kind == KIND_NAME
-
-
-def test_the_template_yaml_parses_back_to_the_template_payload() -> None:
-    """The YAML an operator is handed is the same config the payload advertises."""
-    rendered = yaml.safe_load(ROBOT_ACTION_CAPTION_KIND.template_yaml())
-
-    assert rendered == ROBOT_ACTION_CAPTION_KIND.template_payload()["config"]
-
-
 def test_preparing_a_run_resolves_the_config_without_executing_it(
     config_file: ConfigFile,
     monkeypatch: pytest.MonkeyPatch,
@@ -148,7 +100,7 @@ def test_preparing_a_run_resolves_the_config_without_executing_it(
     calls: list[ResolvedRobotActionCaptionConfig] = []
     monkeypatch.setattr(pipeline, "run_config", lambda config: calls.append(config) or _result(published_rows=7))
 
-    ROBOT_ACTION_CAPTION_KIND.prepare_run(config_file(), set_overrides=[])
+    PIPELINE_KIND.prepare_run(config_file(), set_overrides=[])
 
     assert calls == []
 
@@ -161,7 +113,7 @@ def test_invoking_a_prepared_run_passes_the_resolved_config(
     calls: list[ResolvedRobotActionCaptionConfig] = []
     monkeypatch.setattr(pipeline, "run_config", lambda config: calls.append(config) or _result(published_rows=7))
 
-    ROBOT_ACTION_CAPTION_KIND.prepare_run(config_file(), set_overrides=[])()
+    PIPELINE_KIND.prepare_run(config_file(), set_overrides=[])()
 
     assert [config.kind for config in calls] == [KIND_NAME]
 
@@ -179,7 +131,7 @@ def test_a_published_run_reports_the_rows_the_version_and_the_verdict_counts(
     """
     monkeypatch.setattr(pipeline, "run_config", lambda _config: _result(published_rows=7))
 
-    output = ROBOT_ACTION_CAPTION_KIND.prepare_run(config_file(), set_overrides=[])()
+    output = PIPELINE_KIND.prepare_run(config_file(), set_overrides=[])()
 
     assert output.message == "robot-action-caption: 7 caption row(s) canonical at v2 (3 error, 4 truncated)"
 
@@ -200,7 +152,7 @@ def test_a_run_that_owed_no_work_says_so_while_still_naming_the_version(
         lambda _config: _result(published_rows=0, error_rows=0, truncated_rows=0),
     )
 
-    output = ROBOT_ACTION_CAPTION_KIND.prepare_run(config_file(), set_overrides=[])()
+    output = PIPELINE_KIND.prepare_run(config_file(), set_overrides=[])()
 
     assert output.message == "robot-action-caption: no caption owed at v2"
 
@@ -222,7 +174,7 @@ def test_the_run_payload_is_the_published_fields(
     """
     monkeypatch.setattr(pipeline, "run_config", lambda _config: _result(published_rows=7))
 
-    output = ROBOT_ACTION_CAPTION_KIND.prepare_run(config_file(), set_overrides=[])()
+    output = PIPELINE_KIND.prepare_run(config_file(), set_overrides=[])()
 
     assert output.json_payload == {
         "clips_lance_uri": "/clips.lance",

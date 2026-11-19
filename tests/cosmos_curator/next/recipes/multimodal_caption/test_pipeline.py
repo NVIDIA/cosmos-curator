@@ -15,7 +15,7 @@ import pytest
 from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.legacy.caption_fragment_recovery.bindings import CaptionPublicationBindings
 from cosmos_curator.next.recipes.multimodal_caption import pipeline
-from cosmos_curator.next.recipes.multimodal_caption.config import resolve_config_data
+from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     CONTRACT_DIGEST_METADATA,
     EGO_DECODER_MAPPING_DIGEST,
@@ -43,7 +43,7 @@ def _config(
         context["ego"] = {"sensor_key": "ego", "topic": "/ego", "frame": "world"}
         if variant == "ego_trajectory_absolute_poses_with_relative_motion":
             context["ego"]["pose_convention"] = "rfu_body_local_enu_v1"  # type: ignore[index]
-    return resolve_config_data(
+    return ResolvedMultimodalCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-caption",
@@ -119,7 +119,7 @@ def test_camera_preflight_failure_leaves_result_fields_absent(
 ) -> None:
     """Camera selection is validated before digest-tagged namespace registration."""
     uri, _ = episode_dataset_factory()
-    config = resolve_config_data(
+    config = ResolvedMultimodalCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-caption",
@@ -147,7 +147,7 @@ def test_ego_sensor_preflight_failure_leaves_result_fields_absent(
         timestamp_source=TimestampSource.CONTAINER_PTS,
     )
     uri, _ = episode_dataset_factory(rows=[row])
-    config = resolve_config_data(
+    config = ResolvedMultimodalCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-caption",
@@ -176,7 +176,7 @@ def test_ego_invalid_span_preflight_leaves_result_fields_absent(
     row = episode_factory(0, sensor_media=[sensor_factory()])
     row["exclusive_end_ns"] = row["start_ns"]
     uri, _ = episode_dataset_factory(rows=[row])
-    config = resolve_config_data(
+    config = ResolvedMultimodalCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-caption",
@@ -245,7 +245,7 @@ def test_changed_prompt_cannot_reuse_null_registered_namespace(
     uri, _ = episode_dataset_factory()
 
     def config(prompt: str) -> object:
-        return resolve_config_data(
+        return ResolvedMultimodalCaptionConfig.resolve_data(
             {
                 "schema_version": 1,
                 "kind": "multimodal-caption",
@@ -299,9 +299,9 @@ def test_ambiguous_tagged_keys_reject_incompatible_camera(
 
     monkeypatch.setattr(pipeline, "ensure_workspace", stop_before_inference)
     with pytest.raises(InterruptedError):
-        pipeline.run_config(resolve_config_data(unresolved_config))
+        pipeline.run_config(ResolvedMultimodalCaptionConfig.resolve_data(unresolved_config))
     version = lance.dataset(uri).version
-    other = resolve_config_data(
+    other = ResolvedMultimodalCaptionConfig.resolve_data(
         unresolved_config
         | {
             "context": {"variant": "video_only", "camera_key": "b_c"},
@@ -347,7 +347,7 @@ def test_combined_ego_preflight_precedes_registration(monkeypatch: pytest.Monkey
         execution=SimpleNamespace(commit_attempts=5),
     )
     definition, ego, _ = pipeline._resolve_selected_context(
-        resolve_config_data(
+        ResolvedMultimodalCaptionConfig.resolve_data(
             {
                 "schema_version": 1,
                 "kind": "multimodal-caption",

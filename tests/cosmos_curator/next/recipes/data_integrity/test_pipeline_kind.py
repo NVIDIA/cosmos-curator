@@ -17,21 +17,19 @@
 
 import json
 import pathlib
-import subprocess
-import sys
 
 import pytest
 import yaml
 from pydantic import ValidationError
 
 from cosmos_curator.next.recipes.data_integrity import pipeline
-from cosmos_curator.next.recipes.data_integrity.pipeline_kind import DATA_INTEGRITY_KIND
-
-#: What ``pipeline template`` / ``validate`` / ``schema`` must not have to load. Ray and
-#: Lance dominate import time, and the CLI registers every kind on every invocation.
-_HEAVY_MODULES = ("ray", "lance", "pyarrow")
+from cosmos_curator.next.recipes.data_integrity.config import DataIntegrityPipelineConfig
+from cosmos_curator.next.recipes.data_integrity.pipeline_kind import PIPELINE_KIND
 
 
+#: What the config operations and preparing a run must not load: only the run itself
+#: needs Ray and Lance. ``pyarrow`` is not on the list, since the config model's
+#: mp4-index clock vocabulary already imports it.
 def _write_config(tmp_path: pathlib.Path, store_root: str | None = "/data/di-store") -> pathlib.Path:
     """Write the smallest valid config to a file the kind's callables can take."""
     path = tmp_path / "config.yaml"
@@ -48,40 +46,23 @@ def _write_config(tmp_path: pathlib.Path, store_root: str | None = "/data/di-sto
     return path
 
 
-def test_registering_the_kind_loads_neither_ray_nor_lance(repo_root: pathlib.Path) -> None:
-    """Every import is deferred into the callable that needs it, and this pins that."""
-    probe = (
-        "import sys;"
-        "import cosmos_curator.next.recipes.data_integrity.pipeline_kind;"
-        f"print([m for m in {_HEAVY_MODULES!r} if m in sys.modules])"
-    )
-    result = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", probe],
-        check=True,
-        capture_output=True,
-        text=True,
-        cwd=repo_root,
-    )
-
-    assert result.stdout.strip() == "[]"
-
-
-def test_the_kind_is_registered_under_its_hyphenated_name() -> None:
-    """``data_integrity`` is a different name, not a spelling of this one."""
-    assert DATA_INTEGRITY_KIND.name == "data-integrity"
-
-
-def test_the_template_it_offers_is_the_config_it_accepts(tmp_path: pathlib.Path) -> None:
-    """``pipeline template`` into a file, then ``pipeline validate`` on it, has to work."""
-    path = tmp_path / "template.yaml"
-    path.write_text(DATA_INTEGRITY_KIND.template_yaml())
-
-    assert DATA_INTEGRITY_KIND.validate(path, []) == {"ok": True}
+def test_template_can_measure_cameras_without_an_mp4_index() -> None:
+    """A first run can use container timestamps when there is no recorder index."""
+    config = yaml.safe_load(PIPELINE_KIND.template_yaml())
+    resolved = DataIntegrityPipelineConfig.resolve_data(config)
+    assert resolved.input.mp4_index_uri is None
+    assert resolved.checks.camera_alignment_fields == ("eof_ns", "edited_pts_ns")
+    assert [field["path"] for field in PIPELINE_KIND.template_payload()["required_fields"]] == [
+        "schema_version",
+        "kind",
+        "input.sessions|input.session_list_uri|input.session_roots",
+        "output.store_root",
+    ]
 
 
 def test_rendering_resolves_the_config_it_was_given(tmp_path: pathlib.Path) -> None:
     """``pipeline render`` shows every default the run will actually use."""
-    rendered = json.loads(DATA_INTEGRITY_KIND.render(_write_config(tmp_path), ["execution.session_concurrency=2"]))
+    rendered = json.loads(PIPELINE_KIND.render(_write_config(tmp_path), ["execution.session_concurrency=2"]))
 
     assert rendered["execution"]["session_concurrency"] == 2
     assert rendered["checks"]["thresholds"]["max_gaps"] == 0
@@ -90,32 +71,33 @@ def test_rendering_resolves_the_config_it_was_given(tmp_path: pathlib.Path) -> N
 def test_validation_reports_a_bad_config_rather_than_a_bad_run(tmp_path: pathlib.Path) -> None:
     """The store root is checked before any stream is read."""
     with pytest.raises(ValidationError, match="az://"):
-        DATA_INTEGRITY_KIND.validate(_write_config(tmp_path, store_root="az://container/store"), [])
+        PIPELINE_KIND.validate(_write_config(tmp_path, store_root="az://container/store"), [])
 
 
-def test_validation_refuses_a_config_that_names_no_store(tmp_path: pathlib.Path) -> None:
+def test_every_config_operation_refuses_a_config_that_names_no_store(tmp_path: pathlib.Path) -> None:
     """``validate`` has to refuse exactly what ``run`` would, or it is not validation.
 
-    A null ``store_root`` is legal on the model, because the Ray-free ``di`` tool may
-    report without persisting and both tools share one ``kind``. A pipeline run has no
-    report to fall back on, so the check lives on this side of the seam -- and it has to
-    sit on both callables, since passing ``pipeline validate`` and then being rejected by
-    ``run-pipeline`` is worse than a single clear refusal.
+    A null ``store_root`` is legal for the Ray-free ``di`` tool, which may report
+    without persisting, but a pipeline run has no report to fall back on. The kind's
+    model requires the store, so the schema, ``validate``, ``render``, and the run all
+    refuse the same config rather than one passing what another rejects.
     """
-    with pytest.raises(ValueError, match=r"output\.store_root is required"):
-        DATA_INTEGRITY_KIND.validate(_write_config(tmp_path, store_root=None), [])
+    path = _write_config(tmp_path, store_root=None)
+    with pytest.raises(ValidationError, match=r"output\.store_root"):
+        PIPELINE_KIND.validate(path, [])
+    with pytest.raises(ValidationError, match=r"output\.store_root"):
+        PIPELINE_KIND.render(path, [])
+    with pytest.raises(ValidationError, match=r"output\.store_root"):
+        PIPELINE_KIND.prepare_run(path, set_overrides=[])
+    output_schema = json.loads(PIPELINE_KIND.schema_json())["$defs"]["DataIntegrityPipelineOutputConfig"]
+    assert output_schema["required"] == ["store_root"]
 
 
 def test_the_schema_it_publishes_names_every_block() -> None:
     """``pipeline schema`` is what an agent reads to write a config."""
-    schema = json.loads(DATA_INTEGRITY_KIND.schema_json())
+    schema = json.loads(PIPELINE_KIND.schema_json())
 
     assert set(schema["properties"]) == {"schema_version", "kind", "input", "checks", "output", "execution", "gps"}
-
-
-def test_the_kind_ships_no_presets() -> None:
-    """Nothing about a dataset is guessable here: sessions and a store root are required."""
-    assert DATA_INTEGRITY_KIND.list_presets() == []
 
 
 def test_preparing_a_run_resolves_the_config_before_starting_ray(tmp_path: pathlib.Path) -> None:
@@ -124,7 +106,7 @@ def test_preparing_a_run_resolves_the_config_before_starting_ray(tmp_path: pathl
     bad.write_text(yaml.safe_dump({"schema_version": 1, "kind": "data-integrity", "input": {}}))
 
     with pytest.raises(ValidationError):
-        DATA_INTEGRITY_KIND.prepare_run(bad, set_overrides=[])
+        PIPELINE_KIND.prepare_run(bad, set_overrides=[])
 
 
 def test_a_prepared_run_reports_its_findings_without_failing(
@@ -144,7 +126,7 @@ def test_a_prepared_run_reports_its_findings_without_failing(
     }
     monkeypatch.setattr(pipeline, "run_config", lambda _config: summary)
 
-    output = DATA_INTEGRITY_KIND.prepare_run(_write_config(tmp_path), set_overrides=[])()
+    output = PIPELINE_KIND.prepare_run(_write_config(tmp_path), set_overrides=[])()
 
     assert output.json_payload == summary
     assert "run abc committed 7 stream(s)" in output.message
@@ -169,6 +151,6 @@ def test_a_prepared_run_mentions_sessions_that_held_nothing(
     }
     monkeypatch.setattr(pipeline, "run_config", lambda _config: summary)
 
-    output = DATA_INTEGRITY_KIND.prepare_run(_write_config(tmp_path), set_overrides=[])()
+    output = PIPELINE_KIND.prepare_run(_write_config(tmp_path), set_overrides=[])()
 
     assert "1 session(s) held no streams" in output.message

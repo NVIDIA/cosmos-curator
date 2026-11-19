@@ -54,7 +54,7 @@ def indexed_camera(tmp_path: Path, make_session: Callable[..., Path]) -> tuple[P
     """Index a real camera using the producer, then expose its manifest row for fault injection."""
     session = make_session(tmp_path / "sessions", "session-000", frames=60, sensor_timestamps=False)
     media = session / "camera/front.mp4"
-    config = ResolvedMp4IndexConfig.resolve_config_data(
+    config = ResolvedMp4IndexConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "mp4-index",

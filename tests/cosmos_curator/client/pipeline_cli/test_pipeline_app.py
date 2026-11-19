@@ -16,17 +16,13 @@
 """Tests for the config-driven ``cosmos-curator pipeline`` CLI."""
 
 import json
-from dataclasses import replace
 from pathlib import Path
-from typing import cast
 
-import pytest
 import yaml
 from typer.testing import CliRunner
 
-import cosmos_curator.client.pipeline_cli.pipeline_app as pipeline_app_module
 from cosmos_curator.client.cli import cosmos_curator
-from cosmos_curator.next.core.pipeline_kind import PipelineKindRegistry, PipelinePreset
+from cosmos_curator.pipelines.builtin_pipeline_kinds import BUILTIN_PIPELINE_KINDS
 
 runner = CliRunner()
 
@@ -188,26 +184,12 @@ def test_pipeline_schema_outputs_caption_judge_schema() -> None:
     assert "CaptionJudgeExecutionConfig" in payload["$defs"]
 
 
-def test_pipeline_template_help_lists_caption_judge() -> None:
+def test_pipeline_template_help_lists_registered_kinds() -> None:
     """Template help advertises every supported pipeline kind."""
     result = runner.invoke(cosmos_curator, ["pipeline", "template", "--help"])
 
     assert result.exit_code == 0
-    for kind in (
-        "caption_judge",
-        "data-integrity",
-        "embeddings",
-        "multimodal-caption",
-        "multimodal-split",
-        "robot-action-caption",
-        "robot-action-split",
-        "video-caption",
-        "video-cut",
-        "video-dedup",
-        "video-embed",
-        "video-transcode",
-        "video_split",
-    ):
+    for kind in BUILTIN_PIPELINE_KINDS.names():
         assert kind in result.stdout
     assert "robot_action_split" not in result.stdout
     assert "--profile" not in result.stdout
@@ -218,16 +200,11 @@ def test_pipeline_template_rejects_unknown_kind_as_json() -> None:
     result = runner.invoke(cosmos_curator, ["pipeline", "template", "unknown", "--json"])
 
     assert result.exit_code == 2
+    valid_kinds = ", ".join(BUILTIN_PIPELINE_KINDS.names())
     assert json.loads(result.stderr) == {
         "ok": False,
         "error": "unknown_kind",
-        "message": (
-            "Unknown pipeline kind 'unknown'. Valid pipeline kinds: "
-            "caption_judge, curate, data-integrity, embeddings, mp4-index, multimodal-caption, multimodal-embedding, "
-            "multimodal-split, "
-            "robot-action-caption, robot-action-split, video-caption, video-cut, "
-            "video-dedup, video-embed, video-transcode, video_split"
-        ),
+        "message": f"Unknown pipeline kind 'unknown'. Valid pipeline kinds: {valid_kinds}",
     }
 
 
@@ -341,48 +318,6 @@ def test_pipeline_template_rejects_profile_option() -> None:
 
     assert result.exit_code != 0
     assert "--profile" in result.stderr
-
-
-def test_pipeline_presets_list_and_show() -> None:
-    """Preset inspection commands are JSON-friendly."""
-    list_result = runner.invoke(cosmos_curator, ["pipeline", "presets", "list", "--json"])
-    show_result = runner.invoke(cosmos_curator, ["pipeline", "presets", "show", "caption.balanced", "--json"])
-
-    assert list_result.exit_code == 0
-    assert show_result.exit_code == 0
-    presets = json.loads(list_result.stdout)["presets"]
-    assert "caption.balanced" in {preset["qualified_name"] for preset in presets}
-    assert {preset["kind"] for preset in presets} == {"video_split"}
-    shown = json.loads(show_result.stdout)
-    assert shown["kind"] == "video_split"
-    assert shown["fragment"]["batch_size"] == 32
-
-
-@pytest.mark.parametrize("arguments", [["list"], ["show", "broken"]])
-def test_pipeline_presets_report_malformed_registration_as_json(
-    arguments: list[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Preset commands report a kind's malformed metadata through the JSON error contract."""
-    malformed_presets = cast("list[PipelinePreset]", [{"name": "broken"}])
-    malformed_kind = replace(
-        pipeline_app_module.BUILTIN_PIPELINE_KINDS.get("video_split"),
-        name="broken",
-        list_presets=lambda: malformed_presets,
-    )
-    monkeypatch.setattr(
-        pipeline_app_module,
-        "BUILTIN_PIPELINE_KINDS",
-        PipelineKindRegistry((malformed_kind,)),
-    )
-
-    result = runner.invoke(cosmos_curator, ["pipeline", "presets", *arguments, "--json"])
-
-    assert result.exit_code == 2
-    assert json.loads(result.stderr) == {
-        "ok": False,
-        "error": "invalid_preset",
-        "message": "Pipeline kind 'broken' preset at index 0 has invalid 'qualified_name'; expected a non-empty string",
-    }
 
 
 def test_pipeline_run_is_not_host_cli_command(tmp_path: Path) -> None:

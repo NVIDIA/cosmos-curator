@@ -29,7 +29,6 @@ import pytest
 from cosmos_curator.models.registry import RegisteredModel
 from cosmos_curator.next.recipes.robot_action_caption import contracts
 from cosmos_curator.next.recipes.robot_action_caption.config import (
-    KIND_NAME,
     ResolvedRobotActionCaptionConfig,
     RobotActionCaptionExecutionConfig,
     RobotActionCaptionGenerationConfig,
@@ -505,7 +504,7 @@ def test_each_execution_setting_leaves_the_digest_unchanged(field: str, value: o
     baseline = ResolvedRobotActionCaptionConfig.model_validate(
         {
             "schema_version": 1,
-            "kind": KIND_NAME,
+            "kind": "robot-action-caption",
             "input": {"clips_lance_uri": "s3://bucket-under-test/clips.lance"},
         }
     )

@@ -19,7 +19,7 @@ agent-facing orchestration, but those are not required for the first implementat
 - Define versioned schemas with strict validation, clear typed errors, and generated JSON Schema.
 - Support deterministic config resolution from defaults, presets, user config, and small command-line overrides.
 - Produce a canonical resolved config before execution.
-- Keep the user-facing CLI small: template, validate, render, schema, and preset inspection.
+- Keep the user-facing CLI small: template, validate, render, and schema.
 - Start with Ray Data video split as the canonical config-backed pipeline.
 - Keep the schema organized around pipeline concepts rather than historical flag names.
 - Make the first runnable config discoverable from CLI help without requiring users or agents to read source.
@@ -156,6 +156,12 @@ The CLI should expose two related artifacts:
 1. **Editable template**: one smallest runnable config per pipeline kind, relying on packaged defaults.
 2. **Resolved config**: the canonical expanded JSON used for execution.
 
+For Curator Next kinds, both are derived from the recipe's config model (see `ConfigPipelineKind` in
+`cosmos_curator/next/core/config_kind.py`). The template contains a validated example in the same input form an
+author would write. Its header names the command for the field reference, `pipeline schema <kind>`, which covers
+all variants. Omitted settings pick up later default changes. A `--set` override can switch a variant or fill a
+section that defaults to null. Save the `render` output to pin every value in a runnable config.
+
 Templates and presets serve different roles:
 
 - **Templates** are whole starting config documents printed by `cosmos-curator pipeline template`. Each kind exposes one
@@ -186,10 +192,14 @@ files for users.
 Agent-facing outputs should expose required author inputs explicitly. The raw user schema may keep sections optional so
 defaults and presets can satisfy them, but tools still need to know that a useful run requires values such as
 `input.video_path` and `output.clip_path`. Template JSON should therefore include both the example config and
-structured required-field metadata.
+structured required-field metadata. A Next kind derives ordinary required fields from the model for the variant
+in the example. A required section whose children all have defaults is listed as a section, as in
+`video-caption`'s `model`. Optional settings can appear in an example without becoming required.
+Recipes add hints for alternatives (`a|b`), settings supplied together (`a+b`), or an input required at runtime.
+Each entry includes the example value for its first path. The model validates the resulting combination.
 
 Expert users should not pay an onboarding tax. The same CLI should let them skip templates and use `validate`, `render`,
-`schema`, `presets`, and `--set` directly.
+`schema`, and `--set` directly.
 
 ## CLI Contract
 
@@ -201,9 +211,11 @@ cosmos-curator pipeline template <kind> [--json]
 cosmos-curator pipeline validate <config>
 cosmos-curator pipeline render <config> [--set path=value]
 cosmos-curator pipeline schema <kind>
-cosmos-curator pipeline presets list
-cosmos-curator pipeline presets show <name>
 ```
+
+An earlier version also exposed `pipeline presets list` and `pipeline presets show`. They were removed because no
+Curator Next recipe defined presets; `video_split` still resolves its inline preset references inside its own config
+resolver, and `render` shows the expanded values.
 
 Human-readable output is useful, but every command should support `--json`. Tools should not need to scrape prose. The
 `template` command should print editable YAML by default and machine-readable metadata with `--json`, including the
@@ -212,7 +224,7 @@ pipeline kind, description, required author fields, and template config.
 Ray Data split knobs should be added to the typed config first. The Ray Data split module entry point should accept a
 config file and small `--set` overrides only, avoiding a second long-form flag surface.
 
-The `validate`, `render`, `schema`, and `presets` commands are host-side config tooling. Execution should happen in the
+The `validate`, `render`, and `schema` commands are host-side config tooling. Execution should happen in the
 same runtime environment as the pipeline itself. For local Docker, that means the existing launcher remains the outer
 execution surface and the default Pixi environment runs the pipeline task inside the container:
 
@@ -233,7 +245,7 @@ Implementation approach:
 
 1. Define Pydantic models for a v1 `video_split` config backed by Ray Data execution.
 2. Add packaged defaults and a small set of presets.
-3. Add host-side `template`, `validate`, `render`, `schema`, and `presets` commands plus a runtime Pixi task.
+3. Add host-side `template`, `validate`, `render`, and `schema` commands plus a runtime Pixi task.
 4. Refactor Ray Data split assembly and execution to consume the resolved typed config directly.
 5. Add tests for template output, validation errors, preset expansion, canonical rendering, JSON Schema generation, and
    config-to-Ray Data execution mapping.
@@ -244,7 +256,7 @@ file, support small overrides, and avoid growing a second long-form flag surface
 This gives the project a clean example of how new Ray Data pipelines should be structured:
 
 - typed config in;
-- one minimal template per kind discoverable from the CLI;
+- one runnable template per kind discoverable from the CLI;
 - resolved config rendered before execution;
 - JSON Schema generated from the same models used by execution;
 - Ray Data primitives and execution settings derived directly from the resolved config.

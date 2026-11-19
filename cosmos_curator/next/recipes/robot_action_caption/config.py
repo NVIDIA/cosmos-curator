@@ -29,24 +29,17 @@ Prompt text and fixed request-shape invariants remain frozen beside the code tha
 owns them; legitimate experiment controls are explicit typed config values.
 """
 
-import copy
-import json
-from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Final, Literal, Self, cast
+from typing import Any, Final, Literal, Self
 from urllib.parse import urlsplit
 
-import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
-from cosmos_curator.core.utils.config.pydantic_config import STRICT_CONFIG_MODEL_CONFIG
 from cosmos_curator.models.registry import resolve_registered_model
-from cosmos_curator.next.core.config import apply_dotted_overrides
+from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
 from cosmos_curator.next.core.sharding import ShardConfig
 from cosmos_curator.next.utils.local_uri import local_media_path
 from cosmos_curator.next.utils.uris import normalize_s3_uri
-
-_YAML_SUFFIXES: Final = frozenset({".yaml", ".yml"})
 
 # Rows per Ray Data vLLM batch, and the payload multiplier in the per-worker heap
 # reservations ``VllmStageMemory.for_decoded_media`` derives for the three
@@ -120,8 +113,6 @@ DEFAULT_MODEL_VARIANT: Final = "qwen2.5_vl"
 type SchemaVersion = Literal[1]
 type RobotActionCaptionKind = Literal["robot-action-caption"]
 
-KIND_NAME: Final = "robot-action-caption"
-
 
 def _normalize_location(location: str, *, label: str) -> str:
     """Normalize one local-or-S3 location without changing an S3 object key."""
@@ -151,13 +142,15 @@ def _normalize_location(location: str, *, label: str) -> str:
     return str(Path(location).expanduser().resolve())
 
 
-class RobotActionCaptionInputConfig(BaseModel):
+class RobotActionCaptionInputConfig(ConfigSection):
     """Define the clip table and the source rows this attempt may consume."""
-
-    model_config = STRICT_CONFIG_MODEL_CONFIG
 
     clips_lance_uri: str = Field(
         min_length=1,
+        description=(
+            "The clips.lance to caption, read and widened in place: input and output are the same table. An "
+            "s3:// URI, local path, or file:// URI; local locations resolve to absolute paths."
+        ),
         examples=["s3://example-bucket/robot_clips/lance/clips.lance"],
     )
     selected_only: bool = Field(
@@ -187,10 +180,8 @@ class RobotActionCaptionInputConfig(BaseModel):
         return _normalize_location(location, label="input.clips_lance_uri")
 
 
-class RobotActionCaptionModelConfig(BaseModel):
+class RobotActionCaptionModelConfig(ConfigSection):
     """Select a pinned artifact through the global model registry."""
-
-    model_config = STRICT_CONFIG_MODEL_CONFIG
 
     variant: str = Field(
         default=DEFAULT_MODEL_VARIANT,
@@ -198,7 +189,8 @@ class RobotActionCaptionModelConfig(BaseModel):
         description=(
             "Nonblank key in cosmos_curator/configs/all_models.json. The resolved model id, "
             "revision, and precision enter the caption digest; vLLM, not the key spelling, "
-            "determines model and video compatibility."
+            "determines model and video compatibility. The model's weights must already be staged "
+            "under /config/models on every inference worker."
         ),
     )
 
@@ -216,14 +208,18 @@ class RobotActionCaptionModelConfig(BaseModel):
         return variant
 
 
-class RobotActionCaptionGenerationConfig(BaseModel):
+class RobotActionCaptionGenerationConfig(ConfigSection):
     """Control semantic generation behavior recorded in the contract digest."""
 
-    model_config = STRICT_CONFIG_MODEL_CONFIG
-
-    temperature: float = Field(default=0.7, ge=0.0, allow_inf_nan=False)
-    top_p: float = Field(default=0.8, gt=0.0, le=1.0, allow_inf_nan=False)
-    max_output_tokens: int = Field(default=512, ge=1)
+    temperature: float = Field(default=0.7, ge=0.0, allow_inf_nan=False, description="Sampling temperature.")
+    top_p: float = Field(
+        default=0.8, gt=0.0, le=1.0, allow_inf_nan=False, description="Nucleus-sampling probability mass."
+    )
+    max_output_tokens: int = Field(
+        default=512,
+        ge=1,
+        description="Generated-token cap per caption; one that reaches it is published with caption_status truncated.",
+    )
 
     # The engine's context length is the SECOND bound on where a generation
     # stops, and the quieter of the two. A prompt plus its video that exceeds it
@@ -233,7 +229,14 @@ class RobotActionCaptionGenerationConfig(BaseModel):
     # generation against this exact configured value rather than the output cap
     # alone. That second mode is also why the value is semantic and digested: it
     # can shorten a caption while nothing fails.
-    max_model_len: int = Field(default=32_768, ge=2)
+    max_model_len: int = Field(
+        default=32_768,
+        ge=2,
+        description=(
+            "Engine context length in tokens; must exceed max_output_tokens. A prompt and video longer than this "
+            "end the run, and a caption cut short by it is published with caption_status truncated."
+        ),
+    )
 
     @model_validator(mode="after")
     def _require_output_headroom(self) -> Self:
@@ -244,7 +247,7 @@ class RobotActionCaptionGenerationConfig(BaseModel):
         return self
 
 
-class RobotActionCaptionVideoConfig(BaseModel):
+class RobotActionCaptionVideoConfig(ConfigSection):
     """Define recipe-owned sampling and optional processor-native overrides.
 
     All fields are semantic: the exact mappings emitted by this class enter both
@@ -252,8 +255,6 @@ class RobotActionCaptionVideoConfig(BaseModel):
     categories and ordering only; vLLM owns processor compatibility and
     token/context admission.
     """
-
-    model_config = STRICT_CONFIG_MODEL_CONFIG
 
     fps: float | None = Field(
         default=None,
@@ -344,7 +345,7 @@ class RobotActionCaptionVideoConfig(BaseModel):
         return {"min_pixels": self.min_pixels, "max_pixels": self.max_pixels}
 
 
-class RobotActionCaptionMediaConfig(BaseModel):
+class RobotActionCaptionMediaConfig(ConfigSection):
     """Define media admission policy whose fields all reach the digest.
 
     Deliberately not part of ``execution``. The byte cap decides whether a clip
@@ -353,28 +354,25 @@ class RobotActionCaptionMediaConfig(BaseModel):
     a digest input, and the opposite of ``execution``'s contract.
     """
 
-    model_config = STRICT_CONFIG_MODEL_CONFIG
-
     max_clip_bytes: int = Field(
         default=DEFAULT_MAX_CLIP_BYTES,
         gt=0,
         le=MAX_SUPPORTED_CLIP_BYTES,
         description=(
             "Per-clip byte cap; larger clips become terminal error rows. Digested, "
-            "so changing it recaptions the configured input scope. See the cap constants in this "
-            "module for the host-memory arithmetic behind the ceiling."
+            "so changing it recaptions the configured input scope. The host-memory arithmetic behind "
+            "the ceiling is in 'Why the byte cap has a ceiling' in "
+            "docs/curator/design/curator-next-robot-action-caption.md."
         ),
     )
 
 
-class RobotActionCaptionOutputConfig(BaseModel):
+class RobotActionCaptionOutputConfig(ConfigSection):
     """Durable staging root, derived from the clip table's parent by default."""
-
-    model_config = STRICT_CONFIG_MODEL_CONFIG
 
     staging_root_uri: str = Field(
         default="",
-        description="Defaults to <clips_lance_uri>__caption_staging.",
+        description="Root of the recovery workspace. Empty, the default, means <clips_lance_uri>__caption_staging.",
     )
 
     @field_validator("staging_root_uri")
@@ -385,13 +383,15 @@ class RobotActionCaptionOutputConfig(BaseModel):
         return _normalize_location(location, label="output.staging_root_uri")
 
 
-class RobotActionCaptionExecutionConfig(BaseModel):
+class RobotActionCaptionExecutionConfig(ConfigSection):
     """Define non-semantic execution policy excluded from caption identity."""
 
-    model_config = STRICT_CONFIG_MODEL_CONFIG
-
-    storage_profile: str = Field(default="default", min_length=1)
-    inference_concurrency: int | Literal["auto"] = Field(
+    storage_profile: str = Field(
+        default="default",
+        min_length=1,
+        description="Credential profile for the clip table, the clip media it references, and the staging root.",
+    )
+    inference_concurrency: Concurrency = Field(
         default="auto",
         description="Maximum vLLM replicas, or auto to let Ray scale with pending work and live GPUs.",
     )
@@ -526,7 +526,7 @@ class RobotActionCaptionExecutionConfig(BaseModel):
             "it packs more actors per node than their working set fits."
         ),
     )
-    progress: bool = False
+    progress: bool = Field(default=False, description="Show Ray Data progress bars.")
 
     @field_validator("storage_profile")
     @classmethod
@@ -537,29 +537,56 @@ class RobotActionCaptionExecutionConfig(BaseModel):
             raise ValueError(msg)
         return value
 
-    @field_validator("inference_concurrency")
-    @classmethod
-    def _validate_concurrency(cls, value: int | Literal["auto"]) -> int | Literal["auto"]:
-        if isinstance(value, int) and value < 1:
-            msg = f"inference_concurrency must be 'auto' or a positive integer, got {value}"
-            raise ValueError(msg)
-        return value
 
-
-class ResolvedRobotActionCaptionConfig(BaseModel):
+class ResolvedRobotActionCaptionConfig(RecipeConfig):
     """Represent the canonical v1 Curator Next ``robot-action-caption`` config."""
-
-    model_config = STRICT_CONFIG_MODEL_CONFIG
 
     schema_version: SchemaVersion
     kind: RobotActionCaptionKind
-    input: RobotActionCaptionInputConfig
+    input: RobotActionCaptionInputConfig = Field(
+        description=(
+            "INPUT SCOPE: selected_only and shard limit which source rows this attempt owes and never reach the "
+            "caption contract digest."
+        )
+    )
     output: RobotActionCaptionOutputConfig = Field(default_factory=RobotActionCaptionOutputConfig)
-    model: RobotActionCaptionModelConfig = Field(default_factory=RobotActionCaptionModelConfig)
-    generation: RobotActionCaptionGenerationConfig = Field(default_factory=RobotActionCaptionGenerationConfig)
-    video: RobotActionCaptionVideoConfig = Field(default_factory=RobotActionCaptionVideoConfig)
-    media: RobotActionCaptionMediaConfig = Field(default_factory=RobotActionCaptionMediaConfig)
-    execution: RobotActionCaptionExecutionConfig = Field(default_factory=RobotActionCaptionExecutionConfig)
+    model: RobotActionCaptionModelConfig = Field(
+        default_factory=RobotActionCaptionModelConfig,
+        description=(
+            "SEMANTIC: the resolved model identity reaches the caption contract digest, so selecting a different "
+            "model recaptions the configured input scope."
+        ),
+    )
+    generation: RobotActionCaptionGenerationConfig = Field(
+        default_factory=RobotActionCaptionGenerationConfig,
+        description=(
+            "SEMANTIC: every field reaches the caption contract digest, so changing one recaptions the configured "
+            "input scope. Prompt text and fixed request-shape invariants are frozen in code, not configured."
+        ),
+    )
+    video: RobotActionCaptionVideoConfig = Field(
+        default_factory=RobotActionCaptionVideoConfig,
+        description=(
+            "SEMANTIC: every field reaches the caption contract digest, so changing one recaptions the configured "
+            "input scope. Temporal (fps, min_frames, max_frames) and pixel (min_pixels, max_pixels) controls are "
+            "independent optional groups; leaving a group null delegates that behavior to the selected backend. "
+            "vLLM remains the authority on model compatibility and control interpretation."
+        ),
+    )
+    media: RobotActionCaptionMediaConfig = Field(
+        default_factory=RobotActionCaptionMediaConfig,
+        description=(
+            "SEMANTIC: every field reaches the caption contract digest, so changing one recaptions the configured "
+            "input scope."
+        ),
+    )
+    execution: RobotActionCaptionExecutionConfig = Field(
+        default_factory=RobotActionCaptionExecutionConfig,
+        description=(
+            "NON-SEMANTIC: never reaches the caption contract digest, so retuning it never discards completed "
+            "work that a resume can reuse."
+        ),
+    )
 
     @property
     def staging_root(self) -> str:
@@ -574,109 +601,3 @@ class ResolvedRobotActionCaptionConfig(BaseModel):
         if self.output.staging_root_uri:
             return self.output.staging_root_uri
         return f"{self.input.clips_lance_uri}__caption_staging"
-
-
-_TEMPLATE_BASE: dict[str, Any] = {
-    "schema_version": 1,
-    "kind": KIND_NAME,
-    "input": {"clips_lance_uri": "s3://example-bucket/robot_clips/lance/clips.lance"},
-    "output": {},
-    "model": {},
-    "generation": {},
-    "video": {},
-    "media": {},
-    "execution": {"storage_profile": "default"},
-}
-_TEMPLATE = ResolvedRobotActionCaptionConfig.model_validate(_TEMPLATE_BASE).model_dump(mode="json")
-_TEMPLATE_PREAMBLE = """\
-# All supported settings and their defaults are shown. Unchanged settings may be removed.
-# staging_root_uri defaults to <clips_lance_uri>__caption_staging.
-# Model weights must already be staged under /config/models on every inference worker.
-#
-# `input.selected_only` is INPUT SCOPE: it limits the source rows this attempt
-# owes and never reaches the caption contract digest.
-# `model`, `generation`, `video`, and `media` are SEMANTIC: they reach the
-# caption contract digest, so changing them recaptions stale rows.
-# `execution` is NON-SEMANTIC: retuning it never discards completed work that a
-# resume can reuse.
-# Prompt text and fixed request-shape invariants remain frozen in code.
-#
-# Temporal and pixel controls are independent optional groups.
-# Omitting a complete group delegates that behavior to the selected backend.
-# vLLM remains the authority on model compatibility and control interpretation.
-"""
-
-
-def load_config_data(config_path: str | Path) -> dict[str, Any]:
-    """Load a JSON/YAML config as a top-level mapping."""
-    path = Path(config_path)
-    if not path.exists():
-        msg = f"Pipeline config file not found: {path}"
-        raise FileNotFoundError(msg)
-    try:
-        with path.open(encoding="utf-8") as config_file:
-            loaded = yaml.safe_load(config_file) if path.suffix.lower() in _YAML_SUFFIXES else json.load(config_file)
-    except (json.JSONDecodeError, yaml.YAMLError) as exc:
-        msg = f"Failed to parse config {path}: {exc}"
-        raise ValueError(msg) from exc
-    if not isinstance(loaded, dict):
-        msg = f"Config file must contain a mapping at the top level, got {type(loaded).__name__}: {path}"
-        raise TypeError(msg)
-    return cast("dict[str, Any]", loaded)
-
-
-def resolve_config(
-    config_path: str | Path,
-    *,
-    overrides: Sequence[str] = (),
-) -> ResolvedRobotActionCaptionConfig:
-    """Load, override, and validate one config file."""
-    return resolve_config_data(load_config_data(config_path), overrides=overrides)
-
-
-def resolve_config_data(
-    raw_data: Mapping[str, Any],
-    *,
-    overrides: Sequence[str] = (),
-) -> ResolvedRobotActionCaptionConfig:
-    """Apply dotted YAML-valued overrides and return canonical typed config."""
-    data = copy.deepcopy(dict(raw_data))
-    apply_dotted_overrides(data, overrides)
-    return ResolvedRobotActionCaptionConfig.model_validate(data)
-
-
-def resolved_config_to_json(config: ResolvedRobotActionCaptionConfig, *, indent: int = 2) -> str:
-    """Render canonical resolved JSON."""
-    return json.dumps(config.model_dump(mode="json"), indent=indent, ensure_ascii=False) + "\n"
-
-
-def config_schema_json(*, indent: int = 2) -> str:
-    """Return JSON Schema for v1 configs."""
-    return json.dumps(ResolvedRobotActionCaptionConfig.model_json_schema(), indent=indent, ensure_ascii=False) + "\n"
-
-
-def config_template() -> dict[str, Any]:
-    """Return a complete editable config template with every default."""
-    return copy.deepcopy(_TEMPLATE)
-
-
-def config_template_yaml() -> str:
-    """Render the complete template as annotated YAML."""
-    return _TEMPLATE_PREAMBLE + yaml.safe_dump(config_template(), sort_keys=False)
-
-
-def config_template_payload() -> dict[str, Any]:
-    """Return structured template metadata for agents."""
-    return {
-        "kind": KIND_NAME,
-        "description": ("Caption egocentric robot-action clips and atomically enrich their canonical Lance rows."),
-        "required_fields": [
-            {"path": "schema_version", "example": 1},
-            {"path": "kind", "example": KIND_NAME},
-            {
-                "path": "input.clips_lance_uri",
-                "example": "s3://example-bucket/robot_clips/lance/clips.lance",
-            },
-        ],
-        "config": config_template(),
-    }

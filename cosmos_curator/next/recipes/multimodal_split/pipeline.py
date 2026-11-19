@@ -46,7 +46,7 @@ from cosmos_curator.next.core.ray_runtime import (
     ensure_ray_initialized,
 )
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
-from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig, resolve_config
+from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.discovery import discover_candidate_sessions
 from cosmos_curator.next.recipes.multimodal_split.identities import make_source_id, make_split_contract_digest
 from cosmos_curator.next.recipes.multimodal_split.plan import plan_episodes_batch
@@ -348,7 +348,7 @@ def main() -> None:
     parser.add_argument("config", type=Path, help="Path to a multimodal-split config YAML file.")
     parser.add_argument("--set", dest="overrides", action="append", default=[], help="Dotted config override.")
     args = parser.parse_args()
-    summary = run_config(resolve_config(args.config, overrides=args.overrides))
+    summary = run_config(ResolvedMultimodalSplitConfig.resolve(args.config, overrides=args.overrides))
     print(json.dumps(summary, indent=2))  # noqa: T201 -- this is the command's output
 
 

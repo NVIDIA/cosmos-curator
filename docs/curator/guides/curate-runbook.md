@@ -87,10 +87,9 @@ eligible set, and the newly ineligible rows come back NULL rather than keeping t
 previous run's verdicts. That is safe but not reversible by accident — see
 [Re-runs and recovery](#re-runs-and-recovery).
 
-The fusion `weights` are the one part of the config the template deliberately
-omits: they define the distance the whole corpus is clustered on, so changing one
-makes two runs incomparable. Set them as a reviewed change, never as a per-run
-adjustment.
+The fusion `weights` define the distance the whole corpus is clustered on, so
+changing one makes two runs incomparable. The template uses the model's default weights.
+Inspect them with `cosmos-curator pipeline render curate.yaml` and treat any change as a reviewed decision.
 
 Before reaching for the weights, note what the fused distance is for. It answers
 "is this recording redundant", and its two consumers are locality clustering and
@@ -124,7 +123,7 @@ that produced it.
 | `clips_lance_uri` | yes | The `clips.lance` to read **and widen**. Input and output are the same table. |
 | `target.target_count` | one of | Keep this many survivors (clamped to the population). Mutually exclusive with `target_fraction`. |
 | `target.target_fraction` | one of | Keep this fraction of **survivors** in `(0, 1]`, rounded half-up and never below 1. Neither target ⇒ keep every survivor. |
-| `weights` | no | Per-block fusion weights (`subtask` `0.6`, `image` `0.2`, `action` `0.2`), which must sum to 1. The one field the template omits on purpose — see above. |
+| `weights` | no | Per-block fusion weights (`subtask` `0.6`, `image` `0.2`, `action` `0.2`), which must sum to 1. A reviewed change, never a per-run adjustment — see above. |
 | `within_group_order` | no | Tie-break inside a funded fairness group: `farthest` (default, atypical-first), `nearest`, or `neutral` (`clip_id` only). "Atypical" means unusual instruction, appearance, and motion — not an unusual task; task spread comes from the quotas that run *before* this ordering, not from this field. |
 | `target_mean_cluster_rows` | no | Target mean rows per cluster (default `200000`); `k = ceil(eligible_rows / this)`. The only cluster-count control. |
 | `fit_sample_rows` | no | Budget for the single-GPU k-means fit sample (default `4000000`), counted in **eligible** (predicate-passing) rows rather than physical ones. It bounds the fit's host and device matrices, and also the *read*: the sample is a manifest prefix that crosses the budget, so a sparsely-eligible corpus extends the prefix further down the manifest to reach that many usable rows. Raising it therefore costs read volume as well as memory — raise it only if the fit task has both to spare. See [Why the fit runs on a sample](../design/curator-next-curation.md#why-the-fit-runs-on-a-sample). |

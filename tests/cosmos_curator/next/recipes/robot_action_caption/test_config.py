@@ -19,16 +19,13 @@ from pydantic import ValidationError
 from cosmos_curator.models import registry as model_registry
 from cosmos_curator.next.recipes.robot_action_caption.config import (
     DEFAULT_MAX_CLIP_BYTES,
-    KIND_NAME,
     MAX_SUPPORTED_CLIP_BYTES,
     ResolvedRobotActionCaptionConfig,
     RobotActionCaptionGenerationConfig,
     RobotActionCaptionModelConfig,
     RobotActionCaptionVideoConfig,
-    config_template_payload,
-    config_template_yaml,
-    resolve_config_data,
 )
+from cosmos_curator.next.recipes.robot_action_caption.pipeline_kind import PIPELINE_KIND
 
 CLIPS_URI = "s3://bucket-under-test/robot_clips/lance/clips.lance"
 _QWEN2_TEMPORAL_PATCH_FRAMES = 2
@@ -44,7 +41,7 @@ def raw_config() -> RawConfigFactory:
     def build(**sections: Any) -> dict[str, Any]:  # noqa: ANN401
         return {
             "schema_version": 1,
-            "kind": KIND_NAME,
+            "kind": "robot-action-caption",
             "input": {"clips_lance_uri": CLIPS_URI},
             **sections,
         }
@@ -54,7 +51,7 @@ def raw_config() -> RawConfigFactory:
 
 def test_a_minimal_config_resolves_with_every_section_defaulted(raw_config: RawConfigFactory) -> None:
     """Pin schema defaults independently of any runtime YAML."""
-    resolved = resolve_config_data(raw_config())
+    resolved = ResolvedRobotActionCaptionConfig.resolve_data(raw_config())
 
     assert resolved.input.clips_lance_uri == CLIPS_URI
     assert resolved.input.selected_only is True
@@ -80,7 +77,7 @@ def test_a_minimal_config_resolves_with_every_section_defaulted(raw_config: RawC
 
 def test_selected_only_can_be_disabled_by_a_dotted_override(raw_config: RawConfigFactory) -> None:
     """Allow an operator to caption every otherwise-pending row explicitly."""
-    resolved = resolve_config_data(raw_config(), overrides=("input.selected_only=false",))
+    resolved = ResolvedRobotActionCaptionConfig.resolve_data(raw_config(), overrides=("input.selected_only=false",))
 
     assert resolved.input.selected_only is False
 
@@ -117,7 +114,7 @@ def test_explicit_qwen_runtime_policy_bounds_the_64_frame_visual_term() -> None:
 
 def test_video_policy_emits_only_the_engine_keys_it_owns(raw_config: RawConfigFactory) -> None:
     """Translate configured temporal and spatial settings without inference."""
-    video = resolve_config_data(
+    video = ResolvedRobotActionCaptionConfig.resolve_data(
         raw_config(
             video={
                 "fps": 5.0,
@@ -150,7 +147,7 @@ def test_temporal_overrides_must_be_declared_as_a_group(
         ValidationError,
         match=r"fps, video\.min_frames, and video\.max_frames must be set together",
     ):
-        resolve_config_data(raw_config(video=video))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video=video))
 
 
 @pytest.mark.parametrize(
@@ -166,7 +163,7 @@ def test_pixel_overrides_must_be_declared_as_a_pair(
 ) -> None:
     """Reject a partial processor-native pixel override."""
     with pytest.raises(ValidationError, match="must be set together"):
-        resolve_config_data(raw_config(video=video))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video=video))
 
 
 @pytest.mark.parametrize(
@@ -181,13 +178,13 @@ def test_pixel_overrides_must_be_declared_as_a_pair(
 def test_pixel_overrides_must_be_positive(raw_config: RawConfigFactory, video: dict[str, int]) -> None:
     """Reject non-positive processor-native pixel bounds."""
     with pytest.raises(ValidationError, match="greater than 0"):
-        resolve_config_data(raw_config(video=video))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video=video))
 
 
 def test_pixel_floor_cannot_exceed_the_ceiling(raw_config: RawConfigFactory) -> None:
     """Reject an inverted processor-native pixel pair."""
     with pytest.raises(ValidationError, match=r"video\.max_pixels must be at least video\.min_pixels"):
-        resolve_config_data(raw_config(video={"min_pixels": 602_112, "max_pixels": 100_352}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video={"min_pixels": 602_112, "max_pixels": 100_352}))
 
 
 def test_an_arbitrary_registered_alias_needs_no_recipe_allow_list(
@@ -213,7 +210,7 @@ def test_an_arbitrary_registered_alias_needs_no_recipe_allow_list(
     monkeypatch.setattr(model_registry, "_REGISTRY_PARTS", ())
     monkeypatch.setattr(model_registry, "files", lambda _package: registry_path)
 
-    resolved = resolve_config_data(raw_config(model={"variant": alias}))
+    resolved = ResolvedRobotActionCaptionConfig.resolve_data(raw_config(model={"variant": alias}))
 
     assert resolved.model.variant == alias
     assert resolved.video.media_io_kwargs() == {}
@@ -223,13 +220,13 @@ def test_an_arbitrary_registered_alias_needs_no_recipe_allow_list(
 def test_an_unregistered_model_alias_is_rejected(raw_config: RawConfigFactory) -> None:
     """Reject an alias absent from the global registry."""
     with pytest.raises(ValidationError, match="absent from"):
-        resolve_config_data(raw_config(model={"variant": "not-a-registered-key"}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(model={"variant": "not-a-registered-key"}))
 
 
 def test_a_blank_model_alias_is_rejected(raw_config: RawConfigFactory) -> None:
     """Reject an alias that cannot identify a registry entry."""
     with pytest.raises(ValidationError, match="at least 1 character"):
-        resolve_config_data(raw_config(model={"variant": ""}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(model={"variant": ""}))
 
 
 def test_semantic_models_expose_only_the_owned_fields() -> None:
@@ -259,37 +256,24 @@ def test_resolved_semantic_sections_use_default_factories() -> None:
     assert fields["video"].default_factory is RobotActionCaptionVideoConfig
 
 
-def test_the_rendered_template_documents_semantic_ownership() -> None:
-    """Expose the defaults and recovery ownership in generated YAML."""
-    rendered = config_template_yaml()
-
-    assert "# `input.selected_only` is INPUT SCOPE" in rendered
-    assert "# `model`, `generation`, `video`, and `media` are SEMANTIC" in rendered
-    assert "# `execution` is NON-SEMANTIC" in rendered
-    assert "# Temporal and pixel controls are independent optional groups." in rendered
-    assert "# Omitting a complete group delegates that behavior to the selected backend." in rendered
-    assert "  selected_only: true\n" in rendered
-    assert "\nvideo:\n" in rendered
+def test_schema_documents_which_sections_change_caption_identity() -> None:
+    """Give tuners the identity and recovery implications of changing a section."""
+    sections = json.loads(PIPELINE_KIND.schema_json())["properties"]
+    assert "INPUT SCOPE:" in sections["input"]["description"]
+    for name in ("model", "generation", "video", "media"):
+        assert "reaches the caption contract digest" in sections[name]["description"]
+    assert "NON-SEMANTIC:" in sections["execution"]["description"]
 
 
-def test_template_payload_keeps_supported_optional_fields_explicitly_null() -> None:
-    """Expose every optional video and scheduler setting in template metadata."""
-    config = config_template_payload()["config"]
+def test_schema_keeps_supported_optional_fields_explicitly_null() -> None:
+    """Expose every optional video and scheduler setting, with its null default, in the schema agents read."""
+    definitions = json.loads(PIPELINE_KIND.schema_json())["$defs"]
+    video = definitions["RobotActionCaptionVideoConfig"]["properties"]
+    execution = definitions["RobotActionCaptionExecutionConfig"]["properties"]
 
-    assert config["video"]["fps"] is None
-    assert config["video"]["min_frames"] is None
-    assert config["video"]["max_frames"] is None
-    assert config["video"]["min_pixels"] is None
-    assert config["video"]["max_pixels"] is None
-    assert config["execution"]["max_num_batched_tokens"] is None
-
-
-def test_rendered_template_keeps_optional_fields_explicitly_null() -> None:
-    """Keep null defaults visible through the public YAML renderer."""
-    rendered = config_template_yaml()
-
-    assert "  fps: null\n" in rendered
-    assert "  max_num_batched_tokens: null\n" in rendered
+    for name in ("fps", "min_frames", "max_frames", "min_pixels", "max_pixels"):
+        assert video[name]["default"] is None
+    assert execution["max_num_batched_tokens"]["default"] is None
 
 
 @pytest.mark.parametrize(
@@ -303,12 +287,14 @@ def test_rendered_template_keeps_optional_fields_explicitly_null() -> None:
 def test_media_byte_cap_enforces_its_bounds(raw_config: RawConfigFactory, value: int) -> None:
     """Reject a byte cap outside the supported positive range."""
     with pytest.raises(ValidationError, match="max_clip_bytes"):
-        resolve_config_data(raw_config(media={"max_clip_bytes": value}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(media={"max_clip_bytes": value}))
 
 
 def test_media_byte_cap_accepts_its_supported_ceiling(raw_config: RawConfigFactory) -> None:
     """Accept the documented inclusive byte ceiling."""
-    resolved = resolve_config_data(raw_config(media={"max_clip_bytes": MAX_SUPPORTED_CLIP_BYTES}))
+    resolved = ResolvedRobotActionCaptionConfig.resolve_data(
+        raw_config(media={"max_clip_bytes": MAX_SUPPORTED_CLIP_BYTES})
+    )
 
     assert resolved.media.max_clip_bytes == MAX_SUPPORTED_CLIP_BYTES
 
@@ -331,7 +317,7 @@ def test_an_unsupported_or_misplaced_knob_is_rejected(
 ) -> None:
     """Reject an unowned knob instead of silently dropping it."""
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        resolve_config_data(raw_config(**removed))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(**removed))
 
 
 @pytest.mark.parametrize(
@@ -352,26 +338,30 @@ def test_generation_values_enforce_their_domains(
 ) -> None:
     """Reject each generation value outside its declared domain."""
     with pytest.raises(ValidationError, match=message):
-        resolve_config_data(raw_config(generation=generation))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(generation=generation))
 
 
 def test_output_tokens_require_context_headroom(raw_config: RawConfigFactory) -> None:
     """Require at least one context token beyond the output cap."""
     with pytest.raises(ValidationError, match=r"generation\.max_output_tokens must be smaller"):
-        resolve_config_data(raw_config(generation={"max_output_tokens": 8, "max_model_len": 8}))
+        ResolvedRobotActionCaptionConfig.resolve_data(
+            raw_config(generation={"max_output_tokens": 8, "max_model_len": 8})
+        )
 
 
 @pytest.mark.parametrize("field", ["min_frames", "max_frames"])
 def test_frame_bounds_must_be_positive(raw_config: RawConfigFactory, field: str) -> None:
     """Require at least one sampled frame."""
     with pytest.raises(ValidationError, match=rf"{field}[\s\S]*greater than or equal to 1"):
-        resolve_config_data(raw_config(video={field: 0}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video={field: 0}))
 
 
 def test_frame_floor_cannot_exceed_the_ceiling(raw_config: RawConfigFactory) -> None:
     """Reject inverted frame bounds."""
     with pytest.raises(ValidationError, match=r"video\.max_frames must be at least video\.min_frames"):
-        resolve_config_data(raw_config(video={"fps": 3.0, "min_frames": 65, "max_frames": 64}))
+        ResolvedRobotActionCaptionConfig.resolve_data(
+            raw_config(video={"fps": 3.0, "min_frames": 65, "max_frames": 64})
+        )
 
 
 @pytest.mark.parametrize(
@@ -390,7 +380,7 @@ def test_sampling_rate_must_be_usable(
 ) -> None:
     """Reject a target sampling rate the video loader cannot use."""
     with pytest.raises(ValidationError, match=rf"fps[\s\S]*{message}"):
-        resolve_config_data(raw_config(video={"fps": value}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video={"fps": value}))
 
 
 @pytest.mark.parametrize(
@@ -409,15 +399,15 @@ def test_semantic_sections_reject_coercion_and_unknown_fields(
 ) -> None:
     """Reject ambiguous input at the strict nested models."""
     with pytest.raises(ValidationError, match=message):
-        resolve_config_data(raw_config(**section))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(**section))
 
 
 def test_execution_controls_enforce_progress_capable_values(raw_config: RawConfigFactory) -> None:
     """Reject execution settings that cannot perform work."""
-    with pytest.raises(ValidationError, match="positive integer"):
-        resolve_config_data(raw_config(execution={"inference_concurrency": 0}))
+    with pytest.raises(ValidationError, match=r"execution\.inference_concurrency"):
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(execution={"inference_concurrency": 0}))
     with pytest.raises(ValidationError, match="greater than or equal to 1"):
-        resolve_config_data(raw_config(execution={"media_attempts": 0}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(execution={"media_attempts": 0}))
 
 
 @pytest.mark.parametrize(
@@ -434,7 +424,7 @@ def test_execution_controls_enforce_progress_capable_values(raw_config: RawConfi
 def test_execution_row_counts_require_positive_integers(raw_config: RawConfigFactory, field: str) -> None:
     """Reject zero for every configurable execution row count."""
     with pytest.raises(ValidationError, match=field):
-        resolve_config_data(raw_config(execution={field: 0}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(execution={field: 0}))
 
 
 @pytest.mark.parametrize("value", [0.0, -0.25, float("inf")])
@@ -444,12 +434,12 @@ def test_media_cpus_per_fetch_requires_a_positive_finite_value(
 ) -> None:
     """Reject a CPU reservation that cannot describe schedulable work."""
     with pytest.raises(ValidationError, match="media_cpus_per_fetch"):
-        resolve_config_data(raw_config(execution={"media_cpus_per_fetch": value}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(execution={"media_cpus_per_fetch": value}))
 
 
 def test_storage_profile_preserves_a_valid_unpadded_name(raw_config: RawConfigFactory) -> None:
     """Preserve an exact credential profile accepted at the config boundary."""
-    resolved = resolve_config_data(raw_config(execution={"storage_profile": "production"}))
+    resolved = ResolvedRobotActionCaptionConfig.resolve_data(raw_config(execution={"storage_profile": "production"}))
 
     assert resolved.execution.storage_profile == "production"
 
@@ -457,7 +447,7 @@ def test_storage_profile_preserves_a_valid_unpadded_name(raw_config: RawConfigFa
 def test_storage_profile_rejects_surrounding_whitespace(raw_config: RawConfigFactory) -> None:
     """Reject a padded credential profile instead of normalizing it."""
     with pytest.raises(ValidationError, match="storage_profile cannot have surrounding whitespace"):
-        resolve_config_data(raw_config(execution={"storage_profile": " default "}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(execution={"storage_profile": " default "}))
 
 
 @pytest.mark.parametrize(
@@ -475,12 +465,12 @@ def test_scheduler_token_budget_requires_a_positive_integer(
 ) -> None:
     """Reject values vLLM cannot use as a scheduler token count."""
     with pytest.raises(ValidationError, match="max_num_batched_tokens"):
-        resolve_config_data(raw_config(execution={"max_num_batched_tokens": value}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(execution={"max_num_batched_tokens": value}))
 
 
 def test_scheduler_token_budget_accepts_an_explicit_runtime_value(raw_config: RawConfigFactory) -> None:
     """Preserve a valid operator-supplied vLLM scheduler budget."""
-    resolved = resolve_config_data(raw_config(execution={"max_num_batched_tokens": 32_768}))
+    resolved = ResolvedRobotActionCaptionConfig.resolve_data(raw_config(execution={"max_num_batched_tokens": 32_768}))
 
     assert resolved.execution.max_num_batched_tokens == 32_768
 
@@ -492,7 +482,7 @@ def test_the_gpu_memory_fraction_defaults_to_deferring_to_vllm(raw_config: RawCo
     force, and a recipe-side number would override the dependency silently on
     every run that never mentioned the knob.
     """
-    assert resolve_config_data(raw_config()).execution.gpu_memory_utilization is None
+    assert ResolvedRobotActionCaptionConfig.resolve_data(raw_config()).execution.gpu_memory_utilization is None
 
 
 def test_the_gpu_memory_fraction_preserves_an_operator_supplied_value(raw_config: RawConfigFactory) -> None:
@@ -502,7 +492,7 @@ def test_the_gpu_memory_fraction_preserves_an_operator_supplied_value(raw_config
     to, so a resolve that dropped the field and reported a dependency default
     cannot satisfy this.
     """
-    resolved = resolve_config_data(raw_config(execution={"gpu_memory_utilization": 0.83}))
+    resolved = ResolvedRobotActionCaptionConfig.resolve_data(raw_config(execution={"gpu_memory_utilization": 0.83}))
 
     assert resolved.execution.gpu_memory_utilization == 0.83
 
@@ -515,7 +505,9 @@ def test_the_gpu_memory_fraction_accepts_the_whole_device(raw_config: RawConfigF
     setting rather than an error.
     """
     assert (
-        resolve_config_data(raw_config(execution={"gpu_memory_utilization": 1.0})).execution.gpu_memory_utilization
+        ResolvedRobotActionCaptionConfig.resolve_data(
+            raw_config(execution={"gpu_memory_utilization": 1.0})
+        ).execution.gpu_memory_utilization
         == 1.0
     )
 
@@ -542,7 +534,7 @@ def test_the_gpu_memory_fraction_rejects_an_unusable_share(
     already claimed its allocation.
     """
     with pytest.raises(ValidationError, match=rf"gpu_memory_utilization[\s\S]*{message}"):
-        resolve_config_data(raw_config(execution={"gpu_memory_utilization": value}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(execution={"gpu_memory_utilization": value}))
 
 
 @pytest.mark.parametrize(
@@ -562,7 +554,7 @@ def test_a_near_miss_gpu_memory_key_is_refused_rather_than_ignored(
     seeing no error, and getting the dependency default anyway.
     """
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        resolve_config_data(raw_config(execution={misspelling: 0.83}))
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(execution={misspelling: 0.83}))
 
 
 def test_prefix_caching_defaults_off(raw_config: RawConfigFactory) -> None:
@@ -575,7 +567,7 @@ def test_prefix_caching_defaults_off(raw_config: RawConfigFactory) -> None:
     measured 0.0% hit rate. A default of ``True`` here, or a ``None`` that let
     the key be omitted, are the same defect.
     """
-    assert resolve_config_data(raw_config()).execution.enable_prefix_caching is False
+    assert ResolvedRobotActionCaptionConfig.resolve_data(raw_config()).execution.enable_prefix_caching is False
 
 
 def test_prefix_caching_can_be_turned_on_from_the_yaml(raw_config: RawConfigFactory) -> None:
@@ -585,7 +577,9 @@ def test_prefix_caching_can_be_turned_on_from_the_yaml(raw_config: RawConfigFact
     request to lead with shared text makes reuse real, and an operator measuring
     that needs to be able to ask for it without editing the recipe.
     """
-    assert resolve_config_data(raw_config(execution={"enable_prefix_caching": True})).execution.enable_prefix_caching
+    assert ResolvedRobotActionCaptionConfig.resolve_data(
+        raw_config(execution={"enable_prefix_caching": True})
+    ).execution.enable_prefix_caching
 
 
 def test_a_file_uri_clip_table_normalizes_to_the_path_it_names(
@@ -595,7 +589,7 @@ def test_a_file_uri_clip_table_normalizes_to_the_path_it_names(
     """A well-formed ``file://`` table URI resolves to its own local path."""
     table = tmp_path / "clips.lance"
 
-    resolved = resolve_config_data(raw_config(input={"clips_lance_uri": table.as_uri()}))
+    resolved = ResolvedRobotActionCaptionConfig.resolve_data(raw_config(input={"clips_lance_uri": table.as_uri()}))
 
     assert resolved.input.clips_lance_uri == str(table)
 
@@ -608,13 +602,17 @@ def test_a_file_uri_clip_table_with_an_unencoded_delimiter_is_refused(raw_config
     asked for. A percent-encoded delimiter still names the literal directory.
     """
     with pytest.raises(ValidationError, match=r"Unsupported local file URI for input\.clips_lance_uri"):
-        resolve_config_data(raw_config(input={"clips_lance_uri": "file:///data/run#2/clips.lance"}))
+        ResolvedRobotActionCaptionConfig.resolve_data(
+            raw_config(input={"clips_lance_uri": "file:///data/run#2/clips.lance"})
+        )
 
 
 def test_the_staging_root_defaults_beside_the_normalized_clip_table(raw_config: RawConfigFactory) -> None:
     """Derive one staging root for equivalent table URI spellings."""
-    exact = resolve_config_data(raw_config())
-    trailing_slash = resolve_config_data(raw_config(input={"clips_lance_uri": f"{CLIPS_URI}/"}))
+    exact = ResolvedRobotActionCaptionConfig.resolve_data(raw_config())
+    trailing_slash = ResolvedRobotActionCaptionConfig.resolve_data(
+        raw_config(input={"clips_lance_uri": f"{CLIPS_URI}/"})
+    )
 
     assert exact.staging_root == f"{CLIPS_URI}__caption_staging"
     assert trailing_slash.staging_root == exact.staging_root
@@ -624,4 +622,7 @@ def test_a_configured_staging_root_is_used_as_given(raw_config: RawConfigFactory
     """Prefer an explicit staging root over the derived default."""
     configured = "s3://bucket-under-test/elsewhere/caption_staging"
 
-    assert resolve_config_data(raw_config(output={"staging_root_uri": configured})).staging_root == configured
+    assert (
+        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(output={"staging_root_uri": configured})).staging_root
+        == configured
+    )

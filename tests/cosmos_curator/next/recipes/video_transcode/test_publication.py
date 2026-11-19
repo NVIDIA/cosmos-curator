@@ -18,7 +18,7 @@ import pytest
 from cosmos_curator.next.enrichment import execution, inputs
 from cosmos_curator.next.enrichment.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.recipes.video_caption.bindings import resolve_bindings as resolve_caption_bindings
-from cosmos_curator.next.recipes.video_caption.config import resolve_config_data as resolve_caption_config
+from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig
 from cosmos_curator.next.recipes.video_cut.contracts import SPAN_SCHEMA
 from cosmos_curator.next.recipes.video_transcode import pipeline
 from cosmos_curator.next.recipes.video_transcode.bindings import resolve_bindings
@@ -50,7 +50,7 @@ def test_publication_feeds_caption(
 ) -> None:
     """Caption accepts published clip values without a recipe-specific receipt."""
     published = publish_results(results, enrichment_input)
-    caption_config = resolve_caption_config(
+    caption_config = ResolvedVideoCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-caption",

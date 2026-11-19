@@ -15,7 +15,7 @@ from cosmos_curator.next.enrichment import inputs
 from cosmos_curator.next.enrichment.execution import selection_datasource
 from cosmos_curator.next.recipes.video_caption import pipeline
 from cosmos_curator.next.recipes.video_caption.bindings import resolve_bindings
-from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig, resolve_config_data
+from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig
 from cosmos_curator.next.recipes.video_caption.contracts import (
     DEFAULT_PROMPT,
     READ_COLUMNS,
@@ -34,7 +34,7 @@ from tests.cosmos_curator.next.enrichment.helpers import attempt_all
 @pytest.fixture
 def config(tmp_path: Path) -> ResolvedVideoCaptionConfig:
     """Use local media and compact recovery groups."""
-    return resolve_config_data(
+    return ResolvedVideoCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-caption",

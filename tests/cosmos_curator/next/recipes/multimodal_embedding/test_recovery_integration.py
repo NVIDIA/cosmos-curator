@@ -49,10 +49,7 @@ from cosmos_curator.next.legacy.caption_fragment_recovery.workspace import (
 )
 from cosmos_curator.next.recipes.multimodal_embedding import inference, pipeline
 from cosmos_curator.next.recipes.multimodal_embedding import publication as embedding_publication
-from cosmos_curator.next.recipes.multimodal_embedding.config import (
-    ResolvedMultimodalEmbeddingConfig,
-    resolve_config_data,
-)
+from cosmos_curator.next.recipes.multimodal_embedding.config import ResolvedMultimodalEmbeddingConfig
 from cosmos_curator.next.recipes.multimodal_embedding.contracts import (
     CameraEmbeddingPlan,
     EmbeddingRunPlan,
@@ -172,7 +169,7 @@ def _multi_cpu_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _multi_config(uri: str, *, selection: object = "all") -> ResolvedMultimodalEmbeddingConfig:
-    return resolve_config_data(
+    return ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -252,7 +249,7 @@ def test_empty_table_is_noop_for_every_camera_selector(
     config_payload = {"schema_version": 1, "kind": "multimodal-embedding", "input": {"episodes_lance_uri": uri}}
     if video is not None:
         config_payload["video"] = video
-    config = resolve_config_data(config_payload)
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload)
 
     def unexpected_work(*_args: object, **_kwargs: object) -> None:
         pytest.fail("Empty input must not start Ray, staging, or model work")
@@ -291,7 +288,7 @@ def test_explicit_untagged_namespace_uses_pair_pipeline_and_reruns_without_work(
     _multi_cpu_runtime(monkeypatch)
     payload = _multi_config(uri, selection=["rear"]).model_dump(mode="json")
     payload["output"]["tag_camera_key"] = False
-    config = resolve_config_data(payload)
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(payload)
     summary = pipeline.run_config(config)
     camera = summary["cameras"]["rear"]
     assert camera["effective_result_key"] == "default"
@@ -338,7 +335,7 @@ def test_camera_lists_publish_once_and_reuse_completed_cameras(  # noqa: PLR0915
     multi = _multi_config(uri)
     config_payload = multi.model_dump(mode="json")
     config_payload["video"] = {"camera_keys": ["front_wide"]}
-    front = pipeline.run_config(resolve_config_data(config_payload))["cameras"]["front_wide"]
+    front = pipeline.run_config(ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload))["cameras"]["front_wide"]
     assert front["base_result_key"] == "default"
     assert front["effective_result_key"] == "default_front_wide"
     assert front["embedding_field"] not in old_fields.names
@@ -374,7 +371,9 @@ def test_camera_lists_publish_once_and_reuse_completed_cameras(  # noqa: PLR0915
     rear = summary["cameras"]["rear"]
     assert rear["base_result_key"] == "default"
     assert rear["effective_result_key"] == "default_rear"
-    assert pipeline.run_config(resolve_config_data(config_payload))["published_fragments"] == 0
+    assert (
+        pipeline.run_config(ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload))["published_fragments"] == 0
+    )
     version = int(current.version)
     reordered = _multi_config(uri, selection=["rear", "front_wide"])
     preflight.reset_mock()
@@ -879,7 +878,7 @@ def test_embedding_field_registration_and_pending_classification(tmp_path: Path)
     """The real episode schema can acquire a fixed-size vector field before Ray starts."""
     uri = str(tmp_path / "episodes.lance")
     lance.write_dataset(pa.Table.from_pylist([_episode(0)], schema=EPISODE_SCHEMA), uri, data_storage_version="2.2")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -901,7 +900,7 @@ def test_recipe_rejects_existing_incompatible_result_fields_before_inference(tmp
     """The runner refuses a reused result key with different field metadata."""
     uri = str(tmp_path / "episodes.lance")
     lance.write_dataset(pa.Table.from_pylist([_episode(0)], schema=EPISODE_SCHEMA), uri, data_storage_version="2.2")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -938,7 +937,7 @@ def test_append_between_preflight_and_capture_is_validated(
     """The selected snapshot includes appends, and IDs are checked against completed rows too."""
     uri = str(tmp_path / "episodes.lance")
     lance.write_dataset(pa.Table.from_pylist([_episode(0)], schema=EPISODE_SCHEMA), uri, data_storage_version="2.2")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1020,7 +1019,7 @@ def test_cosmos_dependency_preflight_before_ray(
     monkeypatch.setattr(environment, "CONTAINER_PATHS_MODEL_WEIGHT_CACHE_DIR", tmp_path / "models")
     uri = str(tmp_path / "episodes.lance")
     lance.write_dataset(pa.Table.from_pylist([_episode(0)], schema=EPISODE_SCHEMA), uri, data_storage_version="2.2")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1064,9 +1063,8 @@ def test_policy_workspace_changes_without_changing_vector_contract(tmp_path: Pat
         "input": {"episodes_lance_uri": str(tmp_path / "episodes.lance")},
         "video": {"camera_keys": ["front_wide"]},
     }
-    first = resolve_config_data(base)
-    raised = resolve_config_data(base | {"selection": {"max_episode_duration_s": 120.0}})
-    retry = resolve_config_data(base | {"selection": {"retry_errors": True}})
+    first = ResolvedMultimodalEmbeddingConfig.resolve_data(base)
+    raised = ResolvedMultimodalEmbeddingConfig.resolve_data(base | {"selection": {"max_episode_duration_s": 120.0}})
     model = resolve_model(first.model.variant)
     digest = embedding_contract_digest(model, camera_key="front_wide", result_key="default_front_wide")
     assert (
@@ -1082,10 +1080,9 @@ def test_policy_workspace_changes_without_changing_vector_contract(tmp_path: Pat
             storage_profile="default",
             policy_namespace=canonical_digest(config.selection.model_dump(mode="json")),
         ).root_uri
-        for config in (first, raised, retry)
+        for config in (first, raised)
     ]
     assert roots[0] != roots[1]
-    assert roots[0] != roots[2]
     assert roots[0].startswith(str(tmp_path / "staging"))
     old_workspace = resolve_workspace(
         first.output.staging_root_uri,
@@ -1108,25 +1105,10 @@ def test_policy_workspace_changes_without_changing_vector_contract(tmp_path: Pat
     assert not phase_a_completion_covers(new_workspace, attempt, digest)
 
 
-def test_retry_errors_rejected_until_completed_fragment_rewrite(tmp_path: Path) -> None:
-    """The staged-only recipe cannot silently ignore its future rewrite switch."""
-    config = resolve_config_data(
-        {
-            "schema_version": 1,
-            "kind": "multimodal-embedding",
-            "input": {"episodes_lance_uri": str(tmp_path / "episodes.lance")},
-            "video": {"camera_keys": ["front_wide"]},
-            "selection": {"retry_errors": True},
-        }
-    )
-    with pytest.raises(ValueError, match=r"not supported yet.*new output\.result_key"):
-        pipeline.run_config(config)
-
-
 def test_mixed_vector_fingerprint_ignores_hidden_null_metadata_bytes(tmp_path: Path) -> None:
     """Lance dictionary strings behind nulls do not change logically identical vector results."""
     uri = str(tmp_path / "results.lance")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1159,7 +1141,7 @@ def test_mixed_vector_fingerprint_ignores_hidden_null_metadata_bytes(tmp_path: P
 def test_large_completed_fragment_uses_batch_vector_validation(tmp_path: Path) -> None:
     """A no-op scan validates vector values by Arrow batch, never Python row lists."""
     uri = str(tmp_path / "episodes.lance")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1253,7 +1235,7 @@ def test_published_vectors_stay_bound_to_episodes_across_an_error(
         uri,
         data_storage_version="2.2",
     )
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1307,7 +1289,7 @@ def test_publish_resume_and_noop(  # noqa: PLR0915 -- one recovery scenario also
     lance.write_dataset(
         pa.Table.from_pylist([_episode(0), _episode(1)], schema=EPISODE_SCHEMA), uri, data_storage_version="2.2"
     )
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1409,7 +1391,7 @@ def test_large_fragment_is_split_before_inference_without_changing_row_identity(
         data_storage_version="2.2",
     )
     assert len(dataset.get_fragments()) == 1
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1455,7 +1437,7 @@ def test_mid_staging_restart_reuses_committed_row_checkpoints(
     lance.write_dataset(pa.Table.from_pylist([_episode(0)], schema=EPISODE_SCHEMA), uri, data_storage_version="2.2")
     for index in range(1, 4):
         lance.write_dataset(pa.Table.from_pylist([_episode(index)], schema=EPISODE_SCHEMA), uri, mode="append")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1531,7 +1513,7 @@ def test_orphan_staged_result_is_reconciled_after_checkpoint_loss(
     del curator_io_cluster
     uri = str(tmp_path / "episodes.lance")
     lance.write_dataset(pa.Table.from_pylist([_episode(0)], schema=EPISODE_SCHEMA), uri, data_storage_version="2.2")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1614,7 +1596,7 @@ def test_append_with_current_full_schema_keeps_split_binding_stable(
     del curator_io_cluster
     uri = str(tmp_path / "episodes.lance")
     lance.write_dataset(pa.Table.from_pylist([_episode(0)], schema=EPISODE_SCHEMA), uri, data_storage_version="2.2")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1655,7 +1637,7 @@ def test_terminal_item_error_publishes_null_fixed_width_vector(
     del curator_io_cluster
     uri = str(tmp_path / "episodes.lance")
     lance.write_dataset(pa.Table.from_pylist([_episode(0)], schema=EPISODE_SCHEMA), uri, data_storage_version="2.2")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1705,7 +1687,7 @@ def test_atomic_publication_recovery(
     uri = str(tmp_path / "episodes.lance")
     lance.write_dataset(pa.Table.from_pylist([_episode(0)], schema=EPISODE_SCHEMA), uri, data_storage_version="2.2")
     lance.write_dataset(pa.Table.from_pylist([_episode(1)], schema=EPISODE_SCHEMA), uri, mode="append")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1789,7 +1771,7 @@ def test_concurrent_episode_binding_change_rejects_publication(
     uri = str(tmp_path / "episodes.lance")
     source = _episode(0)
     lance.write_dataset(pa.Table.from_pylist([source], schema=EPISODE_SCHEMA), uri, data_storage_version="2.2")
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",
@@ -1863,7 +1845,7 @@ def _atomic_setup(
             mode="create" if index == 0 else "append",
             data_storage_version="2.2",
         )
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "multimodal-embedding",

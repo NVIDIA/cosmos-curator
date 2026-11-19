@@ -134,10 +134,11 @@ See the [runbook](../../../../docs/curator/guides/curate-runbook.md) for the
 multi-node form.
 
 The Python API is one call. Every symbol is imported from the module that owns
-it: the package `__init__.py` re-exports nothing, because naming a `config` or
-`pipeline` symbol there would put pydantic - or Lance and Ray - on the import
-path of every module in the package, including the `pipeline_kind` adapter the
-CLI imports at startup.
+it: the package `__init__.py` re-exports nothing, because naming a `pipeline`
+symbol there would put Lance and Ray on the import path of every module in the
+package, including the `pipeline_kind` module that `pipeline template` loads,
+and naming a `config` one would put pydantic on the import path of `columns`,
+which imports nothing but pyarrow.
 
 ```python
 from cosmos_curator.next.recipes.curation.config import CurateConfig, SelectionTarget
@@ -300,8 +301,10 @@ nothing more.
 The import direction is the contract: `columns`, `vectors`,
 `dedup` and `fairness` must import cleanly with `ray`, `lance`, `cuml` and
 `cupy` all absent, so only `pipeline` may touch a driver dependency.
-`pipeline_kind` sits outside that ordering: it is imported at CLI startup, so
-every import it needs lives inside the callback that needs it.
+`pipeline_kind` sits outside that ordering: the CLI imports it only when the
+`curate` kind is selected, and it imports `config` directly but `pipeline` only
+inside its run function, so `template`, `validate`, and `render` stay free of
+the GPU stack.
 
 ```text
 recipes/curation/
@@ -309,15 +312,16 @@ recipes/curation/
   columns.py        # the column contract: CurateReason, the two persisted names
                     #   and schemas, the four transient routing names,
                     #   FUSED_BLOCKS, the eligibility predicate
-  config.py         # CurateConfig + the two invariant-carrying sub-models,
-                    #   and resolve_config, which every config surface shares
+  config.py         # CurateConfig + the two invariant-carrying sub-models;
+                    #   CurateConfig.resolve serves every config surface
   vectors.py        # pure: eligibility classification, fused vectors, assignment
   dedup.py          # the pure retention kernel plus the one GPU UDF
   fairness.py       # pure: task canonicalization, task label merge, water-fill,
                     #   top-k
   pipeline.py       # Lance + Ray: preflight, schema widening, the fit task,
                     #   the scan, the dedup/fairness wiring, the write-back commit
-  pipeline_kind.py  # lazy CLI adapter: CURATE_KIND for the pipeline registry
+  pipeline_kind.py  # PIPELINE_KIND for the pipeline registry: the template's
+                    #   example input and the run function
 ```
 
 ## Tests

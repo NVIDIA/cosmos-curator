@@ -17,7 +17,7 @@ import ray
 from cosmos_curator.next.legacy.caption_fragment_recovery.bindings import CaptionRunBindings
 from cosmos_curator.next.legacy.caption_fragment_recovery.workspace import CaptionWorkspace, staged_result_files
 from cosmos_curator.next.recipes.multimodal_caption import pipeline
-from cosmos_curator.next.recipes.multimodal_caption.config import resolve_config_data
+from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     caption_contract_digest,
     resolve_context_definition,
@@ -109,7 +109,7 @@ def test_combined_and_absolute_publication_and_completed_reuse(
         ego = {"sensor_key": "ego", "topic": "/ego", "frame": "world"}
         if variant == "ego_trajectory_absolute_poses_with_relative_motion":
             ego["pose_convention"] = "rfu_body_local_enu_v1"
-        config = resolve_config_data(
+        config = ResolvedMultimodalCaptionConfig.resolve_data(
             {
                 "schema_version": 1,
                 "kind": "multimodal-caption",
@@ -198,7 +198,7 @@ def test_phase_a_restart_and_distinct_camera_results_coexist(  # noqa: PLR0915
         "output": {"tag_camera_key": True},
         "execution": {"media_batch_size": 1, "inference_batch_size": 2, "parquet_rows_per_file": 2},
     }
-    config = resolve_config_data(config_data)
+    config = ResolvedMultimodalCaptionConfig.resolve_data(config_data)
     observed: list[tuple[str, str, str]] = []
     monkeypatch.setattr(pipeline, "validate_model_directory", lambda path, **_kwargs: path)
     monkeypatch.setattr(
@@ -302,7 +302,9 @@ def test_phase_a_restart_and_distinct_camera_results_coexist(  # noqa: PLR0915
     assert same_camera_summary["already_committed_fragments"] == 0
     assert lance.dataset(episodes_uri).version == published_version
     assert unchanged == published
-    manual = resolve_config_data(config_data | {"output": {"result_key": "default_front_wide"}})
+    manual = ResolvedMultimodalCaptionConfig.resolve_data(
+        config_data | {"output": {"result_key": "default_front_wide"}}
+    )
     assert pipeline.run_config(manual)["published_fragments"] == 0
     assert lance.dataset(episodes_uri).version == published_version
 
@@ -313,7 +315,7 @@ def test_phase_a_restart_and_distinct_camera_results_coexist(  # noqa: PLR0915
     front_left_data = config_data | {
         "context": {"variant": "video_only", "camera_key": "left_fisheye"},
     }
-    front_left_config = resolve_config_data(front_left_data)
+    front_left_config = ResolvedMultimodalCaptionConfig.resolve_data(front_left_data)
     left_summary = pipeline.run_config(front_left_config)
     left_caption_field, left_metadata_field = result_field_names(definition.variant, "default_left_fisheye", model.key)
     together = (
@@ -357,7 +359,7 @@ def test_phase_a_restart_and_distinct_camera_results_coexist(  # noqa: PLR0915
         == together
     )
 
-    incompatible = resolve_config_data(
+    incompatible = ResolvedMultimodalCaptionConfig.resolve_data(
         config_data
         | {
             "context": {"variant": "video_only", "camera_key": "left_fisheye"},
@@ -372,14 +374,14 @@ def test_phase_a_restart_and_distinct_camera_results_coexist(  # noqa: PLR0915
     monkeypatch.setattr(pipeline, "ensure_workspace", original_ensure_workspace)
     monkeypatch.setattr(pipeline, "ensure_ray_initialized", original_ensure_ray_initialized)
     untagged_data = {key: value for key, value in config_data.items() if key != "output"}
-    untagged = resolve_config_data(untagged_data)
+    untagged = ResolvedMultimodalCaptionConfig.resolve_data(untagged_data)
     assert pipeline.run_config(untagged)["published_fragments"] == 1
     version = lance.dataset(episodes_uri).version
     monkeypatch.setattr(pipeline, "run_inference_phase", lambda *_a, **_k: pytest.fail("rerun must skip inference"))
     assert pipeline.run_config(untagged)["published_fragments"] == 0
     with pytest.raises(ValueError, match="set tag_camera_key: true"):
         pipeline.run_config(
-            resolve_config_data(
+            ResolvedMultimodalCaptionConfig.resolve_data(
                 untagged_data
                 | {
                     "context": {"variant": "video_only", "camera_key": "left_fisheye"},

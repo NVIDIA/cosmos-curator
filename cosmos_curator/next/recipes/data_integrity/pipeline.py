@@ -54,12 +54,7 @@ from cosmos_curator.next.core.ray_runtime import (
     ensure_ray_initialized,
 )
 from cosmos_curator.next.recipes.data_integrity import processing, store
-from cosmos_curator.next.recipes.data_integrity.config import (
-    TOOL_NAME,
-    ResolvedDataIntegrityConfig,
-    require_store_root,
-    resolve_config,
-)
+from cosmos_curator.next.recipes.data_integrity.config import TOOL_NAME, DataIntegrityPipelineConfig
 from cosmos_curator.next.recipes.data_integrity.sessions import expand_sessions
 
 
@@ -80,7 +75,7 @@ class IncompleteRunError(RuntimeError):
 _PATHS_NAMED: int = 5
 
 
-def run_config(config: ResolvedDataIntegrityConfig) -> dict[str, object]:
+def run_config(config: DataIntegrityPipelineConfig) -> dict[str, object]:
     """Measure every stream of every configured session and commit one run.
 
     Args:
@@ -93,23 +88,19 @@ def run_config(config: ResolvedDataIntegrityConfig) -> dict[str, object]:
         store root.
 
     Raises:
-        ValueError: if ``output.store_root`` is null, if a configured
-            ``input.mp4_index_uri`` cannot be opened, if the input expands to no
-            sessions, or if nothing at all was measured. The first three are mistakes
-            in the config, caught before anything is measured. The last means the run
-            has no answer to record, and is only knowable once every session has been
-            listed, so it is raised after the appends and before the commit -- leaving
-            rows that no reader believes, which is the same outcome as any other run
-            that does not reach its commit.
+        ValueError: if a configured ``input.mp4_index_uri`` cannot be opened, if
+            the input expands to no sessions, or if nothing at all was measured. The
+            first two are mistakes in the config, caught before anything is measured.
+            The last means the run has no answer to record, and is only knowable once
+            every session has been listed, so it is raised after the appends and
+            before the commit -- leaving rows that no reader believes, which is the
+            same outcome as any other run that does not reach its commit.
         IncompleteRunError: if some sessions could not be listed, or some streams could
             not be reached, while others were measured. Raised after the commit, so
             the measurements survive the nonzero exit.
 
     """
-    # Ahead of the index and the listing because it costs nothing and is the one failure
-    # that would otherwise surface only at the commit, with every session already
-    # measured and nowhere to put the rows.
-    root = require_store_root(config)
+    root = config.output.store_root
 
     # Opened here only to fail early; the lookup is discarded because each worker opens
     # its own. Without this, the first worker to hit an unusable index raises mid-run,
@@ -284,7 +275,7 @@ def _incomplete_run(run_id: str, root: str, *, streams: int, unreachable: int, u
 
 def _measured_batches(
     sessions: tuple[str, ...],
-    config: ResolvedDataIntegrityConfig,
+    config: DataIntegrityPipelineConfig,
     *,
     run_id: str,
     created_at: datetime.datetime,
@@ -336,7 +327,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Small resolved-config override in dotted PATH=VALUE form.",
     )
     args = parser.parse_args(argv)
-    run_config(resolve_config(args.config, overrides=args.overrides))
+    run_config(DataIntegrityPipelineConfig.resolve(args.config, overrides=args.overrides))
     return 0
 
 

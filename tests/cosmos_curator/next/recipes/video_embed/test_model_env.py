@@ -15,7 +15,7 @@ import pytest
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.next.recipes.video_embed.bindings import resolve_bindings
-from cosmos_curator.next.recipes.video_embed.config import ResolvedVideoEmbedConfig, resolve_config_data
+from cosmos_curator.next.recipes.video_embed.config import ResolvedVideoEmbedConfig
 from cosmos_curator.next.recipes.video_embed.contracts import ModelSpec, resolve_model_spec, validate_model_directory
 from cosmos_curator.next.recipes.video_embed.processing import VideoDecoder, VideoEmbedder, download_clip, sample_video
 from tests.cosmos_curator.next.recipes.video_embed.conftest import write_clips
@@ -147,7 +147,7 @@ def test_reference_video_inference(variant: str, tmp_path: Path, monkeypatch: py
     reference_inputs = processor(videos=reference_batch)
     assert reference_inputs["videos"].is_cuda
 
-    config = resolve_config_data(
+    config = ResolvedVideoEmbedConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-embed",

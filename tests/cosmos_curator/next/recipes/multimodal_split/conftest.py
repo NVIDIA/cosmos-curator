@@ -123,7 +123,7 @@ def make_session() -> Callable[..., Path]:
                 container.mux(packet)
 
         manifest = input_manifest_uri(root)
-        index_config = ResolvedMp4IndexConfig.resolve_config_data(
+        index_config = ResolvedMp4IndexConfig.resolve_data(
             {
                 "schema_version": 1,
                 "kind": "mp4-index",

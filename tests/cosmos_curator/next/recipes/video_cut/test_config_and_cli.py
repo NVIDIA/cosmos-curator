@@ -18,17 +18,16 @@ from cosmos_curator.next.recipes.video_cut.config import (
     OutputConfig,
     ResolvedVideoCutConfig,
     TransNetV2Config,
-    config_template,
-    resolve_config_data,
 )
 from cosmos_curator.next.recipes.video_cut.contracts import make_source_id, make_span_id
+from cosmos_curator.next.recipes.video_cut.pipeline_kind import PIPELINE_KIND
 
 
 def test_normalization_and_contract_scope(config: ResolvedVideoCutConfig) -> None:
     """Tuning, destinations, and selection order leave compatible cutting work intact."""
     raw = config.model_dump(mode="json")
     raw["input"]["uris"] = list(reversed(raw["input"]["uris"])) * 2
-    tuned = resolve_config_data(
+    tuned = ResolvedVideoCutConfig.resolve_data(
         raw,
         overrides=[
             "execution.rows_per_checkpoint=10",
@@ -41,11 +40,11 @@ def test_normalization_and_contract_scope(config: ResolvedVideoCutConfig) -> Non
     assert tuned.execution.max_items == 2
     assert tuned.input == config.input
     assert tuned.split.cutting_contract == config.split.cutting_contract
-    changed = resolve_config_data(raw, overrides=["split.stride_s=1.0"])
+    changed = ResolvedVideoCutConfig.resolve_data(raw, overrides=["split.stride_s=1.0"])
     assert changed.split.cutting_contract != config.split.cutting_contract
     literal = "s3://test-bucket/a%2Fb//c.mp4"
     raw["input"]["uris"] = [literal]
-    assert resolve_config_data(raw).input.uris == (literal,)
+    assert ResolvedVideoCutConfig.resolve_data(raw).input.uris == (literal,)
     assert make_source_id(literal) != make_source_id("s3://test-bucket/a/b//c.mp4")
     assert make_span_id(make_source_id(literal), 0, 10) != make_span_id(make_source_id(literal), 0, 11)
 
@@ -142,8 +141,8 @@ def test_root_config_renders_without_discovery(tmp_path: Path, monkeypatch: pyte
     assert resolved["input"] == {"uris": None, "root_uri": expected_root}
     assert resolved["output"]["spans_lance_uri"] == "s3://test-bucket/other/lance"
     assert resolved["output"]["staging_root_uri"] == "s3://test-bucket/other/staging/video-cut"
-    explicit = resolve_config_data(raw | {"input": {"uris": ["s3://test-bucket/raw/a.mp4"]}})
-    assert resolve_config_data(raw).split.cutting_contract == explicit.split.cutting_contract
+    explicit = ResolvedVideoCutConfig.resolve_data(raw | {"input": {"uris": ["s3://test-bucket/raw/a.mp4"]}})
+    assert ResolvedVideoCutConfig.resolve_data(raw).split.cutting_contract == explicit.split.cutting_contract
 
 
 @pytest.mark.parametrize(
@@ -170,7 +169,14 @@ def test_root_config_renders_without_discovery(tmp_path: Path, monkeypatch: pyte
 def test_invalid_configs_fail_before_work(override: str) -> None:
     """Bad source selections and settings never reach runtime."""
     with pytest.raises(ValidationError):
-        resolve_config_data(config_template(), overrides=[override])
+        ResolvedVideoCutConfig.resolve_data(PIPELINE_KIND.template_config(), overrides=[override])
+
+
+def test_the_template_switches_to_scene_cuts_with_one_override() -> None:
+    """The template leaves split unset, so the method its description names is one override away."""
+    config = ResolvedVideoCutConfig.resolve_data(PIPELINE_KIND.template_config(), overrides=["split.method=transnetv2"])
+
+    assert config.split.method == "transnetv2"
 
 
 def test_cli_template_render_schema_and_dispatch(
@@ -186,16 +192,11 @@ def test_cli_template_render_schema_and_dispatch(
     runner = CliRunner()
     template = runner.invoke(cosmos_curator, ["pipeline", "template", "video-cut"])
     assert template.exit_code == 0, template.output
-    assert yaml.safe_load(template.stdout) == config_template()
-    assert "replace `uris` with `root_uri:" in template.stdout
-    assert "Local inputs also accept paths or file:// URIs" in template.stdout
-    assert "derived from `media_root`" in template.stdout
-    assert "root_uri" not in config_template()["input"]
-    assert config_template()["execution"]["fixed_stride"] == {"probe_cpus": 0.25}
-    assert config_template()["execution"]["rows_per_checkpoint"] == 1_000
-    assert config_template()["execution"]["rows_per_fragment"] == 100_000
-    assert "max_items" not in config_template()["execution"]
-    assert "Set execution.max_items" in template.stdout
+    template_config = PIPELINE_KIND.template_config()
+    assert yaml.safe_load(template.stdout) == template_config
+    assert "root_uri" not in template_config["input"]
+    assert "spans_lance_uri" not in template_config["output"]
+    assert "execution" not in template_config
     template_path = tmp_path / "template.yaml"
     template_path.write_text(template.stdout)
     rendered = runner.invoke(
@@ -233,7 +234,7 @@ def test_transnetv2_resolution_and_contract(config: ResolvedVideoCutConfig) -> N
     raw = config.model_dump(mode="json")
     raw["split"] = {"method": "transnetv2"}
     raw.pop("execution")
-    resolved = resolve_config_data(raw)
+    resolved = ResolvedVideoCutConfig.resolve_data(raw)
     assert isinstance(resolved.split, TransNetV2Config)
     assert resolved.split.decoder == "pyav"
     assert resolved.split.cutting_contract != config.split.cutting_contract
@@ -243,7 +244,7 @@ def test_transnetv2_resolution_and_contract(config: ResolvedVideoCutConfig) -> N
         "revision": model.revision,
         "precision": model.precision,
     }
-    tuned = resolve_config_data(
+    tuned = ResolvedVideoCutConfig.resolve_data(
         raw,
         overrides=[
             "execution.transnetv2.gpus=0.5",
@@ -262,10 +263,10 @@ def test_transnetv2_resolution_and_contract(config: ResolvedVideoCutConfig) -> N
     assert tuned.execution.transnetv2.inference_cpus == 0.5
     assert tuned.execution.transnetv2.inference_memory_gib == 3
     assert (
-        resolve_config_data(raw, overrides=["split.threshold=0.5"]).split.cutting_contract
+        ResolvedVideoCutConfig.resolve_data(raw, overrides=["split.threshold=0.5"]).split.cutting_contract
         != resolved.split.cutting_contract
     )
-    assert resolve_config_data(resolved.model_dump(mode="json")) == resolved
+    assert ResolvedVideoCutConfig.resolve_data(resolved.model_dump(mode="json")) == resolved
 
 
 def test_nvdec_has_a_separate_cutting_contract() -> None:
@@ -302,4 +303,4 @@ def test_invalid_transnetv2_settings(config: ResolvedVideoCutConfig, override: s
     raw = config.model_dump(mode="json")
     raw["split"] = {"method": "transnetv2"}
     with pytest.raises(ValidationError):
-        resolve_config_data(raw, overrides=[override])
+        ResolvedVideoCutConfig.resolve_data(raw, overrides=[override])

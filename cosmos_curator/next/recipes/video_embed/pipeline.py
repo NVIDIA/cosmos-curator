@@ -11,6 +11,7 @@ from loguru import logger
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
+from cosmos_curator.next.core.config import Concurrency
 from cosmos_curator.next.core.ray_runtime import (
     configure_ray_data_progress,
     configure_ray_data_stability,
@@ -20,7 +21,7 @@ from cosmos_curator.next.core.ray_runtime import (
 from cosmos_curator.next.enrichment.contracts import EnrichmentBindings
 from cosmos_curator.next.enrichment.execution import ProcessingScope, run_enrichment
 from cosmos_curator.next.recipes.video_embed.bindings import resolve_bindings
-from cosmos_curator.next.recipes.video_embed.config import Concurrency, ResolvedVideoEmbedConfig
+from cosmos_curator.next.recipes.video_embed.config import ResolvedVideoEmbedConfig
 from cosmos_curator.next.recipes.video_embed.contracts import (
     READ_COLUMNS,
     ModelSpec,

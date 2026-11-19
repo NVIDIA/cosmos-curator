@@ -9,13 +9,8 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from cosmos_curator.next.recipes.video_caption.config import (
-    VideoCaptionExecutionConfig,
-    config_template,
-    config_template_yaml,
-    resolve_config,
-    resolve_config_data,
-)
+from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig, VideoCaptionExecutionConfig
+from cosmos_curator.next.recipes.video_caption.pipeline_kind import PIPELINE_KIND
 
 
 def _minimal(media_root: str) -> dict[str, object]:
@@ -29,7 +24,7 @@ def _minimal(media_root: str) -> dict[str, object]:
 
 def test_defaults_derive_contract_paths_for_s3() -> None:
     """S3 defaults remain under the normalized video-transcode media root."""
-    config = resolve_config_data(_minimal("s3://example-bucket/curated/video-transcode/"))
+    config = ResolvedVideoCaptionConfig.resolve_data(_minimal("s3://example-bucket/curated/video-transcode/"))
 
     assert config.input.media_root == "s3://example-bucket/curated/video-transcode"
     assert config.input.clips_lance_uri == "s3://example-bucket/curated/video-transcode/lance"
@@ -44,9 +39,17 @@ def test_defaults_derive_contract_paths_for_s3() -> None:
     assert config.execution.max_fragments is None
 
 
+@pytest.mark.parametrize("field", ["inference_concurrency", "media_concurrency"])
+def test_schema_publishes_the_concurrency_choices(field: str) -> None:
+    """An author can discover the numeric lower bound and the automatic option in the field schema."""
+    choices = VideoCaptionExecutionConfig.model_json_schema()["properties"][field]["anyOf"]
+    assert {"type": "integer", "minimum": 1} in choices
+    assert {"type": "string", "const": "auto"} in choices
+
+
 def test_defaults_derive_absolute_local_paths(tmp_path: Path) -> None:
     """Local defaults resolve to absolute shared-filesystem paths."""
-    config = resolve_config_data(_minimal(str(tmp_path / "media")))
+    config = ResolvedVideoCaptionConfig.resolve_data(_minimal(str(tmp_path / "media")))
 
     assert config.input.media_root == str((tmp_path / "media").resolve())
     assert config.input.clips_lance_uri == str((tmp_path / "media/lance").resolve())
@@ -79,13 +82,13 @@ def test_config_rejects_non_contract_values(update: dict[str, object]) -> None:
         raw["input"] = {"media_root": "s3://example-bucket/media"}
 
     with pytest.raises(ValidationError):
-        resolve_config_data(raw)
+        ResolvedVideoCaptionConfig.resolve_data(raw)
 
 
 def test_max_model_len_defaults_to_vllm_and_accepts_an_override() -> None:
     """Null leaves the engine at vLLM's default; a dotted override sets the limit."""
-    default = resolve_config_data(_minimal("s3://example-bucket/media"))
-    overridden = resolve_config_data(
+    default = ResolvedVideoCaptionConfig.resolve_data(_minimal("s3://example-bucket/media"))
+    overridden = ResolvedVideoCaptionConfig.resolve_data(
         _minimal("s3://example-bucket/media"),
         overrides=["execution.max_model_len=32768"],
     )
@@ -96,7 +99,7 @@ def test_max_model_len_defaults_to_vllm_and_accepts_an_override() -> None:
 
 def test_bf16_variant_and_execution_overrides_resolve() -> None:
     """The second pinned variant and dotted execution overrides are supported."""
-    config = resolve_config_data(
+    config = ResolvedVideoCaptionConfig.resolve_data(
         _minimal("s3://example-bucket/media"),
         overrides=[
             "model.variant=qwen3_8_27b",
@@ -129,18 +132,17 @@ def test_yaml_loader_and_explicit_locations(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    config = resolve_config(config_path)
+    config = ResolvedVideoCaptionConfig.resolve(config_path)
 
     assert config.input.clips_lance_uri == str((tmp_path / "clips.lance").resolve())
     assert config.output.staging_root_uri == str((tmp_path / "recovery").resolve())
 
 
-def test_template_is_complete_and_round_trips() -> None:
-    """The discoverable template exposes every execution default and validates."""
-    template = config_template()
-
-    assert set(template["execution"]) == set(VideoCaptionExecutionConfig.model_fields)
-    assert template["model"]["variant"] == "qwen3_8_27b_fp8"
-    assert template["execution"]["media_concurrency"] == "auto"
-    assert yaml.safe_load(config_template_yaml()) == template
-    assert resolve_config_data(template).model_dump(mode="json") == template
+def test_template_resolves_with_an_empty_model_section() -> None:
+    """The variant shown in the example can be omitted inside the required model section."""
+    template = PIPELINE_KIND.template_config()
+    assert {"execution", "output"}.isdisjoint(template)
+    assert "clips_lance_uri" not in template["input"]
+    assert ResolvedVideoCaptionConfig.resolve_data(
+        {**template, "model": {}}
+    ) == ResolvedVideoCaptionConfig.resolve_data(template)

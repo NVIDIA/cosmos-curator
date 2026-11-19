@@ -33,17 +33,6 @@ import pyarrow.compute as pc
 from cosmos_curator.next.utils.identity import canonical_digest
 from cosmos_curator.next.utils.storage import artifact_uri
 
-# Versions the generated MP4 byte contract and its matching clip identity.
-# Bump when non-configurable cut semantics change such that the same span_group_id
-# would produce different MP4 bytes (e.g. smart-cut -> full-reencode switch).
-# Metadata-only Lance or sidecar field changes do not move this version.
-MEDIA_CONTRACT_VERSION = 1
-
-# Bump when the action binary format or field layout changes in a way that would
-# produce different bytes for the same span/dataset (e.g. ACT2 header version bump,
-# field reordering, or dtype change).
-ACTION_CONTRACT_VERSION = 1
-
 # Bounds the clip rows built at once from one block of chunk outcomes.
 EXPANSION_ROWS = 100_000
 # Bounds one terminal error's message as it is staged and reported.

@@ -1988,9 +1988,9 @@ retuning a run safe: it never invalidates the completed GPU work a resume would
 reuse. The three semantic sections have the opposite property on purpose, which
 is why they are sections rather than fields tucked into `execution` — an operator
 reading the config should not have to know which of two adjacent knobs recaptions
-the corpus. The template says so in its own preamble, so the split is visible
-before anyone reads this document. It also renders supported optional settings
-as explicit `null` values so the complete editable surface remains discoverable.
+the corpus. Each section's description in `cosmos-curator pipeline schema robot-action-caption`
+explains how changing it affects the run. Use `cosmos-curator pipeline render <config>`
+to see the values in effect, including optional settings that resolve to `null`.
 
 A minimal config:
 

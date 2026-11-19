@@ -13,33 +13,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Core contracts and registration for config-backed pipeline kinds.
+"""Contract and lazy registry for config-backed pipeline kinds.
 
-A registered kind's config model MUST declare ``schema_version`` and ``kind`` as
-required fields with no default, and its ``kind`` must be a per-recipe ``Literal``
-equal to ``PipelineKind.name``. That equality is checked twice, in layers that do
-not see each other: the CLI reads ``kind`` from the file to pick the adapter, and
-the model's ``Literal`` re-checks it, so a routed-but-mismatched file and a direct
-``resolve_config`` caller both fail rather than one of them slipping through. No
-default, because a defaulted ``schema_version`` would let a later generation's
-file parse under this generation's field meanings.
+The registry maps each kind name to the ``module:attribute`` path of its
+``PipelineKind`` and imports that module only when the kind is selected. Startup
+therefore loads no recipe code, whatever a recipe's kind module imports.
+Recipes normally build their kind with ``ConfigPipelineKind`` from
+``cosmos_curator.next.core.config_kind``, which derives every operation from the
+recipe's config model.
 
 ``prepare_run`` is two-phase by contract, not as an optimization. It resolves the
 config eagerly and returns a closure that runs it, which is what lets a caller
 classify a failure by where it arose -- a config fault surfaces from
-``prepare_run``, anything else from the closure -- without any adapter catching or
-re-labelling exceptions. Adapters therefore catch nothing.
+``prepare_run``, anything else from the closure -- without any kind catching or
+re-labelling exceptions. Kinds therefore catch nothing.
 
-Adapters are imported at CLI startup, so an adapter's module scope must stay free
-of its recipe's config model and runtime dependencies; every such import belongs
-inside the callback that needs it.
+This module must stay free of third-party imports: the CLI imports it at startup.
 """
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NotRequired, Protocol, TypedDict
+from typing import Protocol
 
 
 @dataclass(frozen=True)
@@ -53,71 +50,73 @@ class PipelineRunOutput:
 PreparedPipelineRun = Callable[[], PipelineRunOutput]
 
 
-class PipelinePreset(TypedDict):
-    """Metadata required for a discoverable pipeline preset."""
+class PipelineKind(Protocol):
+    """Config and runtime surface registered for one pipeline discriminator."""
 
-    name: str
-    qualified_name: str
-    fragment: dict[str, Any]
-    section: NotRequired[str]
+    @property
+    def name(self) -> str:
+        """Return the config ``kind`` discriminator this pipeline accepts."""
+        ...
 
+    def template_yaml(self) -> str:
+        """Render an editable, runnable config template."""
+        ...
 
-class PipelineRunPreparer(Protocol):
-    """Resolve one user config and return its deferred runtime invocation."""
+    def template_payload(self) -> dict[str, object]:
+        """Describe the template for machine consumers."""
+        ...
 
-    def __call__(
-        self,
-        config: Path,
-        *,
-        set_overrides: list[str],
-    ) -> PreparedPipelineRun:
-        """Prepare one deferred pipeline execution."""
+    def validate(self, config: Path, overrides: Sequence[str]) -> dict[str, object]:
+        """Resolve a config and report success, raising on any config fault."""
+        ...
+
+    def render(self, config: Path, overrides: Sequence[str]) -> str:
+        """Render the canonical resolved config as JSON."""
+        ...
+
+    def schema_json(self) -> str:
+        """Render the config JSON Schema."""
+        ...
+
+    def prepare_run(self, config: Path, *, set_overrides: Sequence[str]) -> PreparedPipelineRun:
+        """Resolve a config now and return its deferred execution."""
         ...
 
 
-@dataclass(frozen=True)
-class PipelineKind:
-    """Config and runtime surface registered for one pipeline discriminator."""
-
-    name: str
-    template_yaml: Callable[[], str]
-    template_payload: Callable[[], dict[str, Any]]
-    validate: Callable[[Path, Sequence[str]], dict[str, object]]
-    render: Callable[[Path, Sequence[str]], str]
-    schema_json: Callable[[], str]
-    list_presets: Callable[[], list[PipelinePreset]]
-    prepare_run: PipelineRunPreparer
-
-
 class PipelineKindRegistry:
-    """Immutable collection of uniquely named pipeline-kind strategies."""
+    """Immutable name-to-module index of pipeline kinds, loaded on first use."""
 
-    def __init__(self, pipeline_kinds: Iterable[PipelineKind]) -> None:
-        """Index pipeline kinds and reject empty or duplicate names."""
-        by_name: dict[str, PipelineKind] = {}
-        for pipeline_kind in pipeline_kinds:
-            if not pipeline_kind.name:
+    def __init__(self, references: Mapping[str, str]) -> None:
+        """Index ``name -> "module:attribute"`` references without importing them."""
+        for name, reference in references.items():
+            if not name:
                 msg = "Pipeline kind names must not be empty"
                 raise ValueError(msg)
-            if pipeline_kind.name in by_name:
-                msg = f"Duplicate pipeline kind: {pipeline_kind.name}"
+            module_name, _, attribute = reference.partition(":")
+            if not module_name or not attribute:
+                msg = f"Pipeline kind {name!r} reference must be 'module:attribute', got {reference!r}"
                 raise ValueError(msg)
-            by_name[pipeline_kind.name] = pipeline_kind
-        self._by_name: Mapping[str, PipelineKind] = MappingProxyType(by_name)
+        self._references: Mapping[str, str] = MappingProxyType(dict(references))
+        self._loaded: dict[str, PipelineKind] = {}
 
     def get(self, name: str) -> PipelineKind:
-        """Return one registered kind with a useful unsupported-name error."""
+        """Import and return one registered kind with a useful unsupported-name error."""
+        if name in self._loaded:
+            return self._loaded[name]
         try:
-            return self._by_name[name]
+            reference = self._references[name]
         except KeyError as exc:
             valid = ", ".join(self.names())
             msg = f"Unknown pipeline kind {name!r}. Valid pipeline kinds: {valid}"
             raise ValueError(msg) from exc
+        module_name, _, attribute = reference.partition(":")
+        kind: PipelineKind = getattr(import_module(module_name), attribute)
+        if kind.name != name:
+            msg = f"Pipeline kind registered as {name!r} at {reference} declares {kind.name!r}"
+            raise RuntimeError(msg)
+        self._loaded[name] = kind
+        return kind
 
     def names(self) -> tuple[str, ...]:
         """Return registered discriminator names in stable order."""
-        return tuple(sorted(self._by_name))
-
-    def __iter__(self) -> Iterator[PipelineKind]:
-        """Iterate over registered kinds in stable name order."""
-        return (self._by_name[name] for name in self.names())
+        return tuple(sorted(self._references))

@@ -15,7 +15,7 @@ import pytest
 from cosmos_curator.next.media.ffmpeg import VideoMetadata
 from cosmos_curator.next.recipes.video_cut import pipeline
 from cosmos_curator.next.recipes.video_cut.bindings import resolve_bindings
-from cosmos_curator.next.recipes.video_cut.config import FixedStrideConfig, ResolvedVideoCutConfig, resolve_config_data
+from cosmos_curator.next.recipes.video_cut.config import FixedStrideConfig, ResolvedVideoCutConfig
 from cosmos_curator.next.recipes.video_cut.contracts import error_result, make_source_id, media_fields
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
 from cosmos_curator.next.recipes.video_cut.fixed_stride import planned_source
@@ -48,7 +48,7 @@ def video_path(tmp_path: Path) -> Path:
 @pytest.fixture
 def config(tmp_path: Path) -> ResolvedVideoCutConfig:
     """Return a two-second cutter with deliberately small checkpoint groups and fragments."""
-    return resolve_config_data(
+    return ResolvedVideoCutConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-cut",
@@ -90,11 +90,11 @@ def _retune(config: ResolvedVideoCutConfig) -> ResolvedVideoCutConfig:
         "execution.rows_per_fragment=5",
         "execution.fixed_stride.probe_cpus=0.5",
     ]
-    return resolve_config_data(config.model_dump(mode="json"), overrides=overrides)
+    return ResolvedVideoCutConfig.resolve_data(config.model_dump(mode="json"), overrides=overrides)
 
 
 def _recontract(config: ResolvedVideoCutConfig) -> ResolvedVideoCutConfig:
-    return resolve_config_data(config.model_dump(mode="json"), overrides=["split.stride_s=1.0"])
+    return ResolvedVideoCutConfig.resolve_data(config.model_dump(mode="json"), overrides=["split.stride_s=1.0"])
 
 
 # How the shared conformance suite and fresh-cluster scenario drive this recipe.

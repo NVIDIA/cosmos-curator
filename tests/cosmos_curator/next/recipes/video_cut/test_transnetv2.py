@@ -35,7 +35,6 @@ from cosmos_curator.next.recipes.video_cut.config import (
     ExecutionConfig,
     ResolvedVideoCutConfig,
     TransNetV2Config,
-    resolve_config_data,
 )
 from cosmos_curator.next.recipes.video_cut.contracts import SOURCE_SCHEMA, make_source_id, make_span_id
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
@@ -93,7 +92,7 @@ def test_local_selection_reads_and_decodes_without_remote_storage(
     settings = config.model_dump(mode="json")
     settings["input"] = {"uris": [str(video_path), video_path.as_uri()]}
     settings["split"] = {"method": "transnetv2"}
-    config = resolve_config_data(settings)
+    config = ResolvedVideoCutConfig.resolve_data(settings)
     monkeypatch.setattr(
         media_reader, "get_storage_client", lambda *_a, **_k: pytest.fail("local source must not access remote storage")
     )
@@ -404,7 +403,7 @@ def test_transnetv2_actor_resources_and_checkpoint_scope(
     """CPU decode and GPU inference scale separately, without freezing startup resource capacity."""
     raw = config.model_dump(mode="json")
     raw["split"] = {"method": "transnetv2"}
-    config = resolve_config_data(raw)
+    config = ResolvedVideoCutConfig.resolve_data(raw)
     context = DataContext.get_current()
     monkeypatch.setattr(context, "custom_execution_callback_classes", [ExecutionCallback])
     monkeypatch.setattr(context.autoscaling_config, "actor_pool_util_upscaling_threshold", 1.75)
@@ -464,7 +463,7 @@ def test_nvdec_shares_one_gpu_actor_with_inference(
     """GPU decode avoids a CPU decode stage and reserves memory for the combined work."""
     raw = config.model_dump(mode="json")
     raw["split"] = {"method": "transnetv2", "decoder": "nvdec"}
-    config = resolve_config_data(
+    config = ResolvedVideoCutConfig.resolve_data(
         raw,
         overrides=["execution.transnetv2.memory_gib=3", "execution.transnetv2.inference_memory_gib=2"],
     )

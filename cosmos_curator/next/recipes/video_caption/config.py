@@ -4,21 +4,16 @@
 """Strict configuration and deterministic resolution for ``video-caption``."""
 
 import copy
-import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Literal
 from urllib.parse import unquote, urlsplit
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
-from cosmos_curator.next.core.config import apply_dotted_overrides
+from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
 from cosmos_curator.next.enrichment.config import EnrichmentExecutionConfig
 from cosmos_curator.next.utils.uris import normalize_location
-
-_YAML_SUFFIXES = frozenset({".yaml", ".yml"})
-_MODEL_CONFIG = ConfigDict(frozen=True, strict=True, extra="forbid")
 
 SchemaVersion = Literal[1]
 VideoCaptionKind = Literal["video-caption"]
@@ -50,12 +45,17 @@ def _join_location(root: str, *parts: str) -> str:
     return str(Path(root).joinpath(*parts))
 
 
-class VideoCaptionInputConfig(BaseModel):
+class VideoCaptionInputConfig(ConfigSection):
     """The canonical clip table produced by ``video-transcode``."""
 
-    model_config = _MODEL_CONFIG
-
-    media_root: str = Field(min_length=1, examples=["s3://example-bucket/curated/video-transcode"])
+    media_root: str = Field(
+        min_length=1,
+        examples=["s3://example-bucket/curated/video-transcode"],
+        description=(
+            "Video-transcode media root. input.clips_lance_uri defaults to <media_root>/lance and "
+            "output.staging_root_uri to <media_root>/staging/video-caption; set either to override it."
+        ),
+    )
     clips_lance_uri: str = Field(default="", description="Defaults to <media_root>/lance.")
 
     @field_validator("media_root")
@@ -69,18 +69,20 @@ class VideoCaptionInputConfig(BaseModel):
         return _normalize_location(location, label="input.clips_lance_uri")
 
 
-class VideoCaptionModelConfig(BaseModel):
+class VideoCaptionModelConfig(ConfigSection):
     """Pinned model choice; arbitrary model IDs and weights paths are forbidden."""
 
-    model_config = _MODEL_CONFIG
+    variant: ModelVariant = Field(
+        default="qwen3_8_27b_fp8",
+        description=(
+            "Pinned Qwen3.8-27B checkpoint: qwen3_8_27b_fp8 (FP8) or qwen3_8_27b (BF16). Each variant fills its own "
+            "caption_<variant>_v1 fields."
+        ),
+    )
 
-    variant: ModelVariant = "qwen3_8_27b_fp8"
 
-
-class VideoCaptionOutputConfig(BaseModel):
+class VideoCaptionOutputConfig(ConfigSection):
     """Durable recovery workspace, derived from the media root by default."""
-
-    model_config = _MODEL_CONFIG
 
     staging_root_uri: str = Field(default="", description="Defaults to <media_root>/staging/video-caption.")
 
@@ -93,9 +95,12 @@ class VideoCaptionOutputConfig(BaseModel):
 class VideoCaptionExecutionConfig(EnrichmentExecutionConfig):
     """Execution-only tuning excluded from caption identity, except a set ``max_model_len``."""
 
-    inference_concurrency: int | Literal["auto"] = Field(
+    inference_concurrency: Concurrency = Field(
         default="auto",
-        description="Maximum vLLM replicas, or auto to let Ray scale with pending work and live GPU resources.",
+        description=(
+            "Maximum vLLM replicas, or auto to let Ray scale with pending work and live GPU resources: one replica "
+            "per live GPU at the default tensor and pipeline parallel sizes of 1."
+        ),
     )
     inference_batch_size: int = Field(
         default=32,
@@ -107,8 +112,15 @@ class VideoCaptionExecutionConfig(EnrichmentExecutionConfig):
         ge=1,
         description="Concurrent Ray batch calls per vLLM replica; 8 gives Ray's default in-flight queue depth of 16.",
     )
-    tensor_parallel_size: int = Field(default=1, ge=1)
-    pipeline_parallel_size: int = Field(default=1, ge=1)
+    tensor_parallel_size: int = Field(default=1, ge=1, description="Tensor-parallel degree of each vLLM replica.")
+    pipeline_parallel_size: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Pipeline-parallel degree of each vLLM replica. Each replica uses tensor_parallel_size times "
+            "pipeline_parallel_size GPUs."
+        ),
+    )
     max_model_len: int | None = Field(
         default=None,
         ge=2,
@@ -121,47 +133,36 @@ class VideoCaptionExecutionConfig(EnrichmentExecutionConfig):
             "contract: results written under different limits do not share a digest."
         ),
     )
-    media_concurrency: int | Literal["auto"] = Field(
+    media_concurrency: Concurrency = Field(
         default="auto",
         description=(
             "Maximum concurrent media-fetch tasks, or auto to let Ray scale within each node's curator_io capacity."
         ),
     )
-    media_batch_size: int = Field(default=4, ge=1)
-    media_cpus: float = Field(default=0.25, gt=0.0, allow_inf_nan=False)
-    media_attempts: int = Field(default=3, ge=1)
+    media_batch_size: int = Field(default=4, ge=1, description="Clip rows per media-fetch call.")
+    media_cpus: float = Field(
+        default=0.25, gt=0.0, allow_inf_nan=False, description="CPUs reserved by each media-fetch task."
+    )
+    media_attempts: int = Field(default=3, ge=1, description="Attempts per clip read for transient storage faults.")
     lance_read_batch_size: int = Field(
         default=256,
         ge=1,
         description="Clip rows per Lance scanner batch and per media-fetch task.",
     )
 
-    @field_validator("inference_concurrency")
-    @classmethod
-    def _validate_inference_concurrency(cls, value: int | Literal["auto"]) -> int | Literal["auto"]:
-        if isinstance(value, int) and value < 1:
-            msg = f"execution.inference_concurrency must be 'auto' or a positive integer, got {value}"
-            raise ValueError(msg)
-        return value
 
-    @field_validator("media_concurrency")
-    @classmethod
-    def _validate_media_concurrency(cls, value: int | Literal["auto"]) -> int | Literal["auto"]:
-        if isinstance(value, int) and value < 1:
-            msg = f"execution.media_concurrency must be 'auto' or a positive integer, got {value}"
-            raise ValueError(msg)
-        return value
-
-
-class ResolvedVideoCaptionConfig(BaseModel):
+class ResolvedVideoCaptionConfig(RecipeConfig):
     """Canonical v1 execution config for Curator Next ``video-caption``."""
-
-    model_config = _MODEL_CONFIG
 
     schema_version: SchemaVersion
     kind: VideoCaptionKind
     input: VideoCaptionInputConfig
-    model: VideoCaptionModelConfig
+    model: VideoCaptionModelConfig = Field(
+        description=(
+            "Pinned caption model. Weights must already exist under /config/models on every inference worker; the "
+            "runtime does not download them."
+        )
+    )
     output: VideoCaptionOutputConfig = Field(default_factory=VideoCaptionOutputConfig)
     execution: VideoCaptionExecutionConfig = Field(default_factory=VideoCaptionExecutionConfig)
 
@@ -187,94 +188,3 @@ class ResolvedVideoCaptionConfig(BaseModel):
         output_config.setdefault("staging_root_uri", _join_location(media_root, "staging", "video-caption"))
         resolved["output"] = output_config
         return resolved
-
-
-_TEMPLATE_BASE: dict[str, Any] = {
-    "schema_version": 1,
-    "kind": "video-caption",
-    "input": {"media_root": "s3://example-bucket/curated/video-transcode"},
-    "model": {"variant": "qwen3_8_27b_fp8"},
-    "output": {},
-    "execution": {"storage_profile": "default"},
-}
-_TEMPLATE = ResolvedVideoCaptionConfig.model_validate(_TEMPLATE_BASE).model_dump(mode="json")
-_TEMPLATE_PREAMBLE = """\
-# All supported settings and their defaults are shown. Unchanged settings may be removed.
-# clips_lance_uri and staging_root_uri are derived from input.media_root when omitted.
-# Model weights must already exist under /config/models on every inference worker.
-# inference_concurrency=auto lets Ray place one TP=1 replica on each live GPU.
-# Each run publishes its whole selection in one commit; set execution.max_fragments to publish sooner.
-"""
-
-
-def load_config_data(config_path: str | Path) -> dict[str, Any]:
-    """Load a JSON/YAML config as a top-level mapping."""
-    path = Path(config_path)
-    if not path.exists():
-        msg = f"Pipeline config file not found: {path}"
-        raise FileNotFoundError(msg)
-    try:
-        with path.open(encoding="utf-8") as config_file:
-            loaded = yaml.safe_load(config_file) if path.suffix.lower() in _YAML_SUFFIXES else json.load(config_file)
-    except (json.JSONDecodeError, yaml.YAMLError) as exc:
-        msg = f"Failed to parse config {path}: {exc}"
-        raise ValueError(msg) from exc
-    if not isinstance(loaded, dict):
-        msg = f"Config file must contain a mapping at the top level, got {type(loaded).__name__}: {path}"
-        raise TypeError(msg)
-    return cast("dict[str, Any]", loaded)
-
-
-def resolve_config(
-    config_path: str | Path,
-    *,
-    overrides: Sequence[str] = (),
-) -> ResolvedVideoCaptionConfig:
-    """Load, override, and validate one config file."""
-    return resolve_config_data(load_config_data(config_path), overrides=overrides)
-
-
-def resolve_config_data(
-    raw_data: Mapping[str, Any],
-    *,
-    overrides: Sequence[str] = (),
-) -> ResolvedVideoCaptionConfig:
-    """Apply dotted YAML-valued overrides and return canonical typed config."""
-    data = copy.deepcopy(dict(raw_data))
-    apply_dotted_overrides(data, overrides)
-    return ResolvedVideoCaptionConfig.model_validate(data)
-
-
-def resolved_config_to_json(config: ResolvedVideoCaptionConfig, *, indent: int = 2) -> str:
-    """Render canonical resolved JSON."""
-    return json.dumps(config.model_dump(mode="json"), indent=indent, ensure_ascii=False) + "\n"
-
-
-def config_schema_json(*, indent: int = 2) -> str:
-    """Return JSON Schema for v1 configs."""
-    return json.dumps(ResolvedVideoCaptionConfig.model_json_schema(), indent=indent, ensure_ascii=False) + "\n"
-
-
-def config_template() -> dict[str, Any]:
-    """Return a complete editable config template with every default."""
-    return copy.deepcopy(_TEMPLATE)
-
-
-def config_template_yaml() -> str:
-    """Render the complete template as annotated YAML."""
-    return _TEMPLATE_PREAMBLE + yaml.safe_dump(config_template(), sort_keys=False)
-
-
-def config_template_payload() -> dict[str, Any]:
-    """Return structured template metadata for agents."""
-    return {
-        "kind": "video-caption",
-        "description": "Caption complete video-transcode clips and atomically enrich their canonical Lance rows.",
-        "required_fields": [
-            {"path": "schema_version", "example": 1},
-            {"path": "kind", "example": "video-caption"},
-            {"path": "input.media_root", "example": "s3://example-bucket/curated/video-transcode"},
-            {"path": "model.variant", "example": "qwen3_8_27b_fp8"},
-        ],
-        "config": config_template(),
-    }

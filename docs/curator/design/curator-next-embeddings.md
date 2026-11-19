@@ -2236,10 +2236,11 @@ A run is a config file plus the generic Curator Next runtime — there is no
 long-form flag surface for it. The recipe is registered as pipeline kind
 `embeddings`
 ([`pipeline_kind.py`](../../../cosmos_curator/next/recipes/embeddings/pipeline_kind.py)),
-and one resolver
-([`resolve_config`](../../../cosmos_curator/next/recipes/embeddings/config.py))
-serves `validate`, `render`, `schema`, and the run, so the four surfaces cannot
-disagree about what a file means. The generic contract is
+and one model
+([`EmbeddingPipelineConfig`](../../../cosmos_curator/next/recipes/embeddings/config.py))
+serves `template`, `schema`, `validate`, `render`, and the run, the last three
+through its one resolver, `EmbeddingPipelineConfig.resolve`, so the surfaces
+cannot disagree about what a file means. The generic contract is
 [pipeline-configs.md](pipeline-configs.md).
 
 ```bash

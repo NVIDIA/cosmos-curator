@@ -4,29 +4,27 @@
 """Strict video-dedup configuration: the clustering and retention settings are the result contract."""
 
 import copy
-import json
-from collections.abc import Mapping, Sequence
-from pathlib import Path
+from collections.abc import Mapping
 from typing import Literal
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
-from cosmos_curator.next.core.config import apply_dotted_overrides
+from cosmos_curator.next.core.config import ConfigSection, RecipeConfig
 from cosmos_curator.next.recipes.video_embed.config import ModelVariant
 from cosmos_curator.next.utils.uris import normalize_location
 
 Device = Literal["cuda", "cpu"]
 
 
-class _Config(BaseModel):
-    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
-
-
-class InputConfig(_Config):
+class InputConfig(ConfigSection):
     """The canonical clip table that video-embed enriched."""
 
-    media_root: str = Field(min_length=1)
+    media_root: str = Field(
+        min_length=1,
+        description=(
+            "Video-transcode media root. input.clips_lance_uri defaults to <media_root>/lance; set it to override."
+        ),
+    )
     clips_lance_uri: str = Field(default="", description="Defaults to <media_root>/lance.")
 
     @field_validator("media_root", "clips_lance_uri")
@@ -35,13 +33,20 @@ class InputConfig(_Config):
         return normalize_location(value)
 
 
-class EmbeddingConfig(_Config):
+class EmbeddingConfig(ConfigSection):
     """Which video-embed vector field to deduplicate; the variant names the field."""
 
-    variant: ModelVariant = "336p"
+    variant: ModelVariant = Field(
+        default="336p",
+        description=(
+            "Cosmos-Embed1 variant whose video-embed vectors are deduplicated: 224p, 336p, or 448p. Each variant "
+            "publishes its own dedup_cosmos_embed1_<variant>_v1 column; clips whose embedding is pending or failed "
+            "are left NULL."
+        ),
+    )
 
 
-class ClusteringConfig(_Config):
+class ClusteringConfig(ConfigSection):
     """Spherical e-means partition that bounds each all-pairs comparison to one cluster."""
 
     mean_cluster_rows: int = Field(
@@ -58,7 +63,7 @@ class ClusteringConfig(_Config):
     seed: int = Field(default=42, ge=0, description="Seeds the fit sample and e-means.")
 
 
-class DedupConfig(_Config):
+class DedupConfig(ConfigSection):
     """The SemDeDup threshold; nearest similarities are stored, so other thresholds can be applied later."""
 
     eps: float = Field(
@@ -66,17 +71,20 @@ class DedupConfig(_Config):
         ge=1e-4,
         lt=1.0,
         allow_inf_nan=False,
-        description="A clip is a duplicate when its nearest earlier similarity exceeds 1 - eps.",
+        description="A clip is a duplicate when its nearest earlier similarity in its cluster exceeds 1 - eps.",
     )
 
 
-class ExecutionConfig(_Config):
+class ExecutionConfig(ConfigSection):
     """Resources, storage, and publication tuning, excluded from the result contract."""
 
-    storage_profile: str = Field(default="default", min_length=1)
+    storage_profile: str = Field(default="default", min_length=1, description="Credential profile for the clip table.")
     device: Device = Field(
         default="cuda",
-        description="Where the e-means fit and per-cluster similarity run; 'cpu' suits small runs and tests.",
+        description=(
+            "Where the e-means fit and per-cluster similarity run: 'cuda' uses one GPU per task; "
+            "'cpu' suits small runs and tests."
+        ),
     )
     lance_read_batch_size: int = Field(default=4_096, ge=1, description="Clip rows per Lance scanner batch.")
     publication_memory_gib: float = Field(
@@ -86,10 +94,10 @@ class ExecutionConfig(_Config):
         description="Memory reserved per fragment preparation task in GiB.",
     )
     commit_attempts: int = Field(default=5, ge=1, description="Attempts for registering the field and publishing.")
-    progress: bool = False
+    progress: bool = Field(default=False, description="Show Ray Data progress bars.")
 
 
-class ResolvedVideoDedupConfig(_Config):
+class ResolvedVideoDedupConfig(RecipeConfig):
     """Mark near-duplicate clips with SemDeDup over video-embed vectors, in one atomic Lance update."""
 
     schema_version: Literal[1]
@@ -113,62 +121,3 @@ class ResolvedVideoDedupConfig(_Config):
         source.setdefault("clips_lance_uri", f"{source['media_root'].rstrip('/')}/lance")
         result["input"] = source
         return result
-
-
-def resolve_config_data(data: Mapping[str, object], *, overrides: Sequence[str] = ()) -> ResolvedVideoDedupConfig:
-    """Resolve defaults and typed overrides without importing the runtime."""
-    values = copy.deepcopy(dict(data))
-    apply_dotted_overrides(values, overrides)
-    return ResolvedVideoDedupConfig.model_validate(values)
-
-
-def resolve_config(path: str | Path, *, overrides: Sequence[str] = ()) -> ResolvedVideoDedupConfig:
-    """Read YAML or JSON through the same strict resolver used by the CLI."""
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        msg = "video-dedup config must be a mapping"
-        raise TypeError(msg)
-    return resolve_config_data(data, overrides=overrides)
-
-
-def resolved_config_to_json(config: ResolvedVideoDedupConfig) -> str:
-    """Render canonical configuration without runtime credentials."""
-    return json.dumps(config.model_dump(mode="json"), indent=2, sort_keys=True)
-
-
-def config_schema_json() -> str:
-    """Render the strict configuration schema."""
-    return json.dumps(ResolvedVideoDedupConfig.model_json_schema(), indent=2)
-
-
-def config_template() -> dict[str, object]:
-    """Show every default, leaving the derived table location tied to the media root."""
-    return resolve_config_data(
-        {"schema_version": 1, "kind": "video-dedup", "input": {"media_root": "s3://example-bucket/curated/videos"}}
-    ).model_dump(mode="json", exclude={"input": {"clips_lance_uri"}})
-
-
-def config_template_yaml() -> str:
-    """Describe the input, clustering, and threshold defaults alongside a runnable template."""
-    return (
-        "# Deduplicates the video-embed vectors of embedding.variant (224p, 336p, 448p) on input.clips_lance_uri,\n"
-        "# which defaults to <media_root>/lance. Clips whose embedding is pending or failed are left NULL.\n"
-        "# k = ceil(eligible clips / clustering.mean_cluster_rows); e-means trains on ~fit_sample_rows clips.\n"
-        "# A clip is a duplicate when its nearest earlier similarity in its cluster exceeds 1 - dedup.eps.\n"
-        "# execution.device 'cuda' runs the fit and each cluster's similarity on one GPU per task.\n"
-        + yaml.safe_dump(config_template(), sort_keys=False)
-    )
-
-
-def config_template_payload() -> dict[str, object]:
-    """Describe the recipe for the generic pipeline CLI."""
-    return {
-        "kind": "video-dedup",
-        "description": "Mark near-duplicate clips with SemDeDup over video-embed vectors, clustered by e-means.",
-        "required_fields": [
-            {"path": "schema_version", "example": 1},
-            {"path": "kind", "example": "video-dedup"},
-            {"path": "input.media_root", "example": "s3://example-bucket/curated/videos"},
-        ],
-        "config": config_template(),
-    }

@@ -1162,9 +1162,9 @@ def test_columns_and_config_import_without_lance_ray_or_gpu_libraries(run_child:
     nothing from the package itself - so one driver dependency landing there
     breaks all three CPU-only imports at once. ``config`` is imported by no
     kernel; that edge runs the other way, ``config`` importing ``fairness``. It is
-    here because the pipeline-kind adapter resolves a config while PREPARING a
-    run, on a host that has no runtime yet, and because importing it covers
-    ``fairness`` transitively.
+    here because the pipeline kind imports it for every config command and
+    resolves a config while PREPARING a run, on a host that has no runtime yet,
+    and because importing it covers ``fairness`` transitively.
 
     Both also cover the package ``__init__``, which runs first and must therefore
     not re-export anything from ``pipeline``.

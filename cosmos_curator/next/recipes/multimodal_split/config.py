@@ -13,24 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Typed config and resolution for Curator Next ``multimodal-split``."""
+"""Typed config for Curator Next ``multimodal-split``."""
 
-import json
 import re
 from decimal import Decimal
-from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Literal, Self
 from urllib.parse import unquote, urlsplit
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.core.utils.storage.s3_validation import validate_configured_s3_location
-from cosmos_curator.next.core.config import CheckpointedExecutionConfig, apply_dotted_overrides
+from cosmos_curator.next.core.config import CheckpointedExecutionConfig, ConfigSection, RecipeConfig
 from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import CameraAlignmentField
 from cosmos_curator.next.utils.uris import join_location
 
-_MODEL_CONFIG = ConfigDict(frozen=True, strict=True, extra="forbid")
 _NS_PER_SECOND = 1_000_000_000
 _SENSOR_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -49,7 +45,6 @@ _DEFAULT_MAX_GAP_MS = 1500.0
 _BITRATE_SUFFIXES = frozenset({"K", "M"})
 _BITRATE_PATTERN = r"^[1-9][0-9]*(?:\.[0-9]+)?[KkMm]$"
 _SUPPORTED_SCHEMES = frozenset({"s3", "file"})
-_YAML_SUFFIXES = frozenset({".yaml", ".yml"})
 _PARENT_SEGMENT = ".."
 _RESERVED_PATH_SEGMENTS = frozenset({".", _PARENT_SEGMENT})
 # ``urlsplit`` deletes these from a URI outright rather than rejecting it, which
@@ -95,13 +90,11 @@ MCAP_SENSOR_TYPES: frozenset[str] = frozenset({"egotrajectory", "gps", "imu"})
 ALIGNED_SENSOR_TYPES: frozenset[str] = frozenset({"gps"})
 
 
-class MultimodalSplitInputConfig(BaseModel):
+class MultimodalSplitInputConfig(ConfigSection):
     """Select session IDs from immediate prefix children or a session ID list file.
 
     List-file IDs are joined to ``input_path_prefix``. Selection runs on the driver.
     """
-
-    model_config = _MODEL_CONFIG
 
     input_path_prefix: str = Field(
         min_length=1,
@@ -110,7 +103,10 @@ class MultimodalSplitInputConfig(BaseModel):
     )
     session_id_list_path: str | None = Field(
         default=None,
-        description="Optional newline-delimited UTF-8 file of session IDs to join to input_path_prefix.",
+        description=(
+            "Optional newline-delimited UTF-8 file of session IDs to join to input_path_prefix, read instead of "
+            "listing the prefix."
+        ),
         examples=["s3://example-bucket/sessions.txt"],
     )
     mp4_index_uri: str = Field(
@@ -122,7 +118,10 @@ class MultimodalSplitInputConfig(BaseModel):
     limit: int | None = Field(
         default=None,
         ge=1,
-        description="Optional cap applied after session ID normalization, deduplication, and sorting.",
+        description=(
+            "Optional cap on how many sessions are kept, applied after session ID normalization, deduplication, "
+            "and sorting."
+        ),
     )
 
     @field_validator("input_path_prefix")
@@ -138,14 +137,12 @@ class MultimodalSplitInputConfig(BaseModel):
         return _validate_location(path, strip_trailing_slash=False)
 
 
-class MultimodalSplitClipConfig(BaseModel):
+class MultimodalSplitClipConfig(ConfigSection):
     """Configure episode duration and the shared camera/GPS sampling grid.
 
     Fixed-duration episodes are contiguous and non-overlapping; shorter tails are
     dropped. Copied MCAP sensors retain their recorded sampling rate.
     """
-
-    model_config = _MODEL_CONFIG
 
     duration_s: float = Field(
         default=10.0,
@@ -180,15 +177,16 @@ class MultimodalSplitClipConfig(BaseModel):
         return self
 
 
-class EncoderOpenH264Config(BaseModel):
+class EncoderOpenH264Config(ConfigSection):
     """Configure bitrate-controlled H.264 encoding without audio.
 
     ``libopenh264`` does not support constant-quality rate control.
     """
 
-    model_config = _MODEL_CONFIG
-
-    video_encoder: MultimodalSplitVideoEncoder = "libopenh264"
+    video_encoder: MultimodalSplitVideoEncoder = Field(
+        default="libopenh264",
+        description="H.264 encoder; libopenh264 is the only one supported, and it has no constant-quality mode.",
+    )
     video_bitrate: str = Field(
         default="4M",
         pattern=_BITRATE_PATTERN,
@@ -222,13 +220,11 @@ class EncoderOpenH264Config(BaseModel):
         return f"{format(parsed.normalize(), 'f')}{suffix.upper()}"
 
 
-class MultimodalSplitVideoConfig(BaseModel):
+class MultimodalSplitVideoConfig(ConfigSection):
     """Configure camera encoding and the rig-wide nearest-frame tolerance.
 
     ``max_delta_s`` bounds each selected frame's distance from its grid timestamp.
     """
-
-    model_config = _MODEL_CONFIG
 
     max_delta_s: float = Field(
         default=0.05,
@@ -236,7 +232,10 @@ class MultimodalSplitVideoConfig(BaseModel):
         allow_inf_nan=False,
         description="How far in seconds a source frame may sit from a grid timestamp and still be selected.",
     )
-    encoder: EncoderOpenH264Config = Field(default_factory=EncoderOpenH264Config)
+    encoder: EncoderOpenH264Config = Field(
+        default_factory=EncoderOpenH264Config,
+        description="Encoding for every camera clip: bitrate-controlled H.264 without audio.",
+    )
 
     @property
     def max_delta_ns(self) -> int:
@@ -244,7 +243,7 @@ class MultimodalSplitVideoConfig(BaseModel):
         return round(self.max_delta_s * _NS_PER_SECOND)
 
 
-class MultimodalSplitSensorConfig(BaseModel):
+class MultimodalSplitSensorConfig(ConfigSection):
     """Configure one camera, GPS, IMU, or egotrajectory source within a session.
 
     ``uri_pattern`` must be relative, contain no ``..`` segments, and use ``*``
@@ -252,19 +251,26 @@ class MultimodalSplitSensorConfig(BaseModel):
     apply only to MCAP sensors.
     """
 
-    model_config = _MODEL_CONFIG
-
     sensor_type: MultimodalSplitSensorType = Field(
-        description="What kind of sensor this is, which decides how it is cut.",
+        description=(
+            "What kind of sensor this is, which decides how it is cut: a camera is resampled onto the clip grid, "
+            "gps is placed on it by sampling, and egotrajectory and imu MCAPs are copied at their recorded rate."
+        ),
     )
     uri_pattern: str = Field(
         min_length=1,
-        description="Path to the artifact relative to a session URI, such as */camera_front.mp4.",
+        description=(
+            "Path to the artifact relative to a session URI, such as */camera_front.mp4: no scheme, leading slash, "
+            "or .. segment, and * only as a whole path segment."
+        ),
     )
     topic: str | None = Field(
         default=None,
         min_length=1,
-        description="MCAP topic to cut. Defaults to the file's only topic, and is required when it has several.",
+        description=(
+            "MCAP topic to cut, for MCAP sensors only. Defaults to the file's only topic, and is required when it "
+            "has several."
+        ),
     )
     required: bool = Field(
         default=True,
@@ -281,7 +287,9 @@ class MultimodalSplitSensorConfig(BaseModel):
     sampling: MultimodalSplitSampling | None = Field(
         default=None,
         description=(
-            "How samples are placed on the clip grid. Required for a sensor that is aligned rather than copied."
+            "How samples are placed on the clip grid: nearest_neighbor selects the closest recorded sample, and "
+            "interpolate derives a value between the two fixes bracketing each grid point. Required for gps and "
+            "refused for every other sensor type."
         ),
     )
     max_delta_ms: float | None = Field(
@@ -289,8 +297,8 @@ class MultimodalSplitSensorConfig(BaseModel):
         gt=0.0,
         allow_inf_nan=False,
         description=(
-            f"How stale a nearest-neighbour row may be before the clip is refused. Defaults to "
-            f"{_DEFAULT_MAX_DELTA_MS:g}."
+            f"With sampling nearest_neighbor only: how stale a nearest-neighbour row may be before the clip is "
+            f"refused. Defaults to {_DEFAULT_MAX_DELTA_MS:g}."
         ),
     )
     max_gap_ms: float | None = Field(
@@ -298,8 +306,8 @@ class MultimodalSplitSensorConfig(BaseModel):
         gt=0.0,
         allow_inf_nan=False,
         description=(
-            f"How far apart the two fixes bracketing an interpolated row may be before the clip is refused. "
-            f"Defaults to {_DEFAULT_MAX_GAP_MS:g}."
+            f"With sampling interpolate only: how far apart the two fixes bracketing an interpolated row may be "
+            f"before the clip is refused. Defaults to {_DEFAULT_MAX_GAP_MS:g}."
         ),
     )
 
@@ -389,10 +397,8 @@ class MultimodalSplitSensorConfig(BaseModel):
         return pattern
 
 
-class MultimodalSplitOutputConfig(BaseModel):
+class MultimodalSplitOutputConfig(ConfigSection):
     """Output root for sensor artifacts, diagnostics, and canonical episodes."""
-
-    model_config = _MODEL_CONFIG
 
     path: str = Field(
         min_length=1,
@@ -412,10 +418,8 @@ class MultimodalSplitOutputConfig(BaseModel):
         return _validate_location(path, strip_trailing_slash=True)
 
 
-class SpanPlannerResources(BaseModel):
+class SpanPlannerResources(ConfigSection):
     """Configure the CPU reservation per session-planning task."""
-
-    model_config = _MODEL_CONFIG
 
     num_cpus: float = Field(
         default=0.125,
@@ -425,10 +429,8 @@ class SpanPlannerResources(BaseModel):
     )
 
 
-class CreateEpisodeResources(BaseModel):
+class CreateEpisodeResources(ConfigSection):
     """CPU and heap reserved by one processing actor."""
-
-    model_config = _MODEL_CONFIG
 
     num_cpus: float = Field(default=1.0, gt=0.0, description="CPU reserved by one processing actor.")
     memory_gb: float | None = Field(
@@ -443,8 +445,6 @@ class MultimodalSplitExecutionConfig(CheckpointedExecutionConfig):
 
     Execution settings are excluded from output identities and contract digests.
     """
-
-    model_config = _MODEL_CONFIG
 
     progress: bool = Field(
         default=False,
@@ -468,26 +468,39 @@ class MultimodalSplitExecutionConfig(CheckpointedExecutionConfig):
         ge=1,
         description="Read buffer bytes; null uses 8 MiB for planned camera ranges and smart_open's 128 KiB for MCAP.",
     )
-    rows_per_checkpoint: int = Field(default=1, ge=1)
-    span_planner: SpanPlannerResources = Field(default_factory=SpanPlannerResources)
-    create_episode: CreateEpisodeResources = Field(default_factory=CreateEpisodeResources)
+    rows_per_checkpoint: int = Field(
+        default=1, ge=1, description="Session results per checkpoint group, each written as one staged file."
+    )
+    span_planner: SpanPlannerResources = Field(
+        default_factory=SpanPlannerResources, description="Resources one session-planning task reserves."
+    )
+    create_episode: CreateEpisodeResources = Field(
+        default_factory=CreateEpisodeResources, description="Resources one episode-creation actor reserves."
+    )
 
 
-class ResolvedMultimodalSplitConfig(BaseModel):
+class ResolvedMultimodalSplitConfig(RecipeConfig):
     """Validate and resolve a versioned ``multimodal-split`` configuration.
 
     Requires input, sensors, and output. Clip, video, and execution settings have
     defaults. At least one camera is required.
     """
 
-    model_config = _MODEL_CONFIG
-
     schema_version: SchemaVersion
     kind: MultimodalSplitKind
-    input: MultimodalSplitInputConfig
+    input: MultimodalSplitInputConfig = Field(
+        description=(
+            "Candidate sessions, selected on the driver: the immediate children of input_path_prefix, or the IDs "
+            "in session_id_list_path joined to it."
+        ),
+    )
     sensors: dict[str, MultimodalSplitSensorConfig] = Field(
         min_length=1,
-        description="Sensor key to artifact. Every entry is written for every clip.",
+        description=(
+            "Sensor key to artifact. Each sensor a session has is written for every one of its clips. At least one "
+            "camera is required, since cameras define the episode timeline. Keys are written into output paths, so "
+            "each must be a single path segment of letters, digits, dots, dashes, or underscores."
+        ),
     )
 
     @model_validator(mode="after")
@@ -513,9 +526,24 @@ class ResolvedMultimodalSplitConfig(BaseModel):
         return self
 
     output: MultimodalSplitOutputConfig
-    clip: MultimodalSplitClipConfig = Field(default_factory=MultimodalSplitClipConfig)
-    video: MultimodalSplitVideoConfig = Field(default_factory=MultimodalSplitVideoConfig)
-    execution: MultimodalSplitExecutionConfig = Field(default_factory=MultimodalSplitExecutionConfig)
+    clip: MultimodalSplitClipConfig = Field(
+        default_factory=MultimodalSplitClipConfig,
+        description=(
+            "Episode timeline: contiguous, non-overlapping clips sampled on one grid, with a shorter tail dropped. "
+            "Copied sensors keep their recorded rate."
+        ),
+    )
+    video: MultimodalSplitVideoConfig = Field(
+        default_factory=MultimodalSplitVideoConfig,
+        description="Camera encoding and the rig-wide frame selection tolerance.",
+    )
+    execution: MultimodalSplitExecutionConfig = Field(
+        default_factory=MultimodalSplitExecutionConfig,
+        description=(
+            "Resources, storage access, checkpointing, and progress; excluded from output identities and contract "
+            "digests."
+        ),
+    )
 
     @property
     def cameras(self) -> dict[str, MultimodalSplitSensorConfig]:
@@ -541,70 +569,6 @@ class ResolvedMultimodalSplitConfig(BaseModel):
                 )
                 raise ValueError(msg)
         return sensors
-
-
-_TEMPLATE_BASE: dict[str, Any] = {
-    "schema_version": 1,
-    "kind": "multimodal-split",
-    "input": {
-        "input_path_prefix": "s3://example-bucket/recordings",
-        "mp4_index_uri": "s3://example-bucket/mp4-index/manifest.lance",
-    },
-    "sensors": {"front": {"sensor_type": "camera", "uri_pattern": "*/camera_front.mp4"}},
-    "output": {"path": "s3://example-bucket/media"},
-}
-# Settings that default to null are dumped away by ``exclude_none``, so the ones
-# an operator would otherwise never discover are named here instead.
-_TEMPLATE_PREAMBLE = """\
-# Every setting with a non-null default is shown; unchanged settings may be removed.
-# These default to null, so they are omitted above and are named here instead:
-#   input.session_id_list_path  read session IDs from a file instead of listing the prefix
-#   input.limit                 cap how many sessions are kept
-#   execution.create_episode.memory_gb  heap reserved per episode creation actor, in GiB
-#   sensors.<key>.topic         which topic to cut from an MCAP carrying more than one
-#   sensors.<key>.sampling      nearest_neighbor or interpolate; required for a gps sensor
-#   sensors.<key>.max_delta_ms  how stale a nearest_neighbor row may be
-#   sensors.<key>.max_gap_ms    how far apart the fixes bracketing an interpolated row may be
-"""
-
-
-def config_template() -> dict[str, Any]:
-    """Return a fresh editable config template containing all non-null defaults."""
-    return ResolvedMultimodalSplitConfig.model_validate(_TEMPLATE_BASE).model_dump(mode="json", exclude_none=True)
-
-
-def config_template_yaml() -> str:
-    """Render the template as YAML for ``cosmos-curator pipeline template``."""
-    return _TEMPLATE_PREAMBLE + yaml.safe_dump(config_template(), sort_keys=False)
-
-
-def load_config(config_path: str | Path) -> ResolvedMultimodalSplitConfig:
-    """Load and validate a ``multimodal-split`` config file."""
-    return resolve_config(config_path)
-
-
-def resolve_config(
-    config_path: str | Path,
-    overrides: tuple[str, ...] | list[str] = (),
-) -> ResolvedMultimodalSplitConfig:
-    """Load YAML or JSON, apply dotted overrides, and validate the configuration.
-
-    Overrides use ``path.to.key=value`` with YAML scalar parsing. An empty value
-    assigns an empty string; ``null`` or ``~`` assigns None.
-    """
-    path = Path(config_path)
-    if not path.exists():
-        msg = f"Config file not found: {path}"
-        raise FileNotFoundError(msg)
-    with path.open(encoding="utf-8") as handle:
-        loaded: object = yaml.safe_load(handle) if path.suffix.lower() in _YAML_SUFFIXES else json.load(handle)
-    if not isinstance(loaded, dict):
-        msg = f"Config file must contain a mapping at the top level, got {type(loaded).__name__}: {path}"
-        raise TypeError(msg)
-
-    raw: dict[str, object] = loaded
-    apply_dotted_overrides(raw, overrides)
-    return ResolvedMultimodalSplitConfig.model_validate(raw)
 
 
 def _validate_location(location: str, *, strip_trailing_slash: bool) -> str:

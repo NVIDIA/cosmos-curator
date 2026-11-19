@@ -19,7 +19,7 @@ from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.next.core.lance_datasource import ROW_ADDRESS_FIELDS
 from cosmos_curator.next.inference.vllm import VllmProcessorConfig, VllmStageMemory
 from cosmos_curator.next.recipes.video_caption import inference
-from cosmos_curator.next.recipes.video_caption.config import resolve_config_data
+from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig
 from cosmos_curator.next.recipes.video_caption.contracts import (
     DEFAULT_PROMPT,
     MAX_OUTPUT_TOKENS,
@@ -368,7 +368,7 @@ def test_llm_processor_configures_the_shared_transform(
     recorded_transforms: list[_RecordedTransform],
 ) -> None:
     """The recipe hands the shared builder its measured reservations, exact batches, and caption hooks."""
-    config = resolve_config_data(
+    config = ResolvedVideoCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-caption",
@@ -427,7 +427,7 @@ def test_llm_processor_applies_model_runtime_bindings(
     recorded_transforms: list[_RecordedTransform],
 ) -> None:
     """Static model bindings reach the shared config and hooks without changing execution sizing."""
-    config = resolve_config_data(
+    config = ResolvedVideoCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-caption",
@@ -501,7 +501,7 @@ def test_llm_processor_max_model_len_resolution(
     expected: int | None,
 ) -> None:
     """An explicit execution limit overrides the model binding; otherwise the engine default is untouched."""
-    config = resolve_config_data(
+    config = ResolvedVideoCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-caption",
@@ -535,7 +535,7 @@ def test_llm_processor_deep_copies_model_engine_kwargs(
     recorded_transforms: list[_RecordedTransform],
 ) -> None:
     """Each processor build receives fresh nested model engine settings."""
-    config = resolve_config_data(
+    config = ResolvedVideoCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-caption",
@@ -589,7 +589,7 @@ def test_llm_processor_rejects_model_overrides_of_shared_engine_settings(
     message: str,
 ) -> None:
     """A model binding cannot retune parallelism or frame decode behind the shared builder."""
-    config = resolve_config_data(
+    config = ResolvedVideoCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-caption",
@@ -619,7 +619,7 @@ def test_llm_processor_rejects_model_override_of_shared_preparation_setting(
     caption_spec: CaptionModelSpec,
 ) -> None:
     """A model binding cannot replace the shared prepared-video settings."""
-    config = resolve_config_data(
+    config = ResolvedVideoCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-caption",
@@ -654,7 +654,7 @@ def test_inference_worker_ceiling_is_work_bounded(
     expected: int,
 ) -> None:
     """The actor ceiling follows work and an optional user cap, not current cluster size."""
-    config = resolve_config_data(
+    config = ResolvedVideoCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-caption",

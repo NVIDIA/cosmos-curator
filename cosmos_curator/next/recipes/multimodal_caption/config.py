@@ -4,21 +4,16 @@
 """Strict configuration for the ``multimodal-caption`` recipe."""
 
 import copy
-import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Final, Literal
 from urllib.parse import unquote, urlsplit
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
-from cosmos_curator.next.core.config import apply_dotted_overrides
+from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
 from cosmos_curator.next.recipes.result_keys import RESULT_KEY_PATTERN, is_valid_result_key
 from cosmos_curator.next.utils.uris import normalize_s3_uri
-
-_YAML_SUFFIXES = frozenset({".yaml", ".yml"})
-_MODEL_CONFIG = ConfigDict(frozen=True, strict=True, extra="forbid")
 
 SchemaVersion = Literal[1]
 MultimodalCaptionKind = Literal["multimodal-caption"]
@@ -30,6 +25,8 @@ ContextVariant = Literal[
 ]
 ModelVariant = Literal["qwen3_8_27b_fp8", "qwen3_8_27b", "cosmos3_nano", "cosmos3_super"]
 PromptMode = Literal["default", "custom"]
+# Defined here rather than in contracts so that config validation, which runs in the host CLI, can check prompts.
+EGO_PROMPT_SENTINEL: Final = "{ego_trajectory_context}"
 
 
 def _normalize_location(location: str, *, label: str) -> str:
@@ -57,12 +54,16 @@ def _default_staging_root(episodes_lance_uri: str) -> str:
     return str(Path(episodes_lance_uri).parent / "staging" / "multimodal-caption")
 
 
-class MultimodalCaptionInputConfig(BaseModel):
+class MultimodalCaptionInputConfig(ConfigSection):
     """Canonical episodes table produced by ``multimodal-split``."""
 
-    model_config = _MODEL_CONFIG
-
-    episodes_lance_uri: str = Field(min_length=1)
+    episodes_lance_uri: str = Field(
+        min_length=1,
+        description=(
+            "Canonical episodes table written by multimodal-split, as a local path, file:// URI, or s3:// URI. "
+            "output.staging_root_uri defaults to staging/multimodal-caption beside it; set it to stage elsewhere."
+        ),
+    )
 
     @field_validator("episodes_lance_uri")
     @classmethod
@@ -70,14 +71,24 @@ class MultimodalCaptionInputConfig(BaseModel):
         return _normalize_location(location, label="input.episodes_lance_uri")
 
 
-class EgoContextConfig(BaseModel):
+class EgoContextConfig(ConfigSection):
     """Runtime source selection for the fixed EgoTrajectory context contract."""
 
-    model_config = _MODEL_CONFIG
-
-    sensor_key: str = Field(min_length=1)
-    topic: str = Field(min_length=1)
-    frame: str = Field(min_length=1)
+    sensor_key: str = Field(
+        min_length=1,
+        description=(
+            "Sensor key matching exactly one egotrajectory entry in every episode's sensor_media; its MCAP "
+            "supplies the poses."
+        ),
+    )
+    topic: str = Field(min_length=1, description="MCAP topic carrying the foxglove.PoseInFrame messages.")
+    frame: str = Field(
+        min_length=1,
+        description=(
+            "Label for the poses' coordinate frame, serialized into the context. The recipe does not check it "
+            "against the messages or infer axes from it."
+        ),
+    )
 
     @field_validator("sensor_key", "topic", "frame")
     @classmethod
@@ -88,12 +99,16 @@ class EgoContextConfig(BaseModel):
         return value
 
 
-class _CaptionContextBase(BaseModel):
+class _CaptionContextBase(ConfigSection):
     """Fields shared by every explicit context selection."""
 
-    model_config = _MODEL_CONFIG
-
-    camera_key: str = Field(min_length=1)
+    camera_key: str = Field(
+        min_length=1,
+        description=(
+            "Camera to caption, matching exactly one camera_media entry in every episode. Required; there is no "
+            "default camera."
+        ),
+    )
 
     @field_validator("camera_key")
     @classmethod
@@ -120,7 +135,13 @@ class EgoCaptionContextConfig(_CaptionContextBase):
 class RelativeEgoContextConfig(EgoContextConfig):
     """Operator assertion of the qualified body-to-local-ENU source convention."""
 
-    pose_convention: Literal["rfu_body_local_enu_v1"]
+    pose_convention: Literal["rfu_body_local_enu_v1"] = Field(
+        description=(
+            "Declares that source quaternions rotate body axes (+X right, +Y forward, +Z up) into local ENU. "
+            "Declare it only for sources whose producer provenance establishes that convention; the recipe does "
+            "not verify it."
+        )
+    )
 
 
 class AbsolutePosesWithRelativeMotionCaptionContextConfig(_CaptionContextBase):
@@ -136,21 +157,22 @@ MultimodalCaptionContextConfig = Annotated[
 ]
 
 
-class DefaultPromptConfig(BaseModel):
+class DefaultPromptConfig(ConfigSection):
     """Select the chosen context definition's code-owned default prompt."""
-
-    model_config = _MODEL_CONFIG
 
     mode: Literal["default"]
 
 
-class CustomPromptConfig(BaseModel):
+class CustomPromptConfig(ConfigSection):
     """Select one exact caller-supplied prompt template."""
 
-    model_config = _MODEL_CONFIG
-
     mode: Literal["custom"]
-    template: str
+    template: str = Field(
+        description=(
+            "Exact prompt, preserved byte for byte after YAML parsing. Ego variants require exactly one literal "
+            "{ego_trajectory_context} sentinel, replaced with the canonical context JSON; video_only allows none."
+        )
+    )
 
     @field_validator("template")
     @classmethod
@@ -164,40 +186,52 @@ class CustomPromptConfig(BaseModel):
 PromptConfig = Annotated[DefaultPromptConfig | CustomPromptConfig, Field(discriminator="mode")]
 
 
-class MultimodalCaptionInferenceConfig(BaseModel):
+class MultimodalCaptionInferenceConfig(ConfigSection):
     """Required prompt-selection provenance."""
 
-    model_config = _MODEL_CONFIG
+    prompt: PromptConfig = Field(
+        description=(
+            "Prompt selection; every run sets mode explicitly. mode: default uses the context variant's built-in "
+            "prompt. mode: custom takes an exact template and requires an explicit output.result_key that does "
+            "not start with default. Custom templates are preserved exactly, so YAML folding, indentation, and "
+            "chomping affect result identity; video_only templates must contain no literal "
+            "{ego_trajectory_context} sentinel, and Ego templates exactly one."
+        )
+    )
 
-    prompt: PromptConfig
 
-
-class MultimodalCaptionModelConfig(BaseModel):
+class MultimodalCaptionModelConfig(ConfigSection):
     """Pinned caption model choice."""
 
-    model_config = _MODEL_CONFIG
+    variant: ModelVariant = Field(
+        default="qwen3_8_27b_fp8",
+        description="Caption model: qwen3_8_27b_fp8, qwen3_8_27b, cosmos3_nano, or cosmos3_super.",
+    )
 
-    variant: ModelVariant = "qwen3_8_27b_fp8"
 
-
-class MultimodalCaptionOutputConfig(BaseModel):
+class MultimodalCaptionOutputConfig(ConfigSection):
     """Human-readable result identity and durable recovery workspace."""
-
-    model_config = _MODEL_CONFIG
 
     result_key: str = Field(
         default="default",
         pattern=RESULT_KEY_PATTERN,
-        description="Base result key; custom prompts require an explicit key that does not start with 'default'.",
+        description=(
+            "Base result key, part of the caption field names. Custom prompts require an explicit key that does "
+            "not start with 'default'."
+        ),
     )
     tag_camera_key: bool = Field(
         default=False,
         description=(
             "Append '_' and the exact camera_key to the base key. The effective key must match "
-            "^[a-z][a-z0-9_]{0,47}$, including its 48-character limit."
+            "^[a-z][a-z0-9_]{0,47}$, including its 48-character limit; cameras are never renamed. For other "
+            "camera alphabets or longer names, turn tagging off and supply an explicit valid result_key."
         ),
     )
-    staging_root_uri: str = ""
+    staging_root_uri: str = Field(
+        default="",
+        description="Recovery workspace. Defaults to staging/multimodal-caption beside input.episodes_lance_uri.",
+    )
 
     @field_validator("staging_root_uri")
     @classmethod
@@ -205,48 +239,84 @@ class MultimodalCaptionOutputConfig(BaseModel):
         return _normalize_location(location, label="output.staging_root_uri")
 
 
-class MultimodalCaptionExecutionConfig(BaseModel):
+class MultimodalCaptionExecutionConfig(ConfigSection):
     """Execution-only tuning excluded from caption identity."""
 
-    model_config = _MODEL_CONFIG
+    storage_profile: str = Field(
+        default="default",
+        min_length=1,
+        description="Credential profile for the episodes table, the staging root, and the camera and Ego media.",
+    )
+    inference_concurrency: Concurrency = Field(
+        default="auto",
+        description=(
+            "A positive limit on vLLM replicas, or auto to let Ray scale them with pending work and available GPUs."
+        ),
+    )
+    inference_batch_size: int = Field(default=32, ge=1, description="Episodes per vLLM batch.")
+    max_concurrent_batches: int = Field(default=8, ge=1, description="Concurrent batch calls per vLLM replica.")
+    tensor_parallel_size: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Tensor-parallel degree per vLLM replica. Each replica reserves tensor_parallel_size times "
+            "pipeline_parallel_size GPUs."
+        ),
+    )
+    pipeline_parallel_size: int = Field(default=1, ge=1, description="Pipeline-parallel degree per vLLM replica.")
+    media_concurrency: Concurrency = Field(
+        default="auto",
+        description=(
+            "A positive limit on concurrent media-fetch tasks, or auto to let Ray scale them within each node's "
+            "curator_io capacity."
+        ),
+    )
+    media_batch_size: int = Field(default=4, ge=1, description="Episodes per media-fetch call.")
+    media_cpus: float = Field(
+        default=0.25, gt=0.0, allow_inf_nan=False, description="CPUs reserved by each media-fetch task."
+    )
+    media_attempts: int = Field(
+        default=3, ge=1, description="Attempts per camera MP4 or Ego MCAP read for transient storage faults."
+    )
+    lance_read_batch_size: int = Field(
+        default=256, ge=1, description="Episodes per Lance scanner batch and per media-fetch task."
+    )
+    parquet_rows_per_file: int = Field(
+        default=4_096, ge=1, description="Staged results per Parquet file in the recovery workspace."
+    )
+    commit_attempts: int = Field(
+        default=5, ge=1, description="Attempts for registering the caption fields and for publication."
+    )
+    progress: bool = Field(default=False, description="Show Ray Data progress bars.")
 
-    storage_profile: str = Field(default="default", min_length=1)
-    inference_concurrency: int | Literal["auto"] = "auto"
-    inference_batch_size: int = Field(default=32, ge=1)
-    max_concurrent_batches: int = Field(default=8, ge=1)
-    tensor_parallel_size: int = Field(default=1, ge=1)
-    pipeline_parallel_size: int = Field(default=1, ge=1)
-    media_concurrency: int | Literal["auto"] = "auto"
-    media_batch_size: int = Field(default=4, ge=1)
-    media_cpus: float = Field(default=0.25, gt=0.0, allow_inf_nan=False)
-    media_attempts: int = Field(default=3, ge=1)
-    lance_read_batch_size: int = Field(default=256, ge=1)
-    parquet_rows_per_file: int = Field(default=4_096, ge=1)
-    commit_attempts: int = Field(default=5, ge=1)
-    progress: bool = False
 
-    @field_validator("inference_concurrency", "media_concurrency")
-    @classmethod
-    def _validate_concurrency(cls, value: int | Literal["auto"]) -> int | Literal["auto"]:
-        if isinstance(value, int) and value < 1:
-            msg = f"concurrency must be 'auto' or a positive integer, got {value}"
-            raise ValueError(msg)
-        return value
-
-
-class ResolvedMultimodalCaptionConfig(BaseModel):
+class ResolvedMultimodalCaptionConfig(RecipeConfig):
     """Canonical v1 ``multimodal-caption`` configuration."""
-
-    model_config = _MODEL_CONFIG
 
     schema_version: SchemaVersion
     kind: MultimodalCaptionKind
     input: MultimodalCaptionInputConfig
-    context: MultimodalCaptionContextConfig
-    model: MultimodalCaptionModelConfig = Field(default_factory=MultimodalCaptionModelConfig)
+    context: MultimodalCaptionContextConfig = Field(
+        description=(
+            "Camera to caption and the context sent with its video. variant video_only captions the video alone; "
+            "ego_trajectory_summary, ego_trajectory_absolute_poses, and "
+            "ego_trajectory_absolute_poses_with_relative_motion add EgoTrajectory context from an ego section "
+            "(sensor_key, topic, frame), and the last also requires ego.pose_convention: rfu_body_local_enu_v1. "
+            "Ego variants require episodes with timestamp_source sensor and a duration of at most 10 seconds. "
+            "Each variant writes its own result fields; see docs/curator/design/multimodal-av-captioning.md for "
+            "each context's payload."
+        )
+    )
+    model: MultimodalCaptionModelConfig = Field(
+        default_factory=MultimodalCaptionModelConfig,
+        description="Weights must already exist under /config/models on every inference worker.",
+    )
     inference: MultimodalCaptionInferenceConfig
     output: MultimodalCaptionOutputConfig = Field(default_factory=MultimodalCaptionOutputConfig)
-    execution: MultimodalCaptionExecutionConfig = Field(default_factory=MultimodalCaptionExecutionConfig)
+    execution: MultimodalCaptionExecutionConfig = Field(
+        default_factory=MultimodalCaptionExecutionConfig,
+        description="Execution tuning, excluded from caption identity.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -282,111 +352,22 @@ class ResolvedMultimodalCaptionConfig(BaseModel):
             raise ValueError(msg)
         return self
 
+    @model_validator(mode="after")
+    def _validate_custom_prompt_sentinels(self) -> "ResolvedMultimodalCaptionConfig":
+        prompt = self.inference.prompt
+        if isinstance(prompt, CustomPromptConfig):
+            expected = 0 if isinstance(self.context, VideoOnlyContextConfig) else 1
+            found = prompt.template.count(EGO_PROMPT_SENTINEL)
+            if found != expected:
+                msg = (
+                    f"inference.prompt.template must contain exactly {expected} literal {EGO_PROMPT_SENTINEL} "
+                    f"sentinel(s) for context variant {self.context.variant}, found {found}"
+                )
+                raise ValueError(msg)
+        return self
+
     @property
     def effective_result_key(self) -> str:
         """Resolve the field namespace without changing reloadable base-key provenance."""
         base = self.output.result_key
         return f"{base}_{self.context.camera_key}" if self.output.tag_camera_key else base
-
-
-_TEMPLATE_BASE: dict[str, Any] = {
-    "schema_version": 1,
-    "kind": "multimodal-caption",
-    "input": {"episodes_lance_uri": "s3://example-bucket/curated/multimodal-split/episodes.lance"},
-    "context": {"variant": "video_only", "camera_key": "front_wide"},
-    "model": {"variant": "qwen3_8_27b_fp8"},
-    "inference": {"prompt": {"mode": "default"}},
-    "output": {"result_key": "default", "tag_camera_key": False},
-    "execution": {"storage_profile": "default"},
-}
-_TEMPLATE = ResolvedMultimodalCaptionConfig.model_validate(_TEMPLATE_BASE).model_dump(mode="json", exclude_none=True)
-_TEMPLATE_PREAMBLE = """\
-# A runnable default configuration and its defaults are shown. Unchanged settings may be removed.
-# See the generated schema and multimodal AV captioning guide for alternative context and prompt shapes.
-# staging_root_uri defaults beside episodes.lance under staging/multimodal-caption.
-# camera_key is required; front_wide is only an example value, not a default camera policy.
-# Every run explicitly selects prompt mode. result_key defaults to default.
-# Custom mode requires an explicit base result_key that does not start with default.
-# tag_camera_key defaults to false; enable it to append _<camera_key> to the base result_key.
-# The effective key must match ^[a-z][a-z0-9_]{0,47}$ (48 characters maximum), without camera renaming.
-# For other camera alphabets or longer names, turn tagging off and supply an explicit valid result_key.
-# Custom prompt strings are preserved exactly; YAML folding, indentation, and chomping therefore affect identity.
-# video_only custom prompts require zero literal {ego_trajectory_context} sentinels.
-# Custom Ego prompts require exactly one literal {ego_trajectory_context} sentinel.
-# Model weights must already exist under /config/models on every inference worker.
-"""
-
-
-def load_config_data(config_path: str | Path) -> dict[str, Any]:
-    """Load a JSON or YAML config mapping."""
-    path = Path(config_path)
-    if not path.exists():
-        msg = f"Pipeline config file not found: {path}"
-        raise FileNotFoundError(msg)
-    try:
-        with path.open(encoding="utf-8") as config_file:
-            loaded = yaml.safe_load(config_file) if path.suffix.lower() in _YAML_SUFFIXES else json.load(config_file)
-    except (json.JSONDecodeError, yaml.YAMLError) as exc:
-        msg = f"Failed to parse config {path}: {exc}"
-        raise ValueError(msg) from exc
-    if not isinstance(loaded, dict):
-        msg = f"Config file must contain a mapping at the top level, got {type(loaded).__name__}: {path}"
-        raise TypeError(msg)
-    return cast("dict[str, Any]", loaded)
-
-
-def resolve_config(config_path: str | Path, *, overrides: Sequence[str] = ()) -> ResolvedMultimodalCaptionConfig:
-    """Load and resolve one configuration file."""
-    return resolve_config_data(load_config_data(config_path), overrides=overrides)
-
-
-def resolve_config_data(
-    raw_data: Mapping[str, Any], *, overrides: Sequence[str] = ()
-) -> ResolvedMultimodalCaptionConfig:
-    """Resolve one in-memory configuration mapping."""
-    data = copy.deepcopy(dict(raw_data))
-    apply_dotted_overrides(data, overrides)
-    return ResolvedMultimodalCaptionConfig.model_validate(data)
-
-
-def resolved_config_to_json(config: ResolvedMultimodalCaptionConfig, *, indent: int = 2) -> str:
-    """Render a canonical resolved configuration."""
-    return json.dumps(config.model_dump(mode="json"), indent=indent, ensure_ascii=False) + "\n"
-
-
-def config_schema_json(*, indent: int = 2) -> str:
-    """Render the public JSON schema."""
-    return json.dumps(ResolvedMultimodalCaptionConfig.model_json_schema(), indent=indent, ensure_ascii=False) + "\n"
-
-
-def config_template() -> dict[str, Any]:
-    """Return a complete editable configuration template."""
-    return copy.deepcopy(_TEMPLATE)
-
-
-def config_template_yaml() -> str:
-    """Render the annotated YAML template."""
-    return _TEMPLATE_PREAMBLE + yaml.safe_dump(config_template(), sort_keys=False)
-
-
-def config_template_payload() -> dict[str, Any]:
-    """Return structured template metadata."""
-    return {
-        "kind": "multimodal-caption",
-        "description": (
-            "Caption one explicitly selected complete camera MP4 per canonical episode, optionally augmented with "
-            "Ego-trajectory context."
-        ),
-        "required_fields": [
-            {"path": "schema_version", "example": 1},
-            {"path": "kind", "example": "multimodal-caption"},
-            {
-                "path": "input.episodes_lance_uri",
-                "example": "s3://example-bucket/curated/multimodal-split/episodes.lance",
-            },
-            {"path": "context.variant", "example": "video_only"},
-            {"path": "context.camera_key", "example": "front_wide"},
-            {"path": "inference.prompt.mode", "example": "default"},
-        ],
-        "config": config_template(),
-    }

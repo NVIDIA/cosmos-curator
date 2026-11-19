@@ -192,7 +192,7 @@ model:
 ```
 
 `input.clips_lance_uri` defaults to `<media_root>/lance`; `output.staging_root_uri` defaults to
-`<media_root>/staging/video-embed`. `cosmos-curator pipeline template video-embed` shows execution defaults, and the
+`<media_root>/staging/video-embed`. `cosmos-curator pipeline schema video-embed` shows execution defaults, and the
 generic validate/render/schema/run commands use the same strict resolver. Run on managed Ray through the usual entry:
 
 ```bash

@@ -35,7 +35,7 @@ import yaml
 
 from cosmos_curator.next.append.execution import ProcessingScope
 from cosmos_curator.next.recipes.robot_action_split import pipeline
-from cosmos_curator.next.recipes.robot_action_split.config import ResolvedRobotActionSplitConfig, resolve_config
+from cosmos_curator.next.recipes.robot_action_split.config import ResolvedRobotActionSplitConfig
 from cosmos_curator.next.recipes.robot_action_split.discovery import SpanWorkItem, discover_items, discover_spans
 from cosmos_curator.next.recipes.robot_action_split.processing import _build_sidecar_bytes, clip_fields, cut_chunks
 from tests.cosmos_curator.next.append.helpers import replace_ray, stage_results
@@ -281,7 +281,7 @@ def test_full_pipeline_run(dataset: Path, output_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    config = resolve_config(config_path)
+    config = ResolvedRobotActionSplitConfig.resolve(config_path)
 
     summary = pipeline.run_config(config)
 

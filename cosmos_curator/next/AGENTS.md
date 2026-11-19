@@ -98,28 +98,51 @@ Keep discovery, processing graphs, payload durability, and terminal-error policy
 
 ## Configuration and CLI
 
-Runnable reference recipes normally accept versioned YAML or JSON backed by strict Pydantic v2 models.
+Runnable reference recipes accept versioned YAML or JSON backed by a strict Pydantic v2 model. The top-level model
+subclasses [`RecipeConfig`](core/config.py), and each nested section subclasses `ConfigSection`.
 
-- Require `schema_version` and an exact recipe `kind` discriminator.
+- Require `schema_version` and an exact recipe `kind` discriminator, both single-value `Literal` fields with no default.
 - Organize fields around workflow concepts; reject unknown fields and invalid combinations with useful typed errors.
-- Resolve defaults, presets, and narrowly scoped `--set` overrides deterministically. Execute from the canonical resolved
-  config and make it renderable as canonical JSON.
-- Use the same resolver and resolved models for validation, rendering, schema generation, and execution. Keep templates
-  runnable and aligned with that contract.
-- Keep secrets out of rendered configs and durable metadata; reference credential profiles or runtime credentials.
+- Enforce every rule a runnable config must meet in the model, so the schema, `validate`, `render`, and a run agree.
+  When two executors read the same files with different requirements, give each its own model, as the data-integrity
+  pipeline and its `di` tool do.
+- Document each setting with `Field(description=...)`. Authors see its meaning, constraints, and choices in
+  `cosmos-curator pipeline schema <kind>`. Use the shared `Concurrency` type for settings that accept a positive
+  worker count or `auto`.
 - Separate result-defining settings from execution tuning. Resources, batching, retries, timeouts, and progress reporting
   normally should not affect output identities or recovery compatibility.
-- Prefer a config path plus small overrides over a second long-form CLI for the same settings.
+- Keep secrets out of rendered configs and durable metadata; reference credential profiles or runtime credentials.
+- Load configs with `Model.resolve(path, overrides=...)`, or `Model.resolve_data(mapping)` in tests; do not add
+  per-recipe resolve, render, schema, or template helpers.
+- Prefer a config path plus small `--set` overrides over a second long-form CLI for the same settings.
 
-For the generic pipeline CLI, export a `PipelineKind` from the recipe's `pipeline_kind.py` and register it in
-`BUILTIN_PIPELINE_KINDS` in `cosmos_curator/pipelines/builtin_pipeline_kinds.py`. Match the config discriminator exactly.
-Defer config, runtime, Ray, and model imports until the selected operation needs them. Update registration, dispatch,
-import-laziness, and preset tests as applicable.
+Define `PIPELINE_KIND` in `recipes/<recipe>/pipeline_kind.py` with [ConfigPipelineKind](core/config_kind.py).
+Give it the model, a `ConfigTemplate`, and a run function that imports the runtime lazily.
+Put the inputs someone would edit for a first run in `ConfigTemplate.example`.
+The CLI validates and prints that example as YAML. It adds `schema_version` and `kind` itself. For a short
+implementation, see [video-cut](recipes/video_cut/pipeline_kind.py).
 
-Managed Ray composes deployment and recipe configs:
+`template --json` derives required inputs from the model. An optional setting can appear in the example to show a
+useful choice. Add `ConfigTemplate.required` hints only for requirements field types cannot express, such as
+`input.uris|input.root_uri` for alternative inputs or a required checkpoint location whose default is a placeholder.
+Use `+` for inputs supplied together. The example supplies the first alternative.
 
-```text
-cosmos-curator slurm ray submit CLUSTER_CONFIG -- pixi run --as-is run-pipeline RECIPE_CONFIG
+Register the recipe once in [BUILTIN_PIPELINE_KINDS](../pipelines/builtin_pipeline_kinds.py). The registry tests
+discover recipe exports and exercise their config operations with the host CLI's dependencies. Keep config imports
+free of Ray, Lance, model runtimes, and runtime-only storage dependencies such as `smart_open`.
+
+When migrating a callback-based `PipelineKind`, preserve the existing config fields, defaults, and types. Check the
+new `template --json` against the inputs callers had to supply. Move rules from `validate` and `prepare_run` into
+the model and move field guidance from template text into field descriptions.
+
+Managed Ray composes deployment and recipe configs. A first run starts from the template and passes the same `--set`
+overrides to `render`, which previews the resolved config, and to the run:
+
+```bash
+cosmos-curator pipeline template video-cut > video-cut.yaml  # then edit input and output
+cosmos-curator pipeline render video-cut.yaml --set execution.max_items=1
+cosmos-curator slurm ray submit CLUSTER_CONFIG -- \
+  pixi run --as-is run-pipeline video-cut.yaml --set execution.max_items=1
 ```
 
 Recipe paths must be meaningful inside the runtime environment.

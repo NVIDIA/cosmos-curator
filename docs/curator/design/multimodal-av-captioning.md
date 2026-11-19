@@ -257,8 +257,8 @@ execution:
   storage_profile: default
 ```
 
-The generated full template shows `output.result_key: default` and `output.tag_camera_key: false` for discoverability
-even though that default-prompt configuration may omit them.
+`cosmos-curator pipeline render <config>` shows `output.result_key: default` and `output.tag_camera_key: false`
+when a default-prompt configuration omits them.
 
 A complete invocation for absolute poses with relative motion is:
 

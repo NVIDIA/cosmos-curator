@@ -26,7 +26,7 @@ from cosmos_curator.next.core.ray_runtime import (
 from cosmos_curator.next.enrichment.contracts import EnrichmentBindings
 from cosmos_curator.next.enrichment.execution import ProcessingScope, run_enrichment
 from cosmos_curator.next.recipes.video_caption.bindings import resolve_bindings
-from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig, resolve_config
+from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig
 from cosmos_curator.next.recipes.video_caption.contracts import (
     DEFAULT_PROMPT,
     READ_COLUMNS,
@@ -100,7 +100,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Small resolved-config override in dotted PATH=VALUE form.",
     )
     args = parser.parse_args(argv)
-    run_config(resolve_config(args.config, overrides=args.overrides))
+    run_config(ResolvedVideoCaptionConfig.resolve(args.config, overrides=args.overrides))
     return 0
 
 

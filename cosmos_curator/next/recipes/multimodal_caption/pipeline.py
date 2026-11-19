@@ -47,7 +47,7 @@ from cosmos_curator.next.legacy.caption_fragment_recovery.workspace import (
     resolve_workspace,
     workspace_manifest_exists,
 )
-from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig, resolve_config
+from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     EGO_DECODER_MAPPING_DIGEST,
     CaptionContextDefinition,
@@ -567,7 +567,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Small resolved-config override in dotted PATH=VALUE form.",
     )
     args = parser.parse_args(argv)
-    run_config(resolve_config(args.config, overrides=args.overrides))
+    run_config(ResolvedMultimodalCaptionConfig.resolve(args.config, overrides=args.overrides))
     return 0
 
 

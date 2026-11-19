@@ -3,38 +3,38 @@
 
 """Dependency-light config for fixed-stride and TransNetV2 source video cutting."""
 
-import copy
-import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Literal, Self
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.next.append.config import AppendExecutionConfig
-from cosmos_curator.next.core.config import apply_dotted_overrides
+from cosmos_curator.next.core.config import ConfigSection, RecipeConfig
 from cosmos_curator.next.media.spans import seconds_to_nanoseconds
 from cosmos_curator.next.utils.local_uri import uri_scheme
 from cosmos_curator.next.utils.uris import normalize_location, normalize_s3_uri
 
 
-class _Config(BaseModel):
-    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
-
-
-class InputConfig(_Config):
+class InputConfig(ConfigSection):
     """Exactly one explicit immutable source set or recursive S3/local root."""
 
     uris: tuple[str, ...] | None = Field(
-        default=None, min_length=1, description="Explicit MP4 sources: S3 URIs, local paths, or file:// URIs."
+        default=None,
+        min_length=1,
+        description=(
+            "Explicit MP4 sources: S3 URIs, local paths, or file:// URIs. Set exactly one of uris or root_uri. "
+            "Local paths resolve from the working directory and must be readable at the same path on every worker."
+        ),
     )
     root_uri: str | None = Field(
         default=None,
         min_length=1,
-        description="S3 prefix or local directory (path or file:// URI) searched recursively for MP4 files.",
+        description=(
+            "S3 prefix or local directory (path or file:// URI) searched recursively for MP4 files, in place of uris."
+        ),
     )
 
     @field_validator("uris", mode="before")
@@ -68,13 +68,18 @@ class InputConfig(_Config):
         return self
 
 
-class FixedStrideConfig(_Config):
+class FixedStrideConfig(ConfigSection):
     """Result-defining cutting settings; timestamps use integer nanoseconds."""
 
     method: Literal["fixed-stride"] = "fixed-stride"
-    duration_s: float = Field(default=10.0, gt=0, allow_inf_nan=False)
-    stride_s: float = Field(default=10.0, gt=0, allow_inf_nan=False)
-    min_duration_s: float = Field(default=2.0, gt=0, allow_inf_nan=False)
+    duration_s: float = Field(default=10.0, gt=0, allow_inf_nan=False, description="Span length in seconds.")
+    stride_s: float = Field(default=10.0, gt=0, allow_inf_nan=False, description="Seconds between span starts.")
+    min_duration_s: float = Field(
+        default=2.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="Spans cut short by the end of the source are kept only if at least this long.",
+    )
 
     @model_validator(mode="after")
     def _intervals(self) -> Self:
@@ -113,7 +118,7 @@ def transnetv2_model_contract() -> dict[str, str]:
     }
 
 
-class TransNetV2Config(_Config):
+class TransNetV2Config(ConfigSection):
     """Detect scenes, omit transition frames, and tile long scenes into spans."""
 
     method: Literal["transnetv2"] = "transnetv2"
@@ -121,9 +126,19 @@ class TransNetV2Config(_Config):
         default="pyav",
         description="Preprocessing backend. PyAV uses CPU decoding; opt into NVDEC for GPU decoding and resizing.",
     )
-    threshold: float = Field(default=0.4, ge=0, le=1, allow_inf_nan=False)
-    min_duration_s: float = Field(default=2.0, gt=0, allow_inf_nan=False)
-    max_duration_s: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    threshold: float = Field(
+        default=0.4,
+        ge=0,
+        le=1,
+        allow_inf_nan=False,
+        description="Frames whose predicted transition probability exceeds this are left out of spans.",
+    )
+    min_duration_s: float = Field(
+        default=2.0, gt=0, allow_inf_nan=False, description="Scenes and tiles shorter than this are dropped."
+    )
+    max_duration_s: float = Field(
+        default=60.0, gt=0, allow_inf_nan=False, description="Longer scenes are tiled into spans of at most this."
+    )
 
     @model_validator(mode="after")
     def _intervals(self) -> Self:
@@ -157,7 +172,7 @@ class TransNetV2Config(_Config):
 type SplitConfig = Annotated[FixedStrideConfig | TransNetV2Config, Field(discriminator="method")]
 
 
-class TransNetV2ExecutionConfig(_Config):
+class TransNetV2ExecutionConfig(ConfigSection):
     """Source-local decode and inference tuning; weights use the registered runtime directory."""
 
     cpus: int = Field(default=3, ge=1, description="CPU reservation and decoder thread count per PyAV decode task.")
@@ -167,7 +182,7 @@ class TransNetV2ExecutionConfig(_Config):
         allow_inf_nan=False,
         description="Host memory reservation for decoding; added to inference_memory_gib in NVDEC actors.",
     )
-    gpus: float = Field(default=0.25, gt=0, le=1, allow_inf_nan=False)
+    gpus: float = Field(default=0.25, gt=0, le=1, allow_inf_nan=False, description="GPU share per inference actor.")
     inference_cpus: float = Field(default=1.0, gt=0, allow_inf_nan=False, description="CPU reservation per GPU actor.")
     inference_memory_gib: float = Field(
         default=2.0, gt=0, allow_inf_nan=False, description="Host memory reservation per GPU actor."
@@ -175,10 +190,16 @@ class TransNetV2ExecutionConfig(_Config):
     window_batch_size: int = Field(default=1, ge=1, description="Number of 100-frame windows per model call.")
 
 
-class OutputConfig(_Config):
+class OutputConfig(ConfigSection):
     """Canonical table and temporary recovery workspace beneath a common root."""
 
-    media_root: str = Field(min_length=1)
+    media_root: str = Field(
+        min_length=1,
+        description=(
+            "Output root. spans_lance_uri defaults to <media_root>/lance and staging_root_uri to "
+            "<media_root>/staging/video-cut; set either to override it."
+        ),
+    )
     spans_lance_uri: str = Field(default="", min_length=1, description="Defaults to <media_root>/lance.")
     staging_root_uri: str = Field(default="", min_length=1, description="Defaults to <media_root>/staging/video-cut.")
 
@@ -212,7 +233,7 @@ class OutputConfig(_Config):
         return self
 
 
-class FixedStrideExecutionConfig(_Config):
+class FixedStrideExecutionConfig(ConfigSection):
     """CPU reservation for fixed-stride probing, local fallback, and planning."""
 
     probe_cpus: float = Field(
@@ -230,7 +251,7 @@ class ExecutionConfig(AppendExecutionConfig):
     ``rows_per_fragment`` counts spans per appended Lance fragment.
     """
 
-    probe_timeout_s: int = Field(default=120, ge=1)
+    probe_timeout_s: int = Field(default=120, ge=1, description="Seconds allowed for each source probe.")
     media_attempts: int = Field(
         default=3, ge=1, description="Attempts per source download for transient storage faults."
     )
@@ -239,17 +260,29 @@ class ExecutionConfig(AppendExecutionConfig):
         ge=1,
         description="Maximum full source read/download size (8 GiB). Exceeding it fails the attempt; raise to resume.",
     )
-    fixed_stride: FixedStrideExecutionConfig = Field(default_factory=FixedStrideExecutionConfig)
-    transnetv2: TransNetV2ExecutionConfig = Field(default_factory=TransNetV2ExecutionConfig)
+    fixed_stride: FixedStrideExecutionConfig = Field(
+        default_factory=FixedStrideExecutionConfig, description="Applies only to split.method fixed-stride."
+    )
+    transnetv2: TransNetV2ExecutionConfig = Field(
+        default_factory=TransNetV2ExecutionConfig, description="Applies only to split.method transnetv2."
+    )
 
 
-class ResolvedVideoCutConfig(_Config):
+class ResolvedVideoCutConfig(RecipeConfig):
     """Canonical v1 recipe configuration."""
 
     schema_version: Literal[1]
     kind: Literal["video-cut"]
     input: InputConfig
-    split: SplitConfig = Field(default_factory=FixedStrideConfig)
+    split: SplitConfig = Field(
+        default_factory=FixedStrideConfig,
+        description=(
+            "Cutting method. For scene cuts, set method: transnetv2 (decoder, threshold, min_duration_s, and "
+            "max_duration_s then apply) and stage the registered checkpoint under /config/models/Sn4kehead/TransNetV2 "
+            "in the runtime container, using a host mount as needed. Use decoder: nvdec for GPU decoding, with "
+            "separate output roots when comparing decoders."
+        ),
+    )
     output: OutputConfig
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
 
@@ -263,80 +296,3 @@ class ResolvedVideoCutConfig(_Config):
         if isinstance(split, Mapping):
             resolved["split"] = {"method": "fixed-stride", **split}
         return resolved
-
-
-def resolve_config_data(raw: Mapping[str, Any], *, overrides: Sequence[str] = ()) -> ResolvedVideoCutConfig:
-    """Apply overrides and validate config without importing runtime dependencies."""
-    data = copy.deepcopy(dict(raw))
-    apply_dotted_overrides(data, overrides)
-    return ResolvedVideoCutConfig.model_validate(data)
-
-
-def resolve_config(path: str | Path, *, overrides: Sequence[str] = ()) -> ResolvedVideoCutConfig:
-    """Read a YAML or JSON recipe config."""
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        msg = "video-cut config must be a mapping"
-        raise TypeError(msg)
-    return resolve_config_data(data, overrides=overrides)
-
-
-def resolved_config_to_json(config: ResolvedVideoCutConfig) -> str:
-    """Render canonical JSON."""
-    return config.model_dump_json(indent=2) + "\n"
-
-
-def config_schema_json() -> str:
-    """Render the public config schema."""
-    return json.dumps(ResolvedVideoCutConfig.model_json_schema(), indent=2) + "\n"
-
-
-def config_template() -> dict[str, Any]:
-    """Show defaults while leaving output locations to be derived from their root."""
-    return resolve_config_data(
-        {
-            "schema_version": 1,
-            "kind": "video-cut",
-            "input": {"uris": ["s3://example-bucket/raw/example.mp4"]},
-            "output": {"media_root": "s3://example-bucket/curated/video-cut"},
-        }
-    ).model_dump(
-        mode="json",
-        exclude_none=True,
-        exclude={"output": {"spans_lance_uri", "staging_root_uri"}},
-    )
-
-
-def config_template_yaml() -> str:
-    """Render all supported settings and defaults with input/output guidance."""
-    preamble = (
-        "# Default cutting and execution settings are shown. Unchanged settings may be removed.\n"
-        "# To discover a prefix recursively, replace `uris` with `root_uri: s3://example-bucket/raw/`.\n"
-        "# Local inputs also accept paths or file:// URIs: `uris: [/data/video.mp4]` or `root_uri: /data/videos`.\n"
-        "# Local paths resolve from the working directory and must be accessible at the same path on all workers.\n"
-        "# Optional output overrides are derived from `media_root` when omitted:\n"
-        "#   spans_lance_uri: <media_root>/lance\n"
-        "#   staging_root_uri: <media_root>/staging/video-cut\n"
-        "# For scene cuts, replace `split` with: {method: transnetv2, decoder: pyav, threshold: 0.4,\n"
-        "#   min_duration_s: 2.0, max_duration_s: 60.0}. Stage the registered checkpoint under\n"
-        "# /config/models/Sn4kehead/TransNetV2 in the runtime container, using a host mount as needed.\n"
-        "# Opt into GPU decoding with split.decoder: nvdec; use separate output roots when comparing decoders.\n"
-        "# execution.fixed_stride settings apply only to fixed-stride; execution.transnetv2 only to scene cuts.\n"
-        "# Set execution.max_items to cap each new publication. Rerun while remaining_items is nonzero or null.\n"
-    )
-    return preamble + yaml.safe_dump(config_template(), sort_keys=False)
-
-
-def config_template_payload() -> dict[str, Any]:
-    """Describe the editable template for CLI consumers."""
-    return {
-        "kind": "video-cut",
-        "description": "Plan fixed-stride or TransNetV2 spans with source-level Ray checkpoints.",
-        "required_fields": [
-            {"path": "schema_version", "example": 1},
-            {"path": "kind", "example": "video-cut"},
-            {"path": "input.uris|input.root_uri", "example": ["s3://example-bucket/raw/example.mp4"]},
-            {"path": "output.media_root", "example": "s3://example-bucket/curated/video-cut"},
-        ],
-        "config": config_template(),
-    }

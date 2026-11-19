@@ -16,20 +16,15 @@
 """Strict configuration for the ``multimodal-embedding`` recipe."""
 
 import copy
-import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Literal
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
-from cosmos_curator.next.core.config import apply_dotted_overrides
+from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
 from cosmos_curator.next.recipes.result_keys import RESULT_KEY_PATTERN, camera_result_key
 from cosmos_curator.next.utils.uris import normalize_location
-
-_YAML_SUFFIXES = frozenset({".yaml", ".yml"})
-_MODEL_CONFIG = ConfigDict(frozen=True, strict=True, extra="forbid")
 
 SchemaVersion = Literal[1]
 MultimodalEmbeddingKind = Literal["multimodal-embedding"]
@@ -43,12 +38,16 @@ def _default_staging_root(episodes_lance_uri: str) -> str:
     return str(Path(episodes_lance_uri).parent / "staging" / "multimodal-embedding")
 
 
-class MultimodalEmbeddingInputConfig(BaseModel):
+class MultimodalEmbeddingInputConfig(ConfigSection):
     """Canonical ``episodes.lance`` produced by ``multimodal-split``."""
 
-    model_config = _MODEL_CONFIG
-
-    episodes_lance_uri: str = Field(min_length=1)
+    episodes_lance_uri: str = Field(
+        min_length=1,
+        description=(
+            "Canonical episodes table written by multimodal-split, as a local path, file:// URI, or s3:// URI. "
+            "output.staging_root_uri defaults to staging/multimodal-embedding beside it; set it to stage elsewhere."
+        ),
+    )
 
     @field_validator("episodes_lance_uri")
     @classmethod
@@ -56,12 +55,17 @@ class MultimodalEmbeddingInputConfig(BaseModel):
         return normalize_location(location)
 
 
-class VideoEmbeddingConfig(BaseModel):
+class VideoEmbeddingConfig(ConfigSection):
     """Select a nonempty camera list, or discover all cameras from the input table."""
 
-    model_config = _MODEL_CONFIG
-
-    camera_keys: list[str] | Literal["all"] = "all"
+    camera_keys: list[str] | Literal["all"] = Field(
+        default="all",
+        description=(
+            "all embeds every camera MP4 per canonical episode, discovering the cameras from the input table. "
+            "A nonempty list of distinct names limits the selected views, such as [front_wide, rear]; "
+            "[front_wide] selects one camera. Every selected camera must appear exactly once in every episode."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -82,25 +86,38 @@ class VideoEmbeddingConfig(BaseModel):
         return value
 
 
-class MultimodalEmbeddingModelConfig(BaseModel):
+class MultimodalEmbeddingModelConfig(ConfigSection):
     """Pinned video model choice; arbitrary checkpoints are not supported."""
 
-    model_config = _MODEL_CONFIG
+    variant: ModelVariant = Field(
+        default="cosmos_embed1_336p",
+        description=(
+            "Cosmos-Embed1 variant: cosmos_embed1_224p, cosmos_embed1_336p, or cosmos_embed1_448p. Each samples "
+            "eight endpoint-inclusive frames, with the pinned processor defaults unchanged."
+        ),
+    )
 
-    variant: ModelVariant = "cosmos_embed1_336p"
 
-
-class MultimodalEmbeddingOutputConfig(BaseModel):
+class MultimodalEmbeddingOutputConfig(ConfigSection):
     """Result namespace and durable staging location."""
 
-    model_config = _MODEL_CONFIG
-
-    result_key: str = Field(default="default", pattern=RESULT_KEY_PATTERN)
+    result_key: str = Field(
+        default="default",
+        pattern=RESULT_KEY_PATTERN,
+        description="Base result key, part of every vector and metadata field name.",
+    )
     tag_camera_key: bool = Field(
         default=True,
-        description="Append '_' and the exact camera key. Disabling tagging requires an explicit one-camera list.",
+        description=(
+            "Name each camera's fields with <result_key>_<camera_key>, using the exact camera key. Tagged keys "
+            "must match ^[a-z][a-z0-9_]{0,47}$; cameras are never renamed or truncated. Disable tagging only with "
+            "an explicit one-camera video.camera_keys list and a valid result_key."
+        ),
     )
-    staging_root_uri: str = ""
+    staging_root_uri: str = Field(
+        default="",
+        description="Recovery workspace. Defaults to staging/multimodal-embedding beside input.episodes_lance_uri.",
+    )
 
     @field_validator("staging_root_uri")
     @classmethod
@@ -108,57 +125,124 @@ class MultimodalEmbeddingOutputConfig(BaseModel):
         return normalize_location(location)
 
 
-class EmbeddingSelectionConfig(BaseModel):
+class EmbeddingSelectionConfig(ConfigSection):
     """Eligibility policy, deliberately excluded from the vector contract."""
 
-    model_config = _MODEL_CONFIG
+    max_episode_duration_s: float = Field(
+        default=60.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Longest eligible episode in seconds; longer episodes get an unsupported_duration result without a "
+            "vector. It decides which rows are eligible; it does not change eligible vector values. A new maximum "
+            "scopes staging; completed rows are not reconsidered until the planned rewrite phase."
+        ),
+    )
+    # Reserved as Literal[False] until the rewrite phase lands, so the schema shows the only
+    # accepted value and configs that already spell out false keep validating.
+    retry_errors: Literal[False] = Field(
+        default=False,
+        description=(
+            "Recompute published error results. Not supported yet, so only false is accepted; use a new "
+            "output.result_key to recompute."
+        ),
+    )
 
-    max_episode_duration_s: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
-    retry_errors: bool = False
 
-
-class MultimodalEmbeddingExecutionConfig(BaseModel):
+class MultimodalEmbeddingExecutionConfig(ConfigSection):
     """Runtime tuning, deliberately excluded from the vector contract."""
 
-    model_config = _MODEL_CONFIG
+    storage_profile: str = Field(
+        default="default",
+        min_length=1,
+        description="Credential profile for the episodes table, the staging root, and the camera media.",
+    )
+    media_concurrency: Concurrency = Field(
+        default="auto",
+        description=(
+            "A positive limit on media-download actors, or auto to let Ray scale them within each node's "
+            "curator_io capacity."
+        ),
+    )
+    decode_concurrency: Concurrency = Field(
+        default="auto",
+        description=(
+            "A positive limit on CPU decode and preprocessing actors, or auto to let Ray scale them with available "
+            "CPUs and memory."
+        ),
+    )
+    inference_concurrency: Concurrency = Field(
+        default="auto",
+        description=(
+            "A positive limit on GPU inference actors, or auto to let Ray scale them with pending work and "
+            "available GPUs."
+        ),
+    )
+    inference_batch_size: int = Field(
+        default=4,
+        ge=1,
+        description=(
+            "Videos per inference batch, counting each selected camera separately. Increase it only when the "
+            "target GPU has sufficient memory."
+        ),
+    )
+    inference_cpus: float = Field(
+        default=1.0, gt=0.0, allow_inf_nan=False, description="CPU reservation per inference actor."
+    )
+    inference_gpus: float = Field(
+        default=1.0, gt=0.0, allow_inf_nan=False, description="GPU reservation per inference actor."
+    )
+    decode_cpus: int = Field(
+        default=1, ge=1, description="CPU reservation per decode actor, also its decoder and preprocessor threads."
+    )
+    decode_memory_gib: float = Field(
+        default=2.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Memory per decode actor in GiB: a scheduling reservation, not a hard memory limit.",
+    )
+    media_attempts: int = Field(
+        default=3, ge=1, description="Attempts per camera MP4 read for transient storage faults."
+    )
+    lance_read_batch_size: int = Field(
+        default=256,
+        ge=1,
+        description="Episodes per Lance scanner batch, and episode-camera pairs per block before download.",
+    )
+    parquet_rows_per_file: int = Field(
+        default=4_096,
+        ge=1,
+        description="Staged episode-camera results per Parquet file in the recovery workspace.",
+    )
+    commit_attempts: int = Field(
+        default=5, ge=1, description="Attempts for registering the result fields and for publication."
+    )
+    progress: bool = Field(default=False, description="Show Ray Data progress bars.")
 
-    storage_profile: str = Field(default="default", min_length=1)
-    media_concurrency: int | Literal["auto"] = "auto"
-    decode_concurrency: int | Literal["auto"] = "auto"
-    inference_concurrency: int | Literal["auto"] = "auto"
-    inference_batch_size: int = Field(default=4, ge=1)
-    inference_cpus: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
-    inference_gpus: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
-    decode_cpus: int = Field(default=1, ge=1)
-    decode_memory_gib: float = Field(default=2.0, gt=0.0, allow_inf_nan=False)
-    media_attempts: int = Field(default=3, ge=1)
-    lance_read_batch_size: int = Field(default=256, ge=1)
-    parquet_rows_per_file: int = Field(default=4_096, ge=1)
-    commit_attempts: int = Field(default=5, ge=1)
-    progress: bool = False
 
-    @field_validator("media_concurrency", "decode_concurrency", "inference_concurrency")
-    @classmethod
-    def _validate_concurrency(cls, value: int | Literal["auto"], info: ValidationInfo) -> int | Literal["auto"]:
-        if isinstance(value, int) and value < 1:
-            msg = f"execution.{info.field_name} must be 'auto' or a positive integer, got {value}"
-            raise ValueError(msg)
-        return value
-
-
-class ResolvedMultimodalEmbeddingConfig(BaseModel):
+class ResolvedMultimodalEmbeddingConfig(RecipeConfig):
     """Canonical v1 configuration for video-only AV embedding."""
-
-    model_config = _MODEL_CONFIG
 
     schema_version: SchemaVersion
     kind: MultimodalEmbeddingKind
     input: MultimodalEmbeddingInputConfig
     video: VideoEmbeddingConfig = Field(default_factory=VideoEmbeddingConfig)
-    model: MultimodalEmbeddingModelConfig = Field(default_factory=MultimodalEmbeddingModelConfig)
+    model: MultimodalEmbeddingModelConfig = Field(
+        default_factory=MultimodalEmbeddingModelConfig,
+        description=(
+            "Stage model assets under /config/models on the driver and all nodes that may run recipe actors; "
+            "Cosmos-Embed1 CPU preparation needs its checkpoint processor files too."
+        ),
+    )
     output: MultimodalEmbeddingOutputConfig = Field(default_factory=MultimodalEmbeddingOutputConfig)
-    selection: EmbeddingSelectionConfig = Field(default_factory=EmbeddingSelectionConfig)
-    execution: MultimodalEmbeddingExecutionConfig = Field(default_factory=MultimodalEmbeddingExecutionConfig)
+    selection: EmbeddingSelectionConfig = Field(
+        default_factory=EmbeddingSelectionConfig,
+        description="Eligibility policy, excluded from the vector contract.",
+    )
+    execution: MultimodalEmbeddingExecutionConfig = Field(
+        default_factory=MultimodalEmbeddingExecutionConfig,
+        description="Runtime tuning, excluded from the vector contract.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -209,105 +293,3 @@ class ResolvedMultimodalEmbeddingConfig(BaseModel):
             if self.output.tag_camera_key
             else self.output.result_key
         )
-
-
-_TEMPLATE_BASE: dict[str, Any] = {
-    "schema_version": 1,
-    "kind": "multimodal-embedding",
-    "input": {"episodes_lance_uri": "s3://example-bucket/curated/multimodal-split/episodes.lance"},
-    "video": {"camera_keys": "all"},
-    "model": {"variant": "cosmos_embed1_336p"},
-    "output": {"result_key": "default"},
-    "selection": {"max_episode_duration_s": 60.0},
-    "execution": {"storage_profile": "default"},
-}
-_TEMPLATE = ResolvedMultimodalEmbeddingConfig.model_validate(_TEMPLATE_BASE).model_dump(
-    mode="json", exclude_none=True, exclude={"output": {"staging_root_uri"}}
-)
-_TEMPLATE_PREAMBLE = """\
-# Embed every camera MP4 per canonical episode by default.
-# Set video.camera_keys: [front_wide, rear] to limit the selected views.
-# Select one camera with video.camera_keys: [front_wide].
-# tag_camera_key defaults to true: <base_result_key>_<exact_camera_key>.
-# Disable tagging only with an explicit one-camera list and a valid result_key.
-# Tagged result keys must match ^[a-z][a-z0-9_]{0,47}$; cameras are never renamed or truncated.
-# staging_root_uri defaults beside episodes.lance under staging/multimodal-embedding.
-# max_episode_duration_s decides which rows are eligible; it does not change eligible vector values.
-# A new maximum scopes staging; completed rows are reconsidered in the planned rewrite phase.
-# Stage model assets under /config/models on the driver and all nodes that may run recipe actors.
-# Cosmos-Embed1 CPU preparation needs its checkpoint processor files too.
-# Cosmos-Embed1 variants: cosmos_embed1_224p, cosmos_embed1_336p (default), cosmos_embed1_448p.
-# Eight endpoint-inclusive frames, with the pinned processor defaults unchanged.
-# decode_memory_gib is a scheduling reservation, not a hard memory limit.
-# media_concurrency and decode_concurrency accept auto or a positive actor limit.
-# inference_batch_size defaults to 4; increase it only when the target GPU has sufficient memory.
-"""
-
-
-def load_config_data(config_path: str | Path) -> dict[str, Any]:
-    """Load one JSON or YAML config mapping."""
-    path = Path(config_path)
-    if not path.exists():
-        msg = f"Pipeline config file not found: {path}"
-        raise FileNotFoundError(msg)
-    try:
-        with path.open(encoding="utf-8") as config_file:
-            loaded = yaml.safe_load(config_file) if path.suffix.lower() in _YAML_SUFFIXES else json.load(config_file)
-    except (json.JSONDecodeError, yaml.YAMLError) as exc:
-        msg = f"Failed to parse config {path}: {exc}"
-        raise ValueError(msg) from exc
-    if not isinstance(loaded, dict):
-        msg = f"Config file must contain a mapping at the top level, got {type(loaded).__name__}: {path}"
-        raise TypeError(msg)
-    return cast("dict[str, Any]", loaded)
-
-
-def resolve_config(config_path: str | Path, *, overrides: Sequence[str] = ()) -> ResolvedMultimodalEmbeddingConfig:
-    """Load and resolve one configuration file."""
-    return resolve_config_data(load_config_data(config_path), overrides=overrides)
-
-
-def resolve_config_data(
-    config_data: Mapping[str, Any], *, overrides: Sequence[str] = ()
-) -> ResolvedMultimodalEmbeddingConfig:
-    """Resolve one in-memory configuration mapping."""
-    data = copy.deepcopy(dict(config_data))
-    apply_dotted_overrides(data, overrides)
-    return ResolvedMultimodalEmbeddingConfig.model_validate(data)
-
-
-def resolved_config_to_json(config: ResolvedMultimodalEmbeddingConfig, *, indent: int = 2) -> str:
-    """Render canonical resolved configuration JSON."""
-    return json.dumps(config.model_dump(mode="json"), indent=indent, ensure_ascii=False) + "\n"
-
-
-def config_schema_json(*, indent: int = 2) -> str:
-    """Render the public JSON schema."""
-    return json.dumps(ResolvedMultimodalEmbeddingConfig.model_json_schema(), indent=indent, ensure_ascii=False) + "\n"
-
-
-def config_template() -> dict[str, Any]:
-    """Return an editable complete configuration template."""
-    return copy.deepcopy(_TEMPLATE)
-
-
-def config_template_yaml() -> str:
-    """Render the annotated YAML template."""
-    return _TEMPLATE_PREAMBLE + yaml.safe_dump(config_template(), sort_keys=False)
-
-
-def config_template_payload() -> dict[str, Any]:
-    """Return structured template metadata for the generic CLI."""
-    return {
-        "kind": "multimodal-embedding",
-        "description": "Embed all camera MP4s per canonical episode, with optional camera selection.",
-        "required_fields": [
-            {"path": "schema_version", "example": 1},
-            {"path": "kind", "example": "multimodal-embedding"},
-            {
-                "path": "input.episodes_lance_uri",
-                "example": "s3://example-bucket/curated/multimodal-split/episodes.lance",
-            },
-        ],
-        "config": config_template(),
-    }

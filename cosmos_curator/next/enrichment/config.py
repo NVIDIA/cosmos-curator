@@ -20,7 +20,8 @@ class EnrichmentExecutionConfig(CheckpointedExecutionConfig):
         ge=1,
         description=(
             "Maximum fragments in a new publication selection; saved selections resume unchanged. "
-            "None selects every pending fragment."
+            "None selects every pending fragment. Each run publishes its whole selection in one commit, so a "
+            "limit publishes sooner; rerun while the summary's remaining_fragments is nonzero."
         ),
     )
     lance_read_batch_size: int = Field(default=1_000, ge=1, description="Input rows per Lance scanner batch.")

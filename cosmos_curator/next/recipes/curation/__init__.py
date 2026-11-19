@@ -36,19 +36,20 @@ report sidecar.
     pipeline   the Lance and Ray layer: schema widening, the fit task, the
                scan, the group stages, and the write-back commit.
 
-    pipeline_kind  the CLI adapter, off to one side of the ordering above: it
-                   is imported at startup, so every import it needs sits
-                   inside the callback that needs it.
+    pipeline_kind  the pipeline kind, off to one side of the ordering above:
+                   it imports config directly but pipeline only inside its
+                   run function, so template, validate, and render stay off
+                   the GPU stack.
 
 Nothing is re-exported here, not even ``CurateConfig``. A package ``__init__``
 runs before any submodule import, so every name listed here becomes a dependency
 of importing ANY module in the package - including ``pipeline_kind``, which the
-CLI composition root imports at startup to render ``--help``. ``pipeline`` would
+CLI loads for every config command on the ``curate`` kind. ``pipeline`` would
 put Lance and Ray on that path and break the CPU-only import the pure kernels are
-required to keep; ``config`` would put pydantic on it and defeat the startup
-laziness the pipeline-kind adapters exist to preserve. This applies to the plain
-value classes too, not just the entry points: ``CurateResult`` carries no Lance
-or Ray content of its own, but importing it EXECUTES the module that defines it.
+required to keep; ``config`` would put pydantic on the import path of
+``columns``, which imports nothing but pyarrow. This applies to the plain value
+classes too, not just the entry points: ``CurateResult`` carries no Lance or Ray
+content of its own, but importing it EXECUTES the module that defines it.
 
 So every symbol is reached through the module that owns it -
 ``curation.config.CurateConfig``, ``curation.pipeline.run_curate`` - and this

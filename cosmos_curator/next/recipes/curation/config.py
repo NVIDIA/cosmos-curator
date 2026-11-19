@@ -38,9 +38,9 @@ commit so a committed table version can name the rules that produced it. The
 excluded fields are a deny-list, so a field added here joins the identity by
 default rather than needing to be remembered.
 
-``resolve_config`` is the single entry point every config-driven surface goes
-through - ``pipeline validate``, ``pipeline render``, and ``run-pipeline`` all
-resolve here - so one file plus its ``--set`` overrides can never mean two
+``CurateConfig.resolve`` is the single entry point every config-driven surface
+goes through - ``pipeline validate``, ``pipeline render``, and ``run-pipeline``
+all resolve here - so one file plus its ``--set`` overrides can never mean two
 different things depending on which command read it. ``strict=True`` makes the
 override parsing load-bearing rather than incidental: values are read as YAML, so
 ``target_mean_cluster_rows=200000`` resolves to an int and passes, while a quoted
@@ -52,14 +52,11 @@ See docs/curator/design/curator-next-curation.md.
 import hashlib
 import json
 import math
-from collections.abc import Sequence
-from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import Field, model_validator
 
-from cosmos_curator.next.core.config import apply_dotted_overrides
+from cosmos_curator.next.core.config import ConfigSection, RecipeConfig
 from cosmos_curator.next.recipes.curation import fairness
 from cosmos_curator.next.recipes.curation.columns import (
     FUSED_BLOCKS,
@@ -69,9 +66,6 @@ from cosmos_curator.next.recipes.curation.columns import (
     WithinGroupOrder,
     block_width,
 )
-
-_MODEL_CONFIG = ConfigDict(frozen=True, strict=True, extra="forbid")
-_YAML_SUFFIXES = frozenset({".yaml", ".yml"})
 
 SchemaVersion = Literal[1]
 CurateKind = Literal["curate"]
@@ -158,24 +152,14 @@ _MIN_DEDUP_EPS: float = 2.0**-24
 _WEIGHT_SUM_TOL: float = 1e-6
 
 
-class ModalityWeights(BaseModel):
+class ModalityWeights(ConfigSection):
     """Per-block fusion weights: an interface, not a tuning knob.
 
     These define the distance the whole corpus clusters and de-duplicates on, so
     changing one re-clusters everything and makes two runs incomparable. They are
     chosen TOGETHER with ``CurateConfig.dedup_eps``: a duplicate needs the
     weighted sum of per-block distances to fall below ``eps``.
-
-    Attributes:
-        subtask: Weight of the subtask text block. ``subtask`` funds the subtask
-            text vector only; the task vector is never a fused block.
-        image: Weight of the image block.
-        action: Weight of the action block. Funds motion similarity and
-            near-duplicate separation only, never a task question.
-
     """
-
-    model_config = _MODEL_CONFIG
 
     # The 0.6 default is a design choice - the subtask instruction is the
     # intended dominant curation term - and it carries a PRECONDITION: it assumes
@@ -190,8 +174,17 @@ class ModalityWeights(BaseModel):
     # change: a zero-weight block contributes a zero sub-vector, keeps the fused
     # vector unit-norm, and drops out of the eligibility predicate, so the
     # modality leaves the metric AND stops being required of a row.
-    subtask: float = Field(default=0.6, ge=0.0, le=1.0)
-    image: float = Field(default=0.2, ge=0.0, le=1.0)
+    subtask: float = Field(
+        default=0.6,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Weight of the subtask text block (embedding_text_subtask); the task text vector is never a fused "
+            "block. The default assumes subtask labels are real language rather than identifiers; 0.0 drops the "
+            "block from the metric and from the eligibility predicate."
+        ),
+    )
+    image: float = Field(default=0.2, ge=0.0, le=1.0, description="Weight of the image block (embedding_image).")
     # The action block carries NO task signal, and that is measured rather than
     # assumed: the task-separation ratio is 0.990 - different-task pairs sit no
     # farther apart than same-task pairs - and same-task-closer AUC is 0.543,
@@ -204,7 +197,15 @@ class ModalityWeights(BaseModel):
     # instruction, same scene, different execution" from being scored a
     # duplicate. It can never make the fused distance answer "which task is
     # this" - task fairness reads the canonical label strings instead.
-    action: float = Field(default=0.2, ge=0.0, le=1.0)
+    action: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Weight of the action block (embedding_action). It funds motion similarity and near-duplicate "
+            "separation only, never a task question: task fairness reads the canonical task labels instead."
+        ),
+    )
 
     @model_validator(mode="after")
     def _weights_sum_to_one(self) -> Self:
@@ -216,7 +217,7 @@ class ModalityWeights(BaseModel):
         return self
 
 
-class SelectionTarget(BaseModel):
+class SelectionTarget(ConfigSection):
     """How many de-duplication SURVIVORS to keep: a count, a fraction, or all.
 
     The denominator is the survivor population, not the corpus and not the
@@ -224,17 +225,21 @@ class SelectionTarget(BaseModel):
     survived de-duplication; duplicates, invalid rows, and rows the run never
     claimed are all outside it. At most one form is set, and neither means "keep
     every survivor".
-
-    Attributes:
-        target_count: Absolute keep-count, clamped to the population.
-        target_fraction: Fraction of the population to keep.
-
     """
 
-    model_config = _MODEL_CONFIG
-
-    target_count: int | None = Field(default=None, ge=0)
-    target_fraction: float | None = Field(default=None, gt=0.0, le=1.0)
+    target_count: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Keep this many survivors, clamped to the population. Set at most one of target_count and target_fraction."
+        ),
+    )
+    target_fraction: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=1.0,
+        description="Keep this fraction of the survivors, rounded half-up and never below one row.",
+    )
 
     @model_validator(mode="after")
     def _at_most_one_target(self) -> Self:
@@ -265,7 +270,7 @@ class SelectionTarget(BaseModel):
         return survivor_count
 
 
-class CurateConfig(BaseModel):
+class CurateConfig(RecipeConfig):
     """The whole operator-settable surface of a Curate run.
 
     ``clips_lance_uri`` is both the input and the output - Curate widens the same
@@ -276,23 +281,13 @@ class CurateConfig(BaseModel):
     That digest is an equality check, not a description, which is why the config
     is a FILE - the version says WHICH rules, the file says what they were.
 
-    The tuning fields - the two k controls, the fit budget, the seed, the dedup
-    threshold and concurrency, and the merge theta - are documented beside their
-    declarations instead of here, because each one's quantified reasoning belongs
-    next to the constant it justifies.
-
-    Attributes:
-        schema_version: Config schema generation.
-        kind: Pipeline discriminator the generic CLI routes on.
-        clips_lance_uri: The clips table to read and widen.
-        storage_profile: Named storage credentials / endpoint profile.
-        weights: Per-block fusion weights; see ``ModalityWeights``.
-        target: How many survivors to keep; see ``SelectionTarget``.
-        within_group_order: Which survivors win inside a funded group.
-
+    Each field's ``description`` is its operator documentation: ``pipeline
+    schema`` publishes it and ``pipeline template`` prints it above the setting.
+    The quantified reasoning behind the tuning fields - the two k controls, the
+    fit budget, the seeds, the dedup threshold and concurrency, and the merge
+    theta - stays in comments beside their declarations instead, because each
+    one belongs next to the constant it justifies.
     """
-
-    model_config = _MODEL_CONFIG
 
     # Both envelope fields are REQUIRED rather than defaulted. A default would
     # make an unversioned or misrouted file run under this generation's field
@@ -305,18 +300,56 @@ class CurateConfig(BaseModel):
     kind: CurateKind = Field(
         description="Pipeline discriminator the generic CLI routes on; it must match the registered kind name.",
     )
-    clips_lance_uri: str
-    storage_profile: str = "default"
-    weights: ModalityWeights = Field(default_factory=ModalityWeights)
-    target: SelectionTarget = Field(default_factory=SelectionTarget)
-    within_group_order: WithinGroupOrder = "farthest"
+    clips_lance_uri: str = Field(
+        description=(
+            "Read source AND write target: Curate adds two nullable columns, curate_selection_reason and "
+            "curate_cluster_id, to this table and writes its verdict into them in one commit, so there is no "
+            "output URI and no staging tree. Its embedding column groups are filled upstream by the embeddings "
+            "pipeline; a weighted group that is missing fails preflight."
+        ),
+    )
+    storage_profile: str = Field(
+        default="default",
+        description="Credential profile for the table and for the centroids artifact beside it.",
+    )
+    weights: ModalityWeights = Field(
+        default_factory=ModalityWeights,
+        description=(
+            "Per-block fusion weights, which must sum to 1. They define the distance the whole corpus is clustered "
+            "and de-duplicated on, and a zero weight also drops that block from the eligibility predicate, so two "
+            "runs that differ in them are not comparable and the eligible set itself moves. Change them in the "
+            "config file under review; --set weights.* reaches them too, but an override leaves no reviewable "
+            "record of what a committed version was selecting for."
+        ),
+    )
+    target: SelectionTarget = Field(
+        default_factory=SelectionTarget,
+        description=(
+            "How many de-duplication SURVIVORS to keep: set target_count for a number or target_fraction for a "
+            "share of them, or leave both unset to keep every survivor."
+        ),
+    )
+    within_group_order: WithinGroupOrder = Field(
+        default="farthest",
+        description=(
+            "Which survivors win inside a funded fairness group: farthest keeps the atypical rows first, nearest "
+            "inverts that, and neutral orders by clip_id alone."
+        ),
+    )
 
     # The sole cluster-count control: k is ceil(eligible_rows / this). Tuned for
     # the 250M-500M envelope, so on a small corpus it resolves to k == 1. That is
     # benign for de-duplication (one exhaustive cluster has perfect duplicate
     # recall and no cluster-boundary false negatives) but it does leave
     # curate_cluster_id carrying no information, so the run reports it.
-    target_mean_cluster_rows: int = Field(default=200_000, ge=1)
+    target_mean_cluster_rows: int = Field(
+        default=200_000,
+        ge=1,
+        description=(
+            "Mean rows per locality cluster, and the only cluster-count control: k = ceil(eligible rows / this). "
+            "Tuned for 250M-500M-row corpora, so a small corpus resolves to k = 1, which the run reports."
+        ),
+    )
 
     # Row budget for the single-GPU k-means fit sample. The ceiling is a device
     # property rather than a corpus one, and this module deliberately does not
@@ -324,7 +357,15 @@ class CurateConfig(BaseModel):
     # evaluates the ceiling for the configured value, and WARNS with the largest
     # fitting row count when the estimated device peak does not fit one card.
     # A number copied here would have no mechanism keeping it equal to that one.
-    fit_sample_rows: int = Field(default=4_000_000, ge=1)
+    fit_sample_rows: int = Field(
+        default=4_000_000,
+        ge=1,
+        description=(
+            "Budget, in eligible rows, for the single-GPU k-means fit sample; it bounds both the fit's memory and "
+            "how much of the table the fit reads. The run warns, naming the largest value that fits, when the "
+            "estimated device peak exceeds one GPU."
+        ),
+    )
 
     # Seed of both k-means fits, and so RESULT-DEFINING: it decides the centroids,
     # hence every curate_cluster_id, every distance, and the within-group order
@@ -332,7 +373,13 @@ class CurateConfig(BaseModel):
     # comparable. It does not invalidate a persisted basis - the centroids
     # artifact records the seed that produced it, so an artifact stays readable
     # against the version it was written for.
-    kmeans_random_state: int = 42
+    kmeans_random_state: int = Field(
+        default=42,
+        description=(
+            "Seed of both k-means fits. It decides the centroids, hence every curate_cluster_id and every "
+            "distance to a centroid, so runs differing only here are not comparable."
+        ),
+    )
 
     # Seeds the residual order at BOTH fairness levels, and so RESULT-DEFINING:
     # it decides which tasks win the leftover clips and, inside each funded task,
@@ -342,7 +389,14 @@ class CurateConfig(BaseModel):
     # artifact, so sharing it would make "draw a different subset" require
     # refitting the basis. Two runs differing only here are both valid and not
     # comparable.
-    fairness_residual_seed: int = 0
+    fairness_residual_seed: int = Field(
+        default=0,
+        description=(
+            "Seeds the residual order at both fairness levels: which tasks, and which subtask cells inside a "
+            "funded task, win the leftover clips. Change it to draw a different, equally valid subset; runs "
+            "differing only here are not comparable."
+        ),
+    )
 
     # A row is a duplicate when its similarity to some strictly earlier row in
     # its cluster exceeds 1 - eps. Chosen TOGETHER with weights: under the
@@ -364,12 +418,28 @@ class CurateConfig(BaseModel):
     # duplicate, and every row a retention pass would have flagged reaches the
     # fairness cut as a selection candidate instead. The fit still runs, because
     # curate_cluster_id and the within-group ordering come from it either way.
-    dedup_eps: Annotated[float, Field(gt=0.0, le=1.0)] | None = 0.01
+    dedup_eps: Annotated[float, Field(gt=0.0, le=1.0)] | None = Field(
+        default=0.01,
+        description=(
+            "A row is a duplicate when it scores above 1 - dedup_eps against an earlier row of its cluster in "
+            "retention order, which runs farthest-from-centroid first rather than in table order. Chosen together "
+            "with weights: a duplicate needs the weighted sum of per-block distances below dedup_eps. Set it to "
+            "null to skip de-duplication entirely, which makes every eligible row WITH A USABLE EMBEDDING a "
+            "selection candidate."
+        ),
+    )
 
     # Cap on how many whole-GPU de-duplication tasks run at once: a scheduling
     # knob only, because the retention result is invariant to it. None lets the
     # scheduler use every free GPU.
-    dedup_concurrency: int | None = Field(default=None, ge=1)
+    dedup_concurrency: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Cap on concurrent whole-GPU de-duplication tasks; null lets the scheduler use every free GPU. "
+            "Scheduling only: the result does not depend on it."
+        ),
+    )
 
     # Similarity above which two TASK labels become one fairness group, so wording
     # variants of one instruction do not each draw their own quota. Level 1 only:
@@ -377,7 +447,15 @@ class CurateConfig(BaseModel):
     # with the row count, so a pairwise merge over the distinct labels is affordable
     # there whatever the corpus size. Level 2 is not merged at all - see
     # subtask_clusters.
-    merge_theta_task: float = Field(default=0.95, ge=0.0, le=1.0)
+    merge_theta_task: float = Field(
+        default=0.95,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Cosine similarity above which two task labels become one fairness group, so wording variants of one "
+            "instruction share a quota."
+        ),
+    )
 
     # The level-2 fairness group count: how many subtask clusters one k-means over
     # embedding_text_subtask partitions the corpus into. A BOUND, and that is the
@@ -428,7 +506,16 @@ class CurateConfig(BaseModel):
     # small-corpus honesty target_mean_cluster_rows already has - a default tuned
     # to the target scale, with the degenerate regime reported rather than
     # hidden. See docs/curator/design/curator-next-curation.md.
-    subtask_clusters: int = Field(default=16, ge=1)
+    subtask_clusters: int = Field(
+        default=16,
+        ge=1,
+        description=(
+            "Level-2 fairness cells: one k-means over embedding_text_subtask partitions the corpus into this many "
+            "clusters, and each merged task's quota is balanced across them. Keep it at or below target / merged "
+            "tasks, or fairness_residual_seed rather than the corpus picks each task's funded cells; raising it "
+            "above the default is unsupported."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_dedup_eps_survives_float32(self) -> Self:
@@ -522,76 +609,3 @@ class CurateConfig(BaseModel):
         """
         digest = hashlib.sha256(self.result_defining_json().encode("utf-8")).hexdigest()
         return f"sha256:{digest}"
-
-
-def _load_config_data(config_path: Path) -> dict[str, Any]:
-    """Read one YAML or JSON config file into a mapping.
-
-    Args:
-        config_path: File to read; the suffix selects the parser.
-
-    Returns:
-        The file's top-level mapping, unvalidated.
-
-    Raises:
-        FileNotFoundError: If the path does not exist.
-        ValueError: If the path is not a file, the file is not well-formed YAML or
-            JSON, or its top level is not a mapping.
-
-    """
-    if not config_path.exists():
-        msg = f"Config file not found: {config_path}"
-        raise FileNotFoundError(msg)
-    if not config_path.is_file():
-        msg = f"Config path must be a file: {config_path}"
-        raise ValueError(msg)
-    # A parser's own error type is re-raised as ValueError because every caller
-    # that presents config faults cleanly catches ValueError, not yaml's
-    # exception tree. The routed CLI path never sees the difference -- it parses
-    # the file once already, to read `kind` -- but a direct caller does.
-    with config_path.open(encoding="utf-8") as handle:
-        try:
-            loaded: object = (
-                yaml.safe_load(handle) if config_path.suffix.lower() in _YAML_SUFFIXES else json.load(handle)
-            )
-        except (yaml.YAMLError, json.JSONDecodeError) as error:
-            msg = f"Config file is not well-formed: {config_path}: {error}"
-            raise ValueError(msg) from error
-    if not isinstance(loaded, dict):
-        msg = f"Config file must contain a mapping at the top level, got {type(loaded).__name__}: {config_path}"
-        raise ValueError(msg)  # noqa: TRY004 -- config callers catch ValueError, not TypeError
-    return loaded
-
-
-def resolve_config(
-    config_path: str | Path,
-    *,
-    overrides: Sequence[str] = (),
-) -> CurateConfig:
-    """Load a config file, apply ``--set`` overrides, and validate the result.
-
-    Overrides are applied to the loaded mapping BEFORE validation, so an
-    overridden value is checked by the same rules as a written one - including
-    the cross-field invariants, which a post-validation patch of a frozen model
-    could not re-run. A dotted path reaches into a sub-model, so
-    ``target.target_fraction=0.25`` sets the nested field.
-
-    Args:
-        config_path: YAML or JSON config file.
-        overrides: ``PATH=VALUE`` assignments, e.g. ``["dedup_eps=0.02"]``.
-
-    Returns:
-        The validated run configuration.
-
-    Raises:
-        FileNotFoundError: If the config file does not exist.
-        TypeError: If an override path passes through a non-mapping key.
-        ValueError: If the path is not a regular file (for example a directory),
-            the file is not well-formed YAML or JSON, its top level is not a
-            mapping, an override is malformed, or validation fails
-            (``ValidationError`` is a ``ValueError``).
-
-    """
-    data = _load_config_data(Path(config_path))
-    apply_dotted_overrides(data, overrides)
-    return CurateConfig.model_validate(data)

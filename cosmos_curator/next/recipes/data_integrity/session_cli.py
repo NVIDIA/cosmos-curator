@@ -76,7 +76,7 @@ from cosmos_curator.next.recipes.data_integrity.cli_support import (
     report_error,
     report_interrupted,
 )
-from cosmos_curator.next.recipes.data_integrity.config import ResolvedDataIntegrityConfig, resolve_config
+from cosmos_curator.next.recipes.data_integrity.config import ResolvedDataIntegrityConfig
 from cosmos_curator.next.recipes.data_integrity.report import render_text, to_json
 from cosmos_curator.next.recipes.data_integrity.session_runner import run_session
 from cosmos_curator.next.recipes.data_integrity.sessions import single_session
@@ -390,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
     """Resolve the config, check every stream of its one session, and print the report."""
     args = _parse_args(argv)
     try:
-        config = resolve_config(args.config, overrides=tuple(args.set or ()))
+        config = ResolvedDataIntegrityConfig.resolve(args.config, overrides=tuple(args.set or ()))
         session_path = single_session(config.input)
     # Resolved before the interrupt guard because none of it reads a source: a bad
     # config is a usage error, and reporting it needs no cooperative shutdown.

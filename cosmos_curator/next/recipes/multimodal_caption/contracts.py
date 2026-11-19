@@ -14,7 +14,7 @@ import pyarrow as pa
 
 from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.models.registry import RegisteredModel, resolve_registered_model
-from cosmos_curator.next.recipes.multimodal_caption.config import ContextVariant, ModelVariant
+from cosmos_curator.next.recipes.multimodal_caption.config import EGO_PROMPT_SENTINEL, ContextVariant, ModelVariant
 from cosmos_curator.next.recipes.multimodal_caption.ego_context import (
     POSE_CONVENTION,
     RELATIVE_MOTION_POLICY,
@@ -41,7 +41,6 @@ TERMINAL_STATUSES: Final = frozenset({"success", "truncated", "error"})
 OWNER_METADATA: Final = b"cosmos_curator.owner"
 FIELD_SET_METADATA: Final = b"cosmos_curator.field_set"
 CONTRACT_DIGEST_METADATA: Final = b"cosmos_curator.contract_digest"
-EGO_PROMPT_SENTINEL: Final = "{ego_trajectory_context}"
 EGO_PROMPT_TEMPLATE: Final = (
     "The video depicts the view from a camera mounted on a car as it is driving. Pay special attention to the motion "
     "of the cars, including the primary car whose point-of-view we observe in the video. Also note important factors "

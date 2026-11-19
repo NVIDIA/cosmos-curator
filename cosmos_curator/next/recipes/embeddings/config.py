@@ -24,10 +24,10 @@ derived from the table. Validation is strict (unknown keys rejected, no silent
 coercion) so a malformed config fails at assembly on the driver rather than deep
 inside a Ray Data actor.
 
-``resolve_config`` is the single entry point every config-driven surface goes
-through - ``pipeline validate``, ``pipeline render``, and ``run-pipeline`` all
-resolve here - so one file plus its ``--set`` overrides can never mean two
-different things depending on which command read it.
+``EmbeddingPipelineConfig.resolve`` is the single entry point every config-driven
+surface goes through - ``pipeline validate``, ``pipeline render``, and
+``run-pipeline`` all resolve here - so one file plus its ``--set`` overrides can
+never mean two different things depending on which command read it.
 
 Every modality's ``batch_size`` is its WORKER'S FRAGMENT-SCAN batch size - how
 many rows of one Lance fragment reach the embedder per call. It is not a Ray Data
@@ -35,21 +35,13 @@ work-item size: a work item is always exactly one fragment.
 """
 
 import enum
-import json
-from collections.abc import Sequence
-from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Literal, Self
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import Field, StringConstraints, field_validator, model_validator
 
 from cosmos_curator.core.utils.environment import MODEL_WEIGHTS_PREFIX
-from cosmos_curator.next.core.config import apply_dotted_overrides
+from cosmos_curator.next.core.config import ConfigSection, RecipeConfig
 from cosmos_curator.next.embeddings.schemas import ACTION_DIM
-
-_MODEL_CONFIG = ConfigDict(frozen=True, strict=True, extra="forbid")
-_YAML_SUFFIXES = frozenset({".yaml", ".yml"})
-_JSON_SUFFIXES = frozenset({".json"})
 
 SchemaVersion = Literal[1]
 EmbeddingsKind = Literal["embeddings"]
@@ -85,7 +77,7 @@ failing.
 """
 
 
-class TextEmbeddingConfig(BaseModel):
+class TextEmbeddingConfig(ConfigSection):
     """Resources for the text-embedding modality (small model; fractional GPU or CPU).
 
     Unlike the image modality, the text modality declares no ``memory_gb``: its
@@ -94,13 +86,11 @@ class TextEmbeddingConfig(BaseModel):
     no measurement behind it would be guesswork, so the asymmetry is intentional.
     """
 
-    model_config = _MODEL_CONFIG
-
     num_gpus: float = Field(default=0.25, ge=0.0, description="GPUs per text embedder actor (0.0 = CPU).")
     batch_size: int = Field(default=256, ge=1, description="Rows per fragment-scan batch handed to the text embedder.")
 
 
-class ImageEmbeddingConfig(BaseModel):
+class ImageEmbeddingConfig(ConfigSection):
     """Resources for the image-embedding modality (concurrent media reads + a GPU model).
 
     None of these fields is independent of the others: the read width bounds the
@@ -109,8 +99,6 @@ class ImageEmbeddingConfig(BaseModel):
     The argument behind that, and the measurements behind every default here, are
     in ``docs/curator/design/curator-next-embeddings.md`` section 4.2.
     """
-
-    model_config = _MODEL_CONFIG
 
     num_gpus: float = Field(default=1.0, ge=0.0, description="GPUs per image embedder actor (0.0 = CPU).")
     batch_size: int = Field(default=64, ge=1, description="Rows per fragment-scan batch handed to the image embedder.")
@@ -156,7 +144,7 @@ class ImageEmbeddingConfig(BaseModel):
         return self
 
 
-class ActionEmbeddingConfig(BaseModel):
+class ActionEmbeddingConfig(ConfigSection):
     """Resources for the CPU wrist-motion action-embedding modality plus PCA sampling.
 
     The read width and the CPU reservation are deliberately independent: the width
@@ -165,8 +153,6 @@ class ActionEmbeddingConfig(BaseModel):
     measurements behind the defaults are in
     ``docs/curator/design/curator-next-embeddings.md`` section 5.6.
     """
-
-    model_config = _MODEL_CONFIG
 
     num_cpus: float = Field(default=1.0, gt=0.0, description="CPUs per action embedder actor.")
     batch_size: int = Field(
@@ -211,7 +197,7 @@ class ActionEmbeddingConfig(BaseModel):
         return self
 
 
-class EmbeddingPipelineConfig(BaseModel):
+class EmbeddingPipelineConfig(RecipeConfig):
     """Fully resolved config for one embedding run.
 
     Beyond the version gate and the discriminator, only ``clips_lance_uri`` is
@@ -224,8 +210,6 @@ class EmbeddingPipelineConfig(BaseModel):
     put the transient staged rows on different storage from the table.
     """
 
-    model_config = _MODEL_CONFIG
-
     schema_version: SchemaVersion = Field(
         description="Config schema generation. Pinned rather than defaulted so a config written against a future "
         "generation is rejected instead of being read under this one's field meanings.",
@@ -235,31 +219,43 @@ class EmbeddingPipelineConfig(BaseModel):
     )
     clips_lance_uri: NonBlankStr = Field(
         description="URI of the shared clips Lance table. It is BOTH read source and write target: base rows are "
-        "appended upstream by robot_action_split and every modality's embedding columns are updated in place here.",
+        "appended upstream by robot-action-split, and each enabled modality adds its embedding_<modality> column "
+        "group here and fills it in place. There are no side tables and no per-modality output URIs.",
     )
     storage_profile: NonBlankStr = Field(
         default="default",
-        description="Profile for the clips table, clip media, and action artifacts (one profile, as written).",
+        description="Credential profile for the clips table, clip media, and action artifacts (one profile, as "
+        "written).",
     )
     modalities: tuple[Modality, ...] = Field(
         default=(Modality.TEXT, Modality.IMAGE, Modality.ACTION),
-        description="Modalities to embed; each runs independently. De-duplicated, first-seen order recorded. "
-        "The recorded order does NOT drive execution: run_embedding_pipeline runs a fixed text->image->action "
-        "cascade, so the tuple only records which modalities are enabled.",
+        description="Modalities to embed; remove one to skip it. Each runs independently. Action applies only to "
+        "clips carrying an action_data_uri (Mecka ACT2); with none present it is skipped, not failed. "
+        "De-duplicated, first-seen order recorded. The recorded order does NOT drive execution: "
+        "run_embedding_pipeline runs a fixed text->image->action cascade, so the tuple only records which "
+        "modalities are enabled.",
     )
-    text: TextEmbeddingConfig = Field(default_factory=TextEmbeddingConfig)
-    image: ImageEmbeddingConfig = Field(default_factory=ImageEmbeddingConfig)
-    action: ActionEmbeddingConfig = Field(default_factory=ActionEmbeddingConfig)
+    text: TextEmbeddingConfig = Field(
+        default_factory=TextEmbeddingConfig, description="Text resources; used only when modalities includes text."
+    )
+    image: ImageEmbeddingConfig = Field(
+        default_factory=ImageEmbeddingConfig, description="Image resources; used only when modalities includes image."
+    )
+    action: ActionEmbeddingConfig = Field(
+        default_factory=ActionEmbeddingConfig,
+        description="Action resources and PCA sampling; used only when modalities includes action.",
+    )
     model_weights_path: NonBlankStr = Field(
         default=MODEL_WEIGHTS_PREFIX,
-        description="Weights base passed to download_models; the default is a placeholder bucket that must be "
-        "overridden for a run against pre-staged weights.",
+        description="Weights base passed to download_models for the text and image checkpoints. The packaged "
+        "default is a placeholder bucket that must be replaced before either modality can load its checkpoint.",
     )
     staging_root_uri: NonBlankStr | None = Field(
         default=None,
-        description="Root for the transient checkpoint and staged-row directories a crashed run resumes from. "
-        "Defaults to a sibling of clips_lance_uri suffixed __embedding_staging, so recovery needs no configuration; "
-        "set it to put the staged rows on different storage from the table.",
+        description="Root for the transient checkpoint and staged-row directories a crashed run resumes from, so a "
+        "rerun resumes instead of recomputing. Left null, it defaults to a sibling directory of clips_lance_uri "
+        "suffixed __embedding_staging, which needs no configuration; set it only to put the staged rows on "
+        "different storage from the table.",
     )
     parquet_rows_per_file: int = Field(
         default=4_096,
@@ -310,73 +306,3 @@ class EmbeddingPipelineConfig(BaseModel):
             msg = "modalities must not be empty"
             raise ValueError(msg)
         return deduped
-
-
-def _load_config_data(config_path: Path) -> dict[str, Any]:
-    """Read one YAML or JSON config file into a mapping.
-
-    Args:
-        config_path: File to read; the suffix selects the parser.
-
-    Returns:
-        The file's top-level mapping, unvalidated.
-
-    Raises:
-        FileNotFoundError: If the path does not exist or is not a regular file
-            (for example a directory).
-        ValueError: If the suffix is neither a YAML nor a JSON extension.
-        TypeError: If the file's top level is not a mapping.
-
-    """
-    if not config_path.exists():
-        msg = f"Config file not found: {config_path}"
-        raise FileNotFoundError(msg)
-    if not config_path.is_file():
-        msg = f"Config path is not a regular file: {config_path}"
-        raise FileNotFoundError(msg)
-    suffix = config_path.suffix.lower()
-    if suffix not in _YAML_SUFFIXES and suffix not in _JSON_SUFFIXES:
-        supported = ", ".join(sorted(_YAML_SUFFIXES | _JSON_SUFFIXES))
-        msg = (
-            f"Unsupported config extension {config_path.suffix!r}: {config_path}. Supported extensions are: {supported}"
-        )
-        raise ValueError(msg)
-    with config_path.open(encoding="utf-8") as handle:
-        loaded: object = yaml.safe_load(handle) if suffix in _YAML_SUFFIXES else json.load(handle)
-    if not isinstance(loaded, dict):
-        msg = f"Config file must contain a mapping at the top level, got {type(loaded).__name__}: {config_path}"
-        raise TypeError(msg)
-    return loaded
-
-
-def resolve_config(
-    config_path: str | Path,
-    *,
-    overrides: Sequence[str] = (),
-) -> EmbeddingPipelineConfig:
-    """Load a config file, apply ``--set`` overrides, and validate the result.
-
-    Overrides are applied to the loaded mapping BEFORE validation, so an
-    overridden value is checked by the same rules as a written one. Each value is
-    parsed with ``yaml.safe_load``, which matters here because the model is
-    strict: a quoted ``"2"`` would be rejected for ``max_fragments``.
-
-    Args:
-        config_path: YAML or JSON config file.
-        overrides: ``PATH=VALUE`` assignments, e.g. ``["max_fragments=2"]``.
-
-    Returns:
-        The validated run configuration.
-
-    Raises:
-        FileNotFoundError: If the config file does not exist.
-        TypeError: If the file's top level is not a mapping, or an override path
-            passes through a non-mapping key.
-        ValueError: If the config extension is unsupported, an override is
-            malformed, or validation fails (``ValidationError`` is a
-            ``ValueError``).
-
-    """
-    data = _load_config_data(Path(config_path))
-    apply_dotted_overrides(data, overrides)
-    return EmbeddingPipelineConfig.model_validate(data)

@@ -1842,7 +1842,7 @@ claim they are.
 
 Curation is the `curate` **pipeline kind**, so a run is described by one YAML or JSON file and
 launched by the generic pipeline CLI. `CurateConfig` carries two required envelope fields ahead
-of everything else — `schema_version: 1` and `kind: curate` — and `config.resolve_config` is the
+of everything else — `schema_version: 1` and `kind: curate` — and `CurateConfig.resolve` is the
 one resolver behind every surface that reads a file: `pipeline validate`, `pipeline render`, and
 `run-pipeline`. One file therefore cannot mean different things to the command that checks it and
 the command that runs it.
@@ -1860,12 +1860,15 @@ reviewable file over a flag set: several fields are result-defining, two runs di
 of them are not comparable, and the digest is only as meaningful as the text it hashes is
 readable.
 
-`recipes/curation/pipeline_kind.py` is the adapter. It holds no logic beyond projecting
-`CurateResult` onto the CLI's output shape, and it defers every import — Lance, Ray, cuML, and
-the pydantic model itself — into the callback that needs it, because the CLI imports it at
-startup to render `--help`. `prepare_run` resolves the config eagerly and returns a closure that
-holds the run, which is what lets the generic runtime distinguish a config fault from a run fault
-by where it arose.
+`recipes/curation/pipeline_kind.py` declares the pipeline kind. The shared `ConfigPipelineKind`
+derives the template, validation, rendering, and schema from `CurateConfig`, whose field
+descriptions supply the operator documentation in `pipeline schema curate`. The module adds
+the template's example input and a run function that projects
+`CurateResult` onto the CLI's output shape.
+The registry imports the module only when `curate` is selected, and the run function defers
+Lance, Ray, and cuML until a run starts. `prepare_run` resolves the config eagerly and returns a
+closure that holds the run, which is what lets the generic runtime distinguish a config fault from
+a run fault by where it arose.
 
 Operational detail — fields, defaults, calibration, and reading the outcome — is in the
 [Curate runbook](../guides/curate-runbook.md).

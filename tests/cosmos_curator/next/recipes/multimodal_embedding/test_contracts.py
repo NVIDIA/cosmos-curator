@@ -24,7 +24,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cosmos_curator.next.recipes.multimodal_embedding.config import ModelVariant, resolve_config_data
+from cosmos_curator.next.recipes.multimodal_embedding.config import ModelVariant, ResolvedMultimodalEmbeddingConfig
 from cosmos_curator.next.recipes.multimodal_embedding.contracts import (
     EmbeddingTerminalResult,
     build_terminal_result_row,
@@ -150,7 +150,7 @@ def test_model_binding_drives_the_public_field_identity(variant: str, resolution
         resolve_model("internvideo2_mm")
 
 
-def test_vector_contract_excludes_duration_and_retry_policy(tmp_path: Path) -> None:
+def test_vector_contract_excludes_duration_policy(tmp_path: Path) -> None:
     """Eligibility changes do not force a new result field or re-embed eligible rows."""
     config_payload = {
         "schema_version": 1,
@@ -158,9 +158,9 @@ def test_vector_contract_excludes_duration_and_retry_policy(tmp_path: Path) -> N
         "input": {"episodes_lance_uri": str(tmp_path / "episodes.lance")},
         "video": {"camera_keys": ["front_wide"]},
     }
-    baseline = resolve_config_data(config_payload)
+    baseline = ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload)
     adjusted = deepcopy(config_payload)
-    adjusted["selection"] = {"max_episode_duration_s": 120.0, "retry_errors": True}
+    adjusted["selection"] = {"max_episode_duration_s": 120.0}
     adjusted["execution"] = {
         "media_concurrency": 2,
         "decode_concurrency": 3,
@@ -173,13 +173,17 @@ def test_vector_contract_excludes_duration_and_retry_policy(tmp_path: Path) -> N
     }
     assert embedding_contract_digest_from_config(
         baseline, camera_key="front_wide"
-    ) == embedding_contract_digest_from_config(resolve_config_data(adjusted), camera_key="front_wide")
+    ) == embedding_contract_digest_from_config(
+        ResolvedMultimodalEmbeddingConfig.resolve_data(adjusted), camera_key="front_wide"
+    )
 
     changed_camera = deepcopy(config_payload)
     changed_camera["video"] = {"camera_keys": ["front_left"]}
     assert embedding_contract_digest_from_config(
         baseline, camera_key="front_wide"
-    ) != embedding_contract_digest_from_config(resolve_config_data(changed_camera), camera_key="front_left")
+    ) != embedding_contract_digest_from_config(
+        ResolvedMultimodalEmbeddingConfig.resolve_data(changed_camera), camera_key="front_left"
+    )
     contract = normalized_embedding_contract(
         resolve_model(baseline.model.variant), camera_key="front_wide", result_key="default"
     )

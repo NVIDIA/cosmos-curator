@@ -17,7 +17,7 @@ from cosmos_curator.next.media import ffmpeg
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError, ProbeError, UnsupportedMediaError
 from cosmos_curator.next.media.ffmpeg import VideoMetadata
 from cosmos_curator.next.recipes.video_cut import fixed_stride, pipeline
-from cosmos_curator.next.recipes.video_cut.config import ResolvedVideoCutConfig, resolve_config_data
+from cosmos_curator.next.recipes.video_cut.config import ResolvedVideoCutConfig
 from cosmos_curator.next.recipes.video_cut.contracts import INPUT_SCHEMA, make_source_id
 from cosmos_curator.next.utils import media_reader
 from tests.cosmos_curator.next.recipes.video_cut.conftest import probed_source
@@ -153,11 +153,15 @@ def test_fallback_limit_can_be_raised_without_a_terminal_outcome(
     """A disk staging cap fails the attempt, leaving the source eligible with a higher limit."""
     monkeypatch.setattr(fixed_stride, "probe_video_source", Mock(side_effect=ProbeError("HTTP probe failed")))
     monkeypatch.setattr(fixed_stride, "probe_video_path", lambda *_a, **_k: _METADATA)
-    limited = resolve_config_data(config.model_dump(mode="json"), overrides=["execution.source_max_bytes=4"])
+    limited = ResolvedVideoCutConfig.resolve_data(
+        config.model_dump(mode="json"), overrides=["execution.source_max_bytes=4"]
+    )
     with pytest.raises(media_reader.MediaSizeLimitError):
         _cut(limited)
     assert downloads == []
-    resumed = resolve_config_data(limited.model_dump(mode="json"), overrides=["execution.source_max_bytes=5"])
+    resumed = ResolvedVideoCutConfig.resolve_data(
+        limited.model_dump(mode="json"), overrides=["execution.source_max_bytes=5"]
+    )
     assert _cut(resumed)["error_stage"] is None
     assert len(downloads) == 1
     assert not downloads[0].exists()
@@ -169,7 +173,7 @@ def test_reading_probing_and_planning_share_one_task(config: ResolvedVideoCutCon
 
     Ray fuses the read into the probe task only while both reserve the same CPUs and set no other remote args.
     """
-    config = resolve_config_data(
+    config = ResolvedVideoCutConfig.resolve_data(
         config.model_dump(mode="json"),
         overrides=[f"execution.fixed_stride.probe_cpus={probe_cpus}"],
     )

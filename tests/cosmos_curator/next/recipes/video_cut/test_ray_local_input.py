@@ -9,7 +9,7 @@ import lance
 import pytest
 
 from cosmos_curator.next.recipes.video_cut import pipeline
-from cosmos_curator.next.recipes.video_cut.config import resolve_config_data
+from cosmos_curator.next.recipes.video_cut.config import ResolvedVideoCutConfig
 from cosmos_curator.next.recipes.video_cut.contracts import make_source_id
 
 
@@ -33,7 +33,7 @@ def test_local_inputs_publish_spans_and_skip_published_sources(
         "output": {"media_root": str(tmp_path / "output")},
         "execution": {"rows_per_checkpoint": 1, "rows_per_fragment": 2},
     }
-    config = resolve_config_data(settings)
+    config = ResolvedVideoCutConfig.resolve_data(settings)
     summary = pipeline.run_config(config)
     assert (summary["selected_items"], summary["errors"], summary["remaining_items"]) == (2, 1, 0)
     rows = lance.dataset(config.output.spans_lance_uri).to_table().to_pylist()
@@ -50,7 +50,7 @@ def test_local_inputs_publish_spans_and_skip_published_sources(
     )
     monkeypatch.setattr(pipeline, "ensure_ray_initialized", lambda **_: pytest.fail("published sources reached Ray"))
     settings["input"] = {"uris": [valid.as_uri(), str(valid), invalid.as_uri()]}
-    repeated = pipeline.run_config(resolve_config_data(settings))
+    repeated = pipeline.run_config(ResolvedVideoCutConfig.resolve_data(settings))
     assert (repeated["selected_items"], repeated["appended_rows"], repeated["remaining_items"]) == (0, 0, 0)
     assert lance.dataset(config.output.spans_lance_uri).count_rows() == len(rows)
     assert valid.read_bytes() == video_path.read_bytes()

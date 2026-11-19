@@ -26,8 +26,6 @@ import pyarrow as pa
 
 from cosmos_curator.next.utils.identity import canonical_digest
 
-KIND = "mp4-index"
-
 CONTAINER_KIND_FRAGMENTED = "fragmented"
 CONTAINER_KIND_NONFRAGMENTED = "nonfragmented"
 

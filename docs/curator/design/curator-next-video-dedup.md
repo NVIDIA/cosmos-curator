@@ -184,8 +184,8 @@ dedup:
   eps: 0.01
 ```
 
-`cosmos-curator pipeline template video-dedup` shows every default. The generic validate/render/schema/run commands use
-the same strict resolver. Run on managed Ray through the usual entry:
+`cosmos-curator pipeline schema video-dedup` describes the available settings and their defaults. The generic
+validate/render/schema/run commands use the same strict resolver. Run on managed Ray through the usual entry:
 
 ```bash
 cosmos-curator slurm ray submit CLUSTER_CONFIG -- pixi run --as-is run-pipeline RECIPE_CONFIG

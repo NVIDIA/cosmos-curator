@@ -15,24 +15,16 @@
 
 """Config for discovering, extracting, and indexing MP4 video files, fragmented or not."""
 
-import copy
-import json
-from collections.abc import Mapping, Sequence
-from pathlib import Path
-from typing import Any, Literal, Self, cast
+from typing import Literal, Self
 from urllib.parse import urlsplit
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.core.sensors.mp4.index_artifact import FORMAT_VERSION as INDEX_ARTIFACT_FORMAT_VERSION
-from cosmos_curator.next.core.config import apply_dotted_overrides
-from cosmos_curator.next.recipes.mp4_index.contracts import KIND, Indexer
+from cosmos_curator.next.core.config import ConfigSection, RecipeConfig
+from cosmos_curator.next.recipes.mp4_index.contracts import Indexer
 from cosmos_curator.next.utils.identity import canonical_digest
 from cosmos_curator.next.utils.uris import normalize_location
-
-_MODEL_CONFIG = ConfigDict(frozen=True, strict=True, extra="forbid")
-_YAML_SUFFIXES = frozenset({".yaml", ".yml"})
 
 SchemaVersion = Literal[1]
 Mp4IndexKind = Literal["mp4-index"]
@@ -51,21 +43,24 @@ def _join(root: str, name: str) -> str:
     return parsed._replace(path=f"{parsed.path.rstrip('/')}/{name}").geturl()
 
 
-class Mp4IndexInputConfig(BaseModel):
+class Mp4IndexInputConfig(ConfigSection):
     """Exactly one of an explicit object set or a discovered root+glob set."""
-
-    model_config = _MODEL_CONFIG
 
     uris: tuple[str, ...] | None = Field(
         default=None,
         min_length=1,
-        description="Explicit media locations -- no discovery, no globs, no limit.",
-        examples=[["s3://example-bucket/raw/a.mp4"]],
+        description=(
+            "Explicit media locations -- no discovery, no globs, no limit. Set exactly one of uris or path_prefix."
+        ),
+        examples=[["s3://example-bucket/raw/session-01/unit-00/front.mp4"]],
     )
     path_prefix: str | None = Field(
         default=None,
         min_length=1,
-        description="Local directory or s3:// prefix scanned for candidate videos.",
+        description=(
+            "Local directory or s3:// prefix scanned recursively for candidate videos, in place of uris; requires "
+            "globs. For example, path_prefix: s3://example-bucket/raw with globs: [unit-*/*.mp4]."
+        ),
         examples=["s3://example-bucket/raw"],
     )
     globs: tuple[str, ...] = Field(
@@ -86,7 +81,10 @@ class Mp4IndexInputConfig(BaseModel):
         description="Only meaningful with path_prefix. Optional cap applied after discovery.",
     )
     container_kind: ContainerKind = Field(
-        description="mp4 container shape (fragmented/non-fragmented)",
+        description=(
+            "MP4 container shape of every input video: fragmented also walks each file for moof boxes, while "
+            "nonfragmented reads moov alone."
+        ),
     )
 
     @field_validator("uris", "globs", "exclude_globs", mode="before")
@@ -118,10 +116,8 @@ class Mp4IndexInputConfig(BaseModel):
         return self
 
 
-class Mp4IndexPlacementConfig(BaseModel):
+class Mp4IndexPlacementConfig(ConfigSection):
     """Where each video's index artifact is written: ``{root}/{session}/{optional_path}/{below session}``."""
-
-    model_config = _MODEL_CONFIG
 
     mode: IndexPlacementMode = Field(
         default="separate_root",
@@ -167,16 +163,20 @@ class Mp4IndexPlacementConfig(BaseModel):
         return self
 
 
-class Mp4IndexOutputConfig(BaseModel):
+class Mp4IndexOutputConfig(ConfigSection):
     """Canonical datasets under one output root, and where index artifacts are placed."""
-
-    model_config = _MODEL_CONFIG
 
     path: str = Field(
         min_length=1,
         description="Root that will contain manifest.lance, errors.lance, and, by default, index artifacts.",
     )
-    index_placement: Mp4IndexPlacementConfig = Field(default_factory=Mp4IndexPlacementConfig)
+    index_placement: Mp4IndexPlacementConfig = Field(
+        default_factory=Mp4IndexPlacementConfig,
+        description=(
+            "Index artifacts go under {output.path}/index unless root is set, or mode: beside_source writes them "
+            "into each source's tree, with optional_path nesting them below each session."
+        ),
+    )
 
     @property
     def manifest_lance_uri(self) -> str:
@@ -201,15 +201,13 @@ class Mp4IndexOutputConfig(BaseModel):
         return normalize_location(path)
 
 
-class Mp4IndexExecutionConfig(BaseModel):
+class Mp4IndexExecutionConfig(ConfigSection):
     """Settings that decide how a run is carried out -- mostly never what it produces.
 
     One exception: ``session_id_path_depth`` changes ``source_session_id``/``camera_key`` for
     identical input bytes. It lives here, not in ``input``, because it configures *how to parse*
     an already-chosen path, not *which* videos are chosen.
     """
-
-    model_config = _MODEL_CONFIG
 
     session_id_path_depth: int = Field(
         default=2,
@@ -280,33 +278,29 @@ class Mp4IndexExecutionConfig(BaseModel):
     )
 
 
-class Mp4IndexRunConfig(BaseModel):
-    """Shared settings and extraction contract for MP4 indexing recipes."""
+class Mp4IndexRunConfig(RecipeConfig):
+    """Shared settings and extraction contract for MP4 indexing recipes.
 
-    model_config = _MODEL_CONFIG
+    Each recipe subclasses this with its own single-value ``kind`` ``Literal``, which
+    ``extraction_contract`` binds, and builds its pipeline kind from that subclass.
+    """
 
     schema_version: SchemaVersion
     kind: str
-    input: Mp4IndexInputConfig
+    input: Mp4IndexInputConfig = Field(
+        description=(
+            "Videos to index: set exactly one of uris, or path_prefix with globs to discover them recursively "
+            "beneath a prefix."
+        ),
+    )
     output: Mp4IndexOutputConfig
-    execution: Mp4IndexExecutionConfig = Field(default_factory=Mp4IndexExecutionConfig)
-
-    @classmethod
-    def resolve_config(cls, config_path: str | Path, *, overrides: Sequence[str] = ()) -> Self:
-        """Load, override, and validate one config file for this recipe."""
-        return cls.resolve_config_data(load_config_data(config_path), overrides=overrides)
-
-    @classmethod
-    def resolve_config_data(cls, config_data: Mapping[str, Any], *, overrides: Sequence[str] = ()) -> Self:
-        """Apply dotted YAML-valued overrides without modifying the supplied config."""
-        data = copy.deepcopy(dict(config_data))
-        apply_dotted_overrides(data, overrides)
-        return cls.model_validate(data)
-
-    @classmethod
-    def config_schema_json(cls, *, indent: int = 2) -> str:
-        """Render JSON Schema using this recipe's concrete model."""
-        return json.dumps(cls.model_json_schema(), indent=indent, ensure_ascii=False) + "\n"
+    execution: Mp4IndexExecutionConfig = Field(
+        default_factory=Mp4IndexExecutionConfig,
+        description=(
+            "How a run is carried out. Only session_id_path_depth changes what it produces, so only it joins "
+            "the extraction contract."
+        ),
+    )
 
     def artifact_contract(self, *, indexer: Indexer) -> dict[str, object]:
         """Describe what determines an index artifact's content for identical input bytes.
@@ -344,77 +338,3 @@ class ResolvedMp4IndexConfig(Mp4IndexRunConfig):
     """Canonical execution contract for the ``mp4-index`` recipe."""
 
     kind: Mp4IndexKind
-
-
-_TEMPLATE_BASE: dict[str, Any] = {
-    "schema_version": 1,
-    "kind": KIND,
-    "input": {"uris": ["s3://example-bucket/raw/example.mp4"], "container_kind": "nonfragmented"},
-    "output": {"path": "s3://example-bucket/mp4-index/"},
-}
-_TEMPLATE = ResolvedMp4IndexConfig.model_validate(_TEMPLATE_BASE).model_dump(mode="json", exclude_none=True)
-_TEMPLATE_PREAMBLE = """\
-# All supported settings and their defaults are shown. Unchanged settings may be removed.
-# To discover a prefix recursively instead, replace `uris` with `path_prefix` + `globs`
-# (e.g. `path_prefix: s3://example-bucket/raw`, `globs: ["unit-*/*.mp4"]`).
-# Index artifacts go under `{output.path}/index` unless `output.index_placement` sets `root`, or
-# `mode: beside_source` writes them into each source's tree (`optional_path` nests them below each session).
-"""
-
-
-def load_config_data(config_path: str | Path) -> dict[str, Any]:
-    """Load a JSON/YAML config as a top-level mapping."""
-    path = Path(config_path)
-    if not path.exists():
-        msg = f"Pipeline config file not found: {path}"
-        raise FileNotFoundError(msg)
-    try:
-        with path.open(encoding="utf-8") as config_file:
-            loaded = yaml.safe_load(config_file) if path.suffix.lower() in _YAML_SUFFIXES else json.load(config_file)
-    except (json.JSONDecodeError, yaml.YAMLError) as exc:
-        msg = f"Failed to parse config {path}: {exc}"
-        raise ValueError(msg) from exc
-    if not isinstance(loaded, dict):
-        msg = f"Config file must contain a mapping at the top level, got {type(loaded).__name__}: {path}"
-        raise TypeError(msg)
-    return cast("dict[str, Any]", loaded)
-
-
-resolve_config = ResolvedMp4IndexConfig.resolve_config
-resolve_config_data = ResolvedMp4IndexConfig.resolve_config_data
-config_schema_json = ResolvedMp4IndexConfig.config_schema_json
-
-
-def resolved_config_to_json(config: Mp4IndexRunConfig, *, indent: int = 2) -> str:
-    """Render canonical resolved JSON."""
-    return json.dumps(config.model_dump(mode="json"), indent=indent, ensure_ascii=False) + "\n"
-
-
-def config_template() -> dict[str, Any]:
-    """Return a complete editable config template with every default."""
-    return copy.deepcopy(_TEMPLATE)
-
-
-def config_template_yaml() -> str:
-    """Render the complete template as annotated YAML."""
-    return _TEMPLATE_PREAMBLE + yaml.safe_dump(config_template(), sort_keys=False)
-
-
-def config_template_payload() -> dict[str, Any]:
-    """Return structured template metadata for agents."""
-    return {
-        "kind": KIND,
-        "description": (
-            "Discover source video files, write one index artifact (metadata, frame index, moov/moof) per "
-            "fragmented or non-fragmented MP4, reusing a current artifact, and publish per-video summaries "
-            "and artifact locations to Lance."
-        ),
-        "required_fields": [
-            {"path": "schema_version", "example": 1},
-            {"path": "kind", "example": KIND},
-            {"path": "input.uris|input.path_prefix+input.globs", "example": ["s3://example-bucket/raw/example.mp4"]},
-            {"path": "input.container_kind", "example": "nonfragmented"},
-            {"path": "output.path", "example": "s3://example-bucket/mp4-index/"},
-        ],
-        "config": config_template(),
-    }

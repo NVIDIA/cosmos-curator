@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from cosmos_curator.core.utils.storage.s3_client import S3Client, S3ClientConfig
 from cosmos_curator.next.recipes.video_cut import discovery, pipeline
 from cosmos_curator.next.recipes.video_cut.bindings import resolve_bindings
-from cosmos_curator.next.recipes.video_cut.config import InputConfig, ResolvedVideoCutConfig, resolve_config_data
+from cosmos_curator.next.recipes.video_cut.config import InputConfig, ResolvedVideoCutConfig
 from cosmos_curator.next.recipes.video_cut.contracts import INPUT_SCHEMA, make_source_id
 from tests.cosmos_curator.next.append.helpers import replace_ray, select, stage_results
 
@@ -232,7 +232,7 @@ def test_failed_discovery_never_initializes_ray_or_selects_work(
     expected = {"Bucket": "test-bucket", "Prefix": "raw/"}
     storage.add_client_error("list_objects_v2", service_error_code="AccessDenied", expected_params=expected)
     root = tmp_path / "output"
-    config = resolve_config_data(
+    config = ResolvedVideoCutConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-cut",
@@ -263,7 +263,7 @@ def test_empty_discovery_only_runs_without_a_saved_selection(
         stage_results(attempt, results)
     settings = config.model_dump(mode="json")
     settings["input"] = {"root_uri": "s3://test-bucket/raw"}
-    config = resolve_config_data(settings)
+    config = ResolvedVideoCutConfig.resolve_data(settings)
     if not saved:
         storage.add_response(
             "list_objects_v2",

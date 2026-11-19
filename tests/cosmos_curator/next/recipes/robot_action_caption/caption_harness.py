@@ -54,7 +54,6 @@ from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.next.recipes.robot_action_caption.config import (
     DEFAULT_MODEL_VARIANT,
     ResolvedRobotActionCaptionConfig,
-    resolve_config_data,
 )
 from cosmos_curator.next.recipes.robot_action_caption.contracts import (
     CAPTION_COLUMN,
@@ -392,7 +391,7 @@ def build_caption_config(
     if shard is not None:
         count, index = shard
         input_config["shard"] = {"count": count, "index": index}
-    return resolve_config_data(
+    return ResolvedRobotActionCaptionConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "robot-action-caption",

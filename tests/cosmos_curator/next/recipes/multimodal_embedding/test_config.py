@@ -22,18 +22,14 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from cosmos_curator.next.recipes.multimodal_embedding import pipeline
 from cosmos_curator.next.recipes.multimodal_embedding.config import (
     MultimodalEmbeddingInputConfig,
     MultimodalEmbeddingOutputConfig,
     ResolvedMultimodalEmbeddingConfig,
     VideoEmbeddingConfig,
-    config_schema_json,
-    config_template,
-    config_template_payload,
-    config_template_yaml,
-    resolve_config_data,
 )
-from cosmos_curator.next.recipes.multimodal_embedding.pipeline_kind import MULTIMODAL_EMBEDDING_KIND
+from cosmos_curator.next.recipes.multimodal_embedding.pipeline_kind import PIPELINE_KIND
 
 
 def _config_payload(uri: str) -> dict[str, object]:
@@ -47,7 +43,7 @@ def _config_payload(uri: str) -> dict[str, object]:
 
 def test_defaults_resolve_to_a_complete_video_embedding_config(tmp_path: Path) -> None:
     """The minimal public shape picks one pinned model and selection policy."""
-    config = resolve_config_data(_config_payload(str(tmp_path / "episodes.lance")))
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(_config_payload(str(tmp_path / "episodes.lance")))
 
     assert config.model.variant == "cosmos_embed1_336p"
     assert config.output.result_key == "default"
@@ -92,7 +88,7 @@ def test_null_duration_limit_is_rejected(tmp_path: Path) -> None:
     config_payload = _config_payload(str(tmp_path / "episodes.lance"))
     config_payload["selection"] = {"max_episode_duration_s": None}
     with pytest.raises(ValidationError, match="max_episode_duration_s"):
-        resolve_config_data(config_payload)
+        ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload)
 
 
 @pytest.mark.parametrize("video", [None, {}])
@@ -103,9 +99,9 @@ def test_omitted_camera_selection_defaults_to_all(video: dict[str, object] | Non
         del config_payload["video"]
     else:
         config_payload["video"] = video
-    config = resolve_config_data(config_payload)
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload)
     assert config.video.camera_keys == "all"
-    assert resolve_config_data(config.model_dump(mode="json")) == config
+    assert ResolvedMultimodalEmbeddingConfig.resolve_data(config.model_dump(mode="json")) == config
 
 
 def test_empty_yaml_video_defaults_to_all(tmp_path: Path) -> None:
@@ -115,7 +111,7 @@ def test_empty_yaml_video_defaults_to_all(tmp_path: Path) -> None:
         f"  episodes_lance_uri: {tmp_path / 'episodes.lance'}\nvideo:\n"
     )
     assert config_payload["video"] is None
-    config = resolve_config_data(config_payload)
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload)
     assert config.video.camera_keys == "all"
 
 
@@ -124,10 +120,10 @@ def test_camera_selection_supports_named_lists_and_all(selection: object, tmp_pa
     """The multi-camera config resolves deterministically and round trips through canonical JSON."""
     config_payload = _config_payload(str(tmp_path / "episodes.lance"))
     config_payload["video"] = {"camera_keys": selection}
-    config = resolve_config_data(config_payload)
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload)
     assert config.result_key_for_camera("front_wide") == "default_front_wide"
     assert config.video.camera_keys == (sorted(selection) if isinstance(selection, list) else selection)
-    assert resolve_config_data(config.model_dump(mode="json")) == config
+    assert ResolvedMultimodalEmbeddingConfig.resolve_data(config.model_dump(mode="json")) == config
 
 
 @pytest.mark.parametrize(
@@ -147,7 +143,7 @@ def test_camera_selection_rejects_ambiguous_or_invalid_requests(video: object, t
     config_payload = _config_payload(str(tmp_path / "episodes.lance"))
     config_payload["video"] = video
     with pytest.raises(ValidationError):
-        resolve_config_data(config_payload)
+        ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload)
 
 
 @pytest.mark.parametrize(
@@ -173,7 +169,7 @@ def test_config_is_strict_about_its_public_contract(change: dict[str, object], t
     config_payload.update(change)
 
     with pytest.raises(ValidationError):
-        resolve_config_data(config_payload)
+        ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload)
 
 
 @pytest.mark.parametrize("field", ["media_concurrency", "decode_concurrency", "inference_concurrency"])
@@ -183,14 +179,14 @@ def test_concurrency_requires_auto_or_a_positive_integer(field: str, value: obje
     config_payload = _config_payload(str(tmp_path / "episodes.lance"))
     config_payload["execution"] = {field: value}
     with pytest.raises(ValidationError, match=field):
-        resolve_config_data(config_payload)
+        ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload)
 
 
 @pytest.mark.parametrize("field", ["media_concurrency", "decode_concurrency", "inference_concurrency"])
 @pytest.mark.parametrize("value", ["auto", 1, 8])
 def test_stage_concurrency_accepts_operator_overrides(field: str, value: object, tmp_path: Path) -> None:
     """CLI overrides resolve through the same strict stage concurrency contract."""
-    resolved = resolve_config_data(
+    resolved = ResolvedMultimodalEmbeddingConfig.resolve_data(
         _config_payload(str(tmp_path / "episodes.lance")), overrides=[f"execution.{field}={value}"]
     )
     assert getattr(resolved.execution, field) == value
@@ -203,25 +199,18 @@ def test_result_key_is_safe_to_use_as_a_field_name_segment(result_key: object, t
     config_payload["output"] = {"result_key": result_key}
 
     with pytest.raises(ValidationError):
-        resolve_config_data(config_payload)
+        ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload)
 
 
 def test_generated_config_surfaces_are_consistent() -> None:
     """Template, schema, and payload expose the same runnable contract."""
-    template = config_template()
-    assert template["video"] == {"camera_keys": "all"}
-    assert template["output"]["tag_camera_key"] is True  # type: ignore[index]
-    assert template["model"] == {"variant": "cosmos_embed1_336p"}
-    assert template["selection"]["max_episode_duration_s"] == 60.0  # type: ignore[index]
-    assert template["execution"]["inference_batch_size"] == 4  # type: ignore[index]
-    assert template["execution"]["media_concurrency"] == template["execution"]["decode_concurrency"] == "auto"  # type: ignore[index]
-    annotated = config_template_yaml()
-    parsed = yaml.safe_load("\n".join(line for line in annotated.splitlines() if not line.startswith("#")))
-    assert resolve_config_data(parsed).model_dump(mode="json") == resolve_config_data(template).model_dump(mode="json")
-    required = {item["path"] for item in config_template_payload()["required_fields"]}
+    template = PIPELINE_KIND.template_config()
+    assert set(template) == {"schema_version", "kind", "input"}
+    assert yaml.safe_load(PIPELINE_KIND.template_yaml()) == template
+    required = {item["path"] for item in PIPELINE_KIND.template_payload()["required_fields"]}
     assert "input.episodes_lance_uri" in required
     assert not {"video.camera_key", "video.camera_keys"} & required
-    schema = json.loads(config_schema_json())
+    schema = json.loads(PIPELINE_KIND.schema_json())
     assert "cosmos_embed1_336p" in json.dumps(schema)
 
 
@@ -230,24 +219,26 @@ def test_generated_config_surfaces_are_consistent() -> None:
 def test_template_staging_default_follows_edited_input(template_format: str, storage: str, tmp_path: Path) -> None:
     """Editing only the input cannot retain an example workspace in either template format."""
     template = (
-        yaml.safe_load(config_template_yaml())
+        yaml.safe_load(PIPELINE_KIND.template_yaml())
         if template_format == "yaml"
-        else json.loads(json.dumps(config_template_payload()["config"]))
+        else json.loads(json.dumps(PIPELINE_KIND.template_payload()["config"]))
     )
-    assert "staging_root_uri" not in template["output"]
+    assert "output" not in template
     parent = "s3://real-bucket/real-run" if storage == "s3" else str(tmp_path / "real-run")
     template["input"]["episodes_lance_uri"] = f"{parent}/episodes.lance"
 
-    resolved = resolve_config_data(template)
+    resolved = ResolvedMultimodalEmbeddingConfig.resolve_data(template)
 
     assert resolved.output.staging_root_uri == f"{parent}/staging/multimodal-embedding"
 
 
 def test_template_accepts_explicit_staging_override(tmp_path: Path) -> None:
     """Operators can still choose a separate workspace after generating a template."""
-    template = config_template()
+    template = PIPELINE_KIND.template_config()
     staging = str(tmp_path / "custom-staging")
-    resolved = resolve_config_data(template, overrides=[f"output.staging_root_uri={staging}"])
+    resolved = ResolvedMultimodalEmbeddingConfig.resolve_data(
+        template, overrides=[f"output.staging_root_uri={staging}"]
+    )
 
     assert resolved.output.staging_root_uri == staging
 
@@ -257,11 +248,13 @@ def test_cosmos_embed1_variants_are_explicit_model_options(variant: str, tmp_pat
     """Changing the default does not remove the eight-frame Cosmos path."""
     config_payload = _config_payload(str(tmp_path / "episodes.lance"))
     config_payload["model"] = {"variant": variant}
-    assert resolve_config_data(config_payload).model.variant == variant
+    assert ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload).model.variant == variant
 
 
-def test_pipeline_kind_validates_and_renders_public_config(tmp_path: Path) -> None:
-    """The lightweight adapter exposes config operations without loading runtime dependencies."""
+def test_pipeline_kind_validates_renders_and_runs_public_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The kind exposes the public config operations and hands the resolved config to the pipeline."""
     config = tmp_path / "embedding.yaml"
     config.write_text(
         "\n".join(
@@ -280,22 +273,49 @@ def test_pipeline_kind_validates_and_renders_public_config(tmp_path: Path) -> No
         encoding="utf-8",
     )
 
-    assert MULTIMODAL_EMBEDDING_KIND.validate(config, ()) == {"ok": True}
-    assert '"kind": "multimodal-embedding"' in MULTIMODAL_EMBEDDING_KIND.render(config, ())
-    payload = MULTIMODAL_EMBEDDING_KIND.template_payload()
-    assert payload["config"]["video"] == {"camera_keys": "all"}
+    assert PIPELINE_KIND.validate(config, ()) == {"ok": True}
+    rendered = json.loads(PIPELINE_KIND.render(config, ("output.result_key=review",)))
+    assert rendered["kind"] == "multimodal-embedding"
+    assert rendered["output"]["result_key"] == "review"
+    payload = PIPELINE_KIND.template_payload()
+    assert "video" not in payload["config"]
     assert not any(item["path"].startswith("video.") for item in payload["required_fields"])
+
+    seen: list[ResolvedMultimodalEmbeddingConfig] = []
+    summary = {"published_fragments": 3, "skipped_complete_fragments": 0}
+
+    def run(resolved: ResolvedMultimodalEmbeddingConfig) -> dict[str, object]:
+        seen.append(resolved)
+        return summary
+
+    monkeypatch.setattr(pipeline, "run_config", run)
+    output = PIPELINE_KIND.prepare_run(config, set_overrides=["execution.inference_batch_size=8"])()
+
+    assert output.json_payload == summary
+    assert output.message == "multimodal-embedding: 3 fragment(s) published, 0 complete fragment(s) skipped"
+    assert seen == [ResolvedMultimodalEmbeddingConfig.resolve(config, overrides=["execution.inference_batch_size=8"])]
+
+    # Reserved but not yet runnable: the model accepts only false, so every operation refuses true.
+    retry = ["selection.retry_errors=true"]
+    with pytest.raises(ValidationError, match=r"selection\.retry_errors"):
+        PIPELINE_KIND.validate(config, retry)
+    with pytest.raises(ValidationError, match=r"selection\.retry_errors"):
+        PIPELINE_KIND.render(config, retry)
+    with pytest.raises(ValidationError, match=r"selection\.retry_errors"):
+        PIPELINE_KIND.prepare_run(config, set_overrides=retry)
+    selection = json.loads(PIPELINE_KIND.schema_json())["$defs"]["EmbeddingSelectionConfig"]
+    assert selection["properties"]["retry_errors"]["const"] is False
 
 
 def test_single_camera_tagging_roundtrips_without_double_suffix(tmp_path: Path) -> None:
     """The config stores the base key even after rendering and dotted overrides."""
-    config = resolve_config_data(
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(
         _config_payload(str(tmp_path / "episodes.lance")),
         overrides=["output.result_key=review"],
     )
     assert config.output.result_key == "review"
     assert config.result_key_for_camera("front_wide") == "review_front_wide"
-    reloaded = resolve_config_data(config.model_dump(mode="json"))
+    reloaded = ResolvedMultimodalEmbeddingConfig.resolve_data(config.model_dump(mode="json"))
     assert reloaded == config
     assert reloaded.result_key_for_camera("front_wide") == "review_front_wide"
 
@@ -306,14 +326,13 @@ def test_explicit_tagged_cameras_validate_the_effective_key(camera: str, tmp_pat
     config_payload = _config_payload(str(tmp_path / "episodes.lance"))
     config_payload["video"] = {"camera_keys": [camera]}
     with pytest.raises(ValidationError, match="Invalid effective result key"):
-        resolve_config_data(config_payload)
+        ResolvedMultimodalEmbeddingConfig.resolve_data(config_payload)
 
 
 def test_multicamera_example_uses_caption_camera_tag_names() -> None:
     """The follow-up example is ready to pair with the pending caption examples."""
     root = Path(__file__).resolve().parents[5]
-    config_payload = yaml.safe_load((root / "examples" / "multimodal-multicamera-embedding.yaml").read_text())
-    config = resolve_config_data(config_payload)
+    config = ResolvedMultimodalEmbeddingConfig.resolve(root / "examples" / "multimodal-multicamera-embedding.yaml")
     assert config.input.episodes_lance_uri == "/data/curated/full-rig/episodes.lance"
     assert config.video.camera_keys == ["front_wide", "left_fisheye"]
     assert config.output.result_key == "default"
@@ -326,7 +345,7 @@ def test_removed_scalar_option_is_rejected(tmp_path: Path) -> None:
     payload = _config_payload(str(tmp_path / "episodes.lance"))
     payload["video"] = {"camera_key": "front_wide"}
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        resolve_config_data(payload)
+        ResolvedMultimodalEmbeddingConfig.resolve_data(payload)
 
 
 @pytest.mark.parametrize("camera", ["rear", "Front-Wide", "front-wide", "x" * 49])
@@ -335,9 +354,9 @@ def test_one_camera_can_explicitly_disable_tagging(camera: str, tmp_path: Path) 
     payload = _config_payload(str(tmp_path / "episodes.lance"))
     payload["video"] = {"camera_keys": [camera]}
     payload["output"] = MultimodalEmbeddingOutputConfig(result_key="review", tag_camera_key=False)
-    config = resolve_config_data(payload)
+    config = ResolvedMultimodalEmbeddingConfig.resolve_data(payload)
     assert config.result_key_for_camera(camera) == "review"
-    assert resolve_config_data(config.model_dump(mode="json")) == config
+    assert ResolvedMultimodalEmbeddingConfig.resolve_data(config.model_dump(mode="json")) == config
 
 
 @pytest.mark.parametrize("selection", ["all", ["front_wide", "rear"]])
@@ -347,7 +366,7 @@ def test_tagging_cannot_be_disabled_for_multiple_or_discovered_cameras(selection
     payload["video"] = {"camera_keys": selection}
     payload["output"] = {"tag_camera_key": False}
     with pytest.raises(ValidationError, match="requires an explicit one-camera"):
-        resolve_config_data(payload)
+        ResolvedMultimodalEmbeddingConfig.resolve_data(payload)
 
 
 def test_nested_output_model_preserves_explicit_staging(tmp_path: Path) -> None:

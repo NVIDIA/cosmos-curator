@@ -15,7 +15,7 @@ from cosmos_curator.next.enrichment.execution import selection_datasource
 from cosmos_curator.next.recipes.video_cut.contracts import make_source_id, make_span_id
 from cosmos_curator.next.recipes.video_embed import pipeline
 from cosmos_curator.next.recipes.video_embed.bindings import resolve_bindings
-from cosmos_curator.next.recipes.video_embed.config import ResolvedVideoEmbedConfig, resolve_config_data
+from cosmos_curator.next.recipes.video_embed.config import ResolvedVideoEmbedConfig
 from cosmos_curator.next.recipes.video_embed.contracts import READ_COLUMNS, ModelSpec, resolve_model_spec, terminal_row
 from cosmos_curator.next.recipes.video_transcode.contracts import (
     CLIP_SCHEMA,
@@ -28,7 +28,7 @@ from tests.cosmos_curator.next.enrichment.helpers import attempt_all
 @pytest.fixture
 def config(tmp_path: Path) -> ResolvedVideoEmbedConfig:
     """Use local media and compact recovery groups."""
-    return resolve_config_data(
+    return ResolvedVideoEmbedConfig.resolve_data(
         {
             "schema_version": 1,
             "kind": "video-embed",

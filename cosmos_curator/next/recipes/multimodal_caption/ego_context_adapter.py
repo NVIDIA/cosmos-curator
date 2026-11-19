@@ -9,7 +9,7 @@ from typing import Any
 import pyarrow as pa
 
 from cosmos_curator.core.sensors.exceptions import AlignmentError
-from cosmos_curator.next.recipes.multimodal_caption.contracts import EGO_PROMPT_SENTINEL
+from cosmos_curator.next.recipes.multimodal_caption.config import EGO_PROMPT_SENTINEL
 from cosmos_curator.next.recipes.multimodal_caption.ego_context import (
     EgoContextBuilder,
     EgoTrajectoryContextPolicy,

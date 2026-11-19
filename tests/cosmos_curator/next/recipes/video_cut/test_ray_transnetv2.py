@@ -23,7 +23,6 @@ from cosmos_curator.next.recipes.video_cut.config import (
     ExecutionConfig,
     ResolvedVideoCutConfig,
     TransNetV2Config,
-    resolve_config_data,
 )
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
 from tests.cosmos_curator.next.append.fresh_cluster import assert_fresh_cluster_resume, checkpoint_first_item
@@ -55,7 +54,7 @@ def _scene_config(config: ResolvedVideoCutConfig, *, uris: list[str] | None = No
     raw["split"] = {"method": "transnetv2", "decoder": "pyav", "min_duration_s": 0.01}
     if uris is not None:
         raw["input"]["uris"] = uris
-    return resolve_config_data(
+    return ResolvedVideoCutConfig.resolve_data(
         raw,
         overrides=[
             "execution.transnetv2.cpus=1",

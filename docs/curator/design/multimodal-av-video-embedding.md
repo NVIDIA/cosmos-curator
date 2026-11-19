@@ -40,7 +40,7 @@ video:
   camera_keys: [front_wide, left_fisheye]
 ```
 
-The generated template makes the default explicit:
+`cosmos-curator pipeline render <config>` shows the resolved default.
 
 ```yaml
 video:
