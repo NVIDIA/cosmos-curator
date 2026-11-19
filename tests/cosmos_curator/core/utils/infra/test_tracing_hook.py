@@ -32,8 +32,10 @@ functions.
     | setup_tracing() re-entrancy      |  | Call twice -> exactly one .jsonl     |
     | flush_tracing / propagate no-op  |  | _current_backend=None, no raise      |
     | _is_connection_error chain walk  |  | Direct/wrapped/OSError/unrelated exc |
-    | _ResilientOtlpExporter           |  | Mock delegate: success, conn error,  |
-    |   suppress + disable + re-raise  |  |   wrapped error, non-conn re-raise   |
+    | _ResilientOtlpExporter           |  | Mock delegate: success, FAILURE,     |
+    |   suppress + disable + re-raise  |  |   conn error, wrapped error,         |
+    |                                  |  |   non-conn re-raise                  |
+    | OTLP exporter wiring             |  | Fake exporter class, assert session  |
     | _reset_tracing_after_fork()      |  | Call directly, assert same backend,  |
     |   dup2 fd redirect to new file   |  |   unique filename, fd writes to new  |
     | _inject_span_context() log hook  |  | Fake span -> hex ids, JSON-native    |
@@ -59,6 +61,7 @@ Test setup:
     No Ray cluster, no network, no GPU required.
 """
 
+import contextlib
 import errno
 import json
 import logging
@@ -68,12 +71,14 @@ from collections.abc import Generator, Sequence
 from unittest.mock import MagicMock
 
 import pytest
+from loguru import logger
 from opentelemetry import context, trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SpanExportResult
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
 import cosmos_curator.core.utils.infra.tracing_hook as _hook_module  # module-level singleton access
+from cosmos_curator.core.utils.infra.otlp_http import OtlpHttpSession
 from cosmos_curator.core.utils.infra.tracing_hook import (
     TracingConfig,
     _inject_span_context,
@@ -119,6 +124,20 @@ def _reset_tracer_provider() -> Generator[None]:
     yield
     _reset_otel_provider_guard()
     trace.set_tracer_provider(TracerProvider())
+
+
+@pytest.fixture(autouse=True)
+def _restore_otel_context() -> Generator[None]:
+    """Restore the ambient OTel context after each test.
+
+    ``attach_remote_parent()`` attaches its context for the rest of the
+    process, as a worker needs.  Left attached, an unsampled remote parent
+    makes later spans non-recording, including spans that tests in other
+    modules start with an implicit parent.
+    """
+    token = context.attach(context.get_current())
+    yield
+    context.detach(token)
 
 
 class TestTracingConfig:
@@ -399,7 +418,7 @@ class TestIsConnectionError:
 
 
 class TestResilientOtlpExporter:
-    """Verify _ResilientOtlpExporter suppresses connection errors gracefully."""
+    """Verify _ResilientOtlpExporter stops remote export after the first failure."""
 
     @staticmethod
     def _make_mock_exporter(*, side_effect: object = None) -> MagicMock:
@@ -415,6 +434,21 @@ class TestResilientOtlpExporter:
         """Return an empty span sequence for test calls."""
         return ()
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _captured_warnings() -> Generator[list[str]]:
+        """Collect the loguru WARNING messages logged inside the block."""
+        messages: list[str] = []
+        sink_id = logger.add(
+            lambda msg: messages.append(msg.record["message"]),
+            format="{message}",
+            level="WARNING",
+        )
+        try:
+            yield messages
+        finally:
+            logger.remove(sink_id)
+
     def test_delegates_to_real_exporter_on_success(self) -> None:
         """When the delegate succeeds, its result is returned."""
         delegate = self._make_mock_exporter()
@@ -424,6 +458,50 @@ class TestResilientOtlpExporter:
 
         assert result == SpanExportResult.SUCCESS
         delegate.export.assert_called_once()
+
+    def test_failure_result_disables_and_warns_once(self) -> None:
+        """A FAILURE result disables remote export with one warning.
+
+        The OTLP exporter retries transport errors itself and reports
+        exhaustion as FAILURE rather than raising, so this is the path a
+        broken collector actually takes.
+        """
+        delegate = self._make_mock_exporter()
+        delegate.export.return_value = SpanExportResult.FAILURE
+        wrapper = _ResilientOtlpExporter(delegate)
+        with self._captured_warnings() as messages:
+            assert wrapper.export(self._dummy_spans()) == SpanExportResult.SUCCESS
+            assert wrapper._disabled is True
+
+            assert wrapper.export(self._dummy_spans()) == SpanExportResult.SUCCESS
+            delegate.export.assert_called_once()
+
+        assert len(messages) == 1
+        assert "disabling remote span export for this process" in messages[0]
+
+    def test_overlapping_failed_exports_warn_once(self) -> None:
+        """An export that starts before the first failure lands still runs, but does not warn again.
+
+        ``SimpleSpanProcessor`` does not serialize ``export()``, so another
+        thread can pass the guard while the first failing export is still
+        retrying.  The delegate starts that second export from inside the
+        first to reproduce the interleaving without threads.
+        """
+        delegate = self._make_mock_exporter()
+        wrapper = _ResilientOtlpExporter(delegate)
+
+        def fail_after_overlapping_export(spans: Sequence[ReadableSpan]) -> SpanExportResult:
+            if delegate.export.call_count == 1:
+                assert wrapper.export(spans) == SpanExportResult.SUCCESS
+            return SpanExportResult.FAILURE
+
+        delegate.export.side_effect = fail_after_overlapping_export
+        with self._captured_warnings() as messages:
+            assert wrapper.export(self._dummy_spans()) == SpanExportResult.SUCCESS
+
+        assert delegate.export.call_count == 2
+        assert wrapper._disabled is True
+        assert len(messages) == 1
 
     def test_suppresses_connection_error_and_disables(self) -> None:
         """On ConnectionError, the wrapper logs once and disables itself."""
@@ -485,6 +563,39 @@ class TestResilientOtlpExporter:
 
         assert wrapper.force_flush() is True
         delegate.force_flush.assert_not_called()
+
+
+class TestOtlpExporterWiring:
+    """Verify setup_provider() builds the remote span exporter as intended."""
+
+    def test_span_exporter_gets_otlp_http_session(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The OTLP span exporter is built with an ``OtlpHttpSession``.
+
+        Without it, OpenTelemetry 1.45+ lets ``REQUESTS_CA_BUNDLE`` override
+        the collector CA from ``OTEL_EXPORTER_OTLP_CERTIFICATE``.
+        """
+        import opentelemetry.exporter.otlp.proto.http.trace_exporter as exporter_module  # noqa: PLC0415
+
+        exporter_kwargs: list[dict[str, object]] = []
+
+        def _fake_exporter(**kwargs: object) -> MagicMock:
+            exporter_kwargs.append(kwargs)
+            return MagicMock()
+
+        monkeypatch.setattr(exporter_module, "OTLPSpanExporter", _fake_exporter)
+        endpoint = "https://collector.example.com:4318"
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
+        backend = _TracingBackend(TracingConfig(trace_dir=str(tmp_path), otlp_endpoint=endpoint))
+        _reset_otel_provider_guard()
+        backend.setup_provider()
+        backend.shutdown()
+
+        assert len(exporter_kwargs) == 1
+        assert isinstance(exporter_kwargs[0].get("session"), OtlpHttpSession)
 
 
 class TestFlushKeepsFileOpen:

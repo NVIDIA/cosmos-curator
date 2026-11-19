@@ -180,7 +180,6 @@ platforms = ["linux-64-cuda", "linux-aarch64-cuda"]
 [feature.runtime.dependencies]
 cuda-libraries-dev = "==13.0.3"
 gpustat = "*"
-huggingface_hub = ">=1.31.0" # vLLM requires this floor; keep the conda solve compatible
 libgl = "*" # PaddleOCR/OpenCV image paths need libGL.so.1
 pycountry = "*"
 
@@ -192,7 +191,7 @@ cuda-bindings = "==13.0.*"
 cuda-python = "==13.0.*"
 nvidia-cuda-cccl = "==13.0.*"
 nvidia-cuda-crt = "==13.0.*"
-PyNvVideoCodec = ">=2.0.4" # not available on conda-forge. Floor only: vLLM pins ==2.0.4 (through 0.33.0), so vLLM envs resolve to 2.0.4; no upper bound so anything without that pin, and future vLLM releases, pick up newer versions. NVIDIA versions are not date-ordered (2.1.0 predates 2.0.4).
+PyNvVideoCodec = ">=2.0.4" # not available on conda-forge. Floor only: vLLM pins ==2.0.4 (through 0.34.0), so vLLM envs resolve to 2.0.4; no upper bound so anything without that pin, and future vLLM releases, pick up newer versions. NVIDIA versions are not date-ordered (2.1.0 predates 2.0.4).
 timm = "*" # conda-forge package pulls in torchvision, which is behind; torch is pinned by vllm/vllm-omni
 paddlepaddle = { version = "==3.2.*", index = "https://www.paddlepaddle.org.cn/packages/stable/cpu/"} # CPU-only; no CUDA runtime conflict with torch (unlike paddlepaddle-gpu)
 paddleocr = "==2.10.*"
@@ -230,22 +229,25 @@ nvidia-nvshmem-cu13 = "*"
 nvidia-nvtx = "*"
 
 # Regular inference can upgrade vLLM independently of the Omni-compatible pair, so each
-# feature pins the torch stack its vLLM release requires instead of the shared runtime feature.
+# feature pins the torch stack and Hugging Face floors its vLLM release requires instead of
+# the shared runtime feature.
 [feature.vllm.dependencies]
-transformers = ">=5.16.1,<5.21.0" # keep the conda solve within vLLM's supported range
+huggingface_hub = ">=2.0.0" # vLLM 0.34.0 requires this floor; keep the conda solve compatible
+transformers = ">=5.16.1,<5.23.0" # keep the conda solve within vLLM's supported range
 
 # Ray 2.60.0's ray.data.llm multimodal stage imports vLLM's chat utilities from their
 # pre-0.32 path; cosmos_curator/next/core/ray_llm_compat.py bridges it until Ray catches up.
 [feature.vllm.pypi-dependencies]
-torch = "==2.14.0" # vLLM 0.33.0 requires torch==2.14.0
+torch = "==2.14.0" # vLLM 0.34.0 requires torch==2.14.0
 torchvision = "==0.29.0"
-vllm = "==0.33.0" # not available on conda-forge
+vllm = "==0.34.0" # not available on conda-forge
 
 # Cosmos3 Generator Transfer runs in-process through vLLM-Omni's offline `Omni`
 # API. Keep it out of the shared runtime feature: its large, transfer-specific
 # dependency tree (including openai-whisper) is needed only by StyleTransferStage.
 # Pin its matching vLLM here so regular inference upgrades do not change this pair.
 [feature.vllm-omni.dependencies]
+huggingface_hub = ">=1.31.0" # vLLM 0.32.0 requires this floor; keep the conda solve compatible
 transformers = ">=5.16.1,<5.20.0" # keep the conda solve within Omni's supported range
 
 [feature.vllm-omni.target.linux-aarch64.dependencies]

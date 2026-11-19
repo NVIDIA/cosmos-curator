@@ -49,6 +49,7 @@ from cosmos_curator.core.utils.infra.metrics_push import (
     enable_metrics_push,
     get_otlp_metrics_endpoint,
 )
+from cosmos_curator.core.utils.infra.otlp_http import OtlpHttpSession
 
 CANONICAL_PROM_PAYLOADS: dict[str, str] = {
     "gauge": (
@@ -719,6 +720,35 @@ class TestEnableMetricsPushModuleApi:
         )
         try:
             assert __import__("os").environ.get("XENNA_RAY_METRICS_PORT") == "9123"
+        finally:
+            disable_metrics_push(join_timeout=1.0)
+
+    def test_exporter_gets_otlp_http_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The OTLP metric exporter is built with an ``OtlpHttpSession``.
+
+        Without it, OpenTelemetry 1.45+ lets ``REQUESTS_CA_BUNDLE`` override
+        the collector CA from ``OTEL_EXPORTER_OTLP_CERTIFICATE``.
+        """
+        import opentelemetry.exporter.otlp.proto.http.metric_exporter as exporter_module  # noqa: PLC0415
+
+        exporter_kwargs: list[dict[str, object]] = []
+
+        def _fake_exporter(**kwargs: object) -> MagicMock:
+            exporter_kwargs.append(kwargs)
+            return MagicMock()
+
+        monkeypatch.setattr(exporter_module, "OTLPMetricExporter", _fake_exporter)
+        ray_module = MagicMock()
+        ray_module.nodes.side_effect = RuntimeError("not running")
+        monkeypatch.setitem(__import__("sys").modules, "ray", ray_module)
+
+        enable_metrics_push(
+            MetricsPushConfig(enabled=True),
+            cli_otlp_endpoint="http://localhost:4318",
+        )
+        try:
+            assert len(exporter_kwargs) == 1
+            assert isinstance(exporter_kwargs[0].get("session"), OtlpHttpSession)
         finally:
             disable_metrics_push(join_timeout=1.0)
 

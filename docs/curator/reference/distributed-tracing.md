@@ -392,12 +392,15 @@ Each process attaches **two span processors** to the
    span files collected post-pipeline by `ArtifactDelivery`.
 
 2. **`OTLPSpanExporter`** (wrapped in `_ResilientOtlpExporter`) --
-   sends spans to an OTLP HTTP endpoint (defaults to
-   `http://localhost:4318`).  Always active so a local Jaeger or
-   Grafana Tempo instance receives spans out of the box.  The
-   `_ResilientOtlpExporter` wrapper suppresses connection errors
-   (e.g. when no collector is running) so that export failures
-   never crash the pipeline or pollute logs with traceback noise.
+   sends spans to an OTLP HTTP collector.  Added only when an
+   endpoint is configured through `OTEL_EXPORTER_OTLP_ENDPOINT`,
+   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or
+   `--profile-tracing-otlp-endpoint`.  If an export fails because the
+   collector is unreachable, rejects the request, or fails TLS
+   verification, the wrapper logs one warning and stops remote export
+   for the rest of that process.  A broken collector then costs each
+   thread at most one retry cycle instead of one per span, and spans
+   still reach the local file.
 
 Both use **`SimpleSpanProcessor`** (not `BatchSpanProcessor`).
 This is a deliberate design decision: Ray may SIGKILL worker

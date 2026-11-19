@@ -118,6 +118,7 @@ import logging
 import os
 import pathlib
 import tempfile
+import threading
 from collections.abc import Sequence
 from typing import IO
 
@@ -236,19 +237,21 @@ class TracingConfig:
 
 
 class _ResilientOtlpExporter(SpanExporter):
-    """Wrapper around ``OTLPSpanExporter`` that suppresses connection errors.
+    """Wrapper around ``OTLPSpanExporter`` that stops remote export after the first failure.
 
-    When the OTLP collector (e.g. Jaeger, Grafana Tempo) is not
-    reachable, the ``OTLPSpanExporter`` raises ``ConnectionError`` on
-    every ``export()`` call.  With ``SimpleSpanProcessor`` this fires
-    synchronously on every span end, flooding logs with full tracebacks
-    via ``logger.exception()`` inside the processor.
+    Remote export runs under ``SimpleSpanProcessor``, so each
+    ``export()`` call blocks the process that ended the span.  When the
+    collector (e.g. Jaeger, Grafana Tempo) is unreachable, rejects the
+    request, or fails TLS verification, the OTLP exporter retries with
+    exponential backoff (up to about 30 s) and then returns ``FAILURE``
+    instead of raising.  Paying that on every span would stall the
+    pipeline.
 
-    This wrapper catches the first connection failure, logs a single
-    warning, and disables all subsequent export attempts for this
-    process.  The file-based exporter (which always works) is
-    unaffected, so no span data is lost -- only the real-time OTLP
-    delivery is skipped.
+    After the first failed export, whether the delegate returns
+    ``FAILURE`` or raises a connection error, this wrapper logs one
+    warning and skips remote export for the rest of the process.  The
+    file-based exporter is unaffected, so no span data is lost -- only
+    the real-time OTLP delivery stops.
 
     ::
 
@@ -260,56 +263,74 @@ class _ResilientOtlpExporter(SpanExporter):
         |
         +-- NO --> delegate to real exporter
                    |
-                   +-- success --> return result
+                   +-- SUCCESS --> return SUCCESS
                    |
-                   +-- ConnectionError -->
-                       log warning ONCE
-                       set _disabled = True
-                       return SUCCESS (suppress)
+                   +-- FAILURE or connection error -->
+                   |   log warning ONCE
+                   |   set _disabled = True
+                   |   return SUCCESS (suppress)
+                   |
+                   +-- other exception --> re-raise
 
     Design decisions:
-        - Fail-open: tracing must never crash the pipeline.
-          Connection failures are expected when no collector is
-          deployed (e.g. local development, CI without Jaeger).
-        - Log once: a single warning is sufficient for operators to
-          know that OTLP delivery is not working.  Per-span
-          tracebacks are noise.
+        - Fail-open: tracing must never crash or stall the pipeline.
+          A broken collector still costs one retry cycle on each
+          thread that ends a span before export is disabled; later
+          spans skip remote export.
+        - No export lock: ``SimpleSpanProcessor`` calls ``export()``
+          from whichever thread ends a span and does not serialize
+          those calls.  A lock here would make every healthy export
+          wait for other threads' requests, so a thread that ends a
+          span while the first failing export is still retrying runs
+          its own retry cycle instead.
+        - Log once: a single warning per process is enough for
+          operators to know that OTLP delivery is not working.
         - No retry: the exporter is disabled permanently for this
           process lifetime.  A transient blip that resolves mid-run
           will not be recovered, but the file exporter captures all
           spans regardless.  Re-enabling would add complexity with
           minimal benefit (typical runs are minutes, not hours).
-        - SUCCESS return: returning FAILURE would trigger SDK retry
-          logic in BatchSpanProcessor (though we use
-          SimpleSpanProcessor which doesn't retry).  Returning
-          SUCCESS keeps the contract simple.
+        - SUCCESS return: ``SimpleSpanProcessor`` ignores the result,
+          so returning SUCCESS keeps the contract simple.
 
     """
 
     def __init__(self, delegate: SpanExporter) -> None:
         self._delegate = delegate
         self._disabled = False
+        self._disable_lock = threading.Lock()
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        """Export spans, suppressing connection errors after the first failure."""
+        """Export spans, skipping remote export for this process after the first failure."""
         if self._disabled:
             return SpanExportResult.SUCCESS
 
         try:
-            return self._delegate.export(spans)
+            result = self._delegate.export(spans)
         except Exception as exc:
-            # Check the full exception chain for connection-related errors.
-            # The OTLPSpanExporter wraps urllib3/requests errors in its own
-            # exception hierarchy, so we walk __cause__ / __context__.
-            if _is_connection_error(exc):
-                self._disabled = True
-                logger.debug(
-                    f"[otel] OTLP collector unreachable - disabling remote span export "
-                    f"for this process. Spans are still written to the local .jsonl file. "
-                    f"({type(exc).__name__}: {exc})",
-                )
-                return SpanExportResult.SUCCESS
-            raise
+            # The OTel exporters report transport failures as FAILURE, but a
+            # delegate may still raise; walk __cause__ / __context__ so a
+            # wrapped connection error counts as one.
+            if not _is_connection_error(exc):
+                raise
+            self._disable(f"{type(exc).__name__}: {exc}")
+            return SpanExportResult.SUCCESS
+
+        if result is not SpanExportResult.SUCCESS:
+            self._disable("exporter returned FAILURE")
+            return SpanExportResult.SUCCESS
+        return result
+
+    def _disable(self, reason: str) -> None:
+        """Skip remote export for the rest of this process, warning only on the first call."""
+        with self._disable_lock:
+            if self._disabled:
+                return
+            self._disabled = True
+        logger.warning(
+            f"[otel] OTLP span export failed ({reason}) - disabling remote span export for this process. "
+            f"Spans are still written to the local .jsonl file.",
+        )
 
     def shutdown(self) -> None:
         """Shut down the delegate exporter."""
@@ -456,8 +477,9 @@ class _TracingBackend:
            ``SimpleSpanProcessor`` (not ``BatchSpanProcessor``) so
            each span is sent immediately -- Ray may SIGKILL workers
            before a batched flush completes.  The resilient wrapper
-           suppresses connection errors after the first failure so
-           unreachable collectors don't flood logs with tracebacks.
+           stops remote export after the first failed export, so a
+           broken collector costs each thread at most one retry cycle
+           rather than one per span.
 
         After configuring the provider, activates library
         auto-instrumentors (botocore, requests, etc.).
@@ -543,12 +565,14 @@ class _TracingBackend:
         # vars (OTEL_EXPORTER_OTLP_HEADERS for auth tokens,
         # OTEL_EXPORTER_OTLP_TIMEOUT, OTEL_EXPORTER_OTLP_CERTIFICATE,
         # etc.) so no explicit configuration is needed beyond the
-        # base endpoint URL.
+        # base endpoint URL.  OtlpHttpSession keeps the
+        # OTEL_EXPORTER_OTLP_CERTIFICATE CA in force when
+        # REQUESTS_CA_BUNDLE is also set, as the Helm chart does.
         #
-        # Wrapped in _ResilientOtlpExporter to suppress connection
-        # errors when no collector is deployed.  Without the wrapper,
-        # SimpleSpanProcessor logs a full traceback on every span when
-        # the collector is unreachable, flooding logs with noise.
+        # Wrapped in _ResilientOtlpExporter because export is
+        # synchronous: without it, an unreachable or misconfigured
+        # collector would add the exporter's full retry cycle to
+        # every span.
         if self._config.otlp_endpoint:
             if not os.environ.get(_ENV_OTLP_ENDPOINT) and not os.environ.get(_ENV_OTLP_TRACES_ENDPOINT):
                 os.environ[_ENV_OTLP_ENDPOINT] = self._config.otlp_endpoint
@@ -559,7 +583,9 @@ class _TracingBackend:
                 OTLPSpanExporter,
             )
 
-            resilient_exporter = _ResilientOtlpExporter(OTLPSpanExporter())
+            from cosmos_curator.core.utils.infra.otlp_http import OtlpHttpSession  # noqa: PLC0415
+
+            resilient_exporter = _ResilientOtlpExporter(OTLPSpanExporter(session=OtlpHttpSession()))
             provider.add_span_processor(SimpleSpanProcessor(resilient_exporter))
 
         # Inject remote parent context from the driver's root span.

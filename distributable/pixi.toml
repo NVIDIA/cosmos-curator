@@ -93,7 +93,6 @@ platforms = ["linux-64-cuda", "linux-aarch64-cuda"]
 [feature.runtime.dependencies]
 cuda-libraries-dev = "==13.0.3"
 gpustat = "*"
-huggingface_hub = ">=1.31.0"
 libgl = "*"
 pycountry = "*"
 
@@ -138,14 +137,16 @@ nvidia-nvshmem-cu13 = "*"
 nvidia-nvtx = "*"
 
 [feature.vllm.dependencies]
-transformers = ">=5.16.1,<5.21.0"
+huggingface_hub = ">=2.0.0"
+transformers = ">=5.16.1,<5.23.0"
 
 [feature.vllm.pypi-dependencies]
 torch = "==2.14.0"
 torchvision = "==0.29.0"
-vllm = "==0.33.0"
+vllm = "==0.34.0"
 
 [feature.vllm-omni.dependencies]
+huggingface_hub = ">=1.31.0"
 transformers = ">=5.16.1,<5.20.0"
 
 [feature.vllm-omni.target.linux-aarch64.dependencies]

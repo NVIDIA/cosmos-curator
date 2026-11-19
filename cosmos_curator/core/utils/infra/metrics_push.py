@@ -79,6 +79,7 @@ from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 from prometheus_client.parser import text_string_to_metric_families
 
 from cosmos_curator.core.utils.environment import OTLP_METRICS_PUSH_INTERVAL_ENV_VAR, env_int
+from cosmos_curator.core.utils.infra.otlp_http import OtlpHttpSession
 from cosmos_curator.core.utils.infra.run_attributes import (
     collect_run_attributes,
     otlp_run_attributes_enabled,
@@ -899,7 +900,9 @@ class MetricsPushBackend:
         )
 
         try:
-            delegate = OTLPMetricExporter(endpoint=exporter_endpoint)
+            # OtlpHttpSession keeps the OTEL_EXPORTER_OTLP_CERTIFICATE CA in
+            # force when REQUESTS_CA_BUNDLE is also set, as the Helm chart does.
+            delegate = OTLPMetricExporter(endpoint=exporter_endpoint, session=OtlpHttpSession())
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[otel-metrics] Failed to construct OTLPMetricExporter: {exc}", exc_info=True)
             return False

@@ -2033,7 +2033,7 @@ That is the entire surface:
 | `execution.tensor_parallel_size` | `1` | Tensor-parallel factor within each vLLM replica. Minimum 1. The replica GPU width is this value multiplied by `pipeline_parallel_size`; model compatibility and placement feasibility are unchecked here — see the corresponding [limitation](#limitations). |
 | `execution.pipeline_parallel_size` | `1` | Pipeline-parallel factor within each vLLM replica. Minimum 1. Multiplies `tensor_parallel_size` into the replica GPU width and is execution-only. |
 | `execution.max_num_batched_tokens` | unset | Positive vLLM scheduler token budget per step. Unset preserves vLLM's own default, which at the pinned version is **2048** — far below one multimodal prompt, so the prefill is spread over `ceil(prompt / 2048)` scheduler steps and this is a throughput knob on any large-prompt run rather than a rarely-needed override ([the default trap](#the-scheduler-token-budget-and-its-default)). Execution-only and excluded from caption identity. |
-| `execution.gpu_memory_utilization` | unset | Fraction of each GPU vLLM may claim, in (0, 1]. Unset preserves vLLM's own default. Whatever the weights leave becomes KV cache, which fixes how many requests one replica can hold at once, so on a large model this is the knob that sets engine residency — vLLM prints the result as `Maximum concurrency for N tokens per request`. Raising it trades startup headroom for residency and can fail at CUDA-graph capture. Execution-only: it never changes a caption. |
+| `execution.gpu_memory_utilization` | unset | Fraction of each GPU vLLM may claim, in (0, 1]. Unset preserves vLLM's own default, which at the pinned version is 1.0: the extensible KV cache takes whatever the weights, CUDA graphs, and warmup leave. That cache fixes how many requests one replica can hold at once — vLLM prints the result as `Maximum concurrency for N tokens per request` — so a value below 1.0 lowers residency; set one only to leave room for memory vLLM does not measure, such as another process that allocates on the same GPU after the engine starts. Execution-only: it never changes a caption. |
 | `execution.enable_prefix_caching` | `false` | Whether vLLM retains KV blocks for prefix reuse. Two-state, not tri-state: vLLM's own default is **on**, and inheriting it is the known-wrong value here, so there is no way to ask for it ([why](#prefix-caching-ships-off-and-the-default-is-a-measurement)). Execution-only: prefix reuse is semantically transparent, so it cannot change a caption. |
 | `execution.media_attempts` | `3` | Transport read attempts per clip before the reader gives up. Minimum 1. The only lever over an intermittently failing object store. |
 | `execution.media_fetch_workers` | `4` | Clips one media actor reads at once, and also its batch size. Minimum 1. Raises concurrency while block-bound and partitions the node's budget once slot-bound — see the [limitation](#limitations). Rejected on the driver if no live node can satisfy the resulting CPU and `curator_io` request together. |
@@ -2167,11 +2167,11 @@ capacity](#what-the-startup-log-says-about-capacity).
 `execution.gpu_memory_utilization` exists because the recipe previously could not
 express it *at all*: the knob passes through `engine_kwargs` unhindered, but no
 config field and no call site supplied one, so the most consequential memory
-number in the run was whatever vLLM's own default happened to be — 0.9 at the
-pinned version, and vLLM has already moved that default once, from 0.9 to 0.92.
-A dependency upgrade could therefore reshape the run's memory budget with no
-config change, and a grep of this repository for the knob's name returned
-nothing, which reads as *not relevant* rather than as *inherited*.
+number in the run was whatever vLLM's own default happened to be — 0.9 when this
+field was added, 0.92 by vLLM 0.33, and 1.0 since vLLM 0.34 made the extensible
+KV cache the default. A dependency upgrade can therefore reshape the run's memory
+budget with no config change, and a grep of this repository for the knob's name
+returned nothing, which reads as *not relevant* rather than as *inherited*.
 
 What makes it worth a field rather than a diagnostic is what the fraction buys
 on a large model. The measured run loaded a dense bf16 checkpoint whose weights
@@ -2182,7 +2182,10 @@ directly — `GPU KV cache size: 270,336 tokens` and `Maximum concurrency for
 requests Running** and **0.49 Waiting**. The engine was running at essentially
 its residency ceiling with almost nothing queued behind it, which is the shape
 that says the ceiling itself is the bound. Raising the fraction is the lever that
-moves it; nothing else in the config can.
+moves it; nothing else in the config can. That run predates vLLM 0.34, whose
+extensible KV cache sizes the cache from the memory actually free after warmup
+and resolves an unset fraction to 1.0, so an unset run now gets the highest
+ceiling the GPU allows.
 
 The field is optional, and `None` is load-bearing rather than a placeholder: it
 is what keeps vLLM's own value in force. A recipe-side default would silently
