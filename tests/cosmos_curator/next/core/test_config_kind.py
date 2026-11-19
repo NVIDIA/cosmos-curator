@@ -138,6 +138,18 @@ def test_template_overrides_reach_variants_and_null_sections() -> None:
     assert resolved.rear == Sensor(pattern="*/rear.mp4")
 
 
+def test_saved_render_takes_overrides_into_null_sections(tmp_path: Path) -> None:
+    """A rendered config writes unset sections as null, and an override can still fill one."""
+    template = _write(tmp_path / "toy.yaml", TOY_KIND.template_config())
+    rendered = tmp_path / "rendered.json"
+    rendered.write_text(TOY_KIND.render(template, []), encoding="utf-8")
+    assert json.loads(rendered.read_text())["rear"] is None
+
+    resolved = ToyConfig.resolve(rendered, overrides=["rear.pattern='*/rear.mp4'"])
+
+    assert resolved.rear == Sensor(pattern="*/rear.mp4")
+
+
 def test_yaml_and_render_round_trip_with_public_field_names(tmp_path: Path) -> None:
     """A recipe can use a public YAML key that differs from its Python attribute."""
     path = tmp_path / "toy.yaml"

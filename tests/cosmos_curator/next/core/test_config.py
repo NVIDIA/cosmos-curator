@@ -36,6 +36,15 @@ def test_dotted_overrides_reject_malformed_assignments(override: str) -> None:
         apply_dotted_overrides({}, [override])
 
 
+def test_dotted_overrides_fill_a_null_section() -> None:
+    """A section a saved render writes as null takes an override like an omitted one."""
+    data: dict[str, object] = {"rear": None, "execution": {"progress": False}}
+
+    apply_dotted_overrides(data, ["rear.pattern='*/rear.mp4'", "execution.workers=4"])
+
+    assert data == {"rear": {"pattern": "*/rear.mp4"}, "execution": {"progress": False, "workers": 4}}
+
+
 def test_dotted_overrides_reject_paths_through_scalars() -> None:
     """An override cannot silently replace an existing scalar parent."""
     with pytest.raises(TypeError, match="non-object"):

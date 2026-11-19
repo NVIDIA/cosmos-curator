@@ -122,6 +122,7 @@ def test_a_prepared_run_reports_its_findings_without_failing(
         "unlisted_sessions": 0,
         "empty_sessions": 0,
         "failed_metrics": 3,
+        "failed_session_metrics": 2,
         "store_root": "/data/di-store",
     }
     monkeypatch.setattr(pipeline, "run_config", lambda _config: summary)
@@ -130,7 +131,7 @@ def test_a_prepared_run_reports_its_findings_without_failing(
 
     assert output.json_payload == summary
     assert "run abc committed 7 stream(s)" in output.message
-    assert "1 unreadable, 3 failed metric(s)" in output.message
+    assert "1 unreadable, 3 failed metric(s), 2 failed session metric(s)" in output.message
     assert "held no streams" not in output.message
 
 
@@ -147,6 +148,7 @@ def test_a_prepared_run_mentions_sessions_that_held_nothing(
         "unlisted_sessions": 0,
         "empty_sessions": 1,
         "failed_metrics": 0,
+        "failed_session_metrics": 1,
         "store_root": "/data/di-store",
     }
     monkeypatch.setattr(pipeline, "run_config", lambda _config: summary)
@@ -154,3 +156,5 @@ def test_a_prepared_run_mentions_sessions_that_held_nothing(
     output = PIPELINE_KIND.prepare_run(_write_config(tmp_path), set_overrides=[])()
 
     assert "1 session(s) held no streams" in output.message
+    # A session-grain failure shows even when every stream metric passed.
+    assert "0 failed metric(s), 1 failed session metric(s)" in output.message

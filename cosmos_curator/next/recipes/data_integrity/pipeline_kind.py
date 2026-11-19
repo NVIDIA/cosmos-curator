@@ -36,7 +36,7 @@ def _run(config: DataIntegrityPipelineConfig) -> PipelineRunOutput:
     message = (
         f"data-integrity: run {summary['run_id']} committed {summary['streams']} stream(s) "
         f"from {summary['sessions']} session(s); {summary['unreadable']} unreadable, "
-        f"{summary['failed_metrics']} failed metric(s)"
+        f"{summary['failed_metrics']} failed metric(s), {summary['failed_session_metrics']} failed session metric(s)"
     )
     # Only mentioned when there are any, unlike the counts above, which an operator
     # reads on every run. The unreachable and unlisted counts have no such branch:

@@ -72,8 +72,12 @@ def apply_dotted_overrides(data: dict[str, Any], overrides: Sequence[str]) -> No
 
         target = data
         for key in path[:-1]:
-            child = target.setdefault(key, {})
-            if not isinstance(child, dict):
+            child = target.get(key)
+            if child is None:
+                # A null section, as a saved ``render`` writes one, takes an
+                # override the same way an omitted section does.
+                child = target[key] = {}
+            elif not isinstance(child, dict):
                 msg = f"--set path {raw_path!r} passes through non-object key {key!r}"
                 raise TypeError(msg)
             target = child
