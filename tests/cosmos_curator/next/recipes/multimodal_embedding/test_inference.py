@@ -405,7 +405,8 @@ def test_shared_media_outage_aborts_before_gpu(
 
 @pytest.mark.parametrize(
     ("inference_concurrency", "num_input_rows", "expected_ceiling"),
-    [("auto", 64, 64), ("auto", 1, 1), (8, 64, 8), (128, 64, 64)],
+    # One actor per batch of four camera videos, the default inference batch size.
+    [("auto", 64, 16), ("auto", 1, 1), (8, 64, 8), (128, 64, 16)],
 )
 @pytest.mark.parametrize(("media_concurrency", "decode_concurrency"), [("auto", "auto"), (2, 3)])
 def test_ray_mapping_separates_io_and_gpu_resources(
@@ -468,8 +469,9 @@ def test_ray_mapping_separates_io_and_gpu_resources(
     assert media["num_cpus"] == 0.25
     assert "num_gpus" not in media
     assert media["batch_size"] == 1
-    assert media["max_restarts"] == cpu["max_restarts"] == gpu["max_restarts"] == 5
-    assert media["max_task_retries"] == cpu["max_task_retries"] == gpu["max_task_retries"] == 5
+    for pool in (media, cpu, gpu):
+        assert "max_restarts" not in pool  # Ray Data's unlimited defaults are the restart policy.
+        assert "max_task_retries" not in pool
     assert media["compute"].max_size == (float("inf") if media_concurrency == "auto" else media_concurrency)
     assert "runtime_env" not in media
     assert media["compute"].max_tasks_in_flight_per_actor == 1

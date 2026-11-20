@@ -248,13 +248,14 @@ download actors when ready actors have spare capacity, allowing idle actors to s
 The callback targets only pools reserving `curator_io`. Both download and preparation scale
 without a fixed maximum derived from startup resources. `execution.media_concurrency` and
 `execution.decode_concurrency` default to `auto`; a positive integer caps the corresponding actor pool to limit
-storage traffic or preparation memory demand. The GPU pool ceiling is the pending row count for
-`inference_concurrency: auto`; an explicit limit is capped by that count. This uses datasource metadata rather than a
-Ray counting job or a startup GPU snapshot. Every actor accepts one in-flight task and executes one task at a time.
-GPU inference batches default to four episodes; operators can increase `execution.inference_batch_size` after checking
-memory use on their target GPU and resolution. These settings do not change the vector contract digest.
-This recipe's execution context uses a reachable actor scaling threshold of 1.0 and retains Ray's conservative
-maximum of one additional actor per scaling decision. Ray Data controls admission and backpressure within those limits.
+storage traffic or preparation memory demand. The GPU pool ceiling is one actor per `inference_batch_size` pending
+camera videos for `inference_concurrency: auto`; an explicit limit is capped by that count. This uses datasource
+metadata rather than a Ray counting job or a startup GPU snapshot. Every actor accepts one in-flight task and executes
+one task at a time. GPU inference batches default to four camera videos; operators can increase
+`execution.inference_batch_size` after checking memory use on their target GPU and resolution. These settings do not
+change the vector contract digest. This recipe's execution context uses the shared download autoscaling: a reachable
+actor scaling threshold of 1.0 and at most one additional actor per scaling decision. Ray Data controls admission and
+backpressure within those limits.
 
 This separation follows `ray-data.md`'s download admission guidance. Encoded MP4 bytes now cross the object store,
 which adds payload memory and transfer overhead compared with keeping an MP4 inside a combined actor. The declared
@@ -262,10 +263,11 @@ media size bounds each verified payload, and Ray backpressure regulates queued d
 measured; measure fetch time, decode/preprocessing time, episode throughput, and GPU utilization before claiming
 scaling performance.
 
-All three stages allow five restarts per actor and five retries per actor task, following the robot embedding and
-robot-action-caption recipes. Repeated worker crashes or node losses can exhaust these limits and fail the attempt;
-operators can relaunch using the existing staging checkpoints. This differs from multimodal-caption's unbounded
-worker recovery. These limits do not enable retries for ordinary Python exceptions from processor or model code.
+All three stages keep Ray Data's unlimited actor restarts and task retries, like every Next actor pool (see
+[actor pools](ray-data.md#actor-pools)), so an occasional worker crash or node loss does not fail the attempt. A crash
+that recurs on every retry fails it only through Ray Data's no-progress guard, once nothing else moves. Ordinary
+Python exceptions from processor or model code are not retried this way; they fail the attempt, and operators can
+relaunch using the existing staging checkpoints.
 
 Shared-reader object faults (including missing, empty, or oversized objects) produce terminal `media_object_error`
 rows. Exact-size and SHA-256 mismatches after a successful read retain their specific item codes; decode failures

@@ -14,8 +14,8 @@ caption columns on the rows it read. `model.variant` names a key in
 while the real vLLM construction decides runtime compatibility.
 
 The [shared vLLM transform](../../../cosmos_curator/next/inference/README.md)
-owns processor construction, batching, horizontal replication, and restart
-bounds. `datasource.py` and `inference.py` own staged-row identity and checkpoint
+owns processor construction, batching, horizontal replication, and the engine
+replica range. `datasource.py` and `inference.py` own staged-row identity and checkpoint
 composition. The recipe supplies engine settings, media memory budgets, and
 request/result hooks; it also owns the prompt, media binding, five output
 columns, publication policy, and recovery identity.
@@ -1766,10 +1766,10 @@ which carries this caveat beside the classification it qualifies.
 | Clip exceeds `max_clip_bytes` | row-local | no | `error` | no |
 | Transient storage 5xx or timeout | transport | yes, to `execution.media_attempts`, then at block level | none | yes, past the budget |
 | Unrecognized backend read failure | transport | as above | none | yes, past the budget |
-| Corrupt container, decode failure | execution, in the media preparation stage | Ray, bounded | none | yes, past the bound |
-| Per-request engine failure | **systemic by choice** | Ray, bounded | none | **yes** |
+| Corrupt container, decode failure | execution, in the media preparation stage | no; an exception ends the run | none | yes |
+| Per-request engine failure | **systemic by choice** | no | none | **yes** |
 | Empty generation | row-local | no | `error` | no |
-| Engine or prepare actor death | execution | Ray, bounded | none | yes, past the bound |
+| Engine or prepare actor death | execution | Ray restarts the actor and retries its task without limit | none | only if it recurs until Ray Data's no-progress guard fires |
 
 A clip URI no backend claims — an unsupported scheme, or a location a syscall
 refuses outright — is **row-local and terminal**. Nothing about one unusable URI
@@ -2415,8 +2415,8 @@ model reads the clip before the instruction text, and swapping the two changes t
 generated caption — which is why the digest stamps the list rather than a set.
 
 `inference_concurrency` survives as a cap because a cluster's GPU budget is
-genuinely an operator's decision. It is a *ceiling*, not a target:
-`_inference_concurrency` derives the ceiling from pending work
+genuinely an operator's decision. It is a *ceiling*, not a target: the shared
+`replica_range` in `next/inference/vllm.py` derives the ceiling from pending work
 (`ceil(pending_rows / batch_size)`, then clamped by the operator's cap if set) and
 uses the live GPU count only to size the *initial* request. A GPU snapshot taken
 before the pool starts is the wrong bound in both directions — on a cluster still
@@ -2697,20 +2697,18 @@ diagnosable from them alone, without reconstructing any of it from source.
   under a text-only configuration, where no stage carries a payload.
 - **The resolved engine pool bounds.** `Built vLLM transform for … with an engine
   pool floored at 32 replica(s) and capped at 4113, each on 1 GPU(s); the floor
-  pins 32 GPU(s) for the run's duration. Bounded restarts on stage(s) […]` Ray
-  Data never scales an actor pool
+  pins 32 GPU(s) for the run's duration.` Ray Data never scales an actor pool
   below `min_size`, so the floor is a reservation, not a starting point — and the
   GPU count it pins is the figure a cluster's idle-GPU reaper reports back. The
-  recipe states the same number one layer up, where it is derived: `Caption
-  inference will hold a floor of 32 replica(s) and scale to at most 4113, each on
-  1 GPU(s), for 131602 pending row(s) against the 32.0 GPU(s) Ray reports free
-  right now.` Both lines call element 0 a floor, because a run diagnosed from one
-  of them must not have to reconcile it against the other.
-- **What that floor cannot be told.** The floor line closes with `That GPU
-  reading is a snapshot of whichever nodes have registered so far, and this floor
-  is fixed for the run: nodes joining later let the pool scale toward its ceiling
-  but never raise the floor, so a floor taken from a partial cluster under-uses
-  the allocation until the run ends.` The exposure is real and structural: the
+  shared range states the same number one layer up, where it is derived: `vLLM
+  engine pool for 131602 row(s) in batches of 32: starting 32 replica(s) on the 32
+  GPU(s) Ray reports free now and scaling to at most 4113, each on 1 GPU(s).`
+  Both lines call element 0 the pool's start and floor, because a run diagnosed
+  from one of them must not have to reconcile it against the other.
+- **What that floor cannot be told.** The range line closes with `GPUs that
+  register later join as the pool grows, but never raise the floor.` A floor taken
+  from a partial cluster leaves the late GPUs idle until queued work grows the
+  pool into them. The exposure is real and structural: the
   Slurm supervisor releases the driver when the *first* worker registers, so a
   multi-node job can reach this derivation with one node in view. It is *stated*
   rather than *detected* because the driver cannot know what it is missing.
@@ -2740,9 +2738,9 @@ diagnosable from them alone, without reconstructing any of it from source.
   operator's own construction whatever a caller's arguments weigh. The only
   recipe-side lever in that condition is `max_restarts`, and setting it to zero
   trades a real recovery path for a quieter log — Ray Data's actor pool assumes
-  in-place restarts and recovers a dead worker no other way. The bound stays
-  finite and non-zero for that reason; see
-  [`ACTOR_RESTART_BOUNDS`](../../../cosmos_curator/next/core/ray_runtime.py).
+  in-place restarts and recovers a dead worker no other way. Every Next actor
+  pool keeps Ray Data's unlimited default for that reason; see
+  [actor pools](ray-data.md#actor-pools).
 
 ### What the run log says while the phase executes
 

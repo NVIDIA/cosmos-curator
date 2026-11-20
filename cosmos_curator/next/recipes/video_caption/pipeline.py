@@ -17,7 +17,6 @@ from functools import partial
 from loguru import logger
 
 from cosmos_curator.next.core.ray_runtime import (
-    configure_ray_data_eager_actor_autoscaling,
     configure_ray_data_progress,
     configure_ray_data_stability,
     curator_io_resources,
@@ -63,8 +62,6 @@ def caption_clips(processing: ProcessingScope, config: ResolvedVideoCaptionConfi
         build_terminal_row=partial(build_terminal_result_row, spec=spec, digest=digest),
         result_schema=processing.result_schema,
     )
-    # Model actors claim GPUs as they appear rather than one replica per decision.
-    configure_ray_data_eager_actor_autoscaling()
     clips = processing.read(READ_COLUMNS)
     processing.write(caption_rows(clips, request, execution, model_dir, max_rows=processing.selected_rows))
 

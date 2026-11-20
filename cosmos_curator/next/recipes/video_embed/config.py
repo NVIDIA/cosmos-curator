@@ -66,7 +66,16 @@ class ExecutionConfig(EnrichmentExecutionConfig):
     media_attempts: int = Field(default=3, ge=1, description="Attempts per clip download for transient storage faults.")
     inference_concurrency: Concurrency = Field(
         default="auto",
-        description="Maximum inference actors, or auto to follow live resources. Each actor reserves one GPU.",
+        description=(
+            "Maximum inference actors, or auto to grow with live GPUs up to one actor per batch of selected clips."
+        ),
+    )
+    inference_gpus: float = Field(
+        default=1.0,
+        gt=0,
+        le=1,
+        allow_inf_nan=False,
+        description="GPU share reserved by each inference actor; a fraction places several actors on one GPU.",
     )
     inference_batch_size: int = Field(
         default=16, ge=1, description="Clips per inference actor call, embedded together in one model call."

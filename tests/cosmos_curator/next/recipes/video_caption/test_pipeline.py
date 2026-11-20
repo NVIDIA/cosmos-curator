@@ -51,16 +51,16 @@ def test_plan_reserves_io_for_fetches_and_bounds_replicas_by_the_selection(
         built.append({"args": args, **kwargs})
         return Mock(return_value=plan)
 
-    eager = Mock()
+    autoscaling = Mock()
     monkeypatch.setattr(execution.ray.data, "read_datasource", read)
     monkeypatch.setattr(pipeline, "validate_model_directory", Mock(return_value=Path("/unused-model")))
-    monkeypatch.setattr(pipeline, "configure_ray_data_eager_actor_autoscaling", eager)
+    monkeypatch.setattr(inference, "configure_model_actor_autoscaling", autoscaling)
     monkeypatch.setattr(inference.ray, "available_resources", lambda: {"GPU": 2.0})
     monkeypatch.setattr(inference, "_build_llm_processor", build_processor)
     with checkpointed_processing(reconcile_and_select_attempt(enrichment_input)) as scope:
         pipeline.caption_clips(scope, config, caption_spec)
 
-    eager.assert_called_once_with()
+    autoscaling.assert_called_once_with(plan.context)
     (datasource,) = datasources
     assert datasource._schema.names == ["clip_id", "clip_uri", "clip_size_bytes", "fragment_id", "row_offset"]
     fixed_blocks, first_fetch = plan.mock_calls[:2]
@@ -78,8 +78,8 @@ def test_plan_reserves_io_for_fetches_and_bounds_replicas_by_the_selection(
     assert request.result_schema.equals(enrichment_input.bindings.spec.result_schema, check_metadata=True)
     (processor,) = built
     assert processor["args"][1:] == (Path("/unused-model"), ("clip_id",))
-    # Four selected clips bound the pool; two live GPUs seed it.
-    assert (processor["initial_inference_workers"], processor["inference_worker_ceiling"]) == (2, 4)
+    # Four selected clips fill one 32-clip batch, so one replica starts even with two live GPUs.
+    assert processor["concurrency"] == (1, 1)
 
 
 def test_ray_workers_reach_media_clips_and_staging(

@@ -261,7 +261,5 @@ def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig) -> ray.data.
         num_gpus=execution.gpus,
         memory=int(inference_memory_gib * 1024**3),
         max_concurrency=1,
-        max_restarts=-1,
-        max_task_retries=3,
         runtime_env=ray_data_gpu_runtime_env("default"),
     )

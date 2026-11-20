@@ -152,12 +152,13 @@ The shared reader balances fragment row ranges across Ray's read tasks. Ray merg
 block and sizes read tasks from the CPUs present when the plan starts. A strict repartition after the read therefore
 gives every download task `lance_read_batch_size` clips (default 128), independent of read parallelism, including the
 clips a resume leaves after checkpoint filtering. Download tasks reserve 0.25 CPUs; each inference actor
-reserves one CPU and one GPU. The plan retains Ray's default target block size. Model pools use Ray's default scale-up
-threshold and task prefetching, executing one call per actor at a time. This inference plan sets the utilization downscaling threshold
-to `0.0` for the inference pool: one idle GPU alongside a busy GPU no longer triggers model retirement. Fully idle pools
-can still shrink; resource-pressure downscaling and end-of-input cleanup remain enabled. This addresses repeated model loads
-at Ray's default `0.5` threshold. Pools start small and may grow with live resources, including late workers, unless
-explicitly capped. Reserve enough CPUs for the model pool, resume checkpoint filter, and transient
+reserves one CPU and `execution.inference_gpus` of a GPU (default 1). The plan retains Ray's default target block size.
+The plan uses the shared [model-pool autoscaling](ray-data.md#actor-pools), executing one call per actor at a time.
+Its 0.0 utilization downscaling threshold keeps one idle GPU alongside a busy GPU from retiring a model. Fully idle
+pools can still shrink; resource-pressure downscaling and end-of-input cleanup remain enabled. This addresses repeated
+model loads at Ray's default `0.5` threshold. The pool starts with one actor and grows with live resources, including
+late workers, up to one actor per inference batch of selected clips or the configured `inference_concurrency`.
+Reserve enough CPUs for the model pool, resume checkpoint filter, and transient
 reads/repartition/writes; a small local smoke cluster should provide at least six.
 Whole encoded clips must fit in worker memory, and decoder surfaces plus eight source-resolution frames and the
 inference batch must fit on a GPU. The default inference batch is 16 clips, configurable through

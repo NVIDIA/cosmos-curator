@@ -16,13 +16,15 @@
 """Shared Ray Data runtime configuration for Curator Next recipes.
 
 Progress, stability, and autoscaling settings affect the process-global
-``ray.data.DataContext`` and every dataset built afterward. ``ACTOR_RESTART_BOUNDS``
-bounds restarts for model actors. MediaFetch allows replay through worker loss. Scoped checkpoint
-ownership lives in ``ray_checkpoints``.
+``ray.data.DataContext`` and every dataset built afterward. Actor pools keep Ray
+Data's default restart policy, unlimited actor restarts and task retries, so
+recipes leave ``max_restarts`` and ``max_task_retries`` unset; the Ray Data design
+doc's actor-pool section explains why. Plan-scoped actor-pool sizing and
+autoscaling live in ``ray_autoscaling``, and scoped checkpoint ownership in
+``ray_checkpoints``.
 """
 
 import os
-import types
 from collections.abc import Mapping
 from typing import Any, Final
 
@@ -30,31 +32,6 @@ import ray
 from loguru import logger
 
 from cosmos_curator.core.utils import environment
-
-# Five restarts AFTER the initial actor - six lifetimes in total - and one task
-# retry per permitted lifetime. Ray Data's ActorPoolMapOperator defaults
-# ``max_restarts`` to -1 when a caller leaves it unset, which is an unbounded
-# loop: a deterministic failure (weights that do not fit the GPU, a corrupt
-# checkpoint) re-pays the whole model load forever while holding the allocation.
-# A bound turns that into a job failure an operator sees.
-#
-# Exported as ONE mapping because the two keys are one decision. Ray Data forces
-# ``max_task_retries`` to -1 whenever ``max_restarts`` is non-zero and that key
-# is absent, so bounding the restarts alone leaves a task retrying forever
-# against a pool with no replacements left to land on - a stage that neither
-# progresses nor raises while holding its whole reservation. Anything adding an
-# actor-backed stage with a finite restart budget spreads this mapping.
-#
-# ``max_restarts`` must stay NON-ZERO, and zero is not available as a way to
-# silence Ray's actor-restart warning about constructor arguments in the object
-# store (https://github.com/ray-project/ray/issues/53727). That warning fires on
-# every actor-backed Ray Data stage: the operator hands each worker its
-# serialized transformer and DataContext as object references, so the condition
-# is met whatever a caller's own constructor arguments weigh. Zero would remove
-# the warning by removing in-place restarts, which Ray Data's actor pool assumes
-# it has - the pool asserts a live actor is either alive or restarting, and
-# recovers a dead worker no other way.
-ACTOR_RESTART_BOUNDS: Final[Mapping[str, Any]] = types.MappingProxyType({"max_restarts": 5, "max_task_retries": 5})
 
 # Substring patterns matched against ``"ClassName: message"`` (via
 # ``ray._common.retry.format_exception``) to decide whether a map function
@@ -159,13 +136,14 @@ def configure_ray_data_stability(
 
 
 def configure_ray_data_eager_actor_autoscaling() -> None:
-    """Make expensive actor pools claim newly available resources promptly.
+    """Let actor pools that take one task per actor scale up, for every dataset built afterward.
 
-    Ray 2.58 defaults to a 1.75 utilization threshold and adds at most one actor
-    per autoscaling decision. That is intentionally conservative, but it
-    serializes much of the startup cost for model-loading GPU actors. A 1.0
-    threshold and an uncapped step let a saturated pool grow geometrically;
-    the operator's maximum size and Ray's resource budget still bound it.
+    Ray's default 1.75 utilization threshold is unreachable for a pool whose
+    actors accept one task at a time, because its utilization never exceeds 1.0.
+    This sets the process-global threshold to 1.0 and leaves the scale-up step
+    uncapped; the pool's maximum size and Ray's resource budget still bound it.
+    Plans whose actor pools load models use
+    ``ray_autoscaling.configure_model_actor_autoscaling`` on their own context instead.
     """
     ctx = ray.data.DataContext.get_current()
     ctx.autoscaling_config.actor_pool_util_upscaling_threshold = 1.0

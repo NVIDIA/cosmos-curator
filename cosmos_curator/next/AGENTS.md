@@ -166,6 +166,14 @@ actor memory, or Ray objects. Initialize model and process state for every worke
 For large downloads, follow the
 [`curator_io` concurrency guidance](../../docs/curator/design/ray-data.md#large-source-downloads-and-curator_io).
 
+Shared execution code hands a recipe values for its own Ray Data calls, such as a pool size, a context setting, or a
+runtime environment. It never wraps those calls or takes the recipe's function, so the plan stays readable in the
+recipe. Leave `max_restarts` and `max_task_retries` unset: Ray Data's unlimited defaults are the restart policy for
+every actor pool. Size a model pool with
+[`actor_pool_ceiling`](core/ray_autoscaling.py), or `replica_range` for vLLM, and call
+`configure_model_actor_autoscaling` on the plan's context unless the plan also holds a `MediaFetch` pool. See
+[actor pools](../../docs/curator/design/ray-data.md#actor-pools) for the reasons.
+
 To tune a checkpointed recipe, bound new work with `--set execution.max_fragments=K` or `execution.max_items=K`, run
 with `--json`, and read `phase_seconds`, the processed count, `errors`, and `processing_stats` in the
 [run summary](../../docs/curator/design/curator-next-checkpoint-recovery.md#run-summaries). Each rerun takes the next

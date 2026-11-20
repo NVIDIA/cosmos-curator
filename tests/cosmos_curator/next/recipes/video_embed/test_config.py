@@ -41,6 +41,9 @@ def test_model_variants(variant: str, dimension: int) -> None:
         "execution.inference_batch_size=0",
         "execution.inference_concurrency=0",
         "execution.inference_concurrency=false",
+        "execution.inference_gpus=0",
+        "execution.inference_gpus=1.5",
+        "execution.inference_gpus=.nan",
         "execution.publication_memory_gib=0",
         "execution.publication_memory_gib=-1",
         "execution.publication_memory_gib=.inf",
@@ -59,6 +62,15 @@ def test_invalid_config(override: str) -> None:
     """Reject unknown knobs, unsupported models, coercion, and unsafe path overlap."""
     with pytest.raises((ValueError, ValidationError)):
         ResolvedVideoEmbedConfig.resolve_data(PIPELINE_KIND.template_config(), overrides=[override])
+
+
+def test_inference_actors_can_share_a_gpu() -> None:
+    """A fractional GPU share packs several model actors onto one device."""
+    config = ResolvedVideoEmbedConfig.resolve_data(
+        PIPELINE_KIND.template_config(), overrides=["execution.inference_gpus=0.5"]
+    )
+
+    assert config.execution.inference_gpus == 0.5
 
 
 def test_template_and_lazy_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spec: ModelSpec) -> None:

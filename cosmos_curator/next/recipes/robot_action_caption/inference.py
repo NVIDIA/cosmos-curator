@@ -27,12 +27,13 @@ from ray.data import ActorPoolStrategy, SaveMode
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.models.registry import RegisteredModel
+from cosmos_curator.next.core.ray_autoscaling import configure_model_actor_autoscaling
 from cosmos_curator.next.core.ray_checkpoints import installed_checkpoint
-from cosmos_curator.next.core.ray_runtime import ACTOR_RESTART_BOUNDS
 from cosmos_curator.next.inference.vllm import (
     VllmProcessorConfig,
     VllmStageMemory,
     build_vllm_transform,
+    replica_range,
 )
 from cosmos_curator.next.recipes.robot_action_caption.config import (
     DEFAULT_MEDIA_FETCH_WORKERS,
@@ -585,6 +586,7 @@ def run_inference_phase(  # noqa: PLR0913 - a phase boundary; each input is inde
             # rebundles across source blocks and would erase that locality.
             strict=False,
         )
+        configure_model_actor_autoscaling(fetch_inputs.context)
         fetched = fetch_inputs.map_batches(
             ClipMediaFetch,
             fn_constructor_kwargs={
@@ -621,11 +623,6 @@ def run_inference_phase(  # noqa: PLR0913 - a phase boundary; each input is inde
             # this pool. That is the existing exposure, not a new one, and it
             # buys an occupancy figure whose denominator is real.
             compute=ActorPoolStrategy(min_size=1, max_size=media_capacity.placeable_actors),
-            # The recipe executor bounds only the stages it creates. This module
-            # must bound the media stage it adds, because an unbounded media actor loops
-            # forever on a permanently rejected credential. Spread whole because
-            # the two keys are one decision - see ``ACTOR_RESTART_BOUNDS``.
-            **ACTOR_RESTART_BOUNDS,
         )
         terminal = transform(fetched).map_batches(
             partial(
@@ -784,12 +781,12 @@ def processor_config(  # noqa: PLR0913 - phase-facing semantic and execution inp
         max_model_len=generation.max_model_len,
         tensor_parallel_size=execution.tensor_parallel_size,
         pipeline_parallel_size=execution.pipeline_parallel_size,
-        concurrency=_inference_concurrency(
-            pending_rows=pending_rows,
-            available_gpus=available_gpus,
-            configured=None if execution.inference_concurrency == "auto" else execution.inference_concurrency,
+        concurrency=replica_range(
+            execution.inference_concurrency,
+            rows=pending_rows,
             batch_size=execution.inference_batch_size,
             gpus_per_replica=execution.tensor_parallel_size * execution.pipeline_parallel_size,
+            available_gpus=available_gpus,
         ),
         batch_size=execution.inference_batch_size,
         max_concurrent_batches=execution.max_concurrent_batches,
@@ -832,65 +829,3 @@ def processor_config(  # noqa: PLR0913 - phase-facing semantic and execution inp
         "not halve it."
     )
     return resolved
-
-
-def _inference_concurrency(
-    *,
-    pending_rows: int,
-    available_gpus: float,
-    configured: int | None,
-    batch_size: int,
-    gpus_per_replica: int,
-) -> tuple[int, int]:
-    """Return ``(floor, ceiling)`` replicas for the engine pool.
-
-    Element 0 becomes Ray Data's ``min_size``: an absolute floor the pool is
-    never scaled below, so it reserves that many GPUs for the run's duration
-    whether or not work reaches them. Only the inputs-complete drain releases
-    them, at the end.
-
-    The ceiling is derived from PENDING WORK rather than from the GPUs Ray
-    reports, which on a large cluster would license more replicas than there is
-    work to fill. Ray scales the pool between the two bounds as blocks queue.
-
-    Args:
-        pending_rows: Rows this attempt owes.
-        available_gpus: GPUs Ray reports free at this instant.
-        configured: The operator's cap, or ``None`` for auto.
-        batch_size: Rows one replica receives in a Ray batch.
-        gpus_per_replica: GPUs reserved by each replica.
-
-    Returns:
-        ``(floor, ceiling)``, both at least one. Never zero: a pool of zero
-        stalls the plan rather than waiting for capacity.
-
-    """
-    ceiling = max(1, math.ceil(pending_rows / batch_size))
-    if configured is not None:
-        # The typed config already rejects a non-positive cap; this guard is for
-        # direct callers. min(ceiling, 0) would return a pool of zero, which
-        # stalls the plan rather than waiting for capacity.
-        if configured < 1:
-            msg = f"configured replica cap must be a positive integer, got {configured}"
-            raise ValueError(msg)
-        ceiling = min(ceiling, configured)
-    # The floor claims the visible GPUs up front rather than starting at one and
-    # letting the pool grow into the allocation, because neither half of that
-    # alternative works here. Ray Data adds about one replica per actor-
-    # construction round-trip, since actors pending construction count against
-    # the utilization it scales on and so throttle their own ramp; at minutes per
-    # engine load a low floor serialises those loads across the run's early
-    # hours. And a pool that later shrank
-    # would not hand anything back, since Slurm holds the allocation for the
-    # job's lifetime and a utilization-keyed idle-GPU reaper reads a released GPU
-    # exactly like a resident idle one.
-    floor = min(ceiling, max(1, int(max(0.0, available_gpus) // gpus_per_replica)))
-    logger.info(
-        f"Caption inference will hold a floor of {floor} replica(s) and scale to at most {ceiling}, "
-        f"each on {gpus_per_replica} GPU(s), for {pending_rows} pending row(s) against the "
-        f"{available_gpus} GPU(s) Ray reports free right now. That GPU reading is a snapshot of "
-        f"whichever nodes have registered so far, and this floor is fixed for the run: nodes joining "
-        f"later let the pool scale toward its ceiling but never raise the floor, so a floor taken from "
-        f"a partial cluster under-uses the allocation until the run ends."
-    )
-    return floor, ceiling

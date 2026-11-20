@@ -32,7 +32,7 @@ from ray.data.datasource import Datasource, ReadTask
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import PixiRuntimeEnv, ray_data_gpu_runtime_env
-from cosmos_curator.next.core.ray_autoscaling import configure_download_actor_autoscaling
+from cosmos_curator.next.core.ray_autoscaling import actor_pool_ceiling, configure_download_actor_autoscaling
 from cosmos_curator.next.core.ray_checkpoints import installed_checkpoint
 from cosmos_curator.next.legacy.caption_fragment_recovery.lance_state import CaptionAttempt
 from cosmos_curator.next.legacy.caption_fragment_recovery.workspace import CaptionWorkspace, record_phase_a_completion
@@ -421,9 +421,6 @@ def map_video_embeddings(
         num_cpus=0.25,
         max_concurrency=1,
         resources={environment.CURATOR_IO_RESOURCE_NAME: 1.0},
-        # Bound worker-crash recovery; Ray Data otherwise defaults both limits to unlimited.
-        max_restarts=5,
-        max_task_retries=5,
     )
     prepared = downloaded.map_batches(
         VideoPreparationActor,
@@ -443,12 +440,13 @@ def map_video_embeddings(
         num_cpus=config.execution.decode_cpus,
         memory=int(config.execution.decode_memory_gib * 1024**3),
         max_concurrency=1,
-        max_restarts=5,
-        max_task_retries=5,
     )
     # Pending work bounds the pool while allowing workers that join later to contribute.
-    configured = config.execution.inference_concurrency
-    actor_ceiling = num_input_rows if configured == "auto" else min(configured, num_input_rows)
+    actor_ceiling = actor_pool_ceiling(
+        config.execution.inference_concurrency,
+        rows=num_input_rows,
+        batch_size=config.execution.inference_batch_size,
+    )
     return prepared.map_batches(
         VideoEmbeddingBatchActor,
         fn_constructor_kwargs={
@@ -464,8 +462,6 @@ def map_video_embeddings(
         num_cpus=config.execution.inference_cpus,
         num_gpus=config.execution.inference_gpus,
         max_concurrency=1,
-        max_restarts=5,
-        max_task_retries=5,
     )
 
 

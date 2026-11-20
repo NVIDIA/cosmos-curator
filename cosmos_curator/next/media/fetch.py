@@ -69,10 +69,6 @@ class MediaFetch(ConfigSection):
             ),
             num_cpus=0.25,
             resources={environment.CURATOR_IO_RESOURCE_NAME: 1.0},
-            # Ray can exhaust finite task retries on ActorUnavailableError while a lost
-            # node is still being detected. Reads can replay once a worker rejoins.
-            max_restarts=-1,
-            max_task_retries=-1,
         )
 
 

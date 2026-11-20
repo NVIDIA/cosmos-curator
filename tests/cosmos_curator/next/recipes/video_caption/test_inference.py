@@ -63,7 +63,7 @@ class _RecordedTransform:
 def recorded_transforms(monkeypatch: pytest.MonkeyPatch) -> list[_RecordedTransform]:
     """Intercept the shared builder so tests assert what this recipe decides.
 
-    Processor construction, the compatibility shim, restart bounds, and exact
+    Processor construction, the compatibility shim, the replica range, and exact
     batching belong to the shared builder and are tested in ``next/inference``.
     """
     recorded: list[_RecordedTransform] = []
@@ -385,8 +385,7 @@ def test_llm_processor_configures_the_shared_transform(
         config.execution,
         caption_spec.runtime_model_dir,
         ("clip_id",),
-        initial_inference_workers=3,
-        inference_worker_ceiling=4,
+        concurrency=(3, 4),
     )
 
     (recorded,) = recorded_transforms
@@ -453,8 +452,7 @@ def test_llm_processor_applies_model_runtime_bindings(
         caption_spec.runtime_model_dir,
         ("clip_id",),
         inference_bindings=bindings,
-        initial_inference_workers=1,
-        inference_worker_ceiling=1,
+        concurrency=(1, 1),
     )
 
     (recorded,) = recorded_transforms
@@ -520,8 +518,7 @@ def test_llm_processor_max_model_len_resolution(
         caption_spec.runtime_model_dir,
         ("clip_id",),
         inference_bindings=CaptionInferenceBindings(engine_kwargs=binding_engine_kwargs),
-        initial_inference_workers=1,
-        inference_worker_ceiling=1,
+        concurrency=(1, 1),
     )
 
     (recorded,) = recorded_transforms
@@ -558,8 +555,7 @@ def test_llm_processor_deep_copies_model_engine_kwargs(
             caption_spec.runtime_model_dir,
             ("clip_id",),
             inference_bindings=bindings,
-            initial_inference_workers=1,
-            inference_worker_ceiling=1,
+            concurrency=(1, 1),
         )
 
     first, second = (recorded.config for recorded in recorded_transforms)
@@ -609,8 +605,7 @@ def test_llm_processor_rejects_model_overrides_of_shared_engine_settings(
             caption_spec.runtime_model_dir,
             ("clip_id",),
             inference_bindings=bindings,
-            initial_inference_workers=1,
-            inference_worker_ceiling=1,
+            concurrency=(1, 1),
         )
 
 
@@ -638,54 +633,8 @@ def test_llm_processor_rejects_model_override_of_shared_preparation_setting(
             caption_spec.runtime_model_dir,
             ("clip_id",),
             inference_bindings=CaptionInferenceBindings(prepare_model_config_kwargs={"media_io_kwargs": {}}),
-            initial_inference_workers=1,
-            inference_worker_ceiling=1,
+            concurrency=(1, 1),
         )
-
-
-@pytest.mark.parametrize(
-    ("configured", "num_input_rows", "expected"),
-    [("auto", 12, 12), (3, 12, 3), (20, 12, 12)],
-)
-def test_inference_worker_ceiling_is_work_bounded(
-    tmp_path: Path,
-    configured: str | int,
-    num_input_rows: int,
-    expected: int,
-) -> None:
-    """The actor ceiling follows work and an optional user cap, not current cluster size."""
-    config = ResolvedVideoCaptionConfig.resolve_data(
-        {
-            "schema_version": 1,
-            "kind": "video-caption",
-            "input": {"media_root": str(tmp_path / "media")},
-            "model": {"variant": "qwen3_8_27b_fp8"},
-            "execution": {"inference_concurrency": configured},
-        }
-    )
-
-    assert inference._resolve_inference_worker_ceiling(config.execution, num_input_rows) == expected
-
-
-@pytest.mark.parametrize(
-    ("available_gpus", "gpus_per_replica", "worker_ceiling", "expected"),
-    [(0.0, 1, 12, 1), (4.0, 1, 12, 4), (8.0, 4, 12, 2), (16.0, 1, 3, 3)],
-)
-def test_initial_inference_workers_seed_live_gpus_without_capping_growth(
-    available_gpus: float,
-    gpus_per_replica: int,
-    worker_ceiling: int,
-    expected: int,
-) -> None:
-    """The eager floor follows current capacity while the independent work ceiling remains authoritative."""
-    assert (
-        inference._resolve_initial_inference_workers(
-            available_gpus=available_gpus,
-            gpus_per_replica=gpus_per_replica,
-            worker_ceiling=worker_ceiling,
-        )
-        == expected
-    )
 
 
 def test_postprocess_keeps_only_small_identity_and_token_values() -> None:

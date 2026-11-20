@@ -2,8 +2,8 @@
 
 Use `VllmProcessorConfig` and `build_vllm_transform` from
 [`vllm.py`](vllm.py) for a recipe's Ray Data vLLM processing step. The builder
-owns processor construction, the pinned Ray/vLLM compatibility adapter, bounded
-actor retries, and optional exact batches at the engine boundary.
+owns processor construction, the pinned Ray/vLLM compatibility adapter, the
+engine replica range, and optional exact batches at the engine boundary.
 
 Recipes own media fetching, model and prompt semantics, request/result hooks,
 checkpoint identity, and publication. The transform is a normal
@@ -15,16 +15,25 @@ Inside a recipe's processing function, configure the transform from its resolved
 settings and apply it to the prepared rows:
 
 ```python
+from cosmos_curator.next.core.ray_autoscaling import configure_model_actor_autoscaling
 from cosmos_curator.next.inference.vllm import (
     VllmProcessorConfig,
     VllmStageMemory,
     build_vllm_transform,
+    replica_range,
 )
 
+configure_model_actor_autoscaling(prepared_rows.context)
 processor_config = VllmProcessorConfig(
     model=str(model_dir),
     max_model_len=generation.max_model_len,
-    concurrency=(initial_replicas, replica_ceiling),
+    concurrency=replica_range(
+        execution.inference_concurrency,
+        rows=processing.selected_rows,
+        batch_size=execution.inference_batch_size,
+        gpus_per_replica=execution.tensor_parallel_size * execution.pipeline_parallel_size,
+        available_gpus=float(ray.available_resources().get("GPU", 0.0)),
+    ),
     batch_size=execution.inference_batch_size,
     max_concurrent_batches=execution.max_concurrent_batches,
     prepare_multimodal=True,
@@ -54,9 +63,10 @@ their cumulative timing periodically.
 An upstream item failure can set `__inference_error__` to bypass inference. Ray
 also bypasses `postprocess` for those rows, so recipes must preserve their IDs and
 produce compatible success/error column sets before final canonicalization.
-Engine and preparation failures raise. Every processor actor stage receives
-finite restart and task-retry bounds; recipes own the checkpoint boundary that
-lets a later attempt reuse completed work.
+Engine and preparation failures raise. Processor actor stages keep Ray Data's
+unlimited restarts, so replicas come back after worker loss or a fatal engine
+error; recipes own the checkpoint boundary that lets a later attempt reuse
+completed work.
 
 ## Configuration boundaries
 
@@ -75,9 +85,14 @@ lets a later attempt reuse completed work.
 - `chat_template_kwargs` defaults to an empty mapping. Thinking policy,
   assistant prefills, sampling, and frame policy belong to the recipe/model
   contract. The shared builder imports no recipe defaults.
-- `concurrency` is `(floor, ceiling)` for Ray's actor pools. TP and PP determine
-  the GPU width of one replica. Ray owns replication; engine-side
-  `data_parallel_size` is rejected.
+- `concurrency` is `(floor, ceiling)` for Ray's actor pools. Derive it with
+  `replica_range`: the ceiling allows one replica per batch of the plan's rows,
+  lowered by a configured cap, and the floor starts every replica the GPUs free
+  at build time can hold. TP and PP determine the GPU width of one replica. Ray
+  owns replication; engine-side `data_parallel_size` is rejected.
+- Call `configure_model_actor_autoscaling` on the plan's dataset context before
+  building the transform. It lets the pool claim GPUs as workers join and keeps
+  loaded replicas while work is in flight.
 - `exact_batches=True` inserts a strict streaming repartition immediately before
   vLLM. All non-final input blocks then contain `batch_size` rows. The default
   uses Ray's ordinary batching. This controls Ray input batches, not vLLM's

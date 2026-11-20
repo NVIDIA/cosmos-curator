@@ -98,8 +98,8 @@ class VideoCaptionExecutionConfig(EnrichmentExecutionConfig):
     inference_concurrency: Concurrency = Field(
         default="auto",
         description=(
-            "Maximum vLLM replicas, or auto to let Ray scale with pending work and live GPU resources: one replica "
-            "per live GPU at the default tensor and pipeline parallel sizes of 1."
+            "Maximum vLLM replicas, or auto. The pool starts with the replicas the GPUs free at startup can hold, "
+            "grows as GPUs join, and never exceeds one replica per inference batch of selected clips."
         ),
     )
     inference_batch_size: int = Field(

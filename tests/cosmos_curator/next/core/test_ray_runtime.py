@@ -3,6 +3,7 @@
 
 """Tests that Curator Next owns its Ray Data runtime configuration."""
 
+import ast
 import pathlib
 import subprocess
 import sys
@@ -13,6 +14,8 @@ from unittest.mock import Mock
 
 import pytest
 from ray._common.retry import format_exception, matches_error
+from ray.data._internal.execution.operators.actor_pool_map_operator import ActorPoolMapOperator
+from ray.data.context import DataContext
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.next.core import ray_runtime
@@ -139,21 +142,58 @@ def test_eager_actor_autoscaling_removes_conservative_growth_limits(monkeypatch:
     assert autoscaling_config.actor_pool_max_upscaling_delta is None
 
 
-def test_the_actor_restart_bounds_are_finite_and_non_zero() -> None:
-    """Both bounds are pinned to literals, because every other assertion is self-comparing.
+def test_ray_data_actor_pools_default_to_unlimited_restarts() -> None:
+    """Next's restart policy is Ray Data's default, so an upgrade that changes the default must fail here.
 
-    The tests that check the bounds reach a stage read the expected pair from
-    ``ACTOR_RESTART_BOUNDS`` itself, so widening the constant to Ray Data's own
-    unbounded defaults leaves them green while restoring the infinite restart
-    loop the constant exists to prevent. Literals are what turn that widening
-    red.
-
-    The lower bound matters as much as the upper one. Zero is what a reader
-    reaching for Ray's actor-restart warning about object-store constructor
-    arguments would try, and it silences that warning by disabling the in-place
-    restarts Ray Data's actor pool has no alternative to.
+    Every actor pool relies on unlimited restarts and task retries to wait out
+    worker loss and periods with no workers; a finite task-retry budget can expire
+    while Ray is still detecting a lost node.
     """
-    assert dict(ray_runtime.ACTOR_RESTART_BOUNDS) == {"max_restarts": 5, "max_task_retries": 5}
+    defaults = ActorPoolMapOperator._apply_default_remote_args({}, DataContext())
+
+    assert defaults["max_restarts"] == -1
+    assert defaults["max_task_retries"] == -1
+
+
+def _restart_overrides(root: pathlib.Path) -> list[str]:
+    """Return ``path:line`` for each ``max_restarts`` or ``max_task_retries`` keyword or mapping key under ``root``."""
+    overrides = []
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.keyword) and node.arg is not None:
+                names.append(node.arg)
+            elif isinstance(node, ast.Dict):
+                names.extend(key.value for key in node.keys if isinstance(key, ast.Constant))
+            overrides.extend(
+                f"{path.relative_to(root)}:{node.lineno}"
+                for name in names
+                if name in {"max_restarts", "max_task_retries"}
+            )
+    return overrides
+
+
+@pytest.mark.parametrize("package", ["next", "licensed"])
+def test_curator_recipes_leave_actor_restarts_at_ray_defaults(repo_root: pathlib.Path, package: str) -> None:
+    """No Curator Next module or licensed recipe overrides the restart policy, as a keyword or a mapping key."""
+    root = repo_root / "cosmos_curator" / package
+    if not root.is_dir():
+        pytest.skip(f"cosmos_curator/{package} is not in this checkout")
+
+    assert _restart_overrides(root) == []
+
+
+def test_ray_llm_stages_leave_actor_restarts_at_ray_defaults() -> None:
+    """Ray LLM's batch stages set no restart arguments, so its engine stage restarts on Ray Data's defaults.
+
+    The engine stage exits its actor on a fatal engine error and relies on a
+    restart to retry the request; a Ray release that starts bounding restarts in
+    these stages fails here.
+    """
+    import ray.llm._internal.batch as ray_llm_batch  # noqa: PLC0415 -- the pinned package under inspection
+
+    assert _restart_overrides(pathlib.Path(ray_llm_batch.__file__).parent) == []
 
 
 def test_recipes_do_not_reach_into_the_deprecated_ray_data_package(repo_root: pathlib.Path) -> None:

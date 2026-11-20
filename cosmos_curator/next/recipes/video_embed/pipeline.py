@@ -11,7 +11,7 @@ from loguru import logger
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
-from cosmos_curator.next.core.config import Concurrency
+from cosmos_curator.next.core.ray_autoscaling import actor_pool_ceiling, configure_model_actor_autoscaling
 from cosmos_curator.next.core.ray_runtime import (
     configure_ray_data_progress,
     configure_ray_data_stability,
@@ -34,16 +34,6 @@ from cosmos_curator.next.recipes.video_embed.processing import (
 )
 
 
-def _actor_pool(concurrency: Concurrency) -> ray.data.ActorPoolStrategy:
-    # Ray's default task prefetching lets serial model actors reach its
-    # autoscaling threshold without lowering that threshold for the whole plan.
-    return ray.data.ActorPoolStrategy(
-        min_size=1,
-        max_size=None if concurrency == "auto" else concurrency,
-        max_concurrent_calls_per_actor=1,
-    )
-
-
 def start_ray(bindings: EnrichmentBindings, config: ResolvedVideoEmbedConfig) -> None:
     """Start Ray with IO slots and the storage environment for media, clips, and staging."""
     ensure_ray_initialized(
@@ -64,8 +54,7 @@ def embed_clips(processing: ProcessingScope, config: ResolvedVideoEmbedConfig, s
     clips = processing.read(READ_COLUMNS).repartition(
         target_num_rows_per_block=execution.lance_read_batch_size, strict=True
     )
-    # Keep loaded actors while their pool has work in flight between download bursts.
-    clips.context.autoscaling_config.actor_pool_util_downscaling_threshold = 0.0
+    configure_model_actor_autoscaling(clips.context)
     downloaded = clips.map(
         download_clip,
         fn_kwargs={"storage_profile": execution.storage_profile, "max_attempts": execution.media_attempts},
@@ -78,9 +67,17 @@ def embed_clips(processing: ProcessingScope, config: ResolvedVideoEmbedConfig, s
         fn_constructor_kwargs={"spec": spec, "model_dir": model_dir, "result_schema": processing.result_schema},
         batch_format="pyarrow",
         batch_size=execution.inference_batch_size,
-        compute=_actor_pool(execution.inference_concurrency),
+        compute=ray.data.ActorPoolStrategy(
+            min_size=1,
+            max_size=actor_pool_ceiling(
+                execution.inference_concurrency,
+                rows=processing.selected_rows,
+                batch_size=execution.inference_batch_size,
+            ),
+            max_concurrent_calls_per_actor=1,
+        ),
         num_cpus=1,
-        num_gpus=1,
+        num_gpus=execution.inference_gpus,
         runtime_env=ray_data_gpu_runtime_env("legacy-transformers"),
     )
     processing.write(inferred)

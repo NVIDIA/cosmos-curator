@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the shared vLLM config, stage memory, restart bounds, and exact-batch replay.
+"""Tests for the shared vLLM config, stage memory, replica range, and exact-batch replay.
 
-The restart-bound tests run against a local stub processor rather than a real
-one: ``build_processor`` calls ``ray.init`` and downloads tokenizer files, so
-building a real processor needs a live cluster and a network. The stub
-reproduces the only surface the injection touches -- stage names and each
-stage's ``map_batches`` kwargs.
+Tests that build a transform run against a local stub processor rather than a
+real one: ``build_processor`` calls ``ray.init`` and downloads tokenizer files,
+so building a real processor needs a live cluster and a network. The stub
+reproduces stage names and each stage's ``map_batches`` kwargs.
 """
 
 import collections
@@ -30,6 +29,7 @@ from cosmos_curator.next.inference.vllm import (
     VllmProcessorConfig,
     VllmStageMemory,
     build_vllm_transform,
+    replica_range,
 )
 
 # Any valid pair; tests that size reservations derive their own.
@@ -43,30 +43,9 @@ class _StubStage:
     map_batches_kwargs: dict[str, Any]
 
 
-class _WriteResistantStage:
-    """Stage that silently drops a kwargs assignment.
-
-    Stands in for the failure the build-time assertion exists to catch: a stage
-    whose scheduling knobs cannot be re-configured, which would make the
-    injection loop a no-op discovered only as an unbounded restart loop.
-    """
-
-    def __init__(self, map_batches_kwargs: dict[str, Any]) -> None:
-        self._kwargs = map_batches_kwargs
-
-    @property
-    def map_batches_kwargs(self) -> dict[str, Any]:
-        """Return the stage's scheduling knobs."""
-        return self._kwargs
-
-    @map_batches_kwargs.setter
-    def map_batches_kwargs(self, value: dict[str, Any]) -> None:
-        """Drop the assignment."""
-
-
 @attrs.define
 class _StubProcessor:
-    """Minimal stand-in exposing the two accessors the injection relies on."""
+    """Minimal stand-in exposing the processor's two stage accessors."""
 
     stages: dict[str, Any]
 
@@ -728,83 +707,65 @@ def test_build_hands_the_replica_range_to_the_engine_pool_unchanged(
     assert captured[0]["concurrency"] == (3, 7)
 
 
-def test_actor_pool_strategy_compute_is_recognized_as_actor_backed() -> None:
-    """The pinned processor expresses its pool as an ActorPoolStrategy."""
-    assert engine._is_actor_backed({"compute": ActorPoolStrategy(size=2)})
-
-
-def test_bare_concurrency_is_recognized_as_actor_backed() -> None:
-    """A class-shaped UDF with only a concurrency knob still runs on actors."""
-    assert engine._is_actor_backed({"concurrency": 1})
-
-
-def test_kwargs_without_a_pool_signal_are_not_actor_backed() -> None:
-    """A task-backed stage has no actor restarts to bound."""
-    assert not engine._is_actor_backed({"batch_size": 8})
-
-
-def test_restart_bound_applies_to_every_actor_backed_stage() -> None:
-    """A bound covering only the engine leaves the stage that dies unbounded."""
-    processor = _StubProcessor(
-        {
-            "PrepareMultimodalStage": _StubStage({"compute": ActorPoolStrategy(size=1)}),
-            "vLLMEngineStage": _StubStage({"compute": ActorPoolStrategy(size=1)}),
-        }
+@pytest.mark.parametrize(
+    ("concurrency", "rows", "available_gpus", "gpus_per_replica", "expected"),
+    [
+        ("auto", 64_000, 8.0, 1, (8, 2_000)),  # Start on the free GPUs; grow toward one replica per batch.
+        ("auto", 64_000, 0.0, 1, (1, 2_000)),  # A cluster still starting reads near zero GPUs.
+        ("auto", 64, 8.0, 1, (2, 2)),  # A small run starts only the replicas it has batches for.
+        ("auto", 0, 8.0, 1, (1, 1)),  # Never a pool of zero.
+        ("auto", 64_000, 8.0, 2, (4, 2_000)),  # Each replica takes TP x PP GPUs.
+        ("auto", 64_000, 7.5, 2, (3, 2_000)),  # A partial replica's GPUs do not count.
+        (3, 64_000, 8.0, 1, (3, 3)),  # A configured cap bounds both ends.
+    ],
+)
+def test_replica_range_starts_on_free_gpus_and_caps_at_the_work(
+    concurrency: int | str,
+    rows: int,
+    available_gpus: float,
+    gpus_per_replica: int,
+    expected: tuple[int, int],
+) -> None:
+    """The ceiling comes from the work and the floor from the GPUs free when the plan is built."""
+    assert (
+        replica_range(
+            concurrency,  # type: ignore[arg-type]
+            rows=rows,
+            batch_size=32,
+            gpus_per_replica=gpus_per_replica,
+            available_gpus=available_gpus,
+        )
+        == expected
     )
 
-    bounded = engine._apply_restart_bounds(processor)
 
-    assert bounded == ("PrepareMultimodalStage", "vLLMEngineStage")
-    for name in bounded:
-        kwargs = processor.get_stage_by_name(name).map_batches_kwargs
-        assert kwargs["max_restarts"] == 5
-        assert kwargs["max_task_retries"] == 5
+def test_replica_range_is_a_valid_processor_concurrency(make_config: Callable[..., VllmProcessorConfig]) -> None:
+    """The range feeds VllmProcessorConfig unchanged, including when the work is smaller than the GPUs."""
+    concurrency = replica_range("auto", rows=1, batch_size=32, gpus_per_replica=1, available_gpus=64.0)
 
-
-def test_restart_bound_preserves_the_stage_scheduling_kwargs() -> None:
-    """Injecting a bound must not drop the resource knobs the stage already had."""
-    processor = _StubProcessor({"vLLMEngineStage": _StubStage({"concurrency": 1, "num_gpus": 1, "batch_size": 32})})
-
-    engine._apply_restart_bounds(processor)
-
-    kwargs = processor.get_stage_by_name("vLLMEngineStage").map_batches_kwargs
-    assert kwargs["num_gpus"] == 1
-    assert kwargs["batch_size"] == 32
+    assert make_config(concurrency=concurrency).concurrency == (1, 1)
 
 
-def test_restart_bound_leaves_a_task_backed_stage_alone() -> None:
-    """A stage with no actor pool is reported as unbounded by neither list."""
-    processor = _StubProcessor(
-        {
-            "TaskStage": _StubStage({"batch_size": 8}),
-            "vLLMEngineStage": _StubStage({"concurrency": 1}),
-        }
-    )
-
-    assert engine._apply_restart_bounds(processor) == ("vLLMEngineStage",)
-    assert "max_restarts" not in processor.get_stage_by_name("TaskStage").map_batches_kwargs
-
-
-def test_restart_bound_rejects_a_stage_that_ignores_the_assignment() -> None:
-    """Break the injection mechanism and the build must refuse, not proceed."""
-    processor = _StubProcessor({"vLLMEngineStage": _WriteResistantStage({"concurrency": 1})})
-
-    with pytest.raises(ValueError, match="did not accept a restart bound"):
-        engine._apply_restart_bounds(processor)
-
-
-def test_restart_bound_rejects_a_processor_with_no_actor_backed_stage() -> None:
-    """An injection that could not match any stage is a stale layout, not a pass."""
-    processor = _StubProcessor({"TaskStage": _StubStage({"batch_size": 8})})
-
-    with pytest.raises(ValueError, match="no actor-backed stage found"):
-        engine._apply_restart_bounds(processor)
-
-
-def test_restart_bound_rejects_an_empty_stage_list() -> None:
-    """A renamed accessor surfaces here as a processor that exposes no stages."""
-    with pytest.raises(ValueError, match="no actor-backed stage found"):
-        engine._apply_restart_bounds(_StubProcessor({}))
+@pytest.mark.parametrize(
+    ("concurrency", "gpus_per_replica", "error", "message"),
+    [
+        (0, 1, ValueError, "concurrency must be a positive actor count or auto"),
+        ("auto", 0, ValueError, "gpus_per_replica must be at least 1"),
+        ("auto", 1.5, TypeError, "gpus_per_replica must be an int"),
+    ],
+)
+def test_replica_range_rejects_invalid_inputs(
+    concurrency: object, gpus_per_replica: object, error: type[Exception], message: str
+) -> None:
+    """A pool of zero, or a fractional replica width, would stall the plan or misplace replicas."""
+    with pytest.raises(error, match=message):
+        replica_range(
+            concurrency,  # type: ignore[arg-type]
+            rows=64,
+            batch_size=32,
+            gpus_per_replica=gpus_per_replica,  # type: ignore[arg-type]
+            available_gpus=8.0,
+        )
 
 
 class _ReplayStage:
@@ -873,13 +834,13 @@ def test_exact_batches_replay_rays_processor_call_with_one_repartition() -> None
     a Ray upgrade that changes how the processor builds its plan -- as 2.60 did
     by moving to ``map_batches_internal`` -- fails here instead of leaving the
     exact-batch recipes on a different code path from every other processor. The
-    stage kwargs carry remote arguments such as a restart bound, which are what
-    the public ``map_batches`` would route through its deprecated path.
+    stage kwargs carry remote arguments such as ``max_concurrency``, which the
+    public ``map_batches`` would route through its deprecated path.
     """
     engine_fn = object()
     processor = _ReplayProcessor(
         {
-            "ChatTemplateStage": _ReplayStage(object(), compute=ActorPoolStrategy(size=1), max_restarts=5),
+            "ChatTemplateStage": _ReplayStage(object(), compute=ActorPoolStrategy(size=1), num_cpus=1),
             "vLLMEngineStage": _ReplayStage(engine_fn, compute=ActorPoolStrategy(size=1), max_concurrency=8),
             "DetokenizeStage": _ReplayStage(object(), compute=ActorPoolStrategy(size=1)),
         },

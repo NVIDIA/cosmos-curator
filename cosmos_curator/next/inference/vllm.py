@@ -4,8 +4,8 @@
 """Build a shared Ray Data vLLM transform from recipe-owned configuration and row hooks.
 
 Recipes supply model settings, stage memory, and request/result hooks. This
-module constructs the processor, installs the pinned Ray/vLLM compatibility
-adapter, and bounds actor restarts. Exact engine batches are an explicit option.
+module sizes the engine pool, constructs the processor, and installs the pinned
+Ray/vLLM compatibility adapter. Exact engine batches are an explicit option.
 Media fetching, result semantics, checkpointing, and publication stay in recipes.
 
 ::
@@ -16,9 +16,6 @@ Media fetching, result semantics, checkpointing, and publication stay in recipes
   build_vllm_transform(config, preprocess, postprocess)
         |
         +--> vLLMEngineProcessorConfig --> build_processor
-        |                                       |
-        |                                       v
-        +--> _apply_restart_bounds(processor) --> every actor stage bounded
                                                 |
                                                 v
                                        Callable[[Dataset], Dataset]
@@ -29,13 +26,14 @@ import math
 import time
 from collections.abc import Callable, Mapping
 from functools import wraps
-from typing import Any, Final, Protocol, Self
+from typing import Any, Final, Self
 
 import attrs
 from loguru import logger
-from ray.data import ActorPoolStrategy, Dataset
+from ray.data import Dataset
 
-from cosmos_curator.next.core.ray_runtime import ACTOR_RESTART_BOUNDS
+from cosmos_curator.next.core.config import Concurrency
+from cosmos_curator.next.core.ray_autoscaling import actor_pool_ceiling
 
 # Ray Data owns horizontal replication through ``concurrency``. Letting engine
 # data parallelism fan out beside it puts two schedulers on the same GPUs.
@@ -192,36 +190,6 @@ def _validate_concurrency(_instance: object, attribute: "attrs.Attribute[Any]", 
         raise ValueError(msg)
 
 
-class _ProcessorStage(Protocol):
-    """One stage of a processor, seen only through its Ray scheduling knobs.
-
-    Structural stand-in for the ``StatefulStage`` model that
-    ``ray.data.llm.Processor.get_stage_by_name`` returns, as pinned at Ray
-    2.60.0. Ray keeps that class internal to
-    ``ray.llm._internal.batch.stages.base``, so re-verify this shape on an
-    upgrade rather than trusting it to have survived.
-    """
-
-    map_batches_kwargs: dict[str, Any]
-
-
-class _StagedProcessor(Protocol):
-    """A processor whose stages can be enumerated and re-configured by name.
-
-    Structural stand-in for ``ray.data.llm.Processor`` as pinned at Ray 2.60.0.
-    Declared rather than imported so this module costs nothing to import; both
-    accessors are public there, so re-verify them on an upgrade.
-    """
-
-    def list_stage_names(self) -> list[str]:
-        """Return the stage names in execution order."""
-        ...
-
-    def get_stage_by_name(self, name: str) -> _ProcessorStage:
-        """Return one stage by name."""
-        ...
-
-
 @attrs.frozen
 class VllmStageMemory:
     """Per-actor heap reservations, in bytes, for the CPU stages that hold decoded media.
@@ -312,9 +280,10 @@ class VllmProcessorConfig:
             replica.
         concurrency: Engine replicas Ray Data may run, as ``(floor, ceiling)``:
             Ray starts at ``floor`` and autoscales up to ``ceiling``, so a
-            cluster that gains capacity mid-run can still be used. Pass equal
-            values to pin the pool to a fixed size. CPU stages inherit these
-            bounds from the processor as well.
+            cluster that gains capacity mid-run can still be used. Recipes
+            derive it with ``replica_range``. Pass equal values to pin the pool
+            to a fixed size. CPU stages inherit these bounds from the processor
+            as well.
         batch_size: Rows handed to the engine stage per call.
         max_concurrent_batches: In-flight Ray batch calls per replica, so a
             replica is never idle between calls. Costs host memory, not GPUs.
@@ -475,8 +444,8 @@ class _ExactVLLMBatchProcessor:
 
     The replay must match the pinned ``Processor.__call__`` call for call. Ray
     2.60 builds stages with ``map_batches_internal``; the public ``map_batches``
-    would send the engine's ``max_concurrency`` and the restart bounds through
-    its deprecated ``ray_remote_args`` path. A test compares the replay with
+    would send the engine's ``max_concurrency`` through its deprecated
+    ``ray_remote_args`` path. A test compares the replay with
     Ray's method, so an upgrade that changes the original fails there.
     """
 
@@ -508,81 +477,6 @@ class _ExactVLLMBatchProcessor:
         if processor.postprocess is not None:
             dataset = dataset.map(processor.postprocess, **processor.postprocess_map_kwargs)
         return dataset
-
-
-def _is_actor_backed(map_batches_kwargs: Mapping[str, Any]) -> bool:
-    """Return whether a stage's ``map_batches`` kwargs schedule an actor pool.
-
-    Args:
-        map_batches_kwargs: One stage's Ray Data ``map_batches`` keyword
-            arguments.
-
-    Returns:
-        True when the stage runs on actors and therefore has restarts to bound.
-
-    """
-    # Two independent signals because the pin expresses the pool one way and a
-    # future version may express it the other: an explicit ActorPoolStrategy in
-    # ``compute``, or a bare ``concurrency`` on a class-shaped UDF.
-    if isinstance(map_batches_kwargs.get("compute"), ActorPoolStrategy):
-        return True
-    return map_batches_kwargs.get("concurrency") is not None
-
-
-def _carries_restart_bound(map_batches_kwargs: Mapping[str, Any]) -> bool:
-    """Return whether every bound has the value this module sets."""
-    return all(map_batches_kwargs.get(key) == value for key, value in ACTOR_RESTART_BOUNDS.items())
-
-
-def _apply_restart_bounds(processor: _StagedProcessor) -> tuple[str, ...]:
-    """Bound actor restarts and task retries on every actor-backed stage.
-
-    Bounds every stage rather than only the engine: a decoded-frame OOM lands in
-    whichever stage prepares the payload, and a bound covering the engine alone
-    leaves the stage that actually dies unbounded.
-
-    Args:
-        processor: Processor whose stages are re-configured in place.
-
-    Returns:
-        The names of the stages that were bounded, in execution order.
-
-    Raises:
-        ValueError: If the processor exposes no actor-backed stage, or if a
-            stage still lacks a bound after assignment.
-
-    """
-    stage_names = processor.list_stage_names()
-    for name in stage_names:
-        stage = processor.get_stage_by_name(name)
-        if not _is_actor_backed(stage.map_batches_kwargs):
-            continue
-        stage.map_batches_kwargs = {**stage.map_batches_kwargs, **ACTOR_RESTART_BOUNDS}
-
-    # Re-read the stages instead of trusting the loop above. Without this check a
-    # renamed accessor, a restructured stage list, or a stage that ignores the
-    # assignment turns the loop into a silent no-op, and the missing bound is
-    # discovered as an unbounded restart loop in production instead of at build.
-    bounded = []
-    unbounded = []
-    for name in stage_names:
-        kwargs = processor.get_stage_by_name(name).map_batches_kwargs
-        if not _is_actor_backed(kwargs):
-            continue
-        if _carries_restart_bound(kwargs):
-            bounded.append(name)
-        else:
-            unbounded.append(name)
-    if unbounded:
-        msg = f"actor-backed stage(s) {unbounded} did not accept a restart bound; refusing to run unbounded"
-        raise ValueError(msg)
-    if not bounded:
-        msg = (
-            f"no actor-backed stage found among {stage_names}; the restart-bound injection would be a no-op, "
-            "which means the processor stage layout is no longer the one this module understands"
-        )
-        raise ValueError(msg)
-    return tuple(bounded)
 
 
 def _timed_hook(
@@ -626,12 +520,60 @@ def _timed_hook(
     return timed
 
 
+def replica_range(
+    concurrency: Concurrency,
+    *,
+    rows: int,
+    batch_size: int,
+    gpus_per_replica: int,
+    available_gpus: float,
+) -> tuple[int, int]:
+    """Return the ``(floor, ceiling)`` engine replicas for ``VllmProcessorConfig.concurrency``.
+
+    The ceiling is ``actor_pool_ceiling``: at most one replica per batch of the rows
+    this plan sends, lowered by a configured cap. It comes from the work, never
+    from a snapshot of cluster GPUs, so replicas can join as GPUs do.
+
+    The floor starts every replica the GPUs free at build time can hold. An engine
+    takes minutes to load, and Ray otherwise adds replicas a few at a time, because
+    replicas still loading count against the utilization it scales on. Ray never
+    scales the pool below the floor until its inputs run out, so those GPUs stay
+    reserved for the run; on Slurm that costs nothing, since the job holds its
+    allocation either way. A floor taken while workers are still joining covers
+    only the GPUs registered so far; the rest join the pool as it grows toward the
+    ceiling.
+
+    Args:
+        concurrency: The recipe's replica cap, a positive count or ``auto``.
+        rows: Rows the plan sends to the engine, such as
+            ``ProcessingScope.selected_rows``.
+        batch_size: Rows per engine batch.
+        gpus_per_replica: GPUs one replica reserves, its tensor-parallel size
+            times its pipeline-parallel size.
+        available_gpus: GPUs Ray reports free when the plan is built. Passed in
+            so the range never depends on a live cluster.
+
+    Returns:
+        ``(floor, ceiling)``, both at least one and ``floor <= ceiling``.
+
+    """
+    _require_strict_positive_int("gpus_per_replica", gpus_per_replica)
+    ceiling = actor_pool_ceiling(concurrency, rows=rows, batch_size=batch_size)
+    floor = min(ceiling, max(1, int(max(0.0, available_gpus) // gpus_per_replica)))
+    logger.info(
+        f"vLLM engine pool for {rows} row(s) in batches of {batch_size}: starting {floor} replica(s) on the "
+        f"{available_gpus:g} GPU(s) Ray reports free now and scaling to at most {ceiling}, each on "
+        f"{gpus_per_replica} GPU(s). GPUs that register later join as the pool grows, but never raise the floor."
+    )
+    return floor, ceiling
+
+
 def build_vllm_transform(
     config: VllmProcessorConfig,
     preprocess: Callable[[dict[str, Any]], dict[str, Any]],
     postprocess: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> Callable[[Dataset], Dataset]:
-    """Build a bounded vLLM inference transform from row-shaped hooks.
+    """Build a vLLM inference transform from row-shaped hooks.
 
     This module treats both hooks as opaque so request and result semantics
     remain owned by the rest of the recipe.
@@ -734,7 +676,6 @@ def build_vllm_transform(
         postprocess=_timed_hook(postprocess, "postprocess"),
     )
     install_prepare_multimodal_shim(processor)
-    bounded = _apply_restart_bounds(processor)
     # ``min_size`` is a FLOOR, not a starting point: Ray Data never scales an
     # actor pool below it, so those GPUs are reserved for the whole run whether
     # or not work ever reaches them. Spelled out in GPU terms because that is the
@@ -746,8 +687,7 @@ def build_vllm_transform(
     logger.info(
         f"Built vLLM transform for {config.model} with an engine pool floored at {floor} replica(s) and "
         f"capped at {ceiling}, each on {gpus_per_replica} GPU(s); the floor pins "
-        f"{floor * gpus_per_replica} GPU(s) for the run's duration. Bounded restarts on "
-        f"stage(s) {list(bounded)}",
+        f"{floor * gpus_per_replica} GPU(s) for the run's duration.",
     )
     if config.exact_batches:
         return _ExactVLLMBatchProcessor(processor)

@@ -208,6 +208,45 @@ callback cancels a surplus pending IO actor only when ready actors have spare ca
 scale-down threshold. Ray still owns the cooldown, minimum pool size, retirement of idle actors, and future scale-up.
 This workaround depends on the pinned Ray executor and actor-pool interfaces; revisit it when upgrading Ray.
 
+### Actor pools
+
+Every actor pool keeps Ray Data's default restart policy: unlimited actor restarts and task retries. Recipes leave
+`max_restarts` and `max_task_retries` unset. Unit tests fail if a Ray upgrade changes those defaults, if Ray LLM's
+batch stages start setting their own, or if a Curator Next module or licensed recipe overrides them. Unlimited is what
+lets a pool wait out worker loss and periods with no workers. A finite task retry budget can expire while Ray is still
+detecting a lost node, as a local run that removed every I/O worker showed. Ray LLM's engine stage also exits its actor
+on a fatal engine error and relies on a restart to retry the request on a healthy replica. A gap with no workers still
+fails the run once it outlasts Ray Data's no-progress guard, 30 minutes by default; recipes that expect longer gaps
+raise it through `configure_ray_data_stability(no_progress_timeout_s=...)`.
+
+Measured on Ray 2.60 with these defaults:
+
+- A constructor that raises fails the run on the first death, because `max_consecutive_actor_init_deaths` defaults
+  to 0.
+- An exception raised by a task fails the run without restarting the actor. Only the transient errors that
+  `configure_ray_data_stability` lists get a few in-task retries first.
+- An item that kills its actor process every time, or a constructor that kills its own process, such as a segfault or
+  the OOM killer during a model load, retries until nothing else moves. Ray Data's no-progress guard then fails the
+  run. The guard waits 30 minutes by default and is off in plans with an all-to-all operator.
+
+Model pools are sized from the work. `next.core.ray_autoscaling.actor_pool_ceiling` caps a pool at one actor per batch
+of the rows the plan reads, lowered by a configured count. The cap is fixed when the plan is built and only binds on
+small runs, where it keeps a large cluster from loading models that would get no work. On a resume, the selected rows
+still include those an earlier attempt finished. vLLM recipes use `next.inference.vllm.replica_range`, which adds a
+floor: the replicas that the GPUs free at build time can hold start at once, because engines take minutes to load and
+Ray adds actors only as utilization rises. Two pools do not follow this yet: the embeddings fill sizes its pool from
+the resources the cluster shows at startup, and TransNetV2 in video-cut has no concurrency setting or ceiling.
+
+Ray never scales a pool below its minimum size until the plan's inputs run out. Above it, Ray removes an idle actor
+whenever pool utilization falls to the downscaling threshold, 0.5 by default, so replicas added for workers that joined
+after startup can be dropped in a lull and loaded again later. `configure_model_actor_autoscaling(dataset.context)`
+sets that threshold to 0.0, which keeps every actor while any task is in flight, and lowers the upscaling threshold
+to 1.0 so the pool claims GPUs as soon as it has queued work. A pool with nothing in flight still sheds idle actors
+toward its minimum, one per scheduling step, so a full stall upstream can drop replicas added after startup. The
+settings reach every actor pool in the plan, including vLLM's CPU stages and a recipe's own fetch actors. Ray applies
+one autoscaling configuration to a whole plan, so a plan that holds a download pool, such as video-cut's TransNetV2
+plan or multimodal-embedding, keeps the download settings instead; each helper refuses a context the other configured.
+
 ### Reading execution statistics
 
 Curator Next recipes report `processing_stats` in their run summary: Ray Data's statistics for the main plan the

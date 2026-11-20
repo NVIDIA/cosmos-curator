@@ -25,6 +25,9 @@
 - Remove `cosmos-curator pipeline presets list` and `presets show`. No Curator Next recipe defined
   presets. Legacy `video_split` configs still accept preset references, and `render` shows the
   expanded values.
+- Remove `ACTOR_RESTART_BOUNDS` from `cosmos_curator.next.core.ray_runtime`. Curator Next actor pools
+  now keep Ray Data's unlimited restarts and task retries. To migrate, delete the import and the
+  `**ACTOR_RESTART_BOUNDS` argument, and leave `max_restarts` and `max_task_retries` unset.
 
 ### Changed
 
@@ -37,6 +40,21 @@
 - The `mp4-index` example uses a session and camera layout the default indexer can identify.
   The `data-integrity` example allows container presentation timestamps for cameras without
   an MP4 index. Omitting the clock setting from a config still selects recorded EOF timestamps.
+- Curator Next actor pools wait out worker loss. The vLLM stages, robot-action-caption's media
+  actors, multimodal-embedding, the embeddings fill workers, and video-cut's TransNetV2 inference
+  used to fail a run after a few restarts or task retries. The cost: an item that kills its actor
+  every time, such as a request that crashes the vLLM engine or a clip that runs a decoder out of
+  memory, now retries until nothing else moves and Ray Data's no-progress guard fails the run,
+  30 minutes later by default.
+- `inference_concurrency: auto` allows at most one model actor or vLLM replica per inference batch
+  of the selected rows in video-embed, video-caption, multimodal-caption, and multimodal-embedding,
+  as robot-action-caption already did. A small fresh run no longer loads models that get no work;
+  on a resume the count still includes rows an earlier attempt finished.
+- The vLLM recipes keep loaded replicas while their pool has work in flight, as video-embed already
+  did, instead of dropping replicas above the starting count whenever utilization dips. The setting
+  covers every actor pool in those plans, including vLLM's CPU stages and robot-action-caption's media
+  actors, and video-embed now scales up at a utilization of 1.0 rather than Ray's 1.75. Video-embed
+  gains `execution.inference_gpus` to place several inference actors on one GPU.
 
 ## [2.10.0]
 

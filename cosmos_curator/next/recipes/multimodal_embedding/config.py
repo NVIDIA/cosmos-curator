@@ -174,8 +174,8 @@ class MultimodalEmbeddingExecutionConfig(ConfigSection):
     inference_concurrency: Concurrency = Field(
         default="auto",
         description=(
-            "A positive limit on GPU inference actors, or auto to let Ray scale them with pending work and "
-            "available GPUs."
+            "Maximum GPU inference actors, or auto to grow with live GPUs up to one actor per inference batch of "
+            "selected camera videos."
         ),
     )
     inference_batch_size: int = Field(

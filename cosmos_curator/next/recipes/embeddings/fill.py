@@ -85,14 +85,6 @@ from cosmos_curator.next.recipes.embeddings.staged import (
 )
 from cosmos_curator.next.recipes.embeddings.workspace import EmbeddingWorkspace
 
-# Written as a PAIR because Ray couples them: ``_apply_default_remote_args`` forces
-# ``max_task_retries=-1`` whenever ``max_restarts`` is non-zero, so bounding the
-# restarts alone would leave tasks retrying forever. Both are bounded rather than
-# zero: an actor that dies on a transient fault should be replaced, but an actor
-# dying on a permanent one - unreadable media, a model that cannot load - must
-# stop the attempt instead of looping on it for the run's lifetime.
-ACTOR_RESTART_BOUNDS: Final = {"max_restarts": 5, "max_task_retries": 5}
-
 # The identity columns a staged row carries out of the worker, in staged-schema
 # order. Taken from the INPUT batch rather than from the embedder, which never
 # sees them.
@@ -288,9 +280,6 @@ def stage_embedding_group(  # noqa: PLR0913 - each argument is an independent in
             num_gpus=resources.num_gpus,
             num_cpus=resources.num_cpus,
             memory=resources.memory_bytes,
-            # Spread whole because the two keys are one decision; see
-            # ``ACTOR_RESTART_BOUNDS``.
-            **ACTOR_RESTART_BOUNDS,
         )
         computed.write_parquet(
             workspace.results_uri,

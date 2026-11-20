@@ -19,11 +19,16 @@ from typing import Any, Literal, Protocol
 
 import pyarrow as pa
 import ray
-from loguru import logger
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
-from cosmos_curator.next.inference.vllm import VllmProcessorConfig, VllmStageMemory, build_vllm_transform
+from cosmos_curator.next.core.ray_autoscaling import configure_model_actor_autoscaling
+from cosmos_curator.next.inference.vllm import (
+    VllmProcessorConfig,
+    VllmStageMemory,
+    build_vllm_transform,
+    replica_range,
+)
 from cosmos_curator.next.recipes.video_caption.contracts import (
     DEFAULT_PROMPT,
     VIDEO_NUM_FRAMES,
@@ -333,9 +338,11 @@ def caption_rows(
 
     Each media-fetch task takes ``execution.lance_read_batch_size`` rows.
     ``max_rows`` bounds the replica pool by the work rather than by a snapshot of
-    cluster GPUs. Deterministic per-item media failures become terminal error
-    rows; shared storage, multimodal preparation, and inference failures raise.
+    cluster GPUs. The plan's context gets the shared model-pool autoscaling.
+    Deterministic per-item media failures become terminal error rows; shared
+    storage, multimodal preparation, and inference failures raise.
     """
+    configure_model_actor_autoscaling(rows.context)
     media_compute = (
         None if execution.media_concurrency == "auto" else ray.data.TaskPoolStrategy(size=execution.media_concurrency)
     )
@@ -367,23 +374,12 @@ def caption_rows(
             resources=_MEDIA_FETCH_RESOURCES,
             compute=media_compute,
         )
-    inference_worker_ceiling = _resolve_inference_worker_ceiling(execution, max_rows)
-    gpus_per_replica = execution.tensor_parallel_size * execution.pipeline_parallel_size
-    available_gpus = float(ray.available_resources().get("GPU", 0.0))  # type: ignore[no-untyped-call]
-    initial_inference_workers = _resolve_initial_inference_workers(
-        available_gpus=available_gpus,
-        gpus_per_replica=gpus_per_replica,
-        worker_ceiling=inference_worker_ceiling,
-    )
-    logger.info(
-        "Caption inference actor pool will eagerly request {} replica(s) and can scale to {}, after observing {} "
-        "currently available GPU(s); each replica requests {} GPU(s) (TP={}, PP={})",
-        initial_inference_workers,
-        inference_worker_ceiling,
-        available_gpus,
-        gpus_per_replica,
-        execution.tensor_parallel_size,
-        execution.pipeline_parallel_size,
+    concurrency = replica_range(
+        execution.inference_concurrency,
+        rows=max_rows,
+        batch_size=execution.inference_batch_size,
+        gpus_per_replica=execution.tensor_parallel_size * execution.pipeline_parallel_size,
+        available_gpus=float(ray.available_resources().get("GPU", 0.0)),  # type: ignore[no-untyped-call]
     )
     processor = _build_llm_processor(
         execution,
@@ -392,8 +388,7 @@ def caption_rows(
         inference_bindings=request.inference,
         prompt_template=request.prompt_template,
         carried_result_columns=request.carried_result_columns,
-        initial_inference_workers=initial_inference_workers,
-        inference_worker_ceiling=inference_worker_ceiling,
+        concurrency=concurrency,
     )
     return processor(fetched).map_batches(
         canonicalize_llm_batch,  # type: ignore[arg-type]
@@ -404,32 +399,6 @@ def caption_rows(
     )
 
 
-def _resolve_inference_worker_ceiling(config: CaptionExecution, num_input_rows: int) -> int:
-    """Bound the actor pool by pending work, never by a snapshot of cluster GPUs."""
-    if num_input_rows < 1:
-        msg = f"Caption inference requires at least one input row, got {num_input_rows}"
-        raise ValueError(msg)
-    configured = config.inference_concurrency
-    return num_input_rows if configured == "auto" else min(configured, num_input_rows)
-
-
-def _resolve_initial_inference_workers(
-    *,
-    available_gpus: float,
-    gpus_per_replica: int,
-    worker_ceiling: int,
-) -> int:
-    """Seed all currently schedulable replicas without turning a resource snapshot into the pool ceiling."""
-    if gpus_per_replica < 1:
-        msg = f"gpus_per_replica must be positive, got {gpus_per_replica}"
-        raise ValueError(msg)
-    if worker_ceiling < 1:
-        msg = f"worker_ceiling must be positive, got {worker_ceiling}"
-        raise ValueError(msg)
-    schedulable_replicas = int(max(0.0, available_gpus) // gpus_per_replica)
-    return min(worker_ceiling, max(1, schedulable_replicas))
-
-
 def _build_llm_processor(  # noqa: PLR0913 -- construction inputs map to independent Ray settings
     config: CaptionExecution,
     model_dir: Path,
@@ -438,8 +407,7 @@ def _build_llm_processor(  # noqa: PLR0913 -- construction inputs map to indepen
     inference_bindings: CaptionInferenceBindings | None = None,
     prompt_template: str = DEFAULT_PROMPT,
     carried_result_columns: tuple[str, ...] = (),
-    initial_inference_workers: int,
-    inference_worker_ceiling: int,
+    concurrency: tuple[int, int],
 ) -> Callable[[ray.data.Dataset], ray.data.Dataset]:
     """Adapt this recipe's model bindings and tuning to the shared vLLM transform.
 
@@ -466,7 +434,7 @@ def _build_llm_processor(  # noqa: PLR0913 -- construction inputs map to indepen
         tensor_parallel_size=config.tensor_parallel_size,
         pipeline_parallel_size=config.pipeline_parallel_size,
         batch_size=config.inference_batch_size,
-        concurrency=(initial_inference_workers, inference_worker_ceiling),
+        concurrency=concurrency,
         max_concurrent_batches=config.max_concurrent_batches,
         runtime_env=ray_data_gpu_runtime_env("default"),
         prepare_multimodal=True,

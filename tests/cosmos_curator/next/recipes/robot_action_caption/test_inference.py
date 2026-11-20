@@ -44,7 +44,6 @@ from ray.data.checkpoint import CheckpointConfig
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.models.registry import RegisteredModel
-from cosmos_curator.next.core.ray_runtime import ACTOR_RESTART_BOUNDS
 from cosmos_curator.next.inference.vllm import VllmStageMemory
 from cosmos_curator.next.recipes.robot_action_caption import inference
 from cosmos_curator.next.recipes.robot_action_caption.config import (
@@ -1044,16 +1043,10 @@ def test_the_replica_floor_divides_the_free_gpus_by_the_replica_width() -> None:
 
 
 @pytest.mark.integration
-def test_the_media_stage_carries_both_restart_bounds(phase_plan: PhasePlan) -> None:
-    """Spending the restarts while task retries stay unbounded stalls the stage silently.
-
-    Read with ``get`` rather than by subscript so a stage that passes one bound
-    and drops the other fails as a diff naming the absent key, not as a
-    ``KeyError`` from the test's own bookkeeping.
-    """
-    passed = {key: phase_plan.media_kwargs.get(key) for key in ACTOR_RESTART_BOUNDS}
-
-    assert passed == dict(ACTOR_RESTART_BOUNDS)
+def test_the_media_stage_keeps_ray_data_restart_defaults(phase_plan: PhasePlan) -> None:
+    """The media actors wait out worker loss on Ray Data's unlimited restarts, like every Next actor pool."""
+    assert "max_restarts" not in phase_plan.media_kwargs
+    assert "max_task_retries" not in phase_plan.media_kwargs
 
 
 @pytest.mark.integration
@@ -1554,18 +1547,6 @@ def test_the_replica_pool_never_resolves_to_zero() -> None:
         pending_rows=0,
         available_gpus=0.0,
     ).concurrency == (1, 1)
-
-
-def test_a_non_positive_configured_replica_cap_is_rejected() -> None:
-    """min(ceiling, 0) would return a pool of zero, which stalls the plan."""
-    with pytest.raises(ValueError, match="configured replica cap must be a positive integer"):
-        inference._inference_concurrency(
-            pending_rows=64,
-            available_gpus=8.0,
-            configured=0,
-            batch_size=32,
-            gpus_per_replica=1,
-        )
 
 
 def test_the_media_budget_is_the_frame_ceiling_times_the_frame_size() -> None:

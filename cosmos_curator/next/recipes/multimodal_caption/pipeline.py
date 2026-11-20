@@ -19,7 +19,6 @@ from cosmos_curator.core.sensors.utils.protobuf_mapper import ProtobufRowMapper
 from cosmos_curator.core.utils.storage.storage_utils import get_lance_storage_options
 from cosmos_curator.models.registry import RegisteredModel, validate_model_directory
 from cosmos_curator.next.core.ray_runtime import (
-    configure_ray_data_eager_actor_autoscaling,
     configure_ray_data_progress,
     configure_ray_data_stability,
     curator_io_resources,
@@ -480,7 +479,6 @@ def run_config(config: ResolvedMultimodalCaptionConfig) -> dict[str, object]:  #
         configure_ray_data_progress(progress=config.execution.progress)
         configure_ray_data_stability(disable_high_memory_detector=True)
         if model_dir is not None:
-            configure_ray_data_eager_actor_autoscaling()
             run_inference_phase(
                 dataset,
                 attempt,

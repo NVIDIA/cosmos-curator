@@ -41,6 +41,7 @@ def test_plan_reads_clip_ids_and_reserves_io_before_inference(
     monkeypatch.setattr(pipeline, "validate_model_directory", Mock(return_value="/unused-model"))
     with checkpointed_processing(reconcile_and_select_attempt(enrichment_input)) as scope:
         pipeline.embed_clips(scope, config, spec)
+        selected_rows = scope.selected_rows
 
     (datasource,) = datasources
     assert datasource._schema.names == ["clip_id", "clip_uri", "clip_size_bytes", "fragment_id", "row_offset"]
@@ -55,5 +56,9 @@ def test_plan_reads_clip_ids_and_reserves_io_before_inference(
     inference_args, inference = plan.map_batches.call_args_list[0]
     assert inference_args == (processing.VideoEmbedder,)
     assert isinstance(inference["compute"], ActorPoolStrategy)
-    assert inference["num_gpus"] == 1
+    # One actor per inference batch of the selection at most; more would load models with no work.
+    assert inference["compute"].max_size == max(1, -(-selected_rows // config.execution.inference_batch_size))
+    assert inference["num_gpus"] == config.execution.inference_gpus == 1
+    assert "max_restarts" not in inference  # Ray Data's unlimited defaults are the restart policy.
     assert plan.context.autoscaling_config.actor_pool_util_downscaling_threshold == 0.0
+    assert plan.context.autoscaling_config.actor_pool_util_upscaling_threshold == 1.0

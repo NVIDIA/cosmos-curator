@@ -28,7 +28,6 @@ from ray.data import ActorPoolStrategy
 from ray.llm._internal.batch.stages import prepare_multimodal_stage
 
 from cosmos_curator.next.core import ray_llm_compat
-from cosmos_curator.next.core.ray_runtime import ACTOR_RESTART_BOUNDS
 from cosmos_curator.next.inference.vllm import (
     VllmProcessorConfig,
     VllmStageMemory,
@@ -49,7 +48,7 @@ class _StubStage:
 
 @attrs.define
 class _StubProcessor:
-    """Minimal stand-in exposing the two accessors the injection relies on."""
+    """Minimal stand-in exposing the processor's two stage accessors."""
 
     stages: dict[str, _StubStage]
 
@@ -101,7 +100,7 @@ class _RecordedBuild:
     Attributes:
         engine_config: Keyword arguments the engine config was constructed with.
         processor: The stub processor the builder returned, after the function
-            finished with it, so its stage kwargs show any injected bounds.
+            finished with it, so its stage kwargs show any changes the builder made.
 
     """
 
@@ -413,20 +412,3 @@ def test_stage_memory_without_media_preparation_is_rejected(
     """A reservation no stage can use reads as tuned while reserving nothing."""
     with pytest.raises(ValueError, match="no effect without prepare_multimodal"):
         make_config(prepare_multimodal=False, stage_memory=_MEDIA_STAGE_MEMORY)
-
-
-def test_transform_bounds_actor_restarts_on_every_stage_the_processor_created(
-    make_config: Callable[..., VllmProcessorConfig],
-    build_transform: TransformBuilder,
-) -> None:
-    """An unbounded actor-backed stage re-pays the model load forever on a fault.
-
-    Reads the expected pair from the module rather than restating it, so the
-    values stay owned by the layer that injects them.
-    """
-    recorded = build_transform(make_config(prepare_multimodal=True, stage_memory=_MEDIA_STAGE_MEMORY))
-
-    for name in recorded.processor.list_stage_names():
-        kwargs = recorded.processor.get_stage_by_name(name).map_batches_kwargs
-        for key, value in ACTOR_RESTART_BOUNDS.items():
-            assert kwargs[key] == value

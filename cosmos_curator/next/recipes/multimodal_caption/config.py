@@ -250,7 +250,8 @@ class MultimodalCaptionExecutionConfig(ConfigSection):
     inference_concurrency: Concurrency = Field(
         default="auto",
         description=(
-            "A positive limit on vLLM replicas, or auto to let Ray scale them with pending work and available GPUs."
+            "Maximum vLLM replicas, or auto. The pool starts with the replicas the GPUs free at startup can hold, "
+            "grows as GPUs join, and never exceeds one replica per inference batch of selected episodes."
         ),
     )
     inference_batch_size: int = Field(default=32, ge=1, description="Episodes per vLLM batch.")

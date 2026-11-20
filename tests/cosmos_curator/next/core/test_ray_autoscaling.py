@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pending download actors release the autoscaler's guard without interrupting work."""
+"""Actor-pool sizing and the plan-scoped autoscaling for model and download pools."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -19,8 +19,134 @@ from ray.data.context import DataContext
 
 from cosmos_curator.next.core.ray_autoscaling import (
     ReleasePendingDownloadActors,
+    actor_pool_ceiling,
     configure_download_actor_autoscaling,
+    configure_model_actor_autoscaling,
 )
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "rows", "batch_size", "expected"),
+    [
+        ("auto", 1000, 32, 32),  # One actor per batch, rounded up.
+        ("auto", 31, 32, 1),
+        ("auto", 33, 32, 2),
+        ("auto", 0, 32, 1),  # A pool of zero would stall the plan.
+        (4, 1000, 32, 4),  # A configured count caps the pool lower.
+        (100, 1000, 32, 32),  # The work caps a configured count too.
+    ],
+)
+def test_actor_pool_ceiling_allows_one_actor_per_batch(
+    concurrency: int | str, rows: int, batch_size: int, expected: int
+) -> None:
+    """A small run cannot load more models than it has batches; a large one is bounded by live resources."""
+    assert actor_pool_ceiling(concurrency, rows=rows, batch_size=batch_size) == expected  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "rows", "batch_size", "message"),
+    [
+        (0, 10, 2, "concurrency must be a positive actor count or auto"),
+        ("eager", 10, 2, "concurrency must be a positive actor count or auto"),
+        ("auto", -1, 2, "rows must not be negative"),
+        ("auto", 10, 0, "batch_size must be positive"),
+    ],
+)
+def test_actor_pool_ceiling_rejects_invalid_inputs(
+    concurrency: object, rows: int, batch_size: int, message: str
+) -> None:
+    """Direct callers get a clear error instead of a pool Ray cannot use."""
+    with pytest.raises(ValueError, match=message):
+        actor_pool_ceiling(concurrency, rows=rows, batch_size=batch_size)  # type: ignore[arg-type]
+
+
+def test_model_autoscaling_configuration_is_scoped() -> None:
+    """The settings land on the plan's context and never on the ambient one."""
+    context = DataContext()
+    original = (
+        context.autoscaling_config.actor_pool_util_upscaling_threshold,
+        context.autoscaling_config.actor_pool_util_downscaling_threshold,
+    )
+    scoped = context.copy()
+    configure_model_actor_autoscaling(scoped)
+    assert scoped.autoscaling_config.actor_pool_util_upscaling_threshold == 1.0
+    assert scoped.autoscaling_config.actor_pool_max_upscaling_delta is None
+    assert scoped.autoscaling_config.actor_pool_util_downscaling_threshold == 0.0
+    assert (
+        context.autoscaling_config.actor_pool_util_upscaling_threshold,
+        context.autoscaling_config.actor_pool_util_downscaling_threshold,
+    ) == original
+
+
+def test_model_and_download_autoscaling_refuse_to_share_a_plan() -> None:
+    """One plan has one autoscaling configuration, and the download pool needs Ray's downscaling threshold."""
+    download_first = DataContext()
+    configure_download_actor_autoscaling(download_first)
+    with pytest.raises(ValueError, match="download pool"):
+        configure_model_actor_autoscaling(download_first)
+
+    model_first = DataContext()
+    configure_model_actor_autoscaling(model_first)
+    with pytest.raises(ValueError, match="model-pool autoscaling"):
+        configure_download_actor_autoscaling(model_first)
+
+
+@pytest.mark.parametrize("model_settings", [False, True])
+def test_model_pools_keep_loaded_actors_while_work_is_in_flight(
+    monkeypatch: pytest.MonkeyPatch, *, model_settings: bool
+) -> None:
+    """Ray's default threshold retires actors above the floor in a lull; the model settings wait for idleness."""
+    now = [0.0]
+    monkeypatch.setattr(actor_pool_map_operator, "time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(actor_pool_map_operator.ray, "get", lambda _: "test-node")
+    usage = ExecutionResources(cpu=1, gpu=1)
+    pool = _ActorPool(
+        lambda *_: (Mock(), Mock(), usage),
+        AutoscalingActorConfig(
+            min_size=2,
+            max_size=8,
+            initial_size=2,
+            max_tasks_in_flight_per_actor=2,
+            max_actor_concurrency=1,
+            per_actor_resource_usage=usage,
+        ),
+    )
+    # Two actors above the floor, as for GPUs that joined after the plan started.
+    pool.scale(ActorPoolScalingRequest.upscale(delta=4))
+    for ref in pool.get_pending_actor_refs():
+        pool.pending_to_running(ref)
+    busy = pool.select_actors()
+    pool.on_task_submitted(busy)
+    now[0] = 11.0  # Past Ray's ten-second scale-down debounce.
+
+    op = Mock(spec=ActorPoolMapOperator)
+    op.data_context = DataContext()
+    if model_settings:
+        configure_model_actor_autoscaling(op.data_context)
+    op.metrics.num_inputs_received = 100
+    op.metrics.average_num_inputs_per_task = 1
+    op.get_autoscaling_actor_pools.return_value = [pool]
+    op.has_completed.return_value = False
+    op._inputs_complete = False
+    state = Mock()
+    state.op = op
+    state.total_enqueued_input_blocks.return_value = 0
+    state._scheduling_status.under_resource_limits = True
+    resources = Mock()
+    resources.get_allocation.return_value = None
+    resources.get_op_usage.return_value = None
+    resources.get_budget.return_value = None
+    autoscaler = BacklogAwareActorAutoscaler({op: state}, resources, config=op.data_context.autoscaling_config)
+
+    for _ in range(3):
+        autoscaler.try_trigger_scaling()
+    assert pool.num_running_actors() == (4 if model_settings else 2)
+
+    # A fully idle pool still shrinks to its floor, and never below it.
+    pool.on_task_completed(busy)
+    for _ in range(3):
+        autoscaler.try_trigger_scaling()
+    assert pool.num_running_actors() == 2
 
 
 def test_download_autoscaling_configuration_is_scoped_and_idempotent() -> None:

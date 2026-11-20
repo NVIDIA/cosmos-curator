@@ -188,17 +188,18 @@ inputs to vLLM. The result hook keeps only identity, caption text, and small dec
 inference output or staged results.
 
 The plan uses the [shared vLLM transform](../../../cosmos_curator/next/inference/README.md), which builds Ray Data LLM's
-public processor with built-in multimodal preparation. All processor actor stages have bounded restart and task-retry
-budgets, and an explicit context limit reaches both preparation and inference. Immediately before vLLM, a
+public processor with built-in multimodal preparation. Processor actor stages keep Ray Data's unlimited restarts
+(see [actor pools](ray-data.md#actor-pools)), and an explicit context limit reaches both preparation and inference. Immediately before vLLM, a
 strict repartition creates exact `inference_batch_size` blocks. This compensates for the ordinary `map_batches`
 rebundler, which may pass a 33-row multimodal block as 32 rows followed by a recurring one-row engine call. Only the
 final global block may be smaller.
 
-The vLLM actor pool has a work-sized upper bound, the selection's row count from `ProcessingScope.selected_rows`,
-rather than a GPU count captured at startup. Each replica requests `tensor_parallel_size * pipeline_parallel_size`
-GPUs; the default TP=1, PP=1 topology places one replica per live GPU. Currently available GPUs seed the initial actor
-count so model loading begins in parallel, while Ray's eager actor autoscaling lets GPUs on later-joining managed Slurm
-nodes join without changing the plan.
+The shared `replica_range` sizes the vLLM actor pool. Its upper bound comes from the work: one replica per
+`inference_batch_size` rows of the selection, from `ProcessingScope.selected_rows`, rather than a GPU count captured
+at startup. Each replica requests `tensor_parallel_size * pipeline_parallel_size` GPUs; the default TP=1, PP=1 topology
+places one replica per live GPU. Currently available GPUs seed the initial actor count so model loading begins in
+parallel. The plan's shared model-pool autoscaling lets GPUs on later-joining managed Slurm nodes join without changing
+the plan, and keeps their replicas loaded while work is in flight.
 
 Multimodal-caption's two-phase runner reuses this media-fetch and inference plan through `inference.caption_rows`,
 supplying its own media columns, prompt context, and terminal rows.

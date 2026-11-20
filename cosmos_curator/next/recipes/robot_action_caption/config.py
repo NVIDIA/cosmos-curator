@@ -393,7 +393,10 @@ class RobotActionCaptionExecutionConfig(ConfigSection):
     )
     inference_concurrency: Concurrency = Field(
         default="auto",
-        description="Maximum vLLM replicas, or auto to let Ray scale with pending work and live GPUs.",
+        description=(
+            "Maximum vLLM replicas, or auto. The pool starts with the replicas the GPUs free at startup can hold, "
+            "grows as GPUs join, and never exceeds one replica per inference batch of pending rows."
+        ),
     )
     inference_batch_size: int = Field(
         default=DEFAULT_INFERENCE_BATCH_SIZE,
