@@ -20,8 +20,8 @@ import threading
 
 import pytest
 
-from cosmos_curator.core.sensors.utils.io import open_data_source
 from cosmos_curator.next.recipes.data_integrity.cli_support import cancellable_reader
+from cosmos_curator.sensors.containers.mp4.indexing import index_video
 
 
 class _NotSeekable(io.BufferedIOBase):
@@ -54,5 +54,5 @@ def test_the_wrapper_reports_its_streams_own_capabilities() -> None:
 def test_an_unseekable_stream_is_still_rejected_up_front() -> None:
     """The wrapper must not let a stream the sensor cannot use reach libav."""
     wrapped = cancellable_reader(_NotSeekable(), threading.Event())  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="seekable"), open_data_source(wrapped):  # type: ignore[arg-type]
-        pass
+    with pytest.raises(ValueError, match="seekable"):
+        index_video(wrapped)

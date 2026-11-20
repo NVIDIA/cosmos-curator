@@ -37,4 +37,7 @@ Within one worker, [`MediaObjectReader`](utils/media_reader.py) supports capped 
 worker-local file staging. Both access paths share failure classification, retries, and transport statistics.
 Recipes choose which failures become terminal results.
 
+For persistent MCAP measurement-time indexes, [mcap-index](recipes/mcap_index/README.md) combines the experimental
+sensor library with shared append publication and recovery.
+
 See [Cosmos Curator Next](../../docs/curator/design/curator-next.md) for the design direction.

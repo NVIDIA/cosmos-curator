@@ -37,10 +37,10 @@ from typing import Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 
-from cosmos_curator.core.sensors.data_integrity.instruments import MAX_PERCENT, Thresholds
 from cosmos_curator.next.core.config import ConfigSection, RecipeConfig
 from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import CameraAlignmentField
 from cosmos_curator.next.utils.uris import normalize_location
+from cosmos_curator.sensors.data_integrity.instruments import MAX_PERCENT, Thresholds
 
 SchemaVersion = Literal[1]
 #: The kind name, hyphenated, which is also the registered name and the CLI's kind

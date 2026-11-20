@@ -15,17 +15,11 @@
 
 """Tests for the canonical camera-only episode record contract."""
 
-from collections.abc import Callable
 from dataclasses import replace
-from pathlib import Path
 
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.core.sensors.types.types import TimestampSource
-from cosmos_curator.next.media.spans import Span
-from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
-from cosmos_curator.next.recipes.multimodal_split.grids import clip_duration_ns, sampling_grid_ns
 from cosmos_curator.next.recipes.multimodal_split.records import (
     CAMERA_MEDIA_STRUCT,
     EPISODE_SCHEMA,
@@ -40,10 +34,12 @@ def _camera(key: str, marker: str) -> dict[str, object]:
     return {
         "camera_key": key,
         "source_media_location": f"/source/{key}.mp4",
+        "source_index_uri": "/source/index.lance",
+        "timestamp_field": "eof_ns",
         "media_location": f"/output/{key}.mp4",
         "media_size_bytes": 100,
         "media_sha256": marker * 64,
-        "mp4_index_uri": f"/output/{key}.mp4.index.lance",
+        "index_uri": f"/output/{key}.mp4.index.arrow",
         "index_sha256": "a" * 64,
     }
 
@@ -57,9 +53,8 @@ def _facts() -> EpisodeFacts:
         source_session_location="/input/session",
         start_ns=0,
         exclusive_end_ns=1_000_000_000,
-        sampling_fps=30,
-        row_count=30,
-        timestamp_source=TimestampSource.SENSOR,
+        timestamp_clock="sensor_clock",
+        timestamp_source="sensor",
         split_contract_digest="contract",
     )
 
@@ -76,8 +71,7 @@ def test_episode_schema_is_exact_and_nested_items_are_non_nullable() -> None:
         "source_session_location",
         "start_ns",
         "exclusive_end_ns",
-        "sampling_fps",
-        "row_count",
+        "timestamp_clock",
         "timestamp_source",
         "split_contract_digest",
         "materialization_digest",
@@ -119,53 +113,9 @@ def test_record_builder_accepts_sensor_or_container_pts_clock() -> None:
     grid, not a specific source for the timeline.
     """
     facts = _facts()
-    for source in (TimestampSource.SENSOR, TimestampSource.CONTAINER_PTS):
+    for source in ("sensor", "container_pts"):
         record = build_episode_record(replace(facts, timestamp_source=source), [_camera("front", "1")])
-        assert record["timestamp_source"] == source.value
-
-
-def test_record_builder_rejects_a_row_count_the_grid_disagrees_with() -> None:
-    """The base schema version pins delivered-grid semantics."""
-    facts = _facts()
-    with pytest.raises(ValueError, match="row_count=29"):
-        build_episode_record(replace(facts, row_count=29), [_camera("front", "1")])
-
-
-def test_record_builder_uses_the_delivered_grid_row_count(
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-    tmp_path: Path,
-) -> None:
-    """A whole-frame v1 duration may have a fractional-nanosecond period."""
-    config = make_config(
-        tmp_path / "input",
-        tmp_path / "output",
-        duration_s=0.0009765625,
-        output_fps=1024,
-    )
-    duration_ns = clip_duration_ns(config)
-    grid = sampling_grid_ns(Span(start_ns=0, end_ns=duration_ns), config)
-    facts = replace(
-        _facts(),
-        exclusive_end_ns=duration_ns,
-        sampling_fps=config.clip.sampling_fps,
-        row_count=len(grid),
-    )
-
-    record = build_episode_record(facts, [_camera("front", "1")])
-
-    assert duration_ns == 976_562
-    assert record["row_count"] == 1
-
-
-def test_delivered_grid_rounds_each_float64_offset(
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-    tmp_path: Path,
-) -> None:
-    """At 30 FPS index two distinguishes nearest rounding from the stale floor formula."""
-    config = make_config(tmp_path / "input", tmp_path / "output")
-    grid = sampling_grid_ns(Span(start_ns=0, end_ns=1_000_000_000), config)
-
-    assert int(grid[2]) == 66_666_667
+        assert record["timestamp_source"] == source
 
 
 def _sensor_media(key: str, marker: str) -> dict[str, object]:
@@ -176,6 +126,8 @@ def _sensor_media(key: str, marker: str) -> dict[str, object]:
         "media_location": f"/output/{key}.mcap",
         "media_size_bytes": 10,
         "media_sha256": marker * 64,
+        "index_uri": f"/output/{key}.index.arrow",
+        "index_sha256": marker * 64,
     }
 
 

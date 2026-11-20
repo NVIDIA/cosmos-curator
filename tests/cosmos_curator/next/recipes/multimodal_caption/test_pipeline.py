@@ -12,7 +12,6 @@ import lance
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.legacy.caption_fragment_recovery.bindings import CaptionPublicationBindings
 from cosmos_curator.next.recipes.multimodal_caption import pipeline
 from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
@@ -26,9 +25,10 @@ from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     result_field_names,
     result_fields,
 )
-from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
 from cosmos_curator.next.recipes.video_caption.inference import caption_llm_preprocess
 from cosmos_curator.next.utils.identity import canonical_digest
+from cosmos_curator.sensors.contracts import TimestampSource
 
 
 def _config(

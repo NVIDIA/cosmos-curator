@@ -25,6 +25,7 @@ import lance
 import numpy as np
 import pyarrow as pa
 import pytest
+from mcap.reader import make_reader as mcap_make_reader
 
 from cosmos_curator.next.recipes.multimodal_split import pipeline
 from cosmos_curator.next.recipes.multimodal_split.config import (
@@ -37,6 +38,8 @@ from cosmos_curator.next.recipes.multimodal_split.reports import (
     InputDataError,
     plan_error_uri,
 )
+from cosmos_curator.sensors.containers.mp4.index import Mp4Index
+from cosmos_curator.sensors.data.camera import CameraData
 
 from .conftest import DEVICE_ORIGIN_NS, extend_source_index
 
@@ -158,11 +161,13 @@ def test_a_post_planning_camera_failure_drops_only_the_incomplete_episodes(
     )
 
     class FailingSplitter(pipeline.EpisodeSplitter):
-        def _encode_camera(self, window: Any, entry: dict[str, Any], source_spec: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401 -- same encoder boundary
+        def _encode_camera(
+            self, window: CameraData, entry: dict[str, Any], source_spec: dict[str, Any], indexed: Mp4Index
+        ) -> dict[str, Any]:
             if source_spec["sensor_key"] == "left":
                 message = "controlled post-planning camera failure"
                 raise InputDataError(message)
-            return super()._encode_camera(window, entry, source_spec)
+            return super()._encode_camera(window, entry, source_spec, indexed)
 
     monkeypatch.setattr(pipeline, "EpisodeSplitter", FailingSplitter)
 
@@ -519,7 +524,7 @@ def test_ray_pipeline_publishes_only_complete_multimodal_episodes(
 
     summary = run_config(config)
 
-    dropped = int(trajectory_gap)
+    dropped = 0
     assert summary["episodes_planned"] == 3
     assert summary["episodes_dropped"] == dropped
     assert summary["episodes_newly_published"] == 3 - dropped
@@ -542,28 +547,19 @@ def test_ray_pipeline_publishes_only_complete_multimodal_episodes(
 
 
 @pytest.mark.integration
-def test_a_run_publishes_an_episode_carrying_a_gridded_sensor(
+def test_a_run_publishes_indexed_gps_source_windows(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_gps_mcap: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
 ) -> None:
-    """A placed sensor reaches the catalogue like a copied one, with null grid sidecars.
-
-    A gridded sensor sits on the episode's own timeline, so it has no timeline or
-    sensor-timestamps artifact of its own. Its outcome row carries nulls where a
-    camera's carries those descriptors, and assembly refuses a successful outcome
-    missing any descriptor that applies to its kind -- so this is where a sensor
-    kind is published or silently dropped.
-    """
+    """GPS messages remain opaque and carry the same index/channel provenance as other MCAP streams."""
     root = tmp_path / "recordings"
     session = make_session(root, "session-000")
     make_gps_mcap(session)
     media = tmp_path / "media"
 
-    summary = run_config(
-        make_config(root, media, gps_sensors={"gps": "gps/gps.mcap"}, sampling="interpolate", duration_s=1.0)
-    )
+    summary = run_config(make_config(root, media, gps_sensors={"gps": "gps/gps.mcap"}, duration_s=1.0))
 
     assert summary["episodes_newly_published"] == 3
     assert summary["episodes_dropped"] == 0
@@ -575,40 +571,47 @@ def test_a_run_publishes_an_episode_carrying_a_gridded_sensor(
     for episode in episodes:
         gps = next(sensor for sensor in episode["sensor_media"] if sensor["sensor_key"] == "gps")
         assert gps["sensor_type"] == "gps"
-        # A gridded sensor sits on the episode's own timeline, so it has neither a
-        # timeline of its own nor a per-row record of which sample served which
-        # row -- and those are absent from its catalogue entry rather than null
-        # within it, which is the difference from a camera.
         assert set(gps) == {
             "sensor_key",
             "sensor_type",
             "source_media_location",
+            "source_index_uri",
+            "timestamp_field",
+            "source_channel_id",
+            "channel_id",
             "media_location",
             "media_size_bytes",
             "media_sha256",
-        }
-        sidecars = {
-            "mp4_index_uri",
+            "index_uri",
             "index_sha256",
         }
-        assert sidecars.isdisjoint(gps)
+        sidecars = {
+            "index_uri",
+            "index_sha256",
+        }
+        assert sidecars <= set(gps)
         assert sidecars <= set(episode["camera_media"][0])
         payload = Path(gps["media_location"]).read_bytes()
         assert hashlib.sha256(payload).hexdigest() == gps["media_sha256"]
-        assert Path(gps["media_location"]).parent == Path(episode["camera_media"][0]["media_location"]).parent
+        assert Path(gps["media_location"]).parents[1] == Path(episode["camera_media"][0]["media_location"]).parents[1]
 
 
 @pytest.mark.integration
-def test_a_gps_sensor_that_cannot_be_aligned_drops_its_episode(
+@pytest.mark.usefixtures("ray_local")
+def test_a_gps_dropout_preserves_source_windows(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_gps_mcap: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
 ) -> None:
-    """A clip whose position cannot be placed is not published without it."""
+    """A split copies each episode's recorded GPS messages, including empty windows."""
     root = tmp_path / "recordings"
     session = make_session(root, "session-000")
-    make_gps_mcap(session, dropped=frozenset({1}))
+    source_path = make_gps_mcap(session, dropped=frozenset({1}))
+    with source_path.open("rb") as source:
+        source_messages = [message for _, _, message in mcap_make_reader(source).iter_messages(log_time_order=False)]
+    assert source_messages
+    assert all(message.sequence != 1 for message in source_messages)
     media = tmp_path / "media"
 
     summary = run_config(
@@ -616,16 +619,29 @@ def test_a_gps_sensor_that_cannot_be_aligned_drops_its_episode(
             root,
             media,
             gps_sensors={"gps": "gps/gps.mcap"},
-            sampling="interpolate",
-            max_gap_ms=1200,
             duration_s=1.0,
         )
     )
 
-    assert summary["episodes_dropped"] > 0
+    assert summary["episodes_dropped"] == 0
     assert summary["episodes_newly_published"] == summary["episodes_planned"] - summary["episodes_dropped"]
     episodes = lance.dataset(str(media / "episodes.lance")).to_table().to_pylist()
     # Non-empty first: ``all`` over nothing is true, so a run that dropped every
     # episode would otherwise satisfy the line below.
     assert episodes
-    assert all(any(s["sensor_key"] == "gps" for s in e["sensor_media"]) for e in episodes)
+    for episode in episodes:
+        gps = next(sensor for sensor in episode["sensor_media"] if sensor["sensor_key"] == "gps")
+        # This fixture's measurement timestamps equal log_time; channel IDs may be reassigned.
+        expected = [
+            (message.log_time, message.publish_time, message.sequence, message.data)
+            for message in source_messages
+            if message.channel_id == gps["source_channel_id"]
+            and episode["start_ns"] <= message.log_time < episode["exclusive_end_ns"]
+        ]
+        with Path(gps["media_location"]).open("rb") as published:
+            actual = [
+                (message.log_time, message.publish_time, message.sequence, message.data)
+                for _, channel, message in mcap_make_reader(published).iter_messages(log_time_order=False)
+                if channel.id == gps["channel_id"]
+            ]
+        assert actual == expected

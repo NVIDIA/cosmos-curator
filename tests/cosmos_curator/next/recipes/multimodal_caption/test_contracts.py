@@ -11,7 +11,6 @@ from typing import Any, get_args
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.recipes.multimodal_caption import contracts
 from cosmos_curator.next.recipes.multimodal_caption.config import ContextVariant, ModelVariant
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
@@ -53,6 +52,7 @@ from cosmos_curator.next.recipes.video_caption.contracts import (
     normalized_caption_contract as normalized_clip_caption_contract,
 )
 from cosmos_curator.next.recipes.video_caption.inference import caption_llm_preprocess
+from cosmos_curator.sensors.contracts import TimestampSource
 
 _MODELS = ("qwen3_8_27b_fp8", "qwen3_8_27b", "cosmos3_nano", "cosmos3_super")
 _CONTEXTS = (

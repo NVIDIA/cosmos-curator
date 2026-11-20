@@ -4,8 +4,9 @@
 """Session completion requires compatible, durable terminal outcomes."""
 
 import io
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import av
@@ -18,20 +19,39 @@ from mcap.records import Chunk
 from mcap.stream_reader import StreamReader
 from mcap.writer import CompressionType
 
-from cosmos_curator.core.sensors.data.streaming_camera_data import StreamingCameraData
 from cosmos_curator.next.append.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.media.spans import Span
-from cosmos_curator.next.recipes.multimodal_split import pipeline, recovery
+from cosmos_curator.next.recipes.multimodal_split import identities, pipeline, processing, recovery
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.discovery import discover_candidate_sessions
 from cosmos_curator.next.recipes.multimodal_split.identities import make_episode_id, make_source_id
-from cosmos_curator.next.recipes.multimodal_split.mcap_streams import McapSpanWriter, SpanCut
 from cosmos_curator.next.recipes.multimodal_split.plan import plan_episodes_batch
 from cosmos_curator.next.recipes.multimodal_split.processing import EpisodeSplitter
 from cosmos_curator.next.recipes.multimodal_split.publication import ASSEMBLY_RESULT_SCHEMA
 from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError, terminal_failure
+from cosmos_curator.sensors.data.camera import CameraData
 
-from .conftest import DEVICE_ORIGIN_NS
+from .conftest import DEVICE_ORIGIN_NS, extend_source_index
+
+
+@pytest.mark.parametrize("table", ["session_results", "episodes", "errors"])
+def test_neighbor_inclusive_contract_cannot_resume(
+    tmp_path: Path,
+    make_config: Callable[..., ResolvedMultimodalSplitConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+) -> None:
+    """Changed media semantics reject saved work before discovery or splitting can run."""
+    config = make_config(tmp_path / "input", tmp_path / "output")
+    current = pipeline.resolve_bindings(config, table=table)
+    with monkeypatch.context() as patch:
+        patch.setattr(identities, "MEDIA_CONTRACT_VERSION", 9)
+        patch.setattr(identities, "SPLIT_CONTRACT_DIGEST_VERSION", 10)
+        previous = pipeline.resolve_bindings(config, table=table)
+    assert current.spec.contract_digest != previous.spec.contract_digest
+    reconcile_and_select_attempt(previous, previous.spec.input_fields.empty_table)
+    with pytest.raises(ValueError, match=r"contract|new output location"):
+        reconcile_and_select_attempt(current, Mock(side_effect=AssertionError("Unexpected discovery")))
 
 
 @pytest.mark.parametrize(
@@ -52,7 +72,7 @@ def test_explicit_data_error_is_terminal() -> None:
 
 @pytest.mark.parametrize(
     ("sensor_key", "sensor_path", "stage"),
-    [("front", "camera/front.mp4", "sample_and_encode"), ("ego", "ego/egotrajectory.mcap", "read_sensor")],
+    [("front", "camera/front.mp4", "sample_and_encode"), ("ego", "ego/egotrajectory.mcap", "split_sensor")],
 )
 def test_missing_sensor_after_planning_publishes_terminal_errors(
     tmp_path: Path,
@@ -94,7 +114,7 @@ def test_missing_sensor_after_planning_publishes_terminal_errors(
 
 
 @pytest.mark.parametrize(
-    ("cut", "category"),
+    ("cut", "_category"),
     [(0, "EndOfFile"), (-1, "EndOfFile"), (-8, "RecordLengthLimitExceeded")],
     ids=["empty", "truncated_footer", "truncated_record"],
 )
@@ -107,7 +127,7 @@ def test_corrupt_mcap_publishes_terminal_errors(
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
     cut: int,
-    category: str,
+    _category: str,
     *,
     after_planning: bool,
 ) -> None:
@@ -125,13 +145,13 @@ def test_corrupt_mcap_publishes_terminal_errors(
     else:
         result = recovery.assemble_session(pa.concat_tables(list(EpisodeSplitter(config=config)(groups))))
     parent = result.to_pylist()[0]
-    count = 3 if after_planning else 1
-    stage = "split_sensor" if after_planning else "open_sensor"
-    assert parent["status"] == ("complete" if after_planning else "planning_error")
+    count = 3
+    stage = "split_sensor"
+    assert parent["status"] == "complete"
     assert parent["episodes"] == []
     assert len(parent["errors"]) == count
     assert {(error["sensor_key"], error["stage"], error["category"]) for error in parent["errors"]} == {
-        ("ego", stage, category)
+        ("ego", stage, "InputDataError")
     }
     replace_ray(pipeline, monkeypatch, results=result)
     assert pipeline.run_config(config)["failures"] == count
@@ -158,12 +178,13 @@ def test_corrupt_middle_mcap_chunk_preserves_success_and_completes_remaining_err
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """A broken source iterator retains earlier clips and reports its original error for the rest."""
+    """Corrupt indexed source windows retain earlier clips and publish terminal data errors."""
     from tests.cosmos_curator.next.append.helpers import replace_ray  # noqa: PLC0415
 
     root = tmp_path / "input"
     session = make_session(root, "s", frames=120, origin_ns=DEVICE_ORIGIN_NS + 500_000_000)
     source = make_ego_mcap(session, count=601, compression=CompressionType.NONE)
+    config = make_config(root, tmp_path / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
     payload = source.read_bytes()
     summary = make_reader(io.BytesIO(payload)).get_summary()
     assert summary is not None
@@ -184,7 +205,6 @@ def test_corrupt_middle_mcap_chunk_preserves_success_and_completes_remaining_err
     assert len(replacement) == chunk_index.chunk_length
     offset = chunk_index.chunk_start_offset
     source.write_bytes(payload[:offset] + replacement + payload[offset + chunk_index.chunk_length :])
-    config = make_config(root, tmp_path / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
 
     result, _ = _local_result(config)
 
@@ -193,7 +213,8 @@ def test_corrupt_middle_mcap_chunk_preserves_success_and_completes_remaining_err
     assert len(parent["expected_episode_ids"]) == 4
     assert len(parent["episodes"]) == 1
     assert len(parent["errors"]) == 3
-    assert {error["category"] for error in parent["errors"]} == {"EndOfFile"}
+    assert {error["category"] for error in parent["errors"]} == {"InputDataError"}
+    assert all("indexed MCAP location" in error["message"] for error in parent["errors"])
     assert {error["sensor_key"] for error in parent["errors"]} == {"ego"}
     assert {row["episode_id"] for row in [*parent["episodes"], *parent["errors"]]} == set(
         parent["expected_episode_ids"]
@@ -204,12 +225,12 @@ def test_corrupt_middle_mcap_chunk_preserves_success_and_completes_remaining_err
     assert lance.dataset(config.output.episodes_lance_uri).count_rows() == 1
     assert lance.dataset(recovery.table_uri(config, "errors")).count_rows() == 3
     diagnostics = capfd.readouterr().err
-    assert "EndOfFile" in diagnostics
+    assert "indexed MCAP location" in diagnostics
     assert "StopIteration" not in diagnostics
 
 
 @pytest.mark.parametrize("error_type", [RuntimeError, MemoryError, OSError])
-def test_unclassified_mcap_iterator_failures_propagate(
+def test_unclassified_mcap_write_failures_propagate(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_ego_mcap: Callable[..., Path],
@@ -218,23 +239,27 @@ def test_unclassified_mcap_iterator_failures_propagate(
     capfd: pytest.CaptureFixture[str],
     error_type: type[Exception],
 ) -> None:
-    """A source iterator's programming, resource, or infrastructure failure cannot complete the session."""
+    """A writer's programming, resource, or infrastructure failure cannot complete the session."""
     root = tmp_path / "input"
     session = make_session(root, "s", frames=120)
     make_ego_mcap(session, count=401)
     config = make_config(root, tmp_path / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
-    original = McapSpanWriter.iter_spans
-    error = error_type("injected MCAP iterator failure")
+    original = processing.write_mcap_window
+    error = error_type("injected MCAP write failure")
+    calls = 0
 
-    def fail_after_first_cut(writer: McapSpanWriter, spans: Sequence[Span]) -> Iterator[SpanCut]:
-        yield from original(writer, spans[:1])
-        raise error
+    def fail_after_first_window(*args: Any, **kwargs: Any) -> dict[int, int]:  # noqa: ANN401 -- writer boundary
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise error
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(McapSpanWriter, "iter_spans", fail_after_first_cut)
+    monkeypatch.setattr(processing, "write_mcap_window", fail_after_first_window)
     with pytest.raises(error_type) as caught:
         _local_result(config)
     assert caught.value is error
-    assert list(Path(config.output.path).rglob("ego.mcap"))
+    assert list(Path(config.output.path).rglob("egotrajectory.mcap"))
     assert "Failed session" not in capfd.readouterr().err
 
 
@@ -258,7 +283,7 @@ def test_unclassified_decoder_failures_leave_the_session_pending(
     attempt = reconcile_and_select_attempt(bindings, lambda: items)
     error = error_type("injected decoder failure")
     with monkeypatch.context() as patch:
-        patch.setattr(StreamingCameraData, "frames", Mock(side_effect=error))
+        patch.setattr(CameraData, "frames", Mock(side_effect=error))
         with pytest.raises(error_type) as caught:
             publish_attempt(attempt, _local_result(config)[0])
     assert caught.value is error
@@ -286,7 +311,7 @@ def test_invalid_camera_packets_remain_terminal_data_errors(
     root = tmp_path / "input"
     make_session(root, "s")
     config = make_config(root, tmp_path / "output")
-    monkeypatch.setattr(StreamingCameraData, "frames", Mock(side_effect=av.error.InvalidDataError(22, "bad packet")))
+    monkeypatch.setattr(CameraData, "frames", Mock(side_effect=av.error.InvalidDataError(22, "bad packet")))
     result, _ = _local_result(config)
     parent = result.to_pylist()[0]
     assert parent["status"] == "complete"
@@ -426,8 +451,9 @@ def test_canonical_parent_contains_complete_terminal_outcomes(
 ) -> None:
     """The parent durably contains successes, diagnostics, and exact expected identities."""
     root = tmp_path / "input"
-    session = make_session(root, "s")
-    make_ego_mcap(session, gap=(100, 200))
+    session = make_session(root, "s", frames=60)
+    make_ego_mcap(session)
+    extend_source_index(str(session.parent) + "-mp4-index/manifest.lance", frames=90)
     config = make_config(root, tmp_path / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
     result, _ = _local_result(config)
     bindings = pipeline.resolve_bindings(config)

@@ -21,7 +21,6 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from cosmos_curator.core.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, MAX_PERCENT
 from cosmos_curator.next.core.config import apply_dotted_overrides
 from cosmos_curator.next.recipes.data_integrity.config import (
     DataIntegrityPipelineConfig,
@@ -30,6 +29,7 @@ from cosmos_curator.next.recipes.data_integrity.config import (
 )
 from cosmos_curator.next.recipes.data_integrity.pipeline_kind import PIPELINE_KIND
 from cosmos_curator.next.utils.uris import normalize_location
+from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, MAX_PERCENT
 
 
 def _config_data(**overrides: Any) -> dict[str, Any]:  # noqa: ANN401 -- test builder, one block per key

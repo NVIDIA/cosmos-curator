@@ -25,13 +25,6 @@ from typing import Any, BinaryIO
 import numpy as np
 import numpy.typing as npt
 
-from cosmos_curator.core.sensors.data.video import VideoIndex
-from cosmos_curator.core.sensors.types.types import DataSource, VideoIndexCreationMethod
-from cosmos_curator.core.sensors.utils.video import (
-    HeaderIndexUnavailableError,
-    make_index_and_metadata,
-    resolve_auto_index_method_for_source,
-)
 from cosmos_curator.core.utils.storage.storage_utils import is_remote_path
 from cosmos_curator.core.utils.storage_cli import (
     StorageCliError,
@@ -39,6 +32,10 @@ from cosmos_curator.core.utils.storage_cli import (
     open_storage_source,
     validate_source,
 )
+from cosmos_curator.sensors.containers.mp4.probing import HeaderIndexUnavailableError
+from cosmos_curator.sensors.containers.video import make_index_and_metadata, resolve_auto_index_method_for_source
+from cosmos_curator.sensors.contracts import VideoIndexCreationMethod
+from cosmos_curator.sensors.data.video import VideoIndex
 
 PASS_EXIT_CODE = 0
 MISMATCH_EXIT_CODE = 1
@@ -176,8 +173,8 @@ def _open_source(
     s3_profile_name: str | None,
     azure_profile_name: str,
     endpoint_url: str | None,
-) -> Generator[pathlib.Path | BinaryIO]:
-    """Yield a per-phase source — a :class:`Path` locally, a fresh :class:`BinaryIO` for cloud URIs.
+) -> Generator[BinaryIO]:
+    """Open a fresh local or cloud binary stream for one checking phase.
 
     Used per phase (FROM_HEADER then FULL_DEMUX) so each phase gets its own
     cloud stream, matching the previous smart_open-per-call behaviour.
@@ -191,7 +188,8 @@ def _open_source(
         ) as stream:
             yield stream
     else:
-        yield pathlib.Path(source)
+        with pathlib.Path(source).open("rb") as stream:
+            yield stream
 
 
 def _check_video_index(  # noqa: PLR0913
@@ -203,7 +201,7 @@ def _check_video_index(  # noqa: PLR0913
     azure_profile_name: str,
     endpoint_url: str | None = None,
 ) -> tuple[IndexVerdict, list[str]]:
-    def _open() -> AbstractContextManager[pathlib.Path | BinaryIO]:
+    def _open() -> AbstractContextManager[BinaryIO]:
         return _open_source(
             source,
             s3_profile_name=s3_profile_name,
@@ -213,9 +211,8 @@ def _check_video_index(  # noqa: PLR0913
 
     def _index(method: VideoIndexCreationMethod, *, allow_header_fallback: bool = True) -> VideoIndex:
         with _open() as src:
-            data: DataSource = src if isinstance(src, pathlib.Path) else _as_data_source(src)
             index, _ = make_index_and_metadata(
-                data,
+                src,
                 stream_idx=stream_idx,
                 video_format=video_format,
                 index_method=method,
@@ -229,8 +226,7 @@ def _check_video_index(  # noqa: PLR0913
     # is expected to differ and is never used, so comparing the two would be a
     # false positive.
     with _open() as src:
-        data = src if isinstance(src, pathlib.Path) else _as_data_source(src)
-        resolved = resolve_auto_index_method_for_source(data, stream_idx, video_format)
+        resolved = resolve_auto_index_method_for_source(src, stream_idx, video_format)
 
     full_index = _index(VideoIndexCreationMethod.FULL_DEMUX)
 
@@ -257,17 +253,6 @@ def _check_video_index(  # noqa: PLR0913
     if header_index == full_index:
         return IndexVerdict.CONSISTENT, []
     return IndexVerdict.PROBLEM, make_mismatch_details(header_index, full_index)
-
-
-def _as_data_source(stream: BinaryIO) -> DataSource:
-    """Cast a ``BinaryIO`` produced by ``open_storage_source`` to a ``DataSource``.
-
-    ``smart_open``'s S3 / Azure readers expose seekable binary streams that
-    inherit from :class:`io.BufferedIOBase`, so they satisfy the
-    ``BufferedIOBase`` arm of :data:`DataSource` at runtime even though
-    static typing only sees ``BinaryIO``.
-    """
-    return stream  # type: ignore[return-value]
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:

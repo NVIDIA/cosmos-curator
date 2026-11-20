@@ -25,7 +25,7 @@ from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     resolve_prompt_template,
     result_field_names,
 )
-from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
 from cosmos_curator.next.recipes.video_caption import inference
 from tests.cosmos_curator.next.recipes.multimodal_caption.test_ego_context import _mcap
 

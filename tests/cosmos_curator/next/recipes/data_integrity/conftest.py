@@ -35,20 +35,20 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from cosmos_curator.core.sensors.data_integrity import identity
-from cosmos_curator.core.sensors.data_integrity.engine import run_metrics
-from cosmos_curator.core.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
-from cosmos_curator.core.sensors.data_integrity.results import (
+from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
+from cosmos_curator.next.recipes.mp4_index.contracts import CONTAINER_KIND_NONFRAGMENTED, make_video_id
+from cosmos_curator.next.recipes.mp4_index.processing import process_one_video
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.data_integrity import identity
+from cosmos_curator.sensors.data_integrity.engine import run_metrics
+from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
+from cosmos_curator.sensors.data_integrity.results import (
     CheckResult,
     ResolvedConfig,
     StreamResult,
     VideoInfo,
     stream_result,
 )
-from cosmos_curator.core.sensors.types.types import TimestampSource
-from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
-from cosmos_curator.next.recipes.mp4_index.contracts import CONTAINER_KIND_NONFRAGMENTED, make_video_id
-from cosmos_curator.next.recipes.mp4_index.processing import process_one_video
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import expanded_row, write_index_rows
 
 HZ_100_PERIOD_NS = 10_000_000  # one sample every 10 ms at 100 Hz

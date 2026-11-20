@@ -29,21 +29,16 @@ from collections.abc import Callable
 import pytest
 import yaml
 
-from cosmos_curator.core.sensors.data_integrity.engine import run_session_metrics
-from cosmos_curator.core.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
-from cosmos_curator.core.sensors.data_integrity.results import (
-    CheckResult,
-    SensorBounds,
-    SessionReport,
-    StreamResult,
-)
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.recipes.data_integrity import session_cli, store
 from cosmos_curator.next.recipes.data_integrity.cli_support import (
     ERROR_EXIT_CODE,
     FAIL_EXIT_CODE,
     PASS_EXIT_CODE,
 )
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.data_integrity.engine import run_session_metrics
+from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
+from cosmos_curator.sensors.data_integrity.results import CheckResult, SensorBounds, SessionReport, StreamResult
 
 SESSION = "/data/session"
 

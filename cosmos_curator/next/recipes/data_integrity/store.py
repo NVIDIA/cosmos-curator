@@ -54,8 +54,13 @@ import attrs
 import lance  # type: ignore[import-untyped]
 import pyarrow as pa  # type: ignore[import-untyped]
 
-from cosmos_curator.core.sensors.data_integrity import identity
-from cosmos_curator.core.sensors.data_integrity.instruments import (
+from cosmos_curator.core.utils.storage.s3_client import is_s3path
+from cosmos_curator.core.utils.storage.storage_client import StorageStat
+from cosmos_curator.core.utils.storage.storage_utils import is_remote_path
+from cosmos_curator.core.utils.storage_cli import get_lance_storage_options
+from cosmos_curator.next.recipes.data_integrity import storage_io, store_schema
+from cosmos_curator.sensors.data_integrity import identity
+from cosmos_curator.sensors.data_integrity.instruments import (
     INSTRUMENTS,
     SESSION_INSTRUMENTS,
     InstrumentSpec,
@@ -63,7 +68,7 @@ from cosmos_curator.core.sensors.data_integrity.instruments import (
     instrument,
     instrument_versions,
 )
-from cosmos_curator.core.sensors.data_integrity.results import (
+from cosmos_curator.sensors.data_integrity.results import (
     CheckResult,
     CheckStatus,
     OverallStatus,
@@ -71,11 +76,6 @@ from cosmos_curator.core.sensors.data_integrity.results import (
     StreamResult,
     session_clock,
 )
-from cosmos_curator.core.utils.storage.s3_client import is_s3path
-from cosmos_curator.core.utils.storage.storage_client import StorageStat
-from cosmos_curator.core.utils.storage.storage_utils import is_remote_path
-from cosmos_curator.core.utils.storage_cli import get_lance_storage_options
-from cosmos_curator.next.recipes.data_integrity import storage_io, store_schema
 
 #: Newest-first ordering applied before de-duplication. ``run_id`` is a UUID so its
 #: descending order is arbitrary -- but it is deterministic, which is the point: two
@@ -1232,7 +1232,7 @@ def _session_statuses(
     neither has to restate the other's rule.
 
     A session found to hold nothing is ``ERROR`` too, matching
-    :meth:`~cosmos_curator.core.sensors.data_integrity.results.SessionReport.status`
+    :meth:`~cosmos_curator.sensors.data_integrity.results.SessionReport.status`
     on an empty session, and for the same reason rather than by coincidence.
 
     Verdicts are read only from the run that wrote the newest row: ``evaluations`` is
@@ -1305,7 +1305,7 @@ def session_rollup(
     """Roll the stored rows back up into a session verdict.
 
     Reproduces the live report's precedence exactly (see
-    :meth:`~cosmos_curator.core.sensors.data_integrity.results.SessionReport.status`):
+    :meth:`~cosmos_curator.sensors.data_integrity.results.SessionReport.status`):
     ``ERROR`` outranks ``FAIL`` because an errored stream was never measured, so no
     re-evaluation can complete it, and an empty store is ``ERROR`` for the same
     reason. ``SKIPPED`` never fails a stream.

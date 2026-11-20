@@ -14,8 +14,6 @@ import lance
 import yaml
 from loguru import logger
 
-from cosmos_curator.core.sensors.sensors.ego_trajectory_sensor import DecodedEgoTrajectorySample
-from cosmos_curator.core.sensors.utils.protobuf_mapper import ProtobufRowMapper
 from cosmos_curator.core.utils.storage.storage_utils import get_lance_storage_options
 from cosmos_curator.models.registry import RegisteredModel, validate_model_directory
 from cosmos_curator.next.core.ray_runtime import (
@@ -83,11 +81,13 @@ from cosmos_curator.next.recipes.multimodal_caption.episode_input import (
     validate_ego_episode_input,
     validate_episode_input,
 )
+from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
 from cosmos_curator.next.recipes.multimodal_split.lance_sink import validate_episode_table
-from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from cosmos_curator.next.recipes.video_caption.inference import ContextStage
 from cosmos_curator.next.utils.arrow_utils import s3_compatibility_env_vars
 from cosmos_curator.next.utils.identity import canonical_digest
+from cosmos_curator.sensors.decoders.ego_trajectory import DecodedEgoTrajectorySample
+from cosmos_curator.sensors.decoders.protobuf_mapper import ProtobufRowMapper
 
 _EGO_MAPPING_RESOURCE = "ego_context_foxglove_pose_in_frame_mapping.yaml"
 
@@ -398,7 +398,7 @@ def run_config(config: ResolvedMultimodalCaptionConfig) -> dict[str, object]:  #
             carried_result_columns=carried_result_columns,
         ),
         publication=CaptionPublicationBindings(
-            validate_base_schema=partial(validate_episode_table, uri=uri),
+            validate_base_schema=partial(validate_episode_table, uri=uri, schema=EPISODE_SCHEMA),
             protected_field_names=tuple(EPISODE_SCHEMA.names),
             base_field_owner="multimodal-split",
             transaction_properties={

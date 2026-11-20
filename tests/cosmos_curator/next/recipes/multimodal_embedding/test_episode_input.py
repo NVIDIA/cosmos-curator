@@ -23,8 +23,6 @@ import lance
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.core.sensors.sampling.grid import make_ts_grid
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.recipes.multimodal_embedding.episode_input import (
     CAMERA_WORK_ID,
     EPISODE_MAPPED_INPUT_SCHEMA,
@@ -34,7 +32,10 @@ from cosmos_curator.next.recipes.multimodal_embedding.episode_input import (
     project_episode_camera,
     validate_episode_cameras,
 )
-from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA, EpisodeFacts, build_episode_record
+from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.sampling.grid import make_ts_grid
+from tests.cosmos_curator.next.recipes.multimodal_caption.conftest import aligned_episode
 
 
 def _episode() -> dict[str, object]:
@@ -45,20 +46,20 @@ def _episode() -> dict[str, object]:
         exclusive_end_ns=end_ns,
         sample_rate_hz=30,
     )
-    facts = EpisodeFacts(
-        episode_id="episode-1",
-        split_clip_id="split-1",
-        source_id="source-1",
-        source_session_id="session-1",
-        source_session_location="/input/session-1",
-        start_ns=start_ns,
-        exclusive_end_ns=end_ns,
-        sampling_fps=30,
-        row_count=len(timestamps_ns),
-        timestamp_source=TimestampSource.SENSOR,
-        split_contract_digest="split-contract",
-    )
-    return build_episode_record(
+    facts = {
+        "episode_id": "episode-1",
+        "split_clip_id": "split-1",
+        "source_id": "source-1",
+        "source_session_id": "session-1",
+        "source_session_location": "/input/session-1",
+        "start_ns": start_ns,
+        "exclusive_end_ns": end_ns,
+        "sampling_fps": 30,
+        "row_count": len(timestamps_ns),
+        "timestamp_source": TimestampSource.SENSOR,
+        "split_contract_digest": "split-contract",
+    }
+    return aligned_episode(
         facts,
         [
             {
@@ -228,4 +229,12 @@ def test_preflight_rejects_duplicate_identity_and_contract_version(tmp_path: Pat
     invalid_version["media_contract_version"] = 999
     uri, dataset = _dataset(tmp_path / "invalid-version", [invalid_version])
     with pytest.raises(ValueError, match="media_contract_version"):
+        validate_episode_cameras(dataset, uri=uri, selection=["front_wide"])
+
+
+def test_source_window_contract_requires_indexed_time_support(tmp_path: Path) -> None:
+    """Reject source windows before inference can mistake playback time for episode time."""
+    row = {**_episode(), "record_schema_version": 6, "media_contract_version": 9}
+    uri, dataset = _dataset(tmp_path, [row])
+    with pytest.raises(ValueError, match="source-preserving windows require indexed-time support"):
         validate_episode_cameras(dataset, uri=uri, selection=["front_wide"])

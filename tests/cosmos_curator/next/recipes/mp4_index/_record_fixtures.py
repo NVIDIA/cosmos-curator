@@ -23,8 +23,8 @@ import lance  # type: ignore[import-untyped]
 import pyarrow as pa
 from pyarrow import ipc
 
-from cosmos_curator.core.sensors.mp4.index_artifact import artifact_schema, read_index_artifact
 from cosmos_curator.next.recipes.mp4_index.contracts import VIDEO_MANIFEST_SCHEMA
+from cosmos_curator.sensors.containers.mp4.index_artifact import artifact_schema, read_index_artifact
 
 #: What a default nonfragmented PyAV run records in each artifact.
 PYAV_CONTRACT: dict[str, object] = {

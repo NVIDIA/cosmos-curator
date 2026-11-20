@@ -3,9 +3,11 @@
 
 """Deterministic episode-level EgoTrajectory caption context."""
 
+import io
 import json
 import math
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol
@@ -13,9 +15,12 @@ from typing import Any, Protocol
 import numpy as np
 from mcap.exceptions import McapError
 
-from cosmos_curator.core.sensors.alignment.ego_trajectory import align_ego_trajectory_nearest
-from cosmos_curator.core.sensors.sampling.policy import NearestTimestampPolicy
-from cosmos_curator.core.sensors.sensors.ego_trajectory_sensor import EgoTrajectorySensor
+from cosmos_curator.sensors.containers.mcap.container import McapContainer
+from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
+from cosmos_curator.sensors.decoders.protobuf import ProtobufDecoder, protobuf_message_class
+from cosmos_curator.sensors.sampling.ego_trajectory import align_ego_trajectory_nearest
+from cosmos_curator.sensors.sampling.policy import NearestTimestampPolicy
 
 
 @dataclass(frozen=True)
@@ -180,6 +185,33 @@ def _horizontal_forward(orientation_xyzw: list[float]) -> tuple[float, float]:
     return forward_x / horizontal_norm, forward_y / horizontal_norm
 
 
+def _read_ego_trajectory(
+    mcap_bytes: bytes,
+    *,
+    topic: str,
+    schema_name: str,
+    protobuf_mapping: Mapping[str, Any],
+    frame: str,
+) -> EgoTrajectory:
+    """Decode the complete artifact in log-time order, retaining halo poses and mapped alignment times."""
+    axis = TimeAxis("align_timestamp_ns", "ego_alignment")
+    decoder = ProtobufDecoder(protobuf_mapping, data_type=EgoTrajectory, time_axes=(axis,), frame=frame)
+    with io.BytesIO(mcap_bytes) as stream, McapContainer(stream) as container:
+        channels = [metadata for metadata in container.streams.values() if metadata.name == topic]
+        if len(channels) != 1:
+            msg = f"expected exactly one MCAP channel for topic {topic!r}, found {len(channels)}"
+            raise ValueError(msg)
+        metadata = channels[0]
+        if metadata.schema_name != schema_name:
+            msg = f"expected MCAP schema {schema_name!r}, got {metadata.schema_name!r}"
+            raise ValueError(msg)
+        # Validate encodings and the embedded descriptor even when the topic has no messages.
+        protobuf_message_class(metadata)
+        with closing(container.scan(topic=topic)) as packets, closing(decoder.decode(packets)) as decoded:
+            observations = sorted(decoded, key=lambda observation: observation.timestamps_ns["log_time_ns"])
+    return decoder.batch(observations, time_axis=axis)
+
+
 def _build_ego_trajectory_payload(  # noqa: PLR0913 -- all decoder inputs are explicit identity
     mcap_bytes: bytes,
     *,
@@ -196,14 +228,13 @@ def _build_ego_trajectory_payload(  # noqa: PLR0913 -- all decoder inputs are ex
         msg = "exclusive_end_ns must be greater than episode_start_ns"
         raise ValueError(msg)
     try:
-        sensor = EgoTrajectorySensor(
+        source = _read_ego_trajectory(
             mcap_bytes,
             topic=topic,
             schema_name=schema_name,
             protobuf_mapping=protobuf_mapping,
             frame=frame,
         )
-        source = sensor.read_all()
     except McapError as exc:
         msg = f"Failed to decode Ego MCAP container ({type(exc).__name__})"
         raise ValueError(msg) from exc

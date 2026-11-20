@@ -12,7 +12,7 @@ fans out to one Ray task per session, and commits everything a single invocation
 under one `run_id`.
 
 It adds no metric, no modality and no evaluation policy: the metric kernel
-(`cosmos_curator/core/sensors/data_integrity/`) is consumed as it is. It does add to the
+(`cosmos_curator/sensors/data_integrity/`) is consumed as it is. It does add to the
 Lance store (`cosmos_curator/next/recipes/data_integrity/store.py`), which grew the three
 session-grain tables this recipe writes alongside the per-stream ones — additively, so every
 reader of sections 1–4 of the [store schema][store-schema] is untouched.
@@ -291,11 +291,12 @@ the frame-reordering flag, which a GPS recording has no notion of:
   of the fix, so its row reports
   `timestamp_source: sensor`. Messages are read in the order they were written, not
   sorted by `log_time`, so a clock that steps backwards fails ordering even when
-  `log_time` steps back with it. They are read with `GpsSensor.iter_recorded()`, whose
-  `GpsData` batches check only structure, so the defects this tool counts are kept.
-- **Resampled clips.** A `multimodal-split` GPS clip carries its output grid as each
-  fix's timestamp and tags every fix with `cosmos_curator.sampling` metadata. Measuring
-  it would verify the grid, so a tagged topic is reported as a stream error instead.
+  `log_time` steps back with it. They are read through `McapContainer.scan(topic=...)` and `ProtobufDecoder` in bounded
+  `GpsData` batches that check structure without sorting, so the defects this tool counts are kept.
+- **Resampled clips.** Earlier `multimodal-split` versions used the output grid as each
+  fix's timestamp and recorded the resampling method in each fix's `cosmos_curator.sampling`
+  metadata. Measuring those clips would verify the grid. The first fix's resampling metadata
+  is checked, and its presence causes a stream error.
 - **Reads.** The file is streamed once in written order, one chunk at a time. GPS
   recordings are single-topic, so this reads only GPS data. A glob that matched a file
   holding other topics too would download all of it.
@@ -800,6 +801,14 @@ output has none of them. For any other stream, EOF/SOF/MOE are unavailable; expl
 selected `pts_ns` and `edited_pts_ns` are read from the container, without and with the edit list. `dts_ns` is not offered, because decode order always ascends and so
 cannot fail the ordering metric. A run over sources without recorder clocks lists `edited_pts_ns`
 after `eof_ns` to keep measuring them on container PTS.
+
+**Timestamp-only access.** The recipe passes a narrow timeline adapter to the metrics
+engine rather than constructing a camera sensor or video decoder. A usable manifest row
+supplies timestamps and video metadata without opening the video. Otherwise, raw PTS uses
+the promoted MP4 header indexer; edited PTS retains the video indexer's `AUTO` behavior,
+including a full packet demux when B-frames, composition offsets, or unavailable header
+entries require it. Neither path decodes video frames. Timestamp batches preserve the
+existing presentation order, duplicates, and recorded-clock regressions.
 
 **Recorded clocks require an index.** Data-integrity never probes or reads timestamp NPY
 sidecars or derived-clip marker files. A stream without a usable index cannot supply

@@ -39,12 +39,12 @@ def _outcome(
     suffix = ".mp4" if is_camera else ".mcap"
 
     def sidecar(value: str) -> str | None:
-        return value if success and is_camera else None
+        return value if success else None
 
     return {
         "status": status,
-        "record_schema_version": 3,
-        "media_contract_version": 4,
+        "record_schema_version": 6,
+        "media_contract_version": 9,
         "episode_id": "episode",
         "split_clip_id": "split",
         "source_id": "source",
@@ -52,8 +52,7 @@ def _outcome(
         "source_session_location": "/input/session",
         "start_ns": 0,
         "exclusive_end_ns": 1_000_000_000,
-        "sampling_fps": 30,
-        "expected_row_count": 30,
+        "timestamp_clock": "sensor_clock",
         "timestamp_source": "sensor",
         "split_contract_digest": "contract",
         "planned_camera_keys": ["front", "left"],
@@ -64,10 +63,12 @@ def _outcome(
         "media_location": f"/output/{camera_key}{suffix}" if success else None,
         "media_size_bytes": 100 if success else None,
         "media_sha256": marker * 64 if success else None,
-        # A cut sensor has no grid to record and no per-row selection to account
-        # for, so its sidecar descriptors are null where a camera's are set.
-        "mp4_index_uri": sidecar(f"/output/{camera_key}.mp4.index.lance"),
+        "index_uri": sidecar(f"/output/{camera_key}{suffix}.index.arrow"),
         "index_sha256": sidecar("a" * 64),
+        "source_index_uri": "/input/index.lance",
+        "timestamp_field": "eof_ns" if is_camera else "sensor_timestamp_ns",
+        "source_channel_id": None if is_camera else 1,
+        "channel_id": None if is_camera else 1,
     }
 
 

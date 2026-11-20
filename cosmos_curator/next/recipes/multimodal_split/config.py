@@ -24,24 +24,12 @@ from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.core.utils.storage.s3_validation import validate_configured_s3_location
 from cosmos_curator.next.core.config import CheckpointedExecutionConfig, ConfigSection, RecipeConfig
-from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import CameraAlignmentField
 from cosmos_curator.next.utils.uris import join_location
 
 _NS_PER_SECOND = 1_000_000_000
 _SENSOR_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 
-# Both defaults separate a fix that arrived late from one that never arrived.
-#
-# A 1 Hz receiver does not tick at exactly 1 Hz: measured across real sessions,
-# consecutive fixes land within about +/-15 us of the nominal second. A dropped
-# fix instead leaves a gap near two seconds. So the useful bound sits well above
-# the jitter and well below a drop, and anything set at the nominal interval
-# itself refuses healthy data -- which is what an interval of 1000.002 ms did.
-#
-# Half the gap bound, because the furthest a grid point can sit from the nearer
-# of two fixes is half the distance between them.
-_DEFAULT_MAX_DELTA_MS = 750.0
-_DEFAULT_MAX_GAP_MS = 1500.0
+
 _BITRATE_SUFFIXES = frozenset({"K", "M"})
 _BITRATE_PATTERN = r"^[1-9][0-9]*(?:\.[0-9]+)?[KkMm]$"
 _SUPPORTED_SCHEMES = frozenset({"s3", "file"})
@@ -52,7 +40,7 @@ _RESERVED_PATH_SEGMENTS = frozenset({".", _PARENT_SEGMENT})
 # and S3 keys.
 _URI_STRIPPED_WHITESPACE = ("\t", "\n", "\r")
 
-SchemaVersion = Literal[1]
+SchemaVersion = Literal[2]
 MultimodalSplitKind = Literal["multimodal-split"]
 # One member today. Supporting another encoder is adding it here and nowhere else.
 MultimodalSplitVideoEncoder = Literal["libopenh264"]
@@ -61,33 +49,8 @@ MultimodalSplitVideoEncoder = Literal["libopenh264"]
 # yet is refused at load, rather than discovering it after a listing pass.
 MultimodalSplitSensorType = Literal["camera", "egotrajectory", "gps", "imu"]
 
-#: How a sensor's samples are placed on the clip's grid.
-#:
-#: ``nearest_neighbor`` selects the closest recorded sample for each grid point
-#: and invents nothing, so a row is a measurement that really happened, carrying
-#: whatever staleness the gap to it implies. ``interpolate`` derives a value
-#: between the two fixes bracketing the grid point, which reads more smoothly
-#: and is a value no instrument reported.
-#:
-#: Which is right depends on the source and on what a consumer does with it,
-#: which is why it is configured rather than decided here.
-MultimodalSplitSampling = Literal["nearest_neighbor", "interpolate"]
-
 SENSOR_TYPE_CAMERA = "camera"
-
-#: Kinds whose source artifact is an MCAP, so planning takes their bounds from a
-#: topic rather than from a camera index. Says nothing about how they are cut.
 MCAP_SENSOR_TYPES: frozenset[str] = frozenset({"egotrajectory", "gps", "imu"})
-
-#: Kinds cut by placing samples on the clip's grid, the same grid the cameras
-#: are resampled onto.
-#:
-#: The opposite situation from a copied sensor: GPS arrives at 1 Hz against a
-#: 30 Hz grid, so the grid is denser than the source and this is upsampling, not
-#: discarding. Sharing the cameras' grid is what makes row *i* of the video and
-#: row *i* of the position the same instant, which is the whole reason an
-#: episode has one timeline.
-ALIGNED_SENSOR_TYPES: frozenset[str] = frozenset({"gps"})
 
 
 class MultimodalSplitInputConfig(ConfigSection):
@@ -115,6 +78,11 @@ class MultimodalSplitInputConfig(ConfigSection):
         "supplying its configured indexed clock and decode metadata.",
         examples=["s3://example-bucket/mp4-index/manifest.lance"],
     )
+    mcap_index_uri: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Manifest produced by mcap-index; required when MCAP sensors are configured.",
+    )
     limit: int | None = Field(
         default=None,
         ge=1,
@@ -129,7 +97,7 @@ class MultimodalSplitInputConfig(ConfigSection):
     def _validate_input_path_prefix(cls, prefix: str) -> str:
         return _validate_location(prefix, strip_trailing_slash=True)
 
-    @field_validator("session_id_list_path", "mp4_index_uri")
+    @field_validator("session_id_list_path", "mp4_index_uri", "mcap_index_uri")
     @classmethod
     def _validate_session_id_list_path(cls, path: str | None) -> str | None:
         if path is None:
@@ -138,43 +106,13 @@ class MultimodalSplitInputConfig(ConfigSection):
 
 
 class MultimodalSplitClipConfig(ConfigSection):
-    """Configure episode duration and the shared camera/GPS sampling grid.
+    """Tile common source coverage into consecutive episode intervals."""
 
-    Fixed-duration episodes are contiguous and non-overlapping; shorter tails are
-    dropped. Copied MCAP sensors retain their recorded sampling rate.
-    """
-
-    duration_s: float = Field(
-        default=10.0,
-        gt=0.0,
-        allow_inf_nan=False,
-        description="Duration of one clip in seconds.",
-    )
-    sampling_fps: int = Field(
-        default=30,
-        ge=1,
-        description="Rate the episode timeline is sampled at; every sensor is sampled or derived against it.",
-    )
+    duration_s: float = Field(default=10.0, gt=0.0, allow_inf_nan=False, description="Duration of one clip in seconds.")
     whole_session: bool = Field(
         default=False,
-        description="Treat the entire session as one clip instead of tiling it into duration_s spans. "
-        "duration_s is unused in this mode. Requires exactly one camera and no other sensors.",
+        description="Use common coverage as one interval; requires one camera and no MCAP sensors.",
     )
-
-    @model_validator(mode="after")
-    def _validate_clip_geometry(self) -> Self:
-        """Reject fractional frame counts unless whole-session mode is enabled."""
-        if self.whole_session:
-            return self
-        frames_per_clip = Decimal(str(self.duration_s)) * self.sampling_fps
-        if frames_per_clip % 1 != 0:
-            msg = (
-                f"clip.duration_s ({self.duration_s}) at clip.sampling_fps ({self.sampling_fps}) is "
-                f"{format(frames_per_clip.normalize(), 'f')} frames, which is not a whole number. A clip is a "
-                f"whole number of sampled frames, so adjust the duration or the rate"
-            )
-            raise ValueError(msg)
-        return self
 
 
 class EncoderOpenH264Config(ConfigSection):
@@ -221,153 +159,52 @@ class EncoderOpenH264Config(ConfigSection):
 
 
 class MultimodalSplitVideoConfig(ConfigSection):
-    """Configure camera encoding and the rig-wide nearest-frame tolerance.
+    """Encode source frames at each camera's nominal playback rate."""
 
-    ``max_delta_s`` bounds each selected frame's distance from its grid timestamp.
-    """
-
-    max_delta_s: float = Field(
-        default=0.05,
-        gt=0.0,
-        allow_inf_nan=False,
-        description="How far in seconds a source frame may sit from a grid timestamp and still be selected.",
-    )
     encoder: EncoderOpenH264Config = Field(
-        default_factory=EncoderOpenH264Config,
-        description="Encoding for every camera clip: bitrate-controlled H.264 without audio.",
+        default_factory=EncoderOpenH264Config, description="Encoding for every camera clip."
     )
 
-    @property
-    def max_delta_ns(self) -> int:
-        """Return the frame-alignment tolerance rounded to integer nanoseconds."""
-        return round(self.max_delta_s * _NS_PER_SECOND)
+
+class SensorTimeAxis(ConfigSection):
+    """Select a complete indexed timestamp field and its declared clock."""
+
+    field: str = Field(min_length=1, description="Indexed timestamp column used to select observations.")
+    clock: str = Field(min_length=1, description="Clock domain declared by the source index.")
 
 
 class MultimodalSplitSensorConfig(ConfigSection):
-    """Configure one camera, GPS, IMU, or egotrajectory source within a session.
+    """Select one indexed source stream and its measurement clock."""
 
-    ``uri_pattern`` must be relative, contain no ``..`` segments, and use ``*``
-    only as a whole path segment. Sampling policies apply only to GPS; topics
-    apply only to MCAP sensors.
-    """
-
-    sensor_type: MultimodalSplitSensorType = Field(
-        description=(
-            "What kind of sensor this is, which decides how it is cut: a camera is resampled onto the clip grid, "
-            "gps is placed on it by sampling, and egotrajectory and imu MCAPs are copied at their recorded rate."
-        ),
-    )
-    uri_pattern: str = Field(
-        min_length=1,
-        description=(
-            "Path to the artifact relative to a session URI, such as */camera_front.mp4: no scheme, leading slash, "
-            "or .. segment, and * only as a whole path segment."
-        ),
-    )
+    sensor_type: MultimodalSplitSensorType = Field(description="Sensor modality recorded in clip metadata.")
+    uri_pattern: str = Field(min_length=1, description="Session-relative artifact pattern; * matches one path segment.")
+    time_axis: SensorTimeAxis = Field(description="Complete indexed timestamps and their source clock.")
     topic: str | None = Field(
         default=None,
         min_length=1,
-        description=(
-            "MCAP topic to cut, for MCAP sensors only. Defaults to the file's only topic, and is required when it "
-            "has several."
-        ),
+        description="MCAP topic selector; required when several channels match and channel_id is unset.",
     )
-    required: bool = Field(
-        default=True,
-        description="Whether a session missing this sensor is refused, or produces episodes without it.",
+    channel_id: int | None = Field(
+        default=None, ge=0, description="Native MCAP channel ID, as an alternative to topic."
     )
-    camera_alignment_fields: list[CameraAlignmentField] | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Camera-only timestamp preference order; use the first complete column for the entire video. "
-            "Defaults to [eof_ns] for cameras. Container PTS requires explicit inclusion; SOF/MOE require mp4-index."
-        ),
-    )
-    sampling: MultimodalSplitSampling | None = Field(
-        default=None,
-        description=(
-            "How samples are placed on the clip grid: nearest_neighbor selects the closest recorded sample, and "
-            "interpolate derives a value between the two fixes bracketing each grid point. Required for gps and "
-            "refused for every other sensor type."
-        ),
-    )
-    max_delta_ms: float | None = Field(
-        default=None,
-        gt=0.0,
-        allow_inf_nan=False,
-        description=(
-            f"With sampling nearest_neighbor only: how stale a nearest-neighbour row may be before the clip is "
-            f"refused. Defaults to {_DEFAULT_MAX_DELTA_MS:g}."
-        ),
-    )
-    max_gap_ms: float | None = Field(
-        default=None,
-        gt=0.0,
-        allow_inf_nan=False,
-        description=(
-            f"With sampling interpolate only: how far apart the two fixes bracketing an interpolated row may be "
-            f"before the clip is refused. Defaults to {_DEFAULT_MAX_GAP_MS:g}."
-        ),
-    )
-
-    @property
-    def max_delta_ns(self) -> int:
-        """Return the nearest-neighbor tolerance rounded to integer nanoseconds."""
-        return round((self.max_delta_ms if self.max_delta_ms is not None else _DEFAULT_MAX_DELTA_MS) * 1_000_000)
-
-    @property
-    def max_gap_ns(self) -> int:
-        """Return the interpolation gap bound rounded to integer nanoseconds."""
-        return round((self.max_gap_ms if self.max_gap_ms is not None else _DEFAULT_MAX_GAP_MS) * 1_000_000)
-
-    @property
-    def sampling_bound_ns(self) -> int | None:
-        """Return the active sampling policy's bound in nanoseconds, or None."""
-        if self.sampling == "nearest_neighbor":
-            return self.max_delta_ns
-        if self.sampling == "interpolate":
-            return self.max_gap_ns
-        return None
+    required: bool = Field(default=True, description="Refuse sessions missing this source.")
 
     @model_validator(mode="after")
-    def _validate_sampling_applies(self) -> Self:
-        """Require GPS sampling and reject policies or bounds that do not apply."""
-        aligned = self.sensor_type in ALIGNED_SENSOR_TYPES
-        if aligned and self.sampling is None:
-            msg = f"sensor_type {self.sensor_type!r} is placed on the clip grid, so sampling must be set"
+    def _validate_stream_selection(self) -> Self:
+        if self.sensor_type == SENSOR_TYPE_CAMERA and (self.topic is not None or self.channel_id is not None):
+            msg = "topic and channel_id apply only to MCAP sources"
             raise ValueError(msg)
-        if not aligned and self.sampling is not None:
-            msg = f"sensor_type {self.sensor_type!r} is not placed on the clip grid, so sampling cannot be set"
+        if self.topic is not None and self.channel_id is not None:
+            msg = "choose an MCAP channel by topic or channel_id, not both"
             raise ValueError(msg)
-
-        # Each bound belongs to one policy. Accepting the other one silently
-        # would let a config state a tolerance the run never applies.
-        bound_for = {"nearest_neighbor": "max_delta_ms", "interpolate": "max_gap_ms"}
-        for policy, field in bound_for.items():
-            unused = self.sampling != policy and getattr(self, field) is not None
-            if unused:
-                applies = f"sampling {policy!r}" if self.sampling is not None else "an aligned sensor"
-                msg = f"{field} applies to {applies}, so it cannot be set here"
-                raise ValueError(msg)
-        return self
-
-    @model_validator(mode="after")
-    def _validate_topic_applies(self) -> Self:
-        """Reject configured topics on non-MCAP sensors."""
-        if self.topic is not None and self.sensor_type not in MCAP_SENSOR_TYPES:
-            msg = f"sensor_type {self.sensor_type!r} carries no topics, so topic cannot be set"
-            raise ValueError(msg)
-        return self
-
-    @model_validator(mode="after")
-    def _validate_camera_alignment_fields(self) -> Self:
-        """Resolve camera defaults and reject camera clocks on other modalities."""
-        if self.sensor_type == SENSOR_TYPE_CAMERA:
-            if self.camera_alignment_fields is None:
-                object.__setattr__(self, "camera_alignment_fields", ["eof_ns"])
-        elif self.camera_alignment_fields is not None:
-            msg = f"camera_alignment_fields applies only to cameras, not {self.sensor_type!r}"
+        if self.sensor_type == SENSOR_TYPE_CAMERA and self.time_axis.field not in {
+            "eof_ns",
+            "sof_ns",
+            "moe_ns",
+            "pts_ns",
+            "edited_pts_ns",
+        }:
+            msg = "camera time_axis.field must select an indexed acquisition or presentation timestamp"
             raise ValueError(msg)
         return self
 
@@ -498,10 +335,20 @@ class ResolvedMultimodalSplitConfig(RecipeConfig):
         min_length=1,
         description=(
             "Sensor key to artifact. Each sensor a session has is written for every one of its clips. At least one "
-            "camera is required, since cameras define the episode timeline. Keys are written into output paths, so "
+            "camera is required. Keys identify sensors in clip metadata, so "
             "each must be a single path segment of letters, digits, dots, dashes, or underscores."
         ),
     )
+
+    @model_validator(mode="after")
+    def _validate_source_contract(self) -> Self:
+        if len({sensor.time_axis.clock for sensor in self.sensors.values()}) != 1:
+            msg = "all sensors must declare one common source clock"
+            raise ValueError(msg)
+        if self.mcap_sensors and self.input.mcap_index_uri is None:
+            msg = "input.mcap_index_uri is required for MCAP sensors"
+            raise ValueError(msg)
+        return self
 
     @model_validator(mode="after")
     def _validate_a_camera_is_configured(self) -> Self:
@@ -528,14 +375,11 @@ class ResolvedMultimodalSplitConfig(RecipeConfig):
     output: MultimodalSplitOutputConfig
     clip: MultimodalSplitClipConfig = Field(
         default_factory=MultimodalSplitClipConfig,
-        description=(
-            "Episode timeline: contiguous, non-overlapping clips sampled on one grid, with a shorter tail dropped. "
-            "Copied sensors keep their recorded rate."
-        ),
+        description=("Consecutive source intervals over common coverage; partial tails are dropped."),
     )
     video: MultimodalSplitVideoConfig = Field(
         default_factory=MultimodalSplitVideoConfig,
-        description="Camera encoding and the rig-wide frame selection tolerance.",
+        description="Camera encoding settings; source observations retain their recorded timestamps.",
     )
     execution: MultimodalSplitExecutionConfig = Field(
         default_factory=MultimodalSplitExecutionConfig,

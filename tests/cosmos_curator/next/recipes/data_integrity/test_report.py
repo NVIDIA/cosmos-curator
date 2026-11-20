@@ -20,7 +20,9 @@ from typing import cast
 
 import pytest
 
-from cosmos_curator.core.sensors.data_integrity.results import (
+from cosmos_curator.next.recipes.data_integrity.report import render_text, report_to_dict, to_json
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.data_integrity.results import (
     CheckResult,
     CheckStatus,
     ExpectedHzSource,
@@ -28,8 +30,6 @@ from cosmos_curator.core.sensors.data_integrity.results import (
     SessionReport,
     StreamResult,
 )
-from cosmos_curator.core.sensors.types.types import TimestampSource
-from cosmos_curator.next.recipes.data_integrity.report import render_text, report_to_dict, to_json
 
 
 def _metric(name: str, status: CheckStatus) -> CheckResult:

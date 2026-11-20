@@ -18,6 +18,7 @@
 import hashlib
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import lance
 import pyarrow as pa
@@ -25,7 +26,7 @@ import pyarrow.compute as pc
 import pytest
 import ray
 
-from cosmos_curator.next.recipes.multimodal_split import pipeline, recovery
+from cosmos_curator.next.recipes.multimodal_split import pipeline, processing, recovery
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.discovery import discover_candidate_sessions
 from cosmos_curator.next.recipes.multimodal_split.plan import plan_episodes_batch
@@ -113,7 +114,10 @@ def test_local_publication_keeps_one_episode_carrying_both_its_video_and_its_tra
             assert len(payload) == sensor["media_size_bytes"]
             assert hashlib.sha256(payload).hexdigest() == sensor["media_sha256"]
             # Beside the video it belongs to, under the one clip id.
-            assert Path(sensor["media_location"]).parent == Path(episode["camera_media"][0]["media_location"]).parent
+            assert (
+                Path(sensor["media_location"]).parents[1]
+                == Path(episode["camera_media"][0]["media_location"]).parents[1]
+            )
 
 
 def test_a_trajectory_that_fails_to_cut_drops_the_episode_rather_than_publishing_a_partial_one(
@@ -121,6 +125,7 @@ def test_a_trajectory_that_fails_to_cut_drops_the_episode_rather_than_publishing
     make_session: Callable[..., Path],
     make_ego_mcap: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
+    monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     """A planned trajectory that produced no clip costs the episode its video too.
@@ -135,6 +140,18 @@ def test_a_trajectory_that_fails_to_cut_drops_the_episode_rather_than_publishing
     make_ego_mcap(session, gap=(100, 200))
     media = tmp_path / "media"
 
+    original = processing.write_mcap_window
+    calls = 0
+
+    def broken(*args: Any, **kwargs: Any) -> dict[int, int]:  # noqa: ANN401 -- MCAP write boundary
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            message = "controlled invalid source packet"
+            raise processing.InputDataError(message)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(processing, "write_mcap_window", broken)
     assembled = _assemble_and_publish(make_config(root, media, mcap_sensors={"ego": "ego/egotrajectory.mcap"}))
 
     assert assembled.num_rows == 3

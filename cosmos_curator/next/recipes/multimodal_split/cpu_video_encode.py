@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stream decoded RGB frames into MP4 files."""
+"""Write local MP4s with optional decode prefetch and partial-file cleanup."""
 
 from collections import deque
 from collections.abc import Generator, Iterable, Iterator
@@ -21,36 +21,30 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from fractions import Fraction
 from pathlib import Path
-from typing import cast
 
 import av
 import numpy as np
 import numpy.typing as npt
 
-_RGB_CHANNELS = 3
-_RGB_NDIM = 3
-_PIXEL_FORMAT = "yuv420p"
-# ``rate`` takes a Fraction; every rate this recipe accepts is a whole number of
-# frames per second, so the denominator is always 1.
-_RATE_DENOMINATOR = 1
+from cosmos_curator.sensors.containers.mp4.writer import encode_rgb_frames
 
 
 def encode_frames_to_path(  # noqa: PLR0913 -- the encode settings are one flat group, not a nested one
     frames: Iterable[npt.NDArray[np.uint8]],
     path: Path,
     *,
-    fps: int,
+    fps: int | Fraction,
     encoder: str,
     bitrate: str,
     gop_size: int,
     faststart: bool,
     decode_pool: ThreadPoolExecutor | None = None,
 ) -> int:
-    """Stream RGB frames to an MP4 and return the encoded frame count.
+    """Encode equally shaped uint8 RGB frames; return the count and remove output on failure.
 
-    Require nonempty uint8 frames of identical shape (H, W, 3); otherwise raise ValueError.
-    decode_pool must be single-threaded; two-frame prefetch requires independently owned frame storage.
-    Remove the destination if encoding fails.
+    ``fps`` defines the constant playback rate. ``decode_pool`` enables two-frame prefetch
+    and requires input frames with independent storage. ``faststart`` places the MP4 index
+    ahead of the media.
     """
     try:
         with (
@@ -62,7 +56,6 @@ def encode_frames_to_path(  # noqa: PLR0913 -- the encode settings are one flat 
             if first is None:
                 msg = f"Refusing to write {path}: no frames were supplied"
                 raise ValueError(msg)  # noqa: TRY301 -- remove any incomplete output on every failure
-            _validate_frame(first, expected_shape=None)
             return _encode(
                 _chain(first, iterator),
                 path,
@@ -71,7 +64,6 @@ def encode_frames_to_path(  # noqa: PLR0913 -- the encode settings are one flat 
                 bitrate=bitrate,
                 gop_size=gop_size,
                 faststart=faststart,
-                shape=first.shape,
             )
     except BaseException:
         # A half-written MP4 is indistinguishable from a finished one to whatever
@@ -84,46 +76,24 @@ def _encode(  # noqa: PLR0913
     frames: Iterable[npt.NDArray[np.uint8]],
     path: Path,
     *,
-    fps: int,
+    fps: int | Fraction,
     encoder: str,
     bitrate: str,
     gop_size: int,
     faststart: bool,
-    shape: tuple[int, ...],
 ) -> int:
-    height, width = int(shape[0]), int(shape[1])
-    written = 0
     # faststart is a muxer setting rather than an encoder one, so it belongs to
     # the container and not to the stream below.
     options = {"movflags": "faststart"} if faststart else {}
     with av.open(str(path), mode="w", format="mp4", options=options) as container:
-        # add_stream widens to a Video|Audio|Subtitle union for a non-literal
-        # encoder name; only video encoders are ever requested here.
-        stream = cast(
-            "av.video.stream.VideoStream",
-            container.add_stream(encoder, rate=Fraction(fps, _RATE_DENOMINATOR)),
+        return encode_rgb_frames(
+            frames,
+            container,
+            fps=Fraction(fps),
+            encoder=encoder,
+            bitrate_bps=_parse_bitrate(bitrate),
+            gop_size=gop_size,
         )
-        stream.width = width
-        stream.height = height
-        stream.pix_fmt = _PIXEL_FORMAT
-        stream.bit_rate = _parse_bitrate(bitrate)
-        stream.gop_size = gop_size
-        for frame in frames:
-            _validate_frame(frame, expected_shape=shape)
-            # ``from_numpy_buffer`` wraps the array rather than copying it into a
-            # fresh AVFrame, which at 4K is a 24 MB copy per frame -- measured at
-            # 10.8 ms against 0.6 ms, roughly 7% of a clip's wall clock. The
-            # AVFrame holds a reference to the array, so it outlives this line for
-            # as long as the encoder needs it. ``ascontiguousarray`` stays because
-            # the wrap requires a contiguous buffer, and is a no-op when the frame
-            # already is one.
-            video_frame = av.VideoFrame.from_numpy_buffer(np.ascontiguousarray(frame), format="rgb24")
-            for packet in stream.encode(video_frame):
-                container.mux(packet)
-            written += 1
-        for packet in stream.encode(None):
-            container.mux(packet)
-    return written
 
 
 @contextmanager
@@ -158,19 +128,6 @@ def _prefetched_frames(
 def _chain(first: npt.NDArray[np.uint8], rest: Iterable[npt.NDArray[np.uint8]]) -> Iterable[npt.NDArray[np.uint8]]:
     yield first
     yield from rest
-
-
-def _validate_frame(frame: npt.NDArray[np.uint8], *, expected_shape: tuple[int, ...] | None) -> None:
-    if expected_shape is None:
-        if frame.ndim != _RGB_NDIM or frame.shape[2] != _RGB_CHANNELS:
-            msg = f"frames must have shape (H, W, {_RGB_CHANNELS}), got shape {frame.shape}"
-            raise ValueError(msg)
-    elif frame.shape != expected_shape:
-        msg = f"every frame in one clip must have shape {expected_shape}, got shape {frame.shape}"
-        raise ValueError(msg)
-    if frame.dtype != np.uint8:
-        msg = f"frames must be uint8, got {frame.dtype}"
-        raise ValueError(msg)
 
 
 def _parse_bitrate(bitrate: str) -> int:

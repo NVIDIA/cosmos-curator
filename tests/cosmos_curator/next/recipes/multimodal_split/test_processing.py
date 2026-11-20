@@ -18,14 +18,11 @@ import tenacity
 from botocore.exceptions import EndpointConnectionError
 from botocore.response import StreamingBody
 
-from cosmos_curator.core.sensors.mp4.indexing import index_video
-from cosmos_curator.core.sensors.sampling.sampler import find_closest_indices
-from cosmos_curator.core.sensors.sensors.streaming_camera_sensor import StreamingCameraSensor
-from cosmos_curator.core.sensors.utils.video import CpuVideoDecodeConfig, iter_video_frames
+from cosmos_curator.core.sensors.utils.video import iter_video_frames
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import make_video_id
 from cosmos_curator.next.recipes.mp4_index.processing import process_one_video
-from cosmos_curator.next.recipes.multimodal_split import pipeline, processing, publication, split, storage
+from cosmos_curator.next.recipes.multimodal_split import pipeline, processing, publication, storage
 from cosmos_curator.next.recipes.multimodal_split.camera_source import RangeReader
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.contracts import SENSOR_OUTCOME_SCHEMA
@@ -35,12 +32,15 @@ from cosmos_curator.next.recipes.multimodal_split.plan import (
     plan_episodes_batch,
     span_planner,
 )
-from tests.cosmos_curator.core.sensors.mp4 import _real_fixtures as fixtures
+from cosmos_curator.sensors.containers.mp4.indexing import index_video
+from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecodeConfig, CpuVideoDecoder
+from cosmos_curator.sensors.sampling.window import window_positions
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import (
     expanded_row,
     read_index_rows,
     write_index_rows,
 )
+from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as fixtures
 
 from .conftest import LocalPipeline, output_index_record
 
@@ -86,7 +86,7 @@ def test_mcap_infrastructure_failures_propagate(
     monkeypatch.setattr(processing, "open_reader", reader)
     monkeypatch.setattr(storage, "_STORAGE_RETRY_WAIT", tenacity.wait_none())
     with pytest.raises(type(error)) as caught:
-        list(processing.EpisodeSplitter(config=config)._read({"episode_plans": plans, "source": source}))
+        list(processing.EpisodeSplitter(config=config)._mcap(plans, [source]))
     assert caught.value is error
     assert reader.call_count == attempts
     assert ("Storage operation failed" in capfd.readouterr().err) == (attempts > 1)
@@ -96,7 +96,7 @@ def test_index_view_preserves_clocks_offsets_and_the_cached_full_index(
     sensor_work: tuple[ResolvedMultimodalSplitConfig, pa.Table],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Bounded decoder views retain all source clocks without changing the cached index."""
+    """A ranged source carries the complete index and stable native frame identities."""
     config, groups = sensor_work
     rows = read_index_rows(config.input.mp4_index_uri)
     source_frames = rows[0]["frames"]
@@ -108,26 +108,26 @@ def test_index_view_preserves_clocks_offsets_and_the_cached_full_index(
     source = plans[0]["sources"][0]
     views = []
 
-    def capture(*args: Any, **kwargs: Any) -> StreamingCameraSensor:  # noqa: ANN401 -- sensor constructor boundary
-        if args:
-            views.append((kwargs["metadata"], kwargs["frame_index"], kwargs["moov_bytes"]))
-        return StreamingCameraSensor(*args, **kwargs)
+    container_type = processing.Mp4Container
 
-    monkeypatch.setattr(processing, "StreamingCameraSensor", capture)
+    def capture(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 -- container construction boundary
+        views.append(kwargs["index"])
+        return container_type(*args, **kwargs)
+
+    monkeypatch.setattr(processing, "Mp4Container", capture)
     actor = processing.EpisodeSplitter(config=config)
-    outcomes = list(actor._read({"episode_plans": plans, "source": source}))
+    outcomes = list(actor._camera({"episode_plans": plans, "source": source}))
     assert [row["status"] for row in outcomes] == ["success", "success"]
-    metadata, index, moov = views[0]
-    assert metadata.frame_count == len(index) == 75
-    assert metadata.keyframe_count == 2
+    indexed = views[0]
+    assert len(indexed.video.frame_index) == indexed.video.metadata.frame_count == 120
     for field in ("offset", "eof_ns", "sof_ns", "moe_ns"):
-        assert getattr(index, field).tolist() == [frame[field] for frame in source_frames[45:]]
-    cached, _ = actor.setup.camera(source["sensor_uri"], source["camera_alignment_field"], rows[0]["media_size_bytes"])
-    assert len(cached.frame_index) == cached.metadata.frame_count == 120
-    assert moov == cached.moov_bytes
-    for outcome, start in zip(outcomes, [60, 90], strict=True):
+        assert getattr(indexed.video.frame_index, field).tolist() == [frame[field] for frame in source_frames]
+    cached, _ = actor.setup.camera(source["sensor_uri"], source["timestamp_field"], rows[0]["media_size_bytes"])
+    assert indexed is cached
+    for outcome, first, last in zip(outcomes, [60, 90], [90, 120], strict=True):
         receipt = output_index_record(outcome)
-        assert receipt["source_timestamps_ns"] == [frame["eof_ns"] for frame in source_frames[start : start + 30]]
+        assert receipt["source_frame_ids"] == list(range(first, last))
+        assert receipt["source_timestamps_ns"] == [frame["eof_ns"] for frame in source_frames[first:last]]
 
 
 @pytest.mark.parametrize("thread_type", ["AUTO", "FRAME", "SLICE"])
@@ -141,14 +141,14 @@ def test_reader_index_views_decode_bframes_with_original_pixels_and_clocks(
     clock: str,
     group_index: int,
 ) -> None:
-    """A bounded index flushes delayed frames and preserves repeated selections across episode windows."""
+    """Coalesced reads flush B-frames and retain pixels and timestamps across grouped windows."""
     root = tmp_path / "input"
     session = root / "session"
     media = session / "camera/front.mp4"
     media.parent.mkdir(parents=True)
     data = fixtures.BFRAME_CLIP.read_bytes()
     media.write_bytes(data)
-    config = make_config(root, tmp_path / "output", camera_alignment_fields={"front": [clock]})
+    config = make_config(root, tmp_path / "output", camera_time_fields={"front": clock})
     index_config = ResolvedMp4IndexConfig.resolve_data(
         {
             "schema_version": 1,
@@ -162,7 +162,7 @@ def test_reader_index_views_decode_bframes_with_original_pixels_and_clocks(
     )
     assert result["status"] == "success"
     row = expanded_row(result)
-    indexed = index_video(data)
+    indexed = index_video(io.BytesIO(data))
     for frame, pts_ns in zip(row["frames"], indexed.frame_index.pts_ns, strict=True):
         frame["eof_ns"] = 1_700_000_000_000_000_000 + int(pts_ns)
     write_index_rows([row], config.input.mp4_index_uri)
@@ -172,11 +172,10 @@ def test_reader_index_views_decode_bframes_with_original_pixels_and_clocks(
     )
     episode_plans = group_episode_plans(plans)["episode_plans"][group_index].as_py()
     spans = tuple(processing._span(plan["episode"]) for plan in episode_plans)
-    grid = split.spec_for_spans(spans, config).grid.timestamps_ns
     timeline = indexed.frame_index.pts_ns[indexed.frame_index.pts_sort_order]
     if clock == "eof_ns":
         timeline = timeline + 1_700_000_000_000_000_000
-    positions = find_closest_indices(timeline, grid)
+    positions = np.concatenate([window_positions(timeline, span.start_ns, span.end_ns) for span in spans])
     selected = set(positions)
     expected = {i: pixels for i, (_, pixels) in enumerate(iter_video_frames(data)) if i in selected}
     remaining = iter(positions)
@@ -193,11 +192,11 @@ def test_reader_index_views_decode_bframes_with_original_pixels_and_clocks(
     monkeypatch.setattr(processing, "encode_frames_to_path", capture)
     monkeypatch.setattr(
         processing,
-        "StreamingCameraSensor",
-        partial(StreamingCameraSensor, decode_config=CpuVideoDecodeConfig(thread_type=thread_type)),
+        "CpuVideoDecoder",
+        partial(CpuVideoDecoder, config=CpuVideoDecodeConfig(thread_type=thread_type)),
     )
     outcomes = list(
-        processing.EpisodeSplitter(config=config)._read(
+        processing.EpisodeSplitter(config=config)._camera(
             {"episode_plans": episode_plans, "source": episode_plans[0]["sources"][0]}
         )
     )
@@ -249,7 +248,7 @@ def test_missing_all_sensor_results_still_drops_the_planned_episode(
     """An expectation row prevents an entirely missing episode from vanishing."""
     config, groups = sensor_work
     actor = LocalPipeline(config=config)
-    actor._read = Mock(return_value=iter([]))
+    actor._camera = Mock(return_value=iter([]))
     assembled = actor(groups).to_pylist()
     assert len(assembled) == 4
     assert all(row["assembly_status"] == "dropped" for row in assembled)
@@ -271,23 +270,6 @@ def test_invalid_later_ranges_preserve_readable_sibling_episodes(
     assert [r["status"] for r in camera_rows] == ["success", "success", "failure", "failure"]
     assert "outside media size" in camera_rows[-1]["failures_json"]
     assert "sample_and_encode" in capfd.readouterr().err
-
-
-def test_oversized_mcap_source_fails_every_planned_episode(
-    sensor_work: tuple[ResolvedMultimodalSplitConfig, pa.Table],
-    monkeypatch: pytest.MonkeyPatch,
-    capfd: pytest.CaptureFixture[str],
-) -> None:
-    """Full-source MCAP reads stop at the input limit before parsing or allocating further bytes."""
-    config, groups = sensor_work
-    plans = groups["episode_plans"][0].as_py()
-    source = {**plans[0]["sources"][0], "sensor_type": "imu"}
-    monkeypatch.setattr(processing, "_MAX_MCAP_BYTES", 1)
-    monkeypatch.setattr(processing, "open_reader", Mock(return_value=io.BytesIO(b"oversized")))
-    outcomes = list(processing.EpisodeSplitter(config=config)._read({"episode_plans": plans, "source": source}))
-    assert [row["status"] for row in outcomes] == ["failure"] * 4
-    assert all("input limit" in row["failures_json"] for row in outcomes)
-    assert "read_sensor" in capfd.readouterr().err
 
 
 def test_assembly_accepts_identical_replay_and_rejects_changed_descriptors(
@@ -398,7 +380,6 @@ def test_pipeline_splits_all_supported_modalities(
         mcap_sensors={"ego": "ego/egotrajectory.mcap"},
         imu_sensors={"imu": "imu/imu.mcap"},
         gps_sensors={"gps": "gps/gps.mcap"},
-        sampling="nearest_neighbor",
     )
     summary = pipeline.run_config(config)
     assert summary["episodes_newly_published"] == 5
@@ -432,3 +413,43 @@ def test_planning_diagnostics_survive_without_emitting_an_episode(
     assert "InputDataError" in assembled["failures_json"]
     read.assert_not_called()
     assert "open_sensor" in capfd.readouterr().err
+
+
+@pytest.mark.parametrize("target", ["media", "index"])
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_mcap_media_and_index_publication_replays_without_replacement(
+    sensor_work: tuple[ResolvedMultimodalSplitConfig, pa.Table],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    *,
+    lost_response: bool,
+) -> None:
+    """Interrupt either write, replay the pair, and reject conflicting existing bytes."""
+    config, _ = sensor_work
+    media, index = tmp_path / "clip.mcap", tmp_path / "clip.mcap.index.arrow"
+    interrupted = media if target == "media" else index
+    write = processing.write_if_absent
+
+    def fail(location: str, payload: bytes, **kwargs: Any) -> bool:  # noqa: ANN401 -- transport boundary
+        if location == str(interrupted):
+            if lost_response:
+                write(location, payload, **kwargs)
+            msg = "interrupted upload"
+            raise OSError(msg)
+        return write(location, payload, **kwargs)
+
+    actor = processing.EpisodeSplitter(config=config)
+    monkeypatch.setattr(processing, "write_if_absent", fail)
+    with pytest.raises(OSError, match="interrupted upload"):
+        actor._publish_mcap(str(media), b"media", str(index), b"index")
+    assert interrupted.exists() is lost_response
+    if target == "index":
+        assert media.read_bytes() == b"media"
+    monkeypatch.setattr(processing, "write_if_absent", write)
+    actor._publish_mcap(str(media), b"media", str(index), b"index")
+    assert (media.read_bytes(), index.read_bytes()) == (b"media", b"index")
+    interrupted.write_bytes(b"conflict")
+    with pytest.raises(ValueError, match="already exists with different bytes"):
+        actor._publish_mcap(str(media), b"media", str(index), b"index")
+    assert interrupted.read_bytes() == b"conflict"

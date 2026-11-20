@@ -17,7 +17,7 @@
 
 The reusable half -- the metrics themselves, their pass/fail policy and the
 per-stream engine that runs them -- lives in
-:mod:`cosmos_curator.core.sensors.data_integrity`. What lives here is everything
+:mod:`cosmos_curator.sensors.data_integrity`. What lives here is everything
 that makes those metrics a Cosmos Curator workflow: the ``di`` tool and the
 ``data-integrity`` pipeline, their shared config, cloud/local stream discovery, the
 concurrent session runner, report rendering, the Lance-backed result store, and the

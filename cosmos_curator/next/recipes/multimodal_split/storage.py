@@ -22,9 +22,8 @@ import tenacity
 from loguru import logger
 
 from cosmos_curator.core.utils.storage.storage_utils import get_files_relative, get_storage_client
-from cosmos_curator.next.recipes.multimodal_split.mcap_streams import read_bounds
 from cosmos_curator.next.recipes.multimodal_split.uris import resolve_sensor_uri
-from cosmos_curator.next.utils.storage import is_transient_storage_error, open_reader, storage_root
+from cosmos_curator.next.utils.storage import is_transient_storage_error, storage_root
 
 _STORAGE_RETRY_WAIT = tenacity.wait_random_exponential(multiplier=1, max=8)
 
@@ -52,14 +51,6 @@ def _log_storage_retry(state: tenacity.RetryCallState) -> None:
     logger.warning(
         "Storage operation failed; retrying in {:.1f}s: {}", state.next_action.sleep, state.outcome.exception()
     )
-
-
-def load_mcap_bounds(
-    sensor_uri: str, topic: str | None, *, storage_profile: str = "default", read_buffer_bytes: int | None = None
-) -> tuple[int, int]:
-    """Return inclusive first and last MCAP topic log times in nanoseconds."""
-    with open_reader(sensor_uri, storage_profile=storage_profile, read_buffer_bytes=read_buffer_bytes) as stream:
-        return read_bounds(stream, topic)
 
 
 def resolve_sensor_pattern(

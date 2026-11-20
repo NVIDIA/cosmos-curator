@@ -39,9 +39,9 @@ import pathlib
 
 from loguru import logger
 
-from cosmos_curator.core.sensors.data_integrity.engine import validate_non_negative_int
 from cosmos_curator.core.utils.storage.storage_utils import is_remote_path
 from cosmos_curator.core.utils.storage_cli import list_storage_objects, storage_object_exists
+from cosmos_curator.sensors.data_integrity.engine import validate_non_negative_int
 
 # Container suffixes CameraSensor can open (MP4 family + MKV). Lowercased for
 # case-insensitive matching. MPEG-TS is intentionally excluded (rejected by the

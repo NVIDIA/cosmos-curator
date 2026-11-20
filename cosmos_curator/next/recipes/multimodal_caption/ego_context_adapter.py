@@ -8,7 +8,6 @@ from typing import Any
 
 import pyarrow as pa
 
-from cosmos_curator.core.sensors.exceptions import AlignmentError
 from cosmos_curator.next.recipes.multimodal_caption.config import EGO_PROMPT_SENTINEL
 from cosmos_curator.next.recipes.multimodal_caption.ego_context import (
     EgoContextBuilder,
@@ -18,6 +17,7 @@ from cosmos_curator.next.recipes.video_caption.inference import (
     ItemMediaError,
     read_and_validate_media,
 )
+from cosmos_curator.sensors.exceptions import AlignmentError
 
 _EGO_CONTEXT_INPUT_COLUMNS = (
     "start_ns",

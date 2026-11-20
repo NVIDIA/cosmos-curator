@@ -1,5 +1,8 @@
 # Canonical Multimodal AV Episode Publication
 
+This document describes the aligned episode contract. For current episode creation and compatibility, see
+the [multimodal-split recipe](../../../cosmos_curator/next/recipes/multimodal_split/README.md).
+
 ## Purpose
 
 `multimodal-split` publishes one canonical Lance row for each complete synchronized multimodal episode. Camera MP4s,

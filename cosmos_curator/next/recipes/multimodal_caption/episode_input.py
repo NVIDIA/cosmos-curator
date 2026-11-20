@@ -13,13 +13,13 @@ from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     EGO_REQUIRED_TIMESTAMP_SOURCE,
     validate_terminal_binding,
 )
-from cosmos_curator.next.recipes.multimodal_split.identities import MEDIA_CONTRACT_VERSION
-from cosmos_curator.next.recipes.multimodal_split.lance_sink import validate_episode_table
-from cosmos_curator.next.recipes.multimodal_split.records import (
+from cosmos_curator.next.recipes.multimodal_split.aligned_records import (
     EPISODE_SCHEMA,
+    MEDIA_CONTRACT_VERSION,
     RECORD_SCHEMA_VERSION,
-    resolve_camera_media,
 )
+from cosmos_curator.next.recipes.multimodal_split.lance_sink import validate_episode_table
+from cosmos_curator.next.recipes.multimodal_split.records import resolve_camera_media
 
 _ROW_ADDRESS_FRAGMENT_SHIFT = 32
 _ROW_ADDRESS_OFFSET_MASK = (1 << _ROW_ADDRESS_FRAGMENT_SHIFT) - 1
@@ -128,7 +128,8 @@ def _validate_episode_identity(dataset: lance.LanceDataset, *, uri: str) -> None
     if row_count and version_extrema != expected_versions:
         msg = (
             f"Canonical episode contract versions in {uri} must be "
-            f"record_schema_version={RECORD_SCHEMA_VERSION} and media_contract_version={MEDIA_CONTRACT_VERSION}"
+            f"record_schema_version={RECORD_SCHEMA_VERSION} and media_contract_version={MEDIA_CONTRACT_VERSION}; "
+            "source-preserving windows require indexed-time support before captioning or embedding"
         )
         raise ValueError(msg)
 
@@ -144,8 +145,8 @@ def validate_episode_input(
     Returns one representative selected S3 media URI when present for Ray's
     storage-compatibility environment.
     """
-    validate_episode_table(dataset, uri=uri)
     _validate_episode_identity(dataset, uri=uri)
+    validate_episode_table(dataset, uri=uri, schema=EPISODE_SCHEMA)
 
     representative_s3_uri: str | None = None
     scanner = dataset.scanner(columns=["episode_id", "camera_media"])
@@ -193,8 +194,8 @@ def validate_ego_episode_input(
     max_episode_duration_ns: int,
 ) -> tuple[str | None, str | None]:
     """Validate camera/Ego input together and return representative camera then Ego S3 URIs."""
-    validate_episode_table(dataset, uri=uri)
     _validate_episode_identity(dataset, uri=uri)
+    validate_episode_table(dataset, uri=uri, schema=EPISODE_SCHEMA)
     representative_camera_s3_uri: str | None = None
     representative_ego_s3_uri: str | None = None
     scanner = dataset.scanner(

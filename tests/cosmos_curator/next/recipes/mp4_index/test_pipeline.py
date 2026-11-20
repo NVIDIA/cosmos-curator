@@ -50,8 +50,8 @@ from cosmos_curator.next.recipes.mp4_index.contracts import (
 from cosmos_curator.next.recipes.mp4_index.processing import process_one_video
 from cosmos_curator.next.utils import lance_fragment_recovery
 from cosmos_curator.next.utils.lance_utils import LANCE_DATA_STORAGE_VERSION
-from tests.cosmos_curator.core.sensors.mp4 import _box_fixtures as bf
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import artifact_record, artifact_row
+from tests.cosmos_curator.sensors.containers.mp4 import _box_fixtures as bf
 
 
 def _write_synthetic_nonfragmented_mp4(path: pathlib.Path, *, frame_count: int = 1) -> None:

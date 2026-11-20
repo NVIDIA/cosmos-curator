@@ -22,15 +22,13 @@ from av.error import InvalidDataError
 from loguru import logger
 from mcap.exceptions import EndOfFile, InvalidMagic, RecordLengthLimitExceeded
 
-from cosmos_curator.core.sensors.exceptions import AlignmentError
-from cosmos_curator.core.sensors.mp4.errors import UnindexableVideoError
-from cosmos_curator.core.sensors.sensors.streaming_camera_sensor import IndexRecordUnusableError
-from cosmos_curator.core.sensors.utils.mcap import EmptyMcapTopicError
 from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split.uris import clip_dir_uri
 from cosmos_curator.next.utils.storage import write_media
 from cosmos_curator.next.utils.uris import join_location
+from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
+from cosmos_curator.sensors.exceptions import AlignmentError
 
 _ERRORS_PREFIX = "errors"
 # Named for the stage that wrote it, so a directory of them says which step of a
@@ -118,9 +116,8 @@ def write_clip_manifest(  # noqa: PLR0913 -- a clip is placed by exactly these f
     sensors: list[str],
     *,
     output_path: str,
-    sampling_fps: int,
     storage_profile: str,
-    camera_alignment_fields: dict[str, str],
+    time_axes: dict[str, dict[str, str]],
     client: StorageClient | None = None,
 ) -> None:
     """Write planned clip metadata to ``clip.json``; the manifest is not a completion receipt."""
@@ -129,10 +126,9 @@ def write_clip_manifest(  # noqa: PLR0913 -- a clip is placed by exactly these f
         "parent_id": session_id,
         "start_ns": span.start_ns,
         "exclusive_end_ns": span.end_ns,
-        "sampling_fps": sampling_fps,
         "planned_cameras": sorted(cameras),
         "planned_sensors": sorted(sensors),
-        "camera_alignment_fields": camera_alignment_fields,
+        "time_axes": time_axes,
     }
     destination = f"{clip_dir_uri(output_path, session_id, clip_id)}/{_MANIFEST_NAME}"
     write_media(destination, json.dumps(manifest, indent=2).encode(), storage_profile=storage_profile, client=client)
@@ -157,8 +153,6 @@ def terminal_failure(  # noqa: PLR0913 -- matches the diagnostic contract
             InputDataError,
             AlignmentError,
             UnindexableVideoError,
-            IndexRecordUnusableError,
-            EmptyMcapTopicError,
             EndOfFile,
             InvalidMagic,
             RecordLengthLimitExceeded,

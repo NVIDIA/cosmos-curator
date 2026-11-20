@@ -30,8 +30,6 @@ import pyarrow.parquet as pq
 import pytest
 import ray
 
-from cosmos_curator.core.sensors.sampling.grid import make_ts_grid
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.core.utils import environment
 from cosmos_curator.next.legacy.caption_fragment_recovery import publication
 from cosmos_curator.next.legacy.caption_fragment_recovery.bindings import CaptionRunBindings
@@ -68,8 +66,11 @@ from cosmos_curator.next.recipes.multimodal_embedding.episode_input import (
     camera_work_id,
     project_camera_work,
 )
-from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA, EpisodeFacts, build_episode_record
+from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
 from cosmos_curator.next.utils.identity import canonical_digest
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.sampling.grid import make_ts_grid
+from tests.cosmos_curator.next.recipes.multimodal_caption.conftest import aligned_episode
 from tests.cosmos_curator.next.recipes.multimodal_embedding.test_inference import (
     _CPUEmbeddingActor,
     _CPUPreparationActor,
@@ -108,19 +109,19 @@ def _episode(index: int) -> dict[str, object]:
     start_ns = 0
     end_ns = 1_000_000_000
     _, _, timestamps = make_ts_grid(start_ns, exclusive_end_ns=end_ns, sample_rate_hz=30)
-    facts = EpisodeFacts(
-        episode_id=f"episode-{index}",
-        split_clip_id=f"split-{index}",
-        source_id=f"source-{index}",
-        source_session_id=f"session-{index}",
-        source_session_location=f"/input/session-{index}",
-        start_ns=start_ns,
-        exclusive_end_ns=end_ns,
-        sampling_fps=30,
-        row_count=len(timestamps),
-        timestamp_source=TimestampSource.SENSOR,
-        split_contract_digest="split-contract",
-    )
+    facts = {
+        "episode_id": f"episode-{index}",
+        "split_clip_id": f"split-{index}",
+        "source_id": f"source-{index}",
+        "source_session_id": f"session-{index}",
+        "source_session_location": f"/input/session-{index}",
+        "start_ns": start_ns,
+        "exclusive_end_ns": end_ns,
+        "sampling_fps": 30,
+        "row_count": len(timestamps),
+        "timestamp_source": TimestampSource.SENSOR,
+        "split_contract_digest": "split-contract",
+    }
     cameras = [
         {
             "camera_key": "front_wide",
@@ -132,7 +133,7 @@ def _episode(index: int) -> dict[str, object]:
             "index_sha256": "a" * 64,
         }
     ]
-    return build_episode_record(facts, cameras, [])
+    return aligned_episode(facts, cameras, [])
 
 
 def _multi_episode(index: int, video: Path) -> dict[str, object]:

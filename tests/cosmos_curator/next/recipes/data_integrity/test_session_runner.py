@@ -29,15 +29,6 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from cosmos_curator.core.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS
-from cosmos_curator.core.sensors.data_integrity.results import (
-    CheckResult,
-    CheckStatus,
-    ExpectedHzSource,
-    OverallStatus,
-    StreamResult,
-)
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.core.utils.storage_cli import StorageCliError
 from cosmos_curator.next.recipes.data_integrity import session_runner
 from cosmos_curator.next.recipes.data_integrity.session_runner import (
@@ -47,6 +38,15 @@ from cosmos_curator.next.recipes.data_integrity.session_runner import (
     session_metrics,
 )
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS
+from cosmos_curator.sensors.data_integrity.results import (
+    CheckResult,
+    CheckStatus,
+    ExpectedHzSource,
+    OverallStatus,
+    StreamResult,
+)
 
 HZ_100_PERIOD_NS = 10_000_000  # one sample every 10 ms at 100 Hz
 

@@ -31,14 +31,20 @@ from cosmos_curator.next.recipes.multimodal_split.pipeline_kind import PIPELINE_
 def _write_config(root: Path, prefix: str, *, clip: dict[str, object] | None = None, **input_fields: object) -> Path:
     path = root / "config.yaml"
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "multimodal-split",
         "input": {
             "input_path_prefix": prefix,
             "mp4_index_uri": f"{prefix.rstrip('/')}-mp4-index/manifest.lance",
             **input_fields,
         },
-        "sensors": {"front": {"sensor_type": "camera", "uri_pattern": "camera/front.mp4"}},
+        "sensors": {
+            "front": {
+                "sensor_type": "camera",
+                "uri_pattern": "camera/front.mp4",
+                "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+            }
+        },
         "output": {"path": str(root / "media")},
         # Shorter than the 10 s default so a fixture session holds whole clips
         # without encoding ten seconds of video per test. Pass ``clip={}`` to
@@ -95,7 +101,7 @@ def test_validate_accepts_a_good_config_and_reports_the_failure_for_a_bad_one(tm
 
     bad = tmp_path / "bad.yaml"
     bad.write_text(
-        yaml.safe_dump({"schema_version": 1, "kind": "multimodal-split", "input": {"input_path_prefix": "gs://x/y"}}),
+        yaml.safe_dump({"schema_version": 2, "kind": "multimodal-split", "input": {"input_path_prefix": "gs://x/y"}}),
         encoding="utf-8",
     )
     with pytest.raises(ValidationError, match="Unsupported storage scheme"):
@@ -109,7 +115,6 @@ def test_a_config_without_a_clip_section_resolves_to_the_clip_defaults(tmp_path:
     resolved = ResolvedMultimodalSplitConfig.resolve(path)
 
     assert resolved.clip.duration_s == 10.0
-    assert resolved.clip.sampling_fps == 30
 
 
 def test_render_emits_the_canonicalized_config(tmp_path: Path) -> None:
@@ -171,7 +176,7 @@ def test_the_schema_documents_the_input_section() -> None:
     schema = json.loads(PIPELINE_KIND.schema_json())
 
     assert schema["$defs"]["MultimodalSplitInputConfig"]["required"] == ["input_path_prefix", "mp4_index_uri"]
-    assert {"duration_s", "sampling_fps"} <= schema["$defs"]["MultimodalSplitClipConfig"]["properties"].keys()
+    assert {"duration_s", "whole_session"} <= schema["$defs"]["MultimodalSplitClipConfig"]["properties"].keys()
     # ``clip`` and ``encoder`` are fully defaulted, so adding them must not make them mandatory.
     # ``sensors`` and ``output`` have no defensible default and must stay required.
     assert set(schema["required"]) == {"schema_version", "kind", "input", "sensors", "output"}

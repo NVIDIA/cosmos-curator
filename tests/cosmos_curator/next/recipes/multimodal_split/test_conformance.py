@@ -19,6 +19,7 @@ from cosmos_curator.next.recipes.multimodal_split.discovery import discover_cand
 from cosmos_curator.next.recipes.multimodal_split.plan import plan_episodes_batch
 from cosmos_curator.next.recipes.multimodal_split.processing import EpisodeSplitter
 from tests.cosmos_curator.next.append.conformance import AppendConformance, RecipeUnderTest
+from tests.cosmos_curator.next.recipes.multimodal_split.conftest import extend_source_index, input_manifest_uri
 
 
 def pass_recipe(table: str) -> RecipeUnderTest:
@@ -76,8 +77,9 @@ def config(
     """Supply real mixed outcomes, including empty and planning-error sessions."""
     root = tmp_path / "input"
     for index in range(3):
-        session = make_session(root, f"s{index}")
-        make_ego_mcap(session, gap=(100, 200))
+        session = make_session(root, f"s{index}", frames=60)
+        make_ego_mcap(session)
+        extend_source_index(str(input_manifest_uri(root)), frames=90)
     if table == "session_results":
         for index, planning_error in enumerate((False, True)):
             session = make_session(root, f"e{index}", frames=5)

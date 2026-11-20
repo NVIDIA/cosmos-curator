@@ -25,7 +25,6 @@ import pyarrow as pa
 import pytest
 from loguru import logger
 
-from cosmos_curator.core.sensors.data.mp4 import UnsupportedEditListError
 from cosmos_curator.core.utils.storage import s3_client, storage_utils
 from cosmos_curator.core.utils.storage.s3_client import S3Client, S3Prefix
 from cosmos_curator.core.utils.storage.storage_client import StorageClient
@@ -36,6 +35,7 @@ from cosmos_curator.next.recipes.mp4_index.contracts import (
     make_video_id,
 )
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
+from cosmos_curator.sensors.containers.mp4.index import UnsupportedEditListError
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import artifact_bytes, write_artifact_row
 
 #: Ticks per second. Deliberately not a divisor of 1e9 -- one tick is 81380.2... ns --

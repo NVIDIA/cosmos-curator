@@ -28,14 +28,10 @@ from typing import Any
 import pytest
 import yaml
 
-from cosmos_curator.core.sensors.data_integrity.instruments import (
-    INSTRUMENTS,
-    NAME_ORDERING,
-    SESSION_INSTRUMENTS,
-)
 from cosmos_curator.next.recipes.data_integrity import pipeline, store
 from cosmos_curator.next.recipes.data_integrity.config import TOOL_NAME, DataIntegrityPipelineConfig
 from cosmos_curator.next.recipes.data_integrity.pipeline_kind import PIPELINE_KIND
+from cosmos_curator.sensors.data_integrity.instruments import INSTRUMENTS, NAME_ORDERING, SESSION_INSTRUMENTS
 
 #: The two surviving sessions hold four streams between them -- one unreadable, and
 #: one that only the recursive listing of ``b`` reaches, since the nested session

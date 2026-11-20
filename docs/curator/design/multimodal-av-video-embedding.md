@@ -17,6 +17,9 @@ limitations under the License.
 
 # Multimodal AV Video Embedding
 
+This document describes the aligned episode contract. For current episode creation and compatibility, see
+the [multimodal-split recipe](../../../cosmos_curator/next/recipes/multimodal_split/README.md).
+
 ## Summary
 
 `multimodal-embedding` reads canonical `episodes.lance` rows from

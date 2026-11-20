@@ -20,7 +20,6 @@ from typing import Any
 
 import pyarrow as pa
 
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split.config import SENSOR_TYPE_CAMERA
 from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA, EpisodeFacts, build_episode_record
@@ -68,8 +67,7 @@ def _shared_fact_tuple(row: dict[str, Any]) -> tuple[object, ...]:
         str(row["source_session_location"]),
         int(row["start_ns"]),
         int(row["exclusive_end_ns"]),
-        int(row["sampling_fps"]),
-        int(row["expected_row_count"]),
+        str(row["timestamp_clock"]),
         str(row["timestamp_source"]),
         str(row["split_contract_digest"]),
         tuple(str(key) for key in row["planned_camera_keys"]),
@@ -81,7 +79,6 @@ def _dropped_row(first: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str,
     """Retain accounting for an incomplete episode without constructing a base row."""
     row: dict[str, Any] = {field.name: None for field in EPISODE_SCHEMA}
     row.update({field.name: first[field.name] for field in EPISODE_SCHEMA if field.name in first})
-    row["row_count"] = int(first["expected_row_count"])
     failures = [error for outcome in rows for error in json.loads(outcome.get("failures_json") or "[]")]
     return {
         "assembly_status": _DROPPED,
@@ -104,10 +101,13 @@ def _written(rows: list[dict[str, Any]], *, camera: bool) -> int:
 
 
 def _written_bytes(rows: list[dict[str, Any]], *, camera: bool) -> int:
+    # Several logical channels may share one physical MCAP.
     return sum(
-        int(outcome["media_size_bytes"])
-        for outcome in rows
-        if _is_camera(outcome) is camera and str(outcome["status"]) == "success"
+        {
+            outcome["media_location"]: int(outcome["media_size_bytes"])
+            for outcome in rows
+            if _is_camera(outcome) is camera and str(outcome["status"]) == "success"
+        }.values()
     )
 
 
@@ -167,17 +167,14 @@ def assemble_sensor_outcomes(batch: pa.Table) -> pa.Table:  # noqa: C901, PLR091
         is_camera = _is_camera(row)
         descriptor_fields = (
             "source_media_location",
+            "source_index_uri",
+            "timestamp_field",
             "media_location",
             "media_size_bytes",
             "media_sha256",
-        ) + (
-            (
-                "mp4_index_uri",
-                "index_sha256",
-            )
-            if is_camera
-            else ()
-        )
+            "index_uri",
+            "index_sha256",
+        ) + (() if is_camera else ("source_channel_id", "channel_id"))
         if any(row[field] is None for field in descriptor_fields):
             msg = f"Successful outcome {row['sensor_key']!r} is missing artifact descriptors"
             raise ValueError(msg)
@@ -199,9 +196,8 @@ def assemble_sensor_outcomes(batch: pa.Table) -> pa.Table:  # noqa: C901, PLR091
         source_session_location=str(expected["source_session_location"]),
         start_ns=int(expected["start_ns"]),
         exclusive_end_ns=int(expected["exclusive_end_ns"]),
-        sampling_fps=int(expected["sampling_fps"]),
-        row_count=int(expected["expected_row_count"]),
-        timestamp_source=TimestampSource(str(expected["timestamp_source"])),
+        timestamp_clock=str(expected["timestamp_clock"]),
+        timestamp_source=expected["timestamp_source"],
         split_contract_digest=str(expected["split_contract_digest"]),
     )
     episode = build_episode_record(facts, camera_media, sensor_media)
@@ -209,9 +205,9 @@ def assemble_sensor_outcomes(batch: pa.Table) -> pa.Table:  # noqa: C901, PLR091
         {
             "assembly_status": _COMPLETE,
             "camera_clips_written": len(camera_media),
-            "camera_clip_bytes": sum(int(row["media_size_bytes"]) for row in camera_media),
+            "camera_clip_bytes": _written_bytes(outcomes, camera=True),
             "sensor_clips_written": len(sensor_media),
-            "sensor_clip_bytes": sum(int(row["media_size_bytes"]) for row in sensor_media),
+            "sensor_clip_bytes": _written_bytes(outcomes, camera=False),
             **episode,
         }
     )

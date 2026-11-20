@@ -26,9 +26,9 @@ is written last and a typo would otherwise cost a whole session.
 
 from collections.abc import Mapping
 
-from cosmos_curator.core.sensors.data_integrity.instruments import Thresholds
-from cosmos_curator.core.sensors.data_integrity.results import CheckResult, StreamResult
 from cosmos_curator.core.utils.storage.storage_client import StorageStat
+from cosmos_curator.sensors.data_integrity.instruments import Thresholds
+from cosmos_curator.sensors.data_integrity.results import CheckResult, StreamResult
 
 
 def persist_run(  # noqa: PLR0913 -- provenance plus credentials, all independent

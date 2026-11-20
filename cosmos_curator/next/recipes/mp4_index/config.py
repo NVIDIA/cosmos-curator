@@ -20,11 +20,11 @@ from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 
-from cosmos_curator.core.sensors.mp4.index_artifact import FORMAT_VERSION as INDEX_ARTIFACT_FORMAT_VERSION
 from cosmos_curator.next.core.config import ConfigSection, RecipeConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import Indexer
 from cosmos_curator.next.utils.identity import canonical_digest
 from cosmos_curator.next.utils.uris import normalize_location
+from cosmos_curator.sensors.containers.mp4.index_artifact import FORMAT_VERSION as INDEX_ARTIFACT_FORMAT_VERSION
 
 SchemaVersion = Literal[1]
 Mp4IndexKind = Literal["mp4-index"]

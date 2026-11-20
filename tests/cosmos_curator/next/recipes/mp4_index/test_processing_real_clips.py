@@ -30,13 +30,6 @@ import pyarrow as pa
 import pytest
 import smart_open  # type: ignore[import-untyped]
 
-from cosmos_curator.core.sensors.data.video import VideoProbe
-from cosmos_curator.core.sensors.sampling.grid import SamplingGrid
-from cosmos_curator.core.sensors.sampling.policy import NearestTimestampPolicy
-from cosmos_curator.core.sensors.sampling.spec import SamplingSpec
-from cosmos_curator.core.sensors.sensors.streaming_camera_sensor import StreamingCameraSensor
-from cosmos_curator.core.sensors.types.types import VideoIndexCreationMethod
-from cosmos_curator.core.sensors.utils.video import video_probe
 from cosmos_curator.next.recipes.mp4_index import processing
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import (
@@ -46,9 +39,20 @@ from cosmos_curator.next.recipes.mp4_index.contracts import (
     make_video_id,
 )
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
-from tests.cosmos_curator.core.sensors.mp4 import _real_fixtures as real_mp4
+from cosmos_curator.sensors.containers.mp4.container import Mp4Container
+from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4Index
+from cosmos_curator.sensors.containers.mp4.probe import VideoProbe
+from cosmos_curator.sensors.containers.mp4.probing import probe_open_video_stream
+from cosmos_curator.sensors.contracts import TimeAxis, VideoIndexCreationMethod
+from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecoder
+from cosmos_curator.sensors.sampling.grid import SamplingGrid
+from cosmos_curator.sensors.sampling.nearest import NearestTimestampSampler
+from cosmos_curator.sensors.sampling.policy import NearestTimestampPolicy
+from cosmos_curator.sensors.sampling.spec import SamplingSpec
+from cosmos_curator.sensors.sensor import Sensor
 from tests.cosmos_curator.core.utils.storage.conftest import FakeStorageClient
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import artifact_record
+from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as real_mp4
 
 
 class _NoOpExtension:
@@ -96,7 +100,8 @@ def _leading_ftyp(data: bytes) -> bytes:
 
 
 def _assert_frames_match_the_source(result: dict[str, Any], data: bytes) -> None:
-    probe: VideoProbe = video_probe(data, index_method=VideoIndexCreationMethod.FULL_DEMUX)
+    with av.open(io.BytesIO(data), options={"ignore_editlist": "1"}) as container:
+        probe: VideoProbe = probe_open_video_stream(container, 0, VideoIndexCreationMethod.FULL_DEMUX)
     assert result["status"] == "success", result["error_message"]
     frame_table, metadata_row = artifact_record(result)
     assert metadata_row["ftyp_bytes"] == _leading_ftyp(data)
@@ -164,22 +169,29 @@ def test_indexed_track_survives_lance_and_selects_the_decoded_video(
     lookup = Mp4IndexLookup.open(manifest_uri)
     assert lookup is not None
     indexed = lookup.require_indexed_video_for(media_location, storage_profile="default")
+    assert isinstance(indexed, IndexedVideo)
     assert indexed.moov_bytes == real_mp4.moov_box(data)
     assert indexed.metadata.track_id == track_id
     assert indexed.metadata.ftyp_bytes == _leading_ftyp(data)
-    sensor = StreamingCameraSensor(
-        data, frame_index=indexed.frame_index, metadata=indexed.metadata, moov_bytes=indexed.moov_bytes
-    )
-    timestamps = sensor.timestamps_ns[:2]
+    axis = TimeAxis("pts_ns", "media")
+    index = Mp4Index(indexed, {axis.field: axis.clock})
+    timestamps = index.timestamps_ns(axis)[:2]
     start_ns, end_ns = int(timestamps[0]), int(timestamps[-1]) + 1
     spec = SamplingSpec(
         grid=SamplingGrid(start_ns, end_ns, timestamps, stride_ns=end_ns - start_ns, duration_ns=end_ns - start_ns)
     )
-    frames = [
-        frame
-        for window in sensor.sample(spec, policy=NearestTimestampPolicy(max_delta_ns=0))
-        for _reference_ns, _timestamp_ns, frame in window.frames()
-    ]
+    with io.BytesIO(data) as source, Mp4Container(source, index=index) as video:
+        sensor = Sensor(
+            packets=video.packets(track_id=track_id),
+            decoder=CpuVideoDecoder(),
+            time_axis=axis,
+            sampler=NearestTimestampSampler(),
+        )
+        frames = [
+            frame.copy()
+            for window in sensor.sample(spec, policy=NearestTimestampPolicy(max_delta_ns=0))
+            for _reference_ns, _timestamp_ns, frame in window.frames()
+        ]
     assert len(frames) == 2
     for frame, expected in zip(frames, expected_frames, strict=True):
         np.testing.assert_array_equal(frame, expected)

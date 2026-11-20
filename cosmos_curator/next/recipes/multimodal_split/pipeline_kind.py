@@ -46,7 +46,13 @@ PIPELINE_KIND = ConfigPipelineKind(
                 "input_path_prefix": "s3://example-bucket/recordings",
                 "mp4_index_uri": "s3://example-bucket/mp4-index/manifest.lance",
             },
-            "sensors": {"front": {"sensor_type": "camera", "uri_pattern": "*/camera_front.mp4"}},
+            "sensors": {
+                "front": {
+                    "sensor_type": "camera",
+                    "uri_pattern": "*/camera_front.mp4",
+                    "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+                }
+            },
             "output": {"path": "s3://example-bucket/media"},
         },
     ),

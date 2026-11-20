@@ -24,7 +24,7 @@ machine-readable one via :func:`report_to_dict` / :func:`to_json`.
 
 import json
 
-from cosmos_curator.core.sensors.data_integrity.results import (
+from cosmos_curator.sensors.data_integrity.results import (
     SENSOR_TYPE_CAMERA,
     CheckResult,
     OverallStatus,

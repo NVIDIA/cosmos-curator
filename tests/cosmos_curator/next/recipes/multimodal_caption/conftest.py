@@ -10,9 +10,10 @@ import lance
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.core.sensors.sampling.grid import make_ts_grid
-from cosmos_curator.core.sensors.types.types import TimestampSource
-from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA, EpisodeFacts, build_episode_record
+from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.next.utils.identity import canonical_digest
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.sampling.grid import make_ts_grid
 
 
 def camera(
@@ -70,22 +71,22 @@ def episode(
         exclusive_end_ns=exclusive_end_ns,
         sample_rate_hz=sampling_fps,
     )
-    facts = EpisodeFacts(
-        episode_id=episode_id or f"episode-{index}",
-        split_clip_id=f"split-{index}",
-        source_id=f"source-{index}",
-        source_session_id=f"session-{index}",
-        source_session_location=f"/input/session-{index}",
-        start_ns=start_ns,
-        exclusive_end_ns=exclusive_end_ns,
-        sampling_fps=sampling_fps,
-        row_count=len(timestamps_ns),
-        timestamp_source=timestamp_source,
-        split_contract_digest="split-contract",
-    )
+    facts = {
+        "episode_id": episode_id or f"episode-{index}",
+        "split_clip_id": f"split-{index}",
+        "source_id": f"source-{index}",
+        "source_session_id": f"session-{index}",
+        "source_session_location": f"/input/session-{index}",
+        "start_ns": start_ns,
+        "exclusive_end_ns": exclusive_end_ns,
+        "sampling_fps": sampling_fps,
+        "row_count": len(timestamps_ns),
+        "timestamp_source": timestamp_source,
+        "split_contract_digest": "split-contract",
+    }
     if camera_media is None:
         camera_media = [camera("front_left", "1"), camera("front_wide", "2")]
-    return build_episode_record(facts, camera_media, sensor_media)
+    return aligned_episode(facts, camera_media, sensor_media)
 
 
 @pytest.fixture
@@ -126,3 +127,20 @@ def episode_dataset_factory(
         return uri, dataset
 
     return create
+
+
+def aligned_episode(
+    facts: dict[str, object], camera_media: list[dict[str, object]], sensor_media: list[dict[str, object]] | None = None
+) -> dict[str, object]:
+    """Construct the aligned v3/media v6 input still supported by downstream recipes."""
+    camera_media = sorted(camera_media, key=lambda camera: camera["camera_key"])
+    sensors = sorted(sensor_media or [], key=lambda sensor: sensor["sensor_key"])
+    facts = {**facts, "timestamp_source": TimestampSource(facts["timestamp_source"]).value}
+    return {
+        **facts,
+        "record_schema_version": 3,
+        "media_contract_version": 6,
+        "camera_media": camera_media,
+        "sensor_media": sensors,
+        "materialization_digest": canonical_digest({"facts": facts, "cameras": camera_media, "sensors": sensors}),
+    }

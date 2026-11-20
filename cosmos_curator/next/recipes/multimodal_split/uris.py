@@ -30,9 +30,29 @@ def resolve_sensor_uri(session_uri: str, uri_pattern: str) -> str:
     return join_location(session_uri, uri_pattern)
 
 
-def clip_media_uri(clip_dir: str, sensor_key: str, suffix: str = ".mp4") -> str:
-    """Return <clip_dir>/<sensor_key><suffix>."""
-    return f"{clip_dir}/{sensor_key}{suffix}"
+def session_relative_path(session_uri: str, location: str) -> str:
+    """Require a nonempty, traversal-free path within its source session."""
+    prefix = slashed(session_uri)
+    if not location.startswith(prefix):
+        msg = f"Source {location} is outside session {session_uri}"
+        raise ValueError(msg)
+    relative = location[len(prefix) :]
+    if not relative or any(part in ("", ".", "..") for part in relative.split("/")):
+        msg = "Session-relative paths must contain nonempty segments without traversal"
+        raise ValueError(msg)
+    return relative
+
+
+def clip_index_path(session_uri: str, media_uri: str, source_index_uri: str) -> str:
+    """Preserve session-local index paths; place external input indexes under index/<media path>."""
+    if source_index_uri.startswith(slashed(session_uri)):
+        return session_relative_path(session_uri, source_index_uri)
+    return f"index/{session_relative_path(session_uri, media_uri)}.index.arrow"
+
+
+def clip_media_uri(clip_dir: str, session_uri: str, source_uri: str) -> str:
+    """Place source-relative media under the output clip directory."""
+    return f"{clip_dir}/{session_relative_path(session_uri, source_uri)}"
 
 
 def clip_dir_uri(output_path: str, session_id: str, clip_id: str) -> str:

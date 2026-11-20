@@ -17,8 +17,6 @@
 import attrs
 import pytest
 
-from cosmos_curator.core.sensors.data.mp4 import Mp4Metadata
-from cosmos_curator.core.sensors.mp4.index_artifact import VIDEO_METADATA_SCHEMA
 from cosmos_curator.next.recipes.mp4_index import contracts
 from cosmos_curator.next.recipes.mp4_index.contracts import (
     SessionPath,
@@ -27,6 +25,8 @@ from cosmos_curator.next.recipes.mp4_index.contracts import (
     make_session_camera_id,
     split_session_path,
 )
+from cosmos_curator.sensors.containers.mp4.index import Mp4Metadata
+from cosmos_curator.sensors.containers.mp4.index_artifact import VIDEO_METADATA_SCHEMA
 
 
 def test_make_session_camera_id_is_deterministic() -> None:

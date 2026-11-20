@@ -1,5 +1,9 @@
 # Cosmos Curator Sensor Library Interface Design
 
+This document describes `cosmos_curator.core.sensors`, which remains unchanged during phased adoption.
+For the independent composable `cosmos_curator.sensors` API, see the
+[Composable Sensors guide](../guides/composable-sensors.md).
+
 A Pythonic sensor library for reading video, IMU, GPS, lidars, radar, and other sensors that supports streaming through data to create aligned frames. Designed for cars and robots with arbitrary sensor combinations.
 
 This library separates container file formats and packet formats into modular components, and aligns data cross sensors.

@@ -1,4 +1,5 @@
-schema_version: 1
+# Source-preserving windows and boundary context; time axes assert one common clock.
+schema_version: 2
 kind: multimodal-split
 input:
   mp4_index_uri: s3://bucket_name/golden_v52_v1/test/mp4-index/manifest.lance
@@ -8,15 +9,14 @@ sensors:
     sensor_type: camera
     uri_pattern: '*/camera_front.mp4'
     required: true
-    # Use the first available complete column; container PTS must be explicit.
-    camera_alignment_fields: [eof_ns, edited_pts_ns]
+    time_axis:
+      field: edited_pts_ns
+      clock: media_clock
 output:
   path: s3://bucket_name/golden_v52_v1/test/multimodal-split-output
 clip:
   duration_s: 10.0
-  sampling_fps: 30
 video:
-  max_delta_s: 0.05
   encoder:
     video_encoder: libopenh264
     video_bitrate: 4M

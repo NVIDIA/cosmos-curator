@@ -17,7 +17,6 @@ import pytest
 import tenacity
 from botocore.exceptions import EndpointConnectionError
 
-from cosmos_curator.core.sensors.utils import video
 from cosmos_curator.next.recipes.multimodal_split import output_index, processing, split, storage
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.plan import (
@@ -28,6 +27,7 @@ from cosmos_curator.next.recipes.multimodal_split.plan import (
     span_planner,
 )
 from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError
+from cosmos_curator.sensors.containers.mp4.container import Mp4PacketProducer
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import read_index_rows, write_index_rows
 
 from .conftest import LocalPipeline
@@ -75,7 +75,7 @@ def test_grouping_reads_fewer_packets_with_one_stream_and_decoder(
     config, plans = four_episodes
     reads: Counter[str] = Counter()
     source = processing.open_range_reader
-    packets = video.iter_indexed_video_packets
+    packets = Mp4PacketProducer._packets
     lookup = Mock(wraps=output_index.find_output_index)
     monkeypatch.setattr(output_index, "find_output_index", lookup)
     monkeypatch.setattr(processing, "find_output_index", lookup)
@@ -91,7 +91,7 @@ def test_grouping_reads_fewer_packets_with_one_stream_and_decoder(
         return packets(*args, **kwargs)
 
     monkeypatch.setattr(processing, "open_range_reader", counted_source)
-    monkeypatch.setattr(video, "iter_indexed_video_packets", counted_packets)
+    monkeypatch.setattr(Mp4PacketProducer, "_packets", counted_packets)
     baseline_config = config.model_copy(
         update={"output": config.output.model_copy(update={"path": config.output.path + "-baseline"})}
     )
@@ -136,7 +136,7 @@ def test_actor_rejects_invalid_groups_before_creating_artifacts(
     else:
         rows[1]["source_session_id"] = "another-session"
     create = Mock(side_effect=AssertionError("created artifacts for an invalid group"))
-    monkeypatch.setattr(processing.EpisodeSplitter, "_read", create)
+    monkeypatch.setattr(processing.EpisodeSplitter, "_process_group", create)
     groups = pa.Table.from_pylist([{"episode_plans": rows}], schema=EPISODE_GROUP_SCHEMA)
     with pytest.raises(ValueError, match="adjacent episodes"):
         LocalPipeline(config=config)(groups)
@@ -164,7 +164,7 @@ def test_decode_failure_reopens_for_later_episodes_without_repeating_successes(
 ) -> None:
     """A packet decode failure drops its episode and preserves earlier and later outputs."""
     config, plans = four_episodes
-    packets = video.iter_indexed_video_packets
+    packets = Mp4PacketProducer._packets
     interrupted = False
     starts = []
     encodes = Counter()
@@ -172,19 +172,19 @@ def test_decode_failure_reopens_for_later_episodes_without_repeating_successes(
 
     def disconnect(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 -- inject a packet-read outage
         nonlocal interrupted
-        starts.append(int(args[1].offset[kwargs["start_decode_index"]]))
-        for index, packet in packets(*args, **kwargs):
-            if index == 65 and not interrupted:
+        starts.append(int(args[0].index.video.frame_index.offset[args[1]]))
+        for packet in packets(*args, **kwargs):
+            if packet.identity == 65 and not interrupted:
                 interrupted = True
                 message = "bad indexed frame"
                 raise av.error.InvalidDataError(22, message)
-            yield index, packet
+            yield packet
 
     def observed_encode(frames: Any, path: Path, **kwargs: Any) -> int:  # noqa: ANN401 -- observe encoder retries
         encodes[path.stem] += 1
         return encode(frames, path, **kwargs)
 
-    monkeypatch.setattr(video, "iter_indexed_video_packets", disconnect)
+    monkeypatch.setattr(Mp4PacketProducer, "_packets", disconnect)
     monkeypatch.setattr(processing, "encode_frames_to_path", observed_encode)
     monkeypatch.setattr(storage, "_STORAGE_RETRY_WAIT", tenacity.wait_none())
     rows = LocalPipeline(config=config)(group_episode_plans(plans)).to_pylist()
@@ -212,16 +212,17 @@ def test_one_failed_episode_preserves_earlier_and_later_siblings(
 
     def unavailable_clip(
         self: processing.EpisodeSplitter,
-        window: processing.StreamingCameraData,
+        window: processing.CameraData,
         entry: dict[str, Any],
         source: dict[str, Any],
+        indexed: processing.Mp4Index,
     ) -> Any:  # noqa: ANN401 -- inject an encode failure
         nonlocal attempts
         if entry["clip_id"] == failed_id:
             attempts += 1
             message = "controlled encoder failure"
             raise InputDataError(message)
-        return process(self, window, entry, source)
+        return process(self, window, entry, source, indexed)
 
     def unavailable_manifest(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401 -- inject a manifest outage
         nonlocal attempts

@@ -16,7 +16,7 @@
 """Constants, identities, and Lance schemas for the ``mp4-index`` recipe.
 
 Each video's frame index and boxes live in an index artifact
-(:mod:`cosmos_curator.core.sensors.mp4.index_artifact`); the manifest holds summaries and its location.
+(:mod:`cosmos_curator.sensors.containers.mp4.index_artifact`); the manifest holds summaries and its location.
 """
 
 import posixpath

@@ -28,7 +28,6 @@ from cosmos_curator.next.recipes.multimodal_split import plan as plan_module
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.plan import (
     PLANNING_RESULT_SCHEMA,
-    first_uncovered,
     plan_common_spans,
     span_planner,
 )
@@ -40,36 +39,6 @@ from .conftest import DEVICE_ORIGIN_NS, input_manifest_uri
 
 _MS = 1_000_000
 _EPOCH = 1_700_000_000 * 1_000_000_000
-
-
-@pytest.mark.parametrize(
-    ("offset_ns", "covered"),
-    [
-        (49 * _MS, True),
-        # Exactly at the tolerance. The comparison is ``worst > max``, so equal
-        # is covered -- and a flip to ``>=`` would pass every other test here,
-        # which all sit well clear of the boundary.
-        (50 * _MS, True),
-        (50 * _MS + 1, False),
-        (51 * _MS, False),
-    ],
-)
-def test_the_tolerance_is_inclusive_at_its_boundary(offset_ns: int, *, covered: bool) -> None:
-    """A frame exactly ``max_delta_s`` from a reference still serves that moment.
-
-    Which way the boundary falls decides whether a rig at the edge of its
-    tolerance yields clips or is refused, and nothing else in the suite pins it:
-    every other case is a comfortable margin either side.
-    """
-    max_delta_ns = 50 * _MS
-    references = np.array([_EPOCH, _EPOCH + 100 * _MS], dtype=np.int64)
-    timeline = references + offset_ns
-
-    missing = first_uncovered(references, {"front": timeline}, max_delta_ns)
-
-    assert (missing is None) is covered
-    if missing is not None:
-        assert missing == ("front", offset_ns)
 
 
 def test_multicamera_plans_count_each_episode_once(
@@ -154,7 +123,7 @@ def test_a_camera_missing_its_timeline_is_refused_without_an_alternative_clock(
     assert [entry["sensor_key"] for entry in report["failures"]] == ["front"]
 
 
-def test_a_camera_missing_its_timeline_falls_back_to_container_pts_when_allowed(
+def test_a_camera_can_explicitly_select_container_pts(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
@@ -162,33 +131,13 @@ def test_a_camera_missing_its_timeline_falls_back_to_container_pts_when_allowed(
     """An explicit indexed container clock can serve a camera without recorded sensor timestamps."""
     root = tmp_path / "recordings"
     session = make_session(root, "session-000", sensor_timestamps=False)
-    config = make_config(root, tmp_path / "media", camera_alignment_fields={"front": ["eof_ns", "edited_pts_ns"]})
+    config = make_config(root, tmp_path / "media", camera_time_fields={"front": "edited_pts_ns"})
 
     results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
 
     assert len(results) == 2
     assert not Path(plan_error_uri(config.output.path, "session-000")).exists()
     assert all([source["sensor_key"] for source in row["sources"]] == ["front"] for row in results)
-    assert all(row["episode"]["timestamp_source"] == "container_pts" for row in results)
-
-
-@pytest.mark.parametrize("fields", [["pts_ns", "eof_ns"], ["sof_ns", "moe_ns", "pts_ns"]])
-def test_explicit_indexed_pts_precedes_a_sensor_clock(
-    tmp_path: Path,
-    make_session: Callable[..., Path],
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-    fields: list[str],
-) -> None:
-    """Indexed sensor timestamps must not override an earlier available PTS clock."""
-    root = tmp_path / "recordings"
-    session = make_session(root, "session-000")
-    config = make_config(root, tmp_path / "media", camera_alignment_fields={"front": fields})
-
-    results = span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config)
-
-    assert len(results) == 2
-    assert results[0]["sources"][0]["camera_alignment_field"] == "pts_ns"
-    assert results[0]["episode"]["start_ns"] == 0
     assert all(row["episode"]["timestamp_source"] == "container_pts" for row in results)
 
 
@@ -201,7 +150,7 @@ def test_a_camera_whose_container_pts_also_fails_is_an_open_sensor_failure(
     camera_path = root / "session-000" / "camera" / "front.mp4"
     camera_path.parent.mkdir(parents=True)
     camera_path.write_bytes(b"not a video container")
-    config = make_config(root, tmp_path / "media", camera_alignment_fields={"front": ["eof_ns", "edited_pts_ns"]})
+    config = make_config(root, tmp_path / "media", camera_time_fields={"front": "edited_pts_ns"})
 
     results = span_planner(
         {"source_session_id": "session-000", "session_uri": str(root / "session-000")}, config=config
@@ -213,7 +162,7 @@ def test_a_camera_whose_container_pts_also_fails_is_an_open_sensor_failure(
     assert [entry["stage"] for entry in report["failures"]] == ["open_sensor"]
 
 
-def test_an_invalid_indexed_timeline_never_falls_back(
+def test_a_decreasing_camera_timeline_is_rejected(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
@@ -223,9 +172,9 @@ def test_an_invalid_indexed_timeline_never_falls_back(
     session = make_session(root, "session-000")
     manifest = input_manifest_uri(root)
     rows = read_index_rows(str(manifest))
-    rows[0]["frames"][1]["eof_ns"] = rows[0]["frames"][0]["eof_ns"]
+    rows[0]["frames"][1]["eof_ns"] = rows[0]["frames"][0]["eof_ns"] - 1
     write_index_rows(rows, str(manifest))
-    config = make_config(root, tmp_path / "media", camera_alignment_fields={"front": ["eof_ns", "edited_pts_ns"]})
+    config = make_config(root, tmp_path / "media", camera_time_fields={"front": "eof_ns"})
 
     results = span_planner({"source_session_id": "session-000", "session_uri": str(session)}, config=config)
 
@@ -247,7 +196,7 @@ def test_a_mixed_session_marks_the_whole_episode_container_pts(
         root,
         tmp_path / "media",
         cameras={"front": "camera/front.mp4", "left": "camera/left.mp4"},
-        camera_alignment_fields={"front": ["eof_ns", "edited_pts_ns"]},
+        camera_time_fields={"front": "edited_pts_ns"},
     )
 
     results = span_planner(
@@ -509,7 +458,7 @@ def test_a_transient_failure_on_an_optional_sensor_still_refuses_the_session(
     )
     monkeypatch.setattr(
         plan_module,
-        "load_mcap_bounds",
+        "read_mcap_artifact",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError("connection reset")),
     )
 
@@ -585,3 +534,18 @@ def test_an_exact_pattern_reports_absence_as_absence(tmp_path: Path) -> None:
     resolved = resolve_sensor_pattern(str(tmp_path), "camera/front.mp4", session_paths=["camera/front.mp4"])
 
     assert resolved == f"{tmp_path}/camera/front.mp4"
+
+
+def test_preserved_layout_rejects_camera_aliases(
+    tmp_path: Path,
+    make_session: Callable[..., Path],
+    make_config: Callable[..., ResolvedMultimodalSplitConfig],
+) -> None:
+    """Two camera keys cannot publish independent results to the same preserved path."""
+    session = make_session(tmp_path / "input", "session")
+    config = make_config(
+        session.parent, tmp_path / "output", cameras={"front": "camera/front.mp4", "alias": "camera/front.mp4"}
+    )
+    with pytest.raises(ValueError, match="collide in the preserved output layout"):
+        span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config)
+    assert not list(Path(config.output.path).rglob("*.mp4"))

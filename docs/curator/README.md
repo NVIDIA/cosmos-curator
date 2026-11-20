@@ -9,6 +9,8 @@ This directory collects documentation for Cosmos Curator. It is organized by the
 ## Guides
 
 - [Pipeline Design Guide](guides/pipeline-design.md) - build or modify curator pipelines.
+- [Composable Sensors](guides/composable-sensors.md) - container/decoder composition, time axes, interval reads,
+  sampling, and file-like I/O ownership.
 - [Multimodal AV: End-to-End Guide](guides/multimodal-av-e2e.md) - prepare recordings and model weights,
   publish multimodal episodes, caption selected views with optional Ego context, and embed camera videos.
 - [Curate Runbook](guides/curate-runbook.md) - run the Curate selection leg (fuse, cluster, dedup, balance).
@@ -29,6 +31,8 @@ This directory collects documentation for Cosmos Curator. It is organized by the
 - [Caption Quality Stats](reference/caption-quality-stats.md) - run-level caption structural-health counters artifact.
 - [Distributed Tracing Guide](reference/distributed-tracing.md) - tracing API, configuration, and output.
 - [Multimodal Input Formats](reference/multimodal-input-formats.md) - formats, schemas, and contracts accepted by sensor readers and AV recipes.
+- [MCAP Measurement Index Artifact](reference/sensor-library-mcap-index-artifact.md) - persisted index format,
+  source identity, timestamp axes, and compatibility.
 - [Reference Image Pipeline](reference/image-pipeline.md) - image pipeline behavior, options, and outputs.
 - [Reference Video Pipelines](reference/video-pipelines.md) - video pipeline behavior, options, and outputs.
 - [Split Pipeline Stage Overview](reference/split-pipeline-stages.md) - stage-by-stage split-annotate pipeline catalog.

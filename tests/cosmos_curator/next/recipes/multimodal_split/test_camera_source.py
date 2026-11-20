@@ -4,29 +4,30 @@
 """MP4 read plans and bounded streams preserve decoder dependencies and file coordinates."""
 
 import io
+from contextlib import closing
 from unittest.mock import Mock
 
 import attrs
 import numpy as np
 import pytest
 
-from cosmos_curator.core.sensors.mp4.indexing import index_video
-from cosmos_curator.core.sensors.utils.video import (
-    StreamingVideoDecoder,
-    execute_streaming_decode_plan,
-    iter_video_frames,
-    make_streaming_decode_plan,
-)
+from cosmos_curator.core.sensors.utils.video import iter_video_frames
 from cosmos_curator.next.recipes.multimodal_split.camera_source import (
     RangeReader,
     make_video_read_plan,
 )
-from tests.cosmos_curator.core.sensors.mp4 import _real_fixtures as fixtures
+from cosmos_curator.sensors.containers.mp4.container import Mp4Container
+from cosmos_curator.sensors.containers.mp4.decode_plan import make_streaming_decode_plan
+from cosmos_curator.sensors.containers.mp4.index import Mp4Index
+from cosmos_curator.sensors.containers.mp4.indexing import index_video
+from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecoder
+from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as fixtures
 
 
 def test_read_plan_merges_nearby_packets_and_excludes_unneeded_rows() -> None:
     """Small gaps merge, large gaps remain separate, and no trailing packet is added."""
-    index = index_video(fixtures.CLIP).frame_index
+    index = index_video(io.BytesIO(fixtures.CLIP.read_bytes())).frame_index
     offsets = np.arange(len(index), dtype=np.int64) * 100
     offsets[:3] = [0, 7, 30]
     index = attrs.evolve(index, offset=offsets, size=np.full(len(index), 5, dtype=np.int64))
@@ -41,7 +42,7 @@ def test_read_plan_merges_nearby_packets_and_excludes_unneeded_rows() -> None:
 @pytest.mark.parametrize(("offset", "size"), [(-1, 5), (10, 0), (99, 5)])
 def test_read_plan_rejects_invalid_required_byte_claims(offset: int, size: int) -> None:
     """Invalid source claims fail before storage receives any range request."""
-    index = index_video(fixtures.CLIP).frame_index
+    index = index_video(io.BytesIO(fixtures.CLIP.read_bytes())).frame_index
     offsets = index.offset.copy()
     sizes = index.size.copy()
     offsets[0], sizes[0] = offset, size
@@ -52,7 +53,7 @@ def test_read_plan_rejects_invalid_required_byte_claims(offset: int, size: int) 
 
 def test_empty_decode_plan_reads_nothing() -> None:
     """An empty selection creates no byte ranges."""
-    index = index_video(fixtures.CLIP).frame_index
+    index = index_video(io.BytesIO(fixtures.CLIP.read_bytes())).frame_index
     plan = make_video_read_plan(index, make_streaming_decode_plan(index, np.array([], dtype=np.int64)), 100)
     assert plan.ranges == ()
     assert plan.start_decode_index == plan.stop_decode_index == 0
@@ -61,7 +62,7 @@ def test_empty_decode_plan_reads_nothing() -> None:
 def test_decode_reads_one_coalesced_range_with_bounded_buffers() -> None:
     """Selected frames and B-frame dependencies share one bounded streaming range."""
     data = fixtures.BFRAME_CLIP.read_bytes()
-    indexed = index_video(data)
+    indexed = index_video(io.BytesIO(data))
     targets = np.array([237, 238, 239], dtype=np.int64)
     decode = make_streaming_decode_plan(indexed.frame_index, targets)
     plan = make_video_read_plan(indexed.frame_index, decode, len(data))
@@ -85,17 +86,16 @@ def test_decode_reads_one_coalesced_range_with_bounded_buffers() -> None:
         assert source.seek(0, io.SEEK_END) == len(data)
         fetch.assert_not_called()
         source.set_ranges(plan.ranges, file_size=plan.file_size)
-        decoder = StreamingVideoDecoder(
-            source,
-            indexed.metadata,
-            indexed.frame_index,
-            moov_bytes=indexed.moov_bytes,
-        )
-        try:
-            for position, frame in execute_streaming_decode_plan(decoder, decode):
-                np.testing.assert_array_equal(frame, expected[position])
-        finally:
-            decoder.close()
+        axis = TimeAxis("pts_ns", "media")
+        index = Mp4Index(indexed, {axis.field: axis.clock})
+        with Mp4Container(source, index=index) as container:
+            packets = container.packets(track_id=indexed.metadata.track_id)
+            batch = CpuVideoDecoder().decode_indexed(
+                packets.read(targets), index=index, positions=targets, time_axis=axis
+            )
+            with closing(batch.frames()) as frames:
+                for position, (_, _, pixels) in zip(targets, frames, strict=True):
+                    np.testing.assert_array_equal(pixels, expected[position])
     assert len(plan.ranges) == 1
     start, end = plan.ranges[0]
     fetch.assert_called_once_with(start, end)

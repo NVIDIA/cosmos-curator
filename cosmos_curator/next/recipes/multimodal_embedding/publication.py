@@ -86,8 +86,8 @@ from cosmos_curator.next.recipes.multimodal_embedding.episode_input import (
     validate_complete_fragment,
 )
 from cosmos_curator.next.recipes.multimodal_embedding.inference import camera_staged_schema
+from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
 from cosmos_curator.next.recipes.multimodal_split.lance_sink import validate_episode_table
-from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from cosmos_curator.next.utils.identity import canonical_digest
 
 _ATOMIC_PUBLICATION_KEY = "cosmos_curator.atomic_publication"
@@ -149,7 +149,7 @@ def camera_bindings(camera: CameraEmbeddingPlan, model: VideoEmbeddingModelSpec,
             ),
         ),
         publication=CaptionPublicationBindings(
-            validate_base_schema=partial(validate_episode_table, uri=uri),
+            validate_base_schema=partial(validate_episode_table, uri=uri, schema=EPISODE_SCHEMA),
             protected_field_names=tuple(EPISODE_SCHEMA.names),
             base_field_owner="multimodal-split",
             transaction_properties={
@@ -353,7 +353,7 @@ def publication_bindings(plan: EmbeddingRunPlan) -> CaptionRunBindings:
             ),
         ),
         publication=CaptionPublicationBindings(
-            validate_base_schema=partial(validate_episode_table, uri=plan.episodes_lance_uri),
+            validate_base_schema=partial(validate_episode_table, uri=plan.episodes_lance_uri, schema=EPISODE_SCHEMA),
             protected_field_names=tuple(EPISODE_SCHEMA.names),
             base_field_owner="multimodal-split",
             transaction_properties={

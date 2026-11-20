@@ -67,15 +67,15 @@ def test_write_clip_manifest_records_where_and_how_fast_a_clip_was_cut(tmp_path:
         ["front", "left"],
         ["ego"],
         output_path=str(tmp_path),
-        sampling_fps=30,
+        time_axes={"front": {"field": "eof_ns", "clock": "sensor_clock"}},
         storage_profile="default",
-        camera_alignment_fields={"front": "moe_ns", "left": "eof_ns"},
     )
 
     manifest_path = tmp_path / "sessions" / "session-000" / "clip-abc" / "clip.json"
     written = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert written["parent_id"] == "session-000"
-    assert written["sampling_fps"] == 30
+    assert "include_brackets" not in written
+    assert written["time_axes"]["front"] == {"field": "eof_ns", "clock": "sensor_clock"}
     assert written["planned_cameras"] == ["front", "left"]
     # Listed apart from the cameras, because the two are read differently: a
     # camera's entry names an MP4 on the episode's grid, a sensor's a file at

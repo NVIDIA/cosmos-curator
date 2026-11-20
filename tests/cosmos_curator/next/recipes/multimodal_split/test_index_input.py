@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
+import attrs
 import av
 import lance
 import numpy as np
@@ -37,8 +38,11 @@ from cosmos_curator.next.recipes.multimodal_split.config import (
     ResolvedMultimodalSplitConfig,
 )
 from cosmos_curator.next.recipes.multimodal_split.identities import make_split_contract_digest
-from cosmos_curator.next.recipes.multimodal_split.index_input import timeline_sha256
+from cosmos_curator.next.recipes.multimodal_split.index_input import indexed_timeline, timeline_sha256
 from cosmos_curator.next.recipes.multimodal_split.reports import InputDataError
+from cosmos_curator.sensors.containers.mp4.indexing import index_video
+from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecoder
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import expanded_row, write_index_rows
 
 from .conftest import (
@@ -76,14 +80,14 @@ def _config(
     session: Path,
     manifest: Path,
     *,
-    alignment_fields: list[str] | None = None,
+    timestamp_field: str | None = None,
     whole_session: bool = False,
 ) -> ResolvedMultimodalSplitConfig:
     config = make_config(session.parent, session.parent.parent / "clips", whole_session=whole_session)
     data = config.model_dump(mode="json")
     data["input"]["mp4_index_uri"] = str(manifest)
-    if alignment_fields is not None:
-        data["sensors"]["front"]["camera_alignment_fields"] = alignment_fields
+    if timestamp_field is not None:
+        data["sensors"]["front"]["time_axis"]["field"] = timestamp_field
     return ResolvedMultimodalSplitConfig.model_validate(data)
 
 
@@ -165,14 +169,14 @@ def test_selected_camera_clock_drives_planning_decoding_and_provenance(
         make_config,
         session,
         manifest,
-        alignment_fields=[field, "eof_ns" if field != "eof_ns" else "moe_ns"],
+        timestamp_field=field,
         whole_session=True,
     )
 
     plans = _plan(session, config)
 
     assert len(plans) == 1
-    assert plans[0]["camera_alignment_field"] == field
+    assert plans[0]["timestamp_field"] == field
     start_ns = DEVICE_ORIGIN_NS + offsets[field] if field in offsets else 0
     if field == "pts_ns":
         start_ns = (
@@ -189,32 +193,6 @@ def test_selected_camera_clock_drives_planning_decoding_and_provenance(
         assert selected[0] == outcome["start_ns"]
 
 
-@pytest.mark.parametrize("partial", [False, True])
-def test_camera_clock_fallback_skips_an_unavailable_column_for_the_entire_video(
-    indexed_camera: tuple[Path, dict[str, Any], Path],
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-    *,
-    partial: bool,
-) -> None:
-    """Missing MOE or one missing MOE row selects the complete SOF column, without mixing clocks."""
-    session, row, manifest = indexed_camera
-    times = [DEVICE_ORIGIN_NS + round(i * 1e9 / 30) for i in range(60)]
-    for i, frame in enumerate(row["frames"]):
-        frame["eof_ns"] = times[i] + 2_000_000
-        frame["sof_ns"] = times[i]
-        frame["moe_ns"] = times[i] - 1_000_000 if partial and i else None
-    _write_manifest(row, manifest)
-    config = _config(make_config, session, manifest, alignment_fields=["moe_ns", "sof_ns", "eof_ns"])
-
-    planned = _plan(session, config)[0]
-
-    assert planned["camera_alignment_field"] == "sof_ns"
-    assert planned["timeline_sha256"] == timeline_sha256(np.asarray(times, dtype=np.int64))
-    outcomes = split_sensor(planned, config=config)
-    assert all(outcome["status"] == "success" for outcome in outcomes)
-    assert selected_source_timestamps(outcomes[0]) == times[:30]
-
-
 def test_invalid_preferred_camera_clock_does_not_fall_back(
     indexed_camera: tuple[Path, dict[str, Any], Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
@@ -223,9 +201,9 @@ def test_invalid_preferred_camera_clock_does_not_fall_back(
     session, row, manifest = indexed_camera
     for i, frame in enumerate(row["frames"]):
         frame["eof_ns"] = DEVICE_ORIGIN_NS + round(i * 1e9 / 30)
-        frame["moe_ns"] = DEVICE_ORIGIN_NS
+        frame["moe_ns"] = DEVICE_ORIGIN_NS - i
     _write_manifest(row, manifest)
-    config = _config(make_config, session, manifest, alignment_fields=["moe_ns", "eof_ns"])
+    config = _config(make_config, session, manifest, timestamp_field="moe_ns")
 
     assert _plan(session, config) == []
 
@@ -258,8 +236,8 @@ def test_indexed_windows_continue_after_a_partial_encode_failure(
             return 0
         return real_encode(frames, path, **kwargs)  # type: ignore[arg-type]
 
-    decoder = Mock(wraps=streaming_camera_sensor.StreamingVideoDecoder)
-    monkeypatch.setattr(streaming_camera_sensor, "StreamingVideoDecoder", decoder)
+    decoder = Mock(wraps=CpuVideoDecoder)
+    monkeypatch.setattr(processing, "CpuVideoDecoder", decoder)
     monkeypatch.setattr(streaming_camera_sensor, "index_video", _forbid_direct_index)
     monkeypatch.setattr(processing, "encode_frames_to_path", fail_first_clip)
 
@@ -281,28 +259,6 @@ def test_index_without_eof_refuses_deprecated_sidecar(
     np.save(session / "camera/front.mp4.timestamps.npy", np.array([DEVICE_ORIGIN_NS], dtype=np.int64))
     _write_manifest(row, manifest)
     assert _plan(session, _config(make_config, session, manifest)) == []
-
-
-@pytest.mark.parametrize("allow_pts", [False, True])
-def test_pts_fallback_uses_index_only_when_allowed(
-    indexed_camera: tuple[Path, dict[str, Any], Path],
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-    *,
-    allow_pts: bool,
-) -> None:
-    """Require explicit permission before using container timestamps."""
-    session, row, manifest = indexed_camera
-    _write_manifest(row, manifest)
-    plans = _plan(
-        session,
-        _config(
-            make_config, session, manifest, alignment_fields=["eof_ns", "edited_pts_ns"] if allow_pts else ["eof_ns"]
-        ),
-    )
-    assert bool(plans) == allow_pts
-    if plans:
-        assert plans[0]["spans"][0]["start_ns"] == 0
-        assert plans[0]["spans"][0]["timestamp_source"] == "container_pts"
 
 
 @pytest.mark.parametrize(
@@ -338,16 +294,48 @@ def test_invalid_index_is_a_sensor_failure(
     assert list((Path(config.output.path) / "errors").rglob("*.json"))
 
 
-def test_pts_fallback_ignores_deprecated_sidecar(
-    indexed_camera: tuple[Path, dict[str, Any], Path], make_config: Callable[..., ResolvedMultimodalSplitConfig]
+@pytest.mark.parametrize("whole_session", [False, True])
+def test_duplicate_only_camera_timeline_is_a_sensor_failure(
+    indexed_camera: tuple[Path, dict[str, Any], Path],
+    make_config: Callable[..., ResolvedMultimodalSplitConfig],
+    *,
+    whole_session: bool,
 ) -> None:
-    """An obsolete file cannot override or block the explicitly requested indexed PTS fallback."""
+    """Reject a camera with no timestamp progression before planning common coverage."""
     session, row, manifest = indexed_camera
-    (session / "camera/front.mp4.timestamps.npy").write_bytes(b"obsolete timestamp file")
+    for frame in row["frames"]:
+        frame["eof_ns"] = DEVICE_ORIGIN_NS
     _write_manifest(row, manifest)
-    plans = _plan(session, _config(make_config, session, manifest, alignment_fields=["eof_ns", "edited_pts_ns"]))
-    assert plans[0]["spans"][0]["start_ns"] == 0
-    assert plans[0]["spans"][0]["timestamp_source"] == "container_pts"
+    config = _config(make_config, session, manifest, whole_session=whole_session)
+
+    uris, timelines, fields, failures = plan.open_cameras(
+        session.name, str(session), ["camera/front.mp4"], config=config, storage_profile="default"
+    )
+
+    assert not uris
+    assert not timelines
+    assert not fields
+    (failure,) = failures
+    assert failure["sensor_key"] == "front"
+    assert failure["stage"] == "open_sensor"
+    assert failure["category"] == "InputDataError"
+    assert "camera timeline has multiple frames with identical timestamps" in failure["message"]
+
+
+@pytest.mark.parametrize("timestamps", [(100,), (100, 100, 200), (100, 200, 200)])
+def test_camera_timeline_preserves_single_frames_and_partial_duplicates(
+    tmp_path: Path, make_session: Callable[..., Path], timestamps: tuple[int, ...]
+) -> None:
+    """A single frame or repeated timestamps with positive coverage remain valid."""
+    session = make_session(tmp_path / "sessions", "session-000", frames=len(timestamps), sensor_timestamps=False)
+    with (session / "camera/front.mp4").open("rb") as source:
+        indexed = index_video(source)
+    frames = attrs.evolve(indexed.frame_index, eof_ns=np.asarray(timestamps, dtype=np.int64))
+
+    timeline, field = indexed_timeline(frames, indexed.metadata, time_axis=TimeAxis("eof_ns", "camera_clock"))
+
+    assert field == "eof_ns"
+    np.testing.assert_array_equal(timeline, timestamps)
 
 
 def test_index_input_changes_recovery_contract(
@@ -376,9 +364,7 @@ def test_indexed_timeline_follows_presentation_order(
         if clock == "eof":
             frame["eof_ns"] = DEVICE_ORIGIN_NS + round(rank * 1e9 / 30)
     _write_manifest(row, manifest)
-    config = _config(
-        make_config, session, manifest, alignment_fields=["eof_ns", "edited_pts_ns"] if clock == "pts" else ["eof_ns"]
-    )
+    config = _config(make_config, session, manifest, timestamp_field="pts_ns" if clock == "pts" else "eof_ns")
     plans = _plan(session, config)
     assert len(plans) == 1
     times = plan.open_cameras(

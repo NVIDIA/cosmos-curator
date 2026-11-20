@@ -1,139 +1,221 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Atomic publication of one immutable camera-index receipt."""
+"""Self-contained Arrow camera indexes and replay-safe two-payload publication."""
 
 import hashlib
 import io
-import shutil
-import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
-import lance
+import attrs
 import numpy as np
 import pyarrow as pa
 import pytest
-import tenacity
+from pyarrow import ipc
 
-from cosmos_curator.core.sensors.mp4.index_artifact import read_index_artifact
 from cosmos_curator.core.utils.storage.s3_client import S3Client
-from cosmos_curator.next.recipes.mp4_index.lance_sink import open_or_create_manifest_table
-from cosmos_curator.next.recipes.multimodal_split import output_index, storage
-from cosmos_curator.next.utils import storage as storage_utils
+from cosmos_curator.next.recipes.multimodal_split import output_index
+from cosmos_curator.next.utils import storage
+from cosmos_curator.sensors.containers.mp4.index_artifact import read_index_artifact
+from cosmos_curator.sensors.containers.mp4.indexing import index_video
+from cosmos_curator.sensors.contracts import TimeAxis
 
 from .conftest import DEVICE_ORIGIN_NS
 
 
-def _publish(local: Path, **fields: Any) -> dict[str, Any]:  # noqa: ANN401 -- fixture receipt fields
-    """Prepare and publish the compressed payloads passed between production actors."""
-    table, index_artifact = output_index.prepare_output_index(local, **fields)
-    return output_index.publish_prepared_output_index(
-        table, media=local.read_bytes(), index_artifact=index_artifact, storage_profile=fields["storage_profile"]
+@pytest.fixture
+def candidate(tmp_path: Path, make_session: Callable[..., Path]) -> tuple[Path, dict[str, Any]]:
+    """Build a real encoded camera and its source observations."""
+    session = make_session(tmp_path / "input", "session", frames=30)
+    local = session / "camera/front.mp4"
+    times = np.array([DEVICE_ORIGIN_NS + round(i * 1e9 / 30) for i in range(30)], dtype=np.int64)
+    source = attrs.evolve(index_video(io.BytesIO(local.read_bytes())).frame_index, eof_ns=times)
+    return local, {
+        "destination": str(tmp_path / "out/camera/front.mp4"),
+        "uri": str(tmp_path / "out/index/camera/front.mp4.index.arrow"),
+        "source_frame_ids": np.arange(30, dtype=np.int64),
+        "source_frame_index": source,
+        "time_axis": TimeAxis("eof_ns", "sensor_clock"),
+        "source_timestamps_ns": times,
+        "split_contract_digest": "contract",
+        "storage_profile": "default",
+    }
+
+
+def test_index_is_self_contained_and_readable_by_sensor_library(candidate: tuple[Path, dict[str, Any]]) -> None:
+    """One Arrow file carries native decoder/seek metadata and original source provenance."""
+    local, fields = candidate
+    index, payload = output_index.prepare_output_index(local, **fields)
+    descriptor = output_index.publish_prepared_output_index(
+        index, media=local, index_artifact=payload, storage_profile="default"
+    )
+    decoded = read_index_artifact(payload)
+    assert decoded.media_location == fields["destination"]
+    assert decoded.metadata.frame_count == len(decoded.frames) == 30
+    assert index.provenance["source_frame_ids"][0].as_py() == list(range(30))
+    assert descriptor["index_uri"] == fields["uri"]
+    assert descriptor["index_sha256"] == hashlib.sha256(Path(fields["uri"]).read_bytes()).hexdigest()
+    actual = {
+        p.relative_to(Path(fields["destination"]).parents[1]).as_posix()
+        for p in Path(fields["destination"]).parents[1].rglob("*")
+        if p.is_file()
+    }
+    assert actual == {"camera/front.mp4", "index/camera/front.mp4.index.arrow"}
+    restored = output_index.find_output_index(fields["destination"], uri=fields["uri"], storage_profile="default")
+    assert restored is not None
+    assert restored.artifact.frames.equals(decoded.frames)
+    assert restored.provenance.equals(index.provenance)
+    assert output_index.index_descriptor(restored) == descriptor
+    output_index.validate_output_index(restored, storage_profile="default")
+
+
+@pytest.mark.parametrize("outside", ["before", "after"])
+def test_episode_rejects_one_outside_observation(candidate: tuple[Path, dict[str, Any]], outside: str) -> None:
+    """A valid media/index pair still cannot contribute a frame outside its episode."""
+    local, fields = candidate
+    index, payload = output_index.prepare_output_index(local, **fields)
+    descriptor = output_index.publish_prepared_output_index(
+        index, media=local, index_artifact=payload, storage_profile="default"
+    )
+    times = fields["source_timestamps_ns"]
+    episode = {
+        "camera_media": [
+            {**descriptor, "camera_key": "front", "media_location": fields["destination"], "timestamp_field": "eof_ns"}
+        ],
+        "media_contract_version": output_index.MEDIA_CONTRACT_VERSION,
+        "timestamp_clock": "sensor_clock",
+        "start_ns": int(times[0]) + (outside == "before"),
+        "exclusive_end_ns": int(times[-1]) + (outside != "after"),
+        "split_contract_digest": fields["split_contract_digest"],
+    }
+    with pytest.raises(ValueError, match="outside its episode interval"):
+        output_index.require_episode_index(episode, "front")
+
+
+def test_successful_publication_does_not_read_back_payloads(
+    candidate: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Acknowledged writes require no immediate remote visibility."""
+    local, fields = candidate
+    index, payload = output_index.prepare_output_index(local, **fields)
+    checksum = output_index._payload_sha256
+
+    def check_local(path: str, *args: Any, **kwargs: Any) -> str:  # noqa: ANN401 -- checksum boundary
+        assert path == str(local)
+        return checksum(path, *args, **kwargs)
+
+    monkeypatch.setattr(output_index, "_payload_sha256", check_local)
+    output_index.publish_prepared_output_index(index, media=local, index_artifact=payload, storage_profile="default")
+
+
+@pytest.mark.parametrize("failed_target", ["media", "index"])
+def test_retry_after_lost_publication_response(
+    candidate: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch, failed_target: str
+) -> None:
+    """A replay reuses matching immutable payloads after an unacknowledged successful write."""
+    local, fields = candidate
+    index, payload = output_index.prepare_output_index(local, **fields)
+    target = fields["destination"] if failed_target == "media" else fields["uri"]
+    write = output_index.write_if_absent
+
+    def lose_response(uri: str, *args: Any, **kwargs: Any) -> bool:  # noqa: ANN401 -- publication boundary
+        result = write(uri, *args, **kwargs)
+        if uri == target:
+            message = "lost response"
+            raise ConnectionError(message)
+        return result
+
+    monkeypatch.setattr(output_index, "write_if_absent", lose_response)
+    with pytest.raises(ConnectionError, match="lost response"):
+        output_index.publish_prepared_output_index(
+            index, media=local, index_artifact=payload, storage_profile="default"
+        )
+    assert Path(fields["destination"]).exists()
+    assert Path(fields["uri"]).exists() == (failed_target == "index")
+    monkeypatch.setattr(output_index, "write_if_absent", write)
+    assert output_index.publish_prepared_output_index(
+        index, media=local, index_artifact=payload, storage_profile="default"
+    ) == output_index.index_descriptor(index)
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_concurrent_publications_cannot_replace_the_winner(
+    candidate: tuple[Path, dict[str, Any]], *, conflicting: bool
+) -> None:
+    """Identical attempts converge; a different index cannot replace a committed camera."""
+    local, fields = candidate
+    first = output_index.prepare_output_index(local, **fields)
+    second = (
+        output_index.prepare_output_index(local, **(fields | {"split_contract_digest": "other"}))
+        if conflicting
+        else first
     )
 
-
-def test_receipt_fingerprint_uses_values_not_unused_buffer_contents(
-    output_candidate: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Lance may normalize unused bytes without changing a receipt's values."""
-    original = output_index.result_table
-    candidates = []
-
-    def noncanonical_buffer(*args: Any, **kwargs: Any) -> pa.Table:  # noqa: ANN401 -- same table-builder signature
-        table = original(*args, **kwargs)
-        value = table["index_location"][0].as_py().encode()
-        column = pa.Array.from_buffers(
-            pa.large_string(),
-            1,
-            [None, pa.py_buffer(np.array([0, len(value)], dtype=np.int64)), pa.py_buffer(value + b"unused")],
+    def publish(value: tuple[output_index.CameraIndex, bytes]) -> dict[str, Any]:
+        index, payload = value
+        return output_index.publish_prepared_output_index(
+            index, media=local, index_artifact=payload, storage_profile="default"
         )
-        table = table.set_column(table.schema.get_field_index("index_location"), "index_location", column)
-        candidates.append(table.select(output_index.OUTPUT_INDEX_SCHEMA.names).cast(output_index.OUTPUT_INDEX_SCHEMA))
-        return table
 
-    monkeypatch.setattr(output_index, "result_table", noncanonical_buffer)
-    local, fields = output_candidate
-    descriptor = _publish(local, **fields)
-    committed = output_index.find_output_index(fields["destination"], uri=fields["uri"], storage_profile="default")
-    assert committed is not None
-    assert committed.equals(candidates[0])
-    assert output_index._digest(committed) == output_index._digest(candidates[0])
-    assert output_index._digest(committed) == output_index._digest(pa.concat_tables([committed.slice(0, 0), committed]))
-    assert descriptor == output_index.index_descriptor(committed, uri=fields["uri"])
-
-
-def test_successful_camera_commit_does_not_require_readback(
-    output_candidate: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An acknowledged commit remains successful when a fresh lookup cannot see it yet."""
-    local, fields = output_candidate
-    readback = Mock(side_effect=AssertionError("successful commit must not read its receipt back"))
-    monkeypatch.setattr(output_index, "find_output_index", readback)
-    descriptor = _publish(local, **fields)
-    readback.assert_not_called()
-    committed = lance.dataset(fields["uri"]).to_table()
-    assert descriptor == output_index.index_descriptor(committed, uri=fields["uri"])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(publish, value) for value in (first, second)]
+        successes, failures = [], []
+        for future in futures:
+            try:
+                successes.append(future.result())
+            except ValueError as error:
+                failures.append(str(error))
+    assert len(successes) == (1 if conflicting else 2)
+    assert len(failures) == int(conflicting)
+    restored = output_index.find_output_index(fields["destination"], uri=fields["uri"], storage_profile="default")
+    assert restored is not None
+    assert output_index.index_descriptor(restored) == successes[0]
 
 
-def test_ambiguous_commit_retries_missing_readback_without_republishing(
-    output_candidate: tuple[Path, dict[str, Any]],
-    monkeypatch: pytest.MonkeyPatch,
-    capfd: pytest.CaptureFixture[str],
-) -> None:
-    """Only the exceptional acknowledgement path waits for a missing receipt."""
-    local, fields = output_candidate
-    commit = lance.LanceDataset.commit
-    lookup = output_index.find_output_index
-
-    def lost_response(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401 -- native commit boundary
-        commit(*args, **kwargs)
-        msg = "lost commit response"
-        raise OSError(msg)
-
-    readback = Mock()
-    readback.side_effect = lambda *args, **kwargs: None if readback.call_count == 1 else lookup(*args, **kwargs)
-    commit_attempt = Mock(side_effect=lost_response)
-    monkeypatch.setattr(lance.LanceDataset, "commit", commit_attempt)
-    monkeypatch.setattr(output_index, "find_output_index", readback)
-    monkeypatch.setattr(storage, "_STORAGE_RETRY_WAIT", tenacity.wait_none())
-    descriptor = _publish(local, **fields)
-    assert readback.call_count == 2
-    assert commit_attempt.call_count == 1
-    assert descriptor == output_index.index_descriptor(lance.dataset(fields["uri"]).to_table(), uri=fields["uri"])
-    assert "not yet visible" in capfd.readouterr().err
+def test_changed_media_cannot_be_reused(candidate: tuple[Path, dict[str, Any]]) -> None:
+    """A published index cannot hide corruption of its encoded media."""
+    local, fields = candidate
+    index, payload = output_index.prepare_output_index(local, **fields)
+    output_index.publish_prepared_output_index(index, media=local, index_artifact=payload, storage_profile="default")
+    Path(fields["destination"]).write_bytes(b"damaged media")
+    with pytest.raises(ValueError, match="checksum"):
+        output_index.validate_output_index(index, storage_profile="default")
 
 
-def test_published_artifact_names_its_destination_and_matches_its_receipt(
-    output_candidate: tuple[Path, dict[str, Any]],
-) -> None:
-    """The published artifact describes the destination clip, and the receipt binds its bytes."""
-    local, fields = output_candidate
-    _publish(local, **fields)
-    receipt = output_index.find_output_index(fields["destination"], uri=fields["uri"], storage_profile="default")
-    assert receipt is not None
-    row = receipt.to_pylist()[0]
-    artifact_bytes = Path(row["index_location"]).read_bytes()
-
-    artifact = read_index_artifact(artifact_bytes)
-
-    assert row["index_location"] == f"{fields['destination']}.index.arrow"
-    assert artifact.media_location == row["media_location"] == fields["destination"]
-    assert artifact.media_last_modified is None
-    assert row["index_artifact_sha256"] == hashlib.sha256(artifact_bytes).hexdigest()
-    assert len(artifact.frames) == row["source_frame_count"] == 30
+@pytest.mark.parametrize("defect", ["count", "duplicate", "clock", "backwards", "null", "null_item"])
+def test_invalid_provenance_is_rejected(candidate: tuple[Path, dict[str, Any]], defect: str) -> None:
+    """Malformed extra columns are rejected without weakening the standard MP4 index reader."""
+    local, fields = candidate
+    _, payload = output_index.prepare_output_index(local, **fields)
+    with ipc.open_file(pa.BufferReader(payload)) as reader:
+        table = reader.read_all()
+    name, value = {
+        "count": ("source_frame_ids", [0]),
+        "duplicate": ("source_frame_ids", [0] * 30),
+        "clock": ("timestamp_clock", ""),
+        "null": ("source_frame_ids", None),
+        "null_item": ("source_timestamps_ns", [None] * 30),
+        "backwards": ("source_timestamps_ns", fields["source_timestamps_ns"][::-1]),
+    }[defect]
+    field = table.schema.field(name)
+    table = table.set_column(table.schema.get_field_index(name), field, pa.array([value], type=field.type))
+    sink = io.BytesIO()
+    with ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
+    with pytest.raises(ValueError, match=r"provenance|sorted in ascending"):
+        output_index._read_index(sink.getvalue(), uri=fields["uri"])
 
 
 def test_retry_checksum_streams_s3_through_a_bounded_read_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The real smart_open reader hashes a remote payload without an unbounded body read."""
-    payload = b"video payload" * (256 * 1024)
+    """Remote conflict checks never require an unbounded body allocation."""
+    payload = b"video" * 1024**2
 
     class BoundedBody(io.BytesIO):
         def read(self, size: int = -1) -> bytes:
-            assert 0 < size <= 1024 * 1024
+            assert 0 < size <= 1024**2
             return super().read(size)
 
     client = Mock(spec=S3Client)
@@ -143,108 +225,5 @@ def test_retry_checksum_streams_s3_through_a_bounded_read_buffer(monkeypatch: py
         "ContentLength": len(payload),
         "ResponseMetadata": {"HTTPStatusCode": 200, "RetryAttempts": 0},
     }
-    monkeypatch.setattr(storage_utils, "get_storage_client", lambda *_a, **_k: client)
+    monkeypatch.setattr(storage, "get_storage_client", lambda *_a, **_k: client)
     assert output_index._payload_sha256("s3://bucket/clip.mp4", "default") == hashlib.sha256(payload).hexdigest()
-    client.s3.get_object.assert_called_once()
-
-
-@pytest.fixture
-def output_candidate(tmp_path: Path, make_session: Callable[..., Path]) -> tuple[Path, dict[str, Any]]:
-    """Prepare an encoded MP4 and the identity/timing fields for its output index."""
-    session = make_session(tmp_path / "input", "session", frames=30)
-    local = session / "camera/front.mp4"
-    timestamps = np.array([DEVICE_ORIGIN_NS + round(i * 1e9 / 30) for i in range(30)], dtype=np.int64)
-    destination = str(tmp_path / "output/front.mp4")
-    return local, {
-        "destination": destination,
-        "uri": output_index.output_index_uri(destination),
-        "session_id": "session",
-        "camera_key": "front",
-        "alignment_timestamps_ns": timestamps,
-        "source_timestamps_ns": timestamps,
-        "split_contract_digest": "contract",
-        "storage_profile": "default",
-    }
-
-
-@pytest.mark.parametrize("conflicting", [False, True])
-def test_overlapping_output_index_publications_keep_one_receipt(
-    tmp_path: Path,
-    output_candidate: tuple[Path, dict[str, Any]],
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    conflicting: bool,
-) -> None:
-    """Matching attempts converge; different receipts cannot append or replace the winner."""
-    local, fields = output_candidate
-    before_commit = threading.Barrier(2)
-    commit = lance.LanceDataset.commit
-
-    def overlapping_commit(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 -- synchronize native commit attempts
-        before_commit.wait(timeout=10)
-        return commit(*args, **kwargs)
-
-    monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(overlapping_commit))
-
-    def publish(index: int) -> dict[str, Any]:
-        encoded = tmp_path / f"attempt-{index}/front.mp4"
-        encoded.parent.mkdir()
-        shutil.copyfile(local, encoded)
-        overrides = {"split_contract_digest": "different-contract"} if conflicting and index else {}
-        return _publish(encoded, **(fields | overrides))
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(publish, index) for index in range(2)]
-        results = []
-        errors = []
-        for future in futures:
-            try:
-                results.append(future.result(timeout=30))
-            except ValueError as error:
-                errors.append(str(error))
-    dataset = lance.dataset(fields["uri"])
-    assert dataset.count_rows() == 1
-    assert dataset.version == 1
-    assert len(results) == (1 if conflicting else 2), errors
-    if conflicting:
-        assert len(errors) == 1
-        assert "conflicts" in errors[0]
-    else:
-        assert errors == []
-        assert results[0] == results[1]
-    assert (
-        output_index.find_output_index(fields["destination"], uri=fields["uri"], storage_profile="default") is not None
-    )
-
-
-def test_empty_index_from_the_old_writer_fails_without_overwriting(
-    output_candidate: tuple[Path, dict[str, Any]],
-) -> None:
-    """A legacy empty manifest is rejected explicitly rather than overwritten during a race."""
-    local, fields = output_candidate
-    open_or_create_manifest_table(uri=fields["uri"], storage_profile="default", schema=output_index.OUTPUT_INDEX_SCHEMA)
-    with pytest.raises(ValueError, match=r"empty.*fresh output"):
-        _publish(local, **fields)
-    dataset = lance.dataset(fields["uri"])
-    assert dataset.count_rows() == 0
-    assert dataset.version == 1
-
-
-def test_lost_index_commit_response_reuses_the_complete_receipt(
-    output_candidate: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A successful create followed by an I/O error is confirmed from the committed row."""
-    local, fields = output_candidate
-    commit = lance.LanceDataset.commit
-
-    def lost_response(*args: object, **kwargs: object) -> None:
-        commit(*args, **kwargs)
-        msg = "lost commit response"
-        raise OSError(msg)
-
-    monkeypatch.setattr(lance.LanceDataset, "commit", staticmethod(lost_response))
-    descriptor = _publish(local, **fields)
-    dataset = lance.dataset(fields["uri"])
-    assert dataset.count_rows() == 1
-    assert dataset.version == 1
-    assert descriptor == output_index.index_descriptor(dataset.to_table(), uri=fields["uri"])

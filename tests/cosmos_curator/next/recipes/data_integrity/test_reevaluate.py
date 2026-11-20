@@ -25,16 +25,12 @@ from fractions import Fraction
 
 import pytest
 
-from cosmos_curator.core.sensors.data_integrity import identity
-from cosmos_curator.core.sensors.data_integrity.engine import run_session_metrics
-from cosmos_curator.core.sensors.data_integrity.instruments import (
-    DEFAULT_THRESHOLDS,
-    SESSION_INSTRUMENTS,
-    Thresholds,
-)
-from cosmos_curator.core.sensors.data_integrity.results import SensorBounds, StreamResult
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.recipes.data_integrity import reevaluate, store, store_schema
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.data_integrity import identity
+from cosmos_curator.sensors.data_integrity.engine import run_session_metrics
+from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, SESSION_INSTRUMENTS, Thresholds
+from cosmos_curator.sensors.data_integrity.results import SensorBounds, StreamResult
 
 NO_HEADER_RATE = Fraction(0, 1)
 SESSION = "/data/session"

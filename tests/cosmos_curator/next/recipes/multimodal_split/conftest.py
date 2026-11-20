@@ -15,7 +15,8 @@
 
 """Fixtures for ``multimodal-split`` processing tests."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory, timestamp_pb2
+from mcap.exceptions import McapError
 from mcap.writer import CompressionType
 from mcap.writer import Writer as McapWriter
 
@@ -40,6 +42,10 @@ from cosmos_curator.next.recipes.multimodal_split.publication import (
     ASSEMBLY_RESULT_SCHEMA,
     assemble_sensor_outcomes,
 )
+from cosmos_curator.sensors.containers.mcap.container import McapContainer
+from cosmos_curator.sensors.containers.mcap.index_artifact import McapIndexArtifact, write_index_artifact
+from cosmos_curator.sensors.containers.mcap.indexing import build_mcap_index
+from cosmos_curator.sensors.contracts import Observation, Packet
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import (
     expanded_row,
     read_index_rows,
@@ -58,6 +64,72 @@ _HEIGHT = 16
 DEVICE_ORIGIN_NS = 3_517_693_838_000
 
 
+class _EnvelopeIndexDecoder:
+    def __init__(self) -> None:
+        self.time_axes = {"sensor_timestamp_ns": "sensor_clock", "log_time_ns": "recorder_clock"}
+
+    def decode(self, packets: Iterator[Packet]) -> Iterator[Observation[bytes]]:
+        for packet in packets:
+            timestamp = packet.timestamps_ns["log_time_ns"]
+            yield Observation(packet.data, {"sensor_timestamp_ns": timestamp, "log_time_ns": timestamp})
+
+
+def input_mcap_manifest(root: Path) -> Path:
+    """Index fixture envelopes while keeping opaque test payloads outside the recipe."""
+    destination = root.with_name(f"{root.name}-mcap-index")
+    destination.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for ordinal, path in enumerate(sorted(root.rglob("*.mcap"))):
+        row = {
+            "source_uri": str(path.resolve()),
+            "source_size_bytes": path.stat().st_size,
+            "source_revision": str(path.stat().st_mtime_ns),
+            "index_uri": None,
+            "error_stage": None,
+        }
+        try:
+            with path.open("rb") as source, McapContainer(source) as recording:
+                decoders = {channel_id: _EnvelopeIndexDecoder() for channel_id in recording.streams}
+                contract = {
+                    "indexing_version": 1,
+                    "streams": [
+                        {
+                            "channel_id": channel_id,
+                            "extractor_id": "test-envelope",
+                            "extractor_version": "1",
+                            "configuration": {},
+                            "time_axes": [
+                                {"field": field, "clock": clock} for field, clock in sorted(decoder.time_axes.items())
+                            ],
+                        }
+                        for channel_id, decoder in decoders.items()
+                    ],
+                }
+                index = build_mcap_index(source, decoders=decoders, content_contract=contract)
+            artifact = McapIndexArtifact.from_index(
+                index, source_id=row["source_uri"], source_revision=row["source_revision"]
+            )
+            index_path = destination / f"{ordinal}.index.arrow"
+            with index_path.open("wb") as sink:
+                write_index_artifact(artifact, sink)
+            row["index_uri"] = str(index_path)
+        except (EOFError, McapError):
+            row["error_stage"] = "index"
+        rows.append(row)
+    schema = pa.schema(
+        [
+            ("source_uri", pa.string()),
+            ("source_size_bytes", pa.int64()),
+            ("source_revision", pa.string()),
+            ("index_uri", pa.string()),
+            ("error_stage", pa.string()),
+        ]
+    )
+    uri = destination / "manifest.lance"
+    lance.write_dataset(pa.Table.from_pylist(rows, schema=schema), str(uri), mode="overwrite")
+    return uri
+
+
 def input_manifest_uri(root: Path) -> Path:
     """Keep fixture indexes outside the session-discovery prefix."""
     return root.with_name(f"{root.name}-mp4-index") / "manifest.lance"
@@ -69,13 +141,14 @@ def extend_source_index(manifest: str, *, frames: int) -> None:
     for row in rows:
         samples = row["frames"]
         period_ticks = samples[1]["dts_ticks"] - samples[0]["dts_ticks"]
-        period_ns = samples[1]["eof_ns"] - samples[0]["eof_ns"]
+        fps_num = row["metadata"]["avg_frame_rate_num"]
+        fps_den = row["metadata"]["avg_frame_rate_den"]
         while len(samples) < frames:
             samples.append(
                 {
                     **samples[-1],
                     "dts_ticks": samples[-1]["dts_ticks"] + period_ticks,
-                    "eof_ns": samples[-1]["eof_ns"] + period_ns,
+                    "eof_ns": samples[0]["eof_ns"] + round(Fraction(len(samples) * _NS_PER_SECOND * fps_den, fps_num)),
                     "offset": row["media_size_bytes"],
                     "is_keyframe": False,
                 }
@@ -497,7 +570,11 @@ def split_sensor(plan: dict[str, Any], *, config: ResolvedMultimodalSplitConfig)
     return [
         outcome
         for group in group_episode_plans(plans).to_pylist()
-        for outcome in actor._read({**group, "source": plan})
+        for outcome in (
+            actor._camera({**group, "source": plan})
+            if plan["sensor_type"] == "camera"
+            else actor._mcap(group["episode_plans"], [plan])
+        )
     ]
 
 
@@ -571,24 +648,17 @@ def make_config() -> Callable[..., ResolvedMultimodalSplitConfig]:
         media_root: Path,
         *,
         duration_s: float = 1.0,
-        output_fps: int = 30,
-        max_delta_s: float = 0.05,
         uri_pattern: str = "camera/front.mp4",
         camera_key: str = "front",
         cameras: dict[str, str] | None = None,
         optional_cameras: frozenset[str] = frozenset(),
-        camera_alignment_fields: dict[str, list[str]] | None = None,
+        camera_time_fields: dict[str, str] | None = None,
         mcap_sensors: dict[str, str] | None = None,
         optional_sensors: frozenset[str] = frozenset(),
         topic: str | None = None,
         imu_sensors: dict[str, str] | None = None,
         imu_topic: str | None = None,
         gps_sensors: dict[str, str] | None = None,
-        # No default, because the config has none: a test that forgets to say
-        # how its GPS is sampled should fail the way a config would.
-        sampling: str | None = None,
-        max_gap_ms: float | None = None,
-        max_delta_ms: float | None = None,
         gps_topic: str | None = None,
         video_bitrate: str = "400K",
         gop_size: int = 5,
@@ -606,31 +676,34 @@ def make_config() -> Callable[..., ResolvedMultimodalSplitConfig]:
             lance.write_dataset(VIDEO_MANIFEST_SCHEMA.empty_table(), str(manifest))
         return ResolvedMultimodalSplitConfig.model_validate(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "kind": "multimodal-split",
-                "input": {"input_path_prefix": str(input_root), "mp4_index_uri": str(manifest)},
+                "input": {
+                    "input_path_prefix": str(input_root),
+                    "mp4_index_uri": str(manifest),
+                    "mcap_index_uri": str(input_mcap_manifest(input_root))
+                    if mcap_sensors or imu_sensors or gps_sensors
+                    else None,
+                },
                 "sensors": {
                     **{
                         key: {
                             "sensor_type": "camera",
                             "uri_pattern": pattern,
                             "required": key not in optional_cameras,
-                            **(
-                                {"camera_alignment_fields": camera_alignment_fields[key]}
-                                if camera_alignment_fields is not None and key in camera_alignment_fields
-                                else {}
-                            ),
+                            "time_axis": {
+                                "field": (camera_time_fields or {}).get(key, "eof_ns"),
+                                "clock": "sensor_clock",
+                            },
                         }
                         for key, pattern in camera_map.items()
                     },
                     **{
                         key: {
                             "sensor_type": "gps",
+                            "time_axis": {"field": "sensor_timestamp_ns", "clock": "sensor_clock"},
                             "uri_pattern": pattern,
                             "required": key not in optional_sensors,
-                            **({} if sampling is None else {"sampling": sampling}),
-                            **({} if max_gap_ms is None else {"max_gap_ms": max_gap_ms}),
-                            **({} if max_delta_ms is None else {"max_delta_ms": max_delta_ms}),
                             **({} if gps_topic is None else {"topic": gps_topic}),
                         }
                         for key, pattern in (gps_sensors or {}).items()
@@ -638,6 +711,7 @@ def make_config() -> Callable[..., ResolvedMultimodalSplitConfig]:
                     **{
                         key: {
                             "sensor_type": "egotrajectory",
+                            "time_axis": {"field": "sensor_timestamp_ns", "clock": "sensor_clock"},
                             "uri_pattern": pattern,
                             "required": key not in optional_sensors,
                             "topic": topic,
@@ -647,6 +721,7 @@ def make_config() -> Callable[..., ResolvedMultimodalSplitConfig]:
                     **{
                         key: {
                             "sensor_type": "imu",
+                            "time_axis": {"field": "sensor_timestamp_ns", "clock": "sensor_clock"},
                             "uri_pattern": pattern,
                             "required": key not in optional_sensors,
                             "topic": imu_topic,
@@ -655,9 +730,8 @@ def make_config() -> Callable[..., ResolvedMultimodalSplitConfig]:
                     },
                 },
                 "output": {"path": str(media_root)},
-                "clip": {"duration_s": duration_s, "sampling_fps": output_fps, "whole_session": whole_session},
+                "clip": {"duration_s": duration_s, "whole_session": whole_session},
                 "video": {
-                    "max_delta_s": max_delta_s,
                     "encoder": {"video_bitrate": video_bitrate, "gop_size": gop_size},
                 },
                 "execution": {
@@ -676,10 +750,10 @@ def make_config() -> Callable[..., ResolvedMultimodalSplitConfig]:
 def output_index_record(clip: dict[str, Any]) -> dict[str, Any]:
     """Read one committed output index by its camera descriptor."""
     table = find_output_index(
-        clip.get("clip_location", clip.get("media_location")), uri=clip["mp4_index_uri"], storage_profile="default"
+        clip.get("clip_location", clip.get("media_location")), uri=clip["index_uri"], storage_profile="default"
     )
     assert table is not None
-    return table.to_pylist()[0]
+    return table.provenance.to_pylist()[0]
 
 
 def selected_source_timestamps(clip: dict[str, Any]) -> list[int]:

@@ -21,7 +21,7 @@ second surface to keep in step; see :mod:`.session_cli` for the few remaining fl
 all of which shape output rather than measurement.
 
 The compute this wraps lives in
-:mod:`cosmos_curator.core.sensors.data_integrity.engine`, and the URI-level IO in
+:mod:`cosmos_curator.sensors.data_integrity.engine`, and the URI-level IO in
 :mod:`.sources`.
 """
 

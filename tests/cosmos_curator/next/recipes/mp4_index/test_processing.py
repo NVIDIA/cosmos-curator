@@ -37,21 +37,6 @@ import pytest
 import smart_open  # type: ignore[import-untyped]
 from av.container import InputContainer
 
-from cosmos_curator.core.sensors.data.mp4 import InvalidTimeBaseError
-from cosmos_curator.core.sensors.data.video import VideoProbe
-from cosmos_curator.core.sensors.mp4 import box_locate, box_probe
-from cosmos_curator.core.sensors.mp4.box_primitives import AmbiguousVideoTrackError, find_box
-from cosmos_curator.core.sensors.mp4.box_traversal import BoxLocation, UuidHandler
-from cosmos_curator.core.sensors.mp4.errors import UnindexableVideoError
-from cosmos_curator.core.sensors.mp4.fragment_table import CompositionOffsetUnsupportedError
-from cosmos_curator.core.sensors.mp4.index_artifact import (
-    VIDEO_METADATA_SCHEMA,
-    read_index_artifact,
-    write_index_artifact,
-)
-from cosmos_curator.core.sensors.mp4.moov_track import EmptySampleTableError
-from cosmos_curator.core.sensors.types.types import VideoIndexCreationMethod
-from cosmos_curator.core.sensors.utils.video import probe_open_video_stream
 from cosmos_curator.next.recipes.mp4_index import processing
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import (
@@ -60,13 +45,28 @@ from cosmos_curator.next.recipes.mp4_index.contracts import (
     VIDEO_MANIFEST_SCHEMA,
     make_video_id,
 )
-from tests.cosmos_curator.core.sensors.mp4 import _box_fixtures as bf
-from tests.cosmos_curator.core.sensors.mp4 import _real_fixtures as real_mp4
+from cosmos_curator.sensors.containers.mp4 import box_locate, box_probe
+from cosmos_curator.sensors.containers.mp4.box_primitives import AmbiguousVideoTrackError, find_box
+from cosmos_curator.sensors.containers.mp4.box_traversal import BoxLocation, UuidHandler
+from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
+from cosmos_curator.sensors.containers.mp4.fragment_table import CompositionOffsetUnsupportedError
+from cosmos_curator.sensors.containers.mp4.index import InvalidTimeBaseError
+from cosmos_curator.sensors.containers.mp4.index_artifact import (
+    VIDEO_METADATA_SCHEMA,
+    read_index_artifact,
+    write_index_artifact,
+)
+from cosmos_curator.sensors.containers.mp4.moov_track import EmptySampleTableError
+from cosmos_curator.sensors.containers.mp4.probe import VideoProbe
+from cosmos_curator.sensors.containers.mp4.probing import probe_open_video_stream
+from cosmos_curator.sensors.contracts import VideoIndexCreationMethod
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import (
     artifact_record,
     artifact_row,
     write_artifact_row,
 )
+from tests.cosmos_curator.sensors.containers.mp4 import _box_fixtures as bf
+from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as real_mp4
 
 
 def _write_synthetic_nonfragmented_mp4(
@@ -183,7 +183,7 @@ def _call(
 @pytest.fixture
 def fragmented_mp4(tmp_path: pathlib.Path) -> pathlib.Path:
     """Copy the real 48-frame, two-fragment MP4 into a discoverable source path."""
-    fixture = pathlib.Path(__file__).parents[3] / "core/sensors/mp4/data/multi_sample_trun.mp4"
+    fixture = pathlib.Path(__file__).parents[3] / "sensors/containers/mp4/data/multi_sample_trun.mp4"
     media_path = tmp_path / "session-a" / "unit-00" / "video.mp4"
     media_path.parent.mkdir(parents=True)
     media_path.write_bytes(fixture.read_bytes())

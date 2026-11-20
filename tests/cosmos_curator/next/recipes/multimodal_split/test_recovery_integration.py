@@ -20,6 +20,7 @@ from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimod
 from tests.cosmos_curator.next.append.fresh_cluster import assert_fresh_cluster_resume, checkpoint_first_item
 from tests.cosmos_curator.next.append.helpers import publish_attempt
 from tests.cosmos_curator.next.fresh_driver import run_in_fresh_driver, start_local_cluster
+from tests.cosmos_curator.next.recipes.multimodal_split.conftest import extend_source_index, input_manifest_uri
 from tests.cosmos_curator.next.recipes.multimodal_split.test_conformance import pass_recipe
 
 _MODULE = "tests.cosmos_curator.next.recipes.multimodal_split.test_recovery_integration"
@@ -52,6 +53,8 @@ def exercise_native_resume(config_json: str, table: str, phase: str) -> None:
     def without_sources(tuned: ResolvedMultimodalSplitConfig):  # noqa: ANN202 -- harness callback
         # The filtered restart must not read sources; the clean-run comparison that follows does.
         sources = [Path(config.input.input_path_prefix), Path(config.input.mp4_index_uri)]
+        if config.input.mcap_index_uri is not None:
+            sources.append(Path(config.input.mcap_index_uri))
         hidden = [source.with_name(f"{source.name}.hidden") for source in sources]
         for source, target in zip(sources, hidden, strict=True):
             source.rename(target)
@@ -132,8 +135,9 @@ def test_native_append_graph_recovers_on_a_fresh_cluster(
     """Checkpoint filtering skips completed sessions before either media or metadata work."""
     root = tmp_path / "input"
     for name in ("a", "b"):
-        session = make_session(root, name)
-        make_ego_mcap(session, gap=(100, 200))
+        session = make_session(root, name, frames=60)
+        make_ego_mcap(session)
+        extend_source_index(str(input_manifest_uri(root)), frames=90)
     config = make_config(root, tmp_path / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
     if table != "session_results":
         _seed_parent(config)
@@ -149,15 +153,14 @@ def test_native_append_graph_recovers_on_a_fresh_cluster(
 def test_fresh_driver_recovers_after_commit_and_partial_cleanup(
     tmp_path: Path,
     make_session: Callable[..., Path],
-    make_ego_mcap: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
     boundary: str,
 ) -> None:
     """Canonical parents and catalogs survive lost completion/cleanup without replaying media."""
     root = tmp_path / "input"
-    session = make_session(root, "s")
-    make_ego_mcap(session, gap=(100, 200))
-    config = make_config(root, tmp_path / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
+    make_session(root, "s", frames=60)
+    extend_source_index(str(input_manifest_uri(root)), frames=90)
+    config = make_config(root, tmp_path / "output")
     run_in_fresh_driver(f"{_MODULE}:exercise_publication", config.model_dump_json(), "clean")
     reference = {
         name: lance.dataset(recovery.table_uri(config, name)).to_table()

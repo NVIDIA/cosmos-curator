@@ -19,6 +19,7 @@ import io
 import os
 import pathlib
 from collections.abc import Callable
+from contextlib import closing
 from typing import BinaryIO, cast
 
 import numpy as np
@@ -28,15 +29,29 @@ from mcap import reader as mcap_reader
 from mcap import stream_reader as mcap_stream_reader
 from mcap.writer import CompressionType, Writer
 
-from cosmos_curator.core.sensors.data.gps_data import GpsData
-from cosmos_curator.core.sensors.data_integrity.identity import SELECTOR_MCAP_TOPIC
-from cosmos_curator.core.sensors.data_integrity.instruments import (
+from cosmos_curator.next.recipes.data_integrity import store
+from cosmos_curator.next.recipes.data_integrity.config import GpsConfig
+from cosmos_curator.next.recipes.data_integrity.gps_streams import (
+    RESAMPLED_FIX_SAMPLING_KEY,
+    GpsIntegritySensor,
+    _recorded_batches,
+    measure_gps,
+)
+from cosmos_curator.next.recipes.data_integrity.report import render_text, report_to_dict
+from cosmos_curator.next.recipes.data_integrity.session_runner import run_one_stream, run_session
+from cosmos_curator.next.recipes.data_integrity.sources import run_checks
+from cosmos_curator.next.recipes.data_integrity.store_cli import persist_run
+from cosmos_curator.sensors.containers.mcap.container import McapContainer
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.data.gps import GpsData
+from cosmos_curator.sensors.data_integrity.identity import SELECTOR_MCAP_TOPIC
+from cosmos_curator.sensors.data_integrity.instruments import (
     DEFAULT_THRESHOLDS,
     GPS_INSTRUMENTS,
     NAME_GAP,
     NAME_ORDERING,
 )
-from cosmos_curator.core.sensors.data_integrity.results import (
+from cosmos_curator.sensors.data_integrity.results import (
     SENSOR_TYPE_CAMERA,
     SENSOR_TYPE_GPS,
     CheckResult,
@@ -44,19 +59,6 @@ from cosmos_curator.core.sensors.data_integrity.results import (
     ExpectedHzSource,
     OverallStatus,
 )
-from cosmos_curator.core.sensors.types.types import TimestampSource
-from cosmos_curator.next.recipes.data_integrity import store
-from cosmos_curator.next.recipes.data_integrity.config import GpsConfig
-from cosmos_curator.next.recipes.data_integrity.gps_streams import (
-    RESAMPLED_FIX_SAMPLING_KEY,
-    GpsIntegritySensor,
-    _resampled_fix_sampling,
-    measure_gps,
-)
-from cosmos_curator.next.recipes.data_integrity.report import render_text, report_to_dict
-from cosmos_curator.next.recipes.data_integrity.session_runner import run_one_stream, run_session
-from cosmos_curator.next.recipes.data_integrity.sources import run_checks
-from cosmos_curator.next.recipes.data_integrity.store_cli import persist_run
 from tests.cosmos_curator.core.sensors.test_utils import GpsFix, location_fix_descriptor_set, write_location_fix_mcap
 
 _SECOND = 1_000_000_000
@@ -81,7 +83,9 @@ def _statuses(results: list[CheckResult]) -> dict[str, CheckStatus]:
 
 def test_a_healthy_recording_passes_the_timing_metrics_on_its_own_clock(tmp_path: pathlib.Path) -> None:
     """The four timing metrics, judged at the configured rate, on the payload timestamps."""
-    results, info, resolved = measure_gps(_payload(tmp_path, _fixes()), gps=_GPS, thresholds=DEFAULT_THRESHOLDS)
+    results, info, resolved = measure_gps(
+        io.BytesIO(_payload(tmp_path, _fixes())), gps=_GPS, thresholds=DEFAULT_THRESHOLDS
+    )
 
     assert [result.name for result in results] == [spec.name for spec in GPS_INSTRUMENTS]
     assert all(result.status is CheckStatus.PASS for result in results)
@@ -98,7 +102,7 @@ def test_a_payload_clock_that_steps_backwards_fails_ordering(tmp_path: pathlib.P
     fixes = _fixes()
     fixes[5] = GpsFix(log_time_ns=fixes[5].log_time_ns, sensor_time_ns=fixes[3].log_time_ns)
 
-    results, _, _ = measure_gps(_payload(tmp_path, fixes), gps=_GPS, thresholds=DEFAULT_THRESHOLDS)
+    results, _, _ = measure_gps(io.BytesIO(_payload(tmp_path, fixes)), gps=_GPS, thresholds=DEFAULT_THRESHOLDS)
 
     assert _statuses(results)[NAME_ORDERING] is CheckStatus.FAIL
 
@@ -108,9 +112,54 @@ def test_a_clock_that_steps_back_in_both_timestamps_fails_ordering(tmp_path: pat
     fixes = _fixes()
     fixes[4], fixes[5] = fixes[5], fixes[4]
 
-    results, _, _ = measure_gps(_payload(tmp_path, fixes), gps=_GPS, thresholds=DEFAULT_THRESHOLDS)
+    results, _, _ = measure_gps(io.BytesIO(_payload(tmp_path, fixes)), gps=_GPS, thresholds=DEFAULT_THRESHOLDS)
 
     assert _statuses(results)[NAME_ORDERING] is CheckStatus.FAIL
+
+
+def test_gps_decoding_keeps_batches_order_duplicates_and_borrowed_source(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Decoded fixes stay bounded and unsorted; closing a partial read retains the caller's stream."""
+    monkeypatch.setattr("cosmos_curator.next.recipes.data_integrity.gps_streams._READ_BATCH_SIZE", 2)
+    fixes = [GpsFix(log_time_ns=_ORIGIN_NS + i * _SECOND) for i in (3, 1, 1, 5, 4)]
+    with io.BytesIO(_payload(tmp_path, fixes)) as source, McapContainer(source) as container:
+        with closing(_recorded_batches(container, "/gps")) as batches:
+            first = next(batches)
+            assert first.sensor_timestamps_ns.tolist() == [fix.log_time_ns for fix in fixes[:2]]
+            remaining = list(batches)
+        assert [batch.sensor_timestamps_ns.tolist() for batch in remaining] == [
+            [fix.log_time_ns for fix in fixes[2:4]],
+            [fixes[4].log_time_ns],
+        ]
+        with closing(_recorded_batches(container, "/gps")) as batches:
+            next(batches)
+        assert not source.closed
+        assert source.seek(0) == 0
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_topic_scan_keeps_interleaved_channels_in_recorded_order(chunked: bool) -> None:  # noqa: FBT001
+    """A topic may span channels; neither channel grouping nor log-time sorting may hide a regression."""
+    source = io.BytesIO()
+    writer = Writer(source, use_chunking=chunked, chunk_size=1)
+    writer.start()
+    schema = writer.register_schema(
+        name="foxglove.LocationFix", encoding="protobuf", data=location_fix_descriptor_set().SerializeToString()
+    )
+    channels = [writer.register_channel(topic="/gps", schema_id=schema, message_encoding="protobuf") for _ in range(2)]
+    for i, seconds in enumerate((3, 1, 1, 5, 4)):
+        fix = LocationFix(latitude=37.4, longitude=-122.0, altitude=10.0)
+        fix.timestamp.seconds = seconds
+        writer.add_message(
+            channel_id=channels[i % 2], log_time=seconds * _SECOND, publish_time=0, data=fix.SerializeToString()
+        )
+    writer.finish()  # type: ignore[no-untyped-call]
+    with McapContainer(source) as container:
+        integrity = GpsIntegritySensor(_recorded_batches(container, "/gps"))
+    assert integrity.timestamps_ns.tolist() == [i * _SECOND for i in (3, 1, 1, 5, 4)]
+    assert (integrity.start_ns, integrity.end_ns) == (_SECOND, 5 * _SECOND)
+    assert not source.closed
 
 
 def test_a_resampled_split_clip_is_refused(tmp_path: pathlib.Path) -> None:
@@ -123,14 +172,17 @@ def test_a_resampled_split_clip_is_refused(tmp_path: pathlib.Path) -> None:
     ]
 
     with pytest.raises(ValueError, match="resampled fixes"):
-        measure_gps(_payload(tmp_path, fixes), gps=_GPS, thresholds=DEFAULT_THRESHOLDS)
+        measure_gps(io.BytesIO(_payload(tmp_path, fixes)), gps=_GPS, thresholds=DEFAULT_THRESHOLDS)
 
 
-def test_the_resampling_probe_decodes_only_the_first_chunk(
+def test_resampled_clip_rejection_decodes_only_the_first_chunk(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The probe reads one fix, so it must not decode the whole topic first."""
-    path = write_location_fix_mcap(tmp_path / "gps.mcap", _fixes(), chunk_size=1)
+    """Reject a resampling marker on the first fix before reading the rest of the topic."""
+    fixes = [
+        GpsFix(log_time_ns=fix.log_time_ns, metadata=((RESAMPLED_FIX_SAMPLING_KEY, "nearest"),)) for fix in _fixes()
+    ]
+    path = write_location_fix_mcap(tmp_path / "gps.mcap", fixes, chunk_size=1)
     decoded_chunks = 0
     real_breakup_chunk = mcap_stream_reader.breakup_chunk
 
@@ -142,7 +194,8 @@ def test_the_resampling_probe_decodes_only_the_first_chunk(
     for module in (mcap_reader, mcap_stream_reader):
         monkeypatch.setattr(module, "breakup_chunk", counting_breakup_chunk)
 
-    assert _resampled_fix_sampling(path, "/gps") is None
+    with pytest.raises(ValueError, match="resampled fixes"):
+        measure_gps(io.BytesIO(path.read_bytes()), gps=_GPS, thresholds=DEFAULT_THRESHOLDS)
     assert decoded_chunks <= 2
 
 
@@ -150,7 +203,7 @@ def test_unrelated_fix_metadata_is_not_a_resampling_marker(tmp_path: pathlib.Pat
     """Only the split's own key marks a clip."""
     fixes = [GpsFix(log_time_ns=fix.log_time_ns, metadata=(("receiver", "ublox"),)) for fix in _fixes()]
 
-    results, _, _ = measure_gps(_payload(tmp_path, fixes), gps=_GPS, thresholds=DEFAULT_THRESHOLDS)
+    results, _, _ = measure_gps(io.BytesIO(_payload(tmp_path, fixes)), gps=_GPS, thresholds=DEFAULT_THRESHOLDS)
 
     assert _statuses(results)[NAME_ORDERING] is CheckStatus.PASS
 
@@ -158,7 +211,7 @@ def test_unrelated_fix_metadata_is_not_a_resampling_marker(tmp_path: pathlib.Pat
 def test_a_dropped_fix_fails_the_gap_metric(tmp_path: pathlib.Path) -> None:
     """A missing fix is a one-second hole at 1 Hz."""
     results, _, _ = measure_gps(
-        _payload(tmp_path, _fixes(skip=frozenset({7}))), gps=_GPS, thresholds=DEFAULT_THRESHOLDS
+        io.BytesIO(_payload(tmp_path, _fixes(skip=frozenset({7})))), gps=_GPS, thresholds=DEFAULT_THRESHOLDS
     )
 
     assert _statuses(results)[NAME_GAP] is CheckStatus.FAIL
@@ -167,7 +220,7 @@ def test_a_dropped_fix_fails_the_gap_metric(tmp_path: pathlib.Path) -> None:
 def test_the_configured_rate_is_what_the_cadence_is_judged_against(tmp_path: pathlib.Path) -> None:
     """A 1 Hz recording judged as 10 Hz is a recording missing nine fixes in ten."""
     results, _, resolved = measure_gps(
-        _payload(tmp_path, _fixes()),
+        io.BytesIO(_payload(tmp_path, _fixes())),
         gps=GpsConfig(globs=("gps.mcap",), expected_hz=10.0),
         thresholds=DEFAULT_THRESHOLDS,
     )

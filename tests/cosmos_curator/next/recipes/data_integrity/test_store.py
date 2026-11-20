@@ -26,25 +26,25 @@ from fractions import Fraction
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.core.sensors.data_integrity import identity
-from cosmos_curator.core.sensors.data_integrity.engine import run_session_metrics
-from cosmos_curator.core.sensors.data_integrity.instruments import (
+from cosmos_curator.core.utils.storage.storage_client import StorageStat
+from cosmos_curator.core.utils.storage_cli import StorageCliError
+from cosmos_curator.next.recipes.data_integrity import storage_io, store, store_schema
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.data_integrity import identity
+from cosmos_curator.sensors.data_integrity.engine import run_session_metrics
+from cosmos_curator.sensors.data_integrity.instruments import (
     DEFAULT_THRESHOLDS,
     INSTRUMENTS,
     SESSION_INSTRUMENTS,
     Thresholds,
     instrument,
 )
-from cosmos_curator.core.sensors.data_integrity.results import (
+from cosmos_curator.sensors.data_integrity.results import (
     CheckResult,
     SensorBounds,
     SessionTimestampSource,
     StreamResult,
 )
-from cosmos_curator.core.sensors.types.types import TimestampSource
-from cosmos_curator.core.utils.storage.storage_client import StorageStat
-from cosmos_curator.core.utils.storage_cli import StorageCliError
-from cosmos_curator.next.recipes.data_integrity import storage_io, store, store_schema
 
 #: The zero-numerator sentinel for "the container declares no rate", which is what
 #: makes rate / gap / jitter never run at all.

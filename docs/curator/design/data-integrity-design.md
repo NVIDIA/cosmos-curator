@@ -2,7 +2,7 @@
 
 ## Goal
 
-Define the design for `cosmos_curator.core.sensors.data_integrity` — a generic data-integrity framework for sensor-library use, not a pipeline-specific validation layer.
+Define the design for `cosmos_curator.sensors.data_integrity` — a generic data-integrity framework for sensor-library use, not a pipeline-specific validation layer.
 
 This document scopes the first, high-confidence deliverable: the **metric and evaluation kernel** — the streaming measurement instruments and the pure PASS/FAIL evaluators that judge them. The orchestration that runs the kernel at recording scale — and the full-fidelity sensor input path it consumes — is deliberately out of scope for this first release — a set of open design problems for later; see [Future integration](#future-integration). Leaving it out keeps the first release small and lets that layer be designed against real sensor-input experience rather than imagined usage.
 
@@ -65,7 +65,7 @@ This gives reuse properties:
 
 The reusable framework lives at:
 
-`cosmos_curator/core/sensors/data_integrity/`
+`cosmos_curator/sensors/data_integrity/`
 
 The v1 kernel is two modules:
 
@@ -345,7 +345,7 @@ Cover:
 
 The v1 kernel is complete when:
 
-- `cosmos_curator.core.sensors.data_integrity` exists as a new package with `metrics.py` and `evaluation.py`
+- `cosmos_curator.sensors.data_integrity` exists as a new package with `metrics.py` and `evaluation.py`
 - the v1 metric set and the `below_threshold` / `above_threshold` / `within_range` evaluators are implemented
 - every metric reports `is_defined` and never raises on thin data
 - unit tests cover the metrics and evaluators with synthetic fixtures

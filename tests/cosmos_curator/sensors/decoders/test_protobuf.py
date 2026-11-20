@@ -1,0 +1,97 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Embedded schemas and YAML mappings drive typed protobuf decoding."""
+
+from contextlib import closing
+from dataclasses import replace
+
+import numpy as np
+import pytest
+import yaml
+from google.protobuf import descriptor_pb2
+
+from cosmos_curator.sensors.containers.mcap.container import McapContainer
+from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
+from cosmos_curator.sensors.data.gps import GpsData
+from cosmos_curator.sensors.data.imu import ImuData
+from cosmos_curator.sensors.decoders.protobuf import ProtobufDecoder
+from tests.cosmos_curator.sensors.helpers import protobuf_message_class
+from tests.cosmos_curator.sensors.test_sensor import _AXIS, _SENSORS, _TIME_AXES, _recording
+
+
+@pytest.mark.parametrize(("name", "data_type"), [("gps", GpsData), ("imu", ImuData), ("egotrajectory", EgoTrajectory)])
+def test_empty_batches_keep_optional_fields(name: str, data_type: type) -> None:
+    """Mapped optional arrays remain present with their typed empty shapes."""
+    decoder = ProtobufDecoder(
+        _SENSORS / f"examples/{name}_protobuf_mapping.yaml", data_type=data_type, time_axes=_TIME_AXES
+    )
+    batch = decoder.batch([], time_axis=_AXIS)
+    assert isinstance(batch, data_type)
+    assert batch.sensor_timestamps_ns.shape == (0,)
+    assert batch.align_timestamps_ns.shape == (0,)
+    assert batch.host_timestamps_ns.shape == (0,)
+    if name == "imu":
+        assert batch.angular_velocity_rad_s.shape == (0, 3)
+        assert batch.angular_velocity_valid.shape == (0, 3)
+    elif name == "egotrajectory":
+        assert batch.positions_m.shape == (0, 3)
+        assert batch.orientations_xyzw.shape == (0, 4)
+
+
+@pytest.mark.parametrize("source_field", ["does_not_exist", "latitude_valid"])
+def test_mapping_is_validated_against_embedded_descriptor(source_field: str) -> None:
+    """Reject missing fields and boolean sources for numeric measurement values."""
+    mapping = yaml.safe_load((_SENSORS / "examples/gps_protobuf_mapping.yaml").read_text())
+    mapping["fields"]["latitude_deg"]["from"] = source_field
+    decoder = ProtobufDecoder(mapping, data_type=GpsData, time_axes=_TIME_AXES)
+    source, channels = _recording(indexed=True)
+    with (
+        source,
+        McapContainer(source) as container,
+        closing(container.packets(channel_id=channels["gps"]).scan()) as packets,
+        pytest.raises(ValueError, match=r"fields\.latitude_deg"),
+    ):
+        list(decoder.decode(packets))
+
+
+def test_channel_specific_schema_is_not_reused_for_another_channel() -> None:
+    """Equal protobuf names can carry different field layouts on different streams."""
+    source, channels = _recording(indexed=True)
+    with (
+        source,
+        McapContainer(source) as container,
+        closing(container.packets(channel_id=channels["gps"]).scan()) as packets,
+    ):
+        packet = next(packets)
+    schema = descriptor_pb2.FileDescriptorSet.FromString(packet.metadata.schema_data)
+    for file in schema.file:
+        for message in file.message_type:
+            for field in message.field:
+                if field.name == "latitude_deg":
+                    field.number += 1000
+    message_type = protobuf_message_class(schema, packet.metadata.schema_name)
+    message = message_type.FromString(packet.data)
+    message.latitude_deg = 45.0
+    alternate = replace(
+        packet,
+        data=message.SerializeToString(),
+        metadata=replace(packet.metadata, stream_id=99, schema_data=schema.SerializeToString()),
+    )
+    decoder = ProtobufDecoder(_SENSORS / "examples/gps_protobuf_mapping.yaml", data_type=GpsData, time_axes=_TIME_AXES)
+    observations = list(decoder.decode(iter([packet, alternate, packet])))
+    np.testing.assert_array_equal([observation.value.latitude_deg for observation in observations], [37.0, 45.0, 37.0])
+
+
+@pytest.mark.parametrize(
+    "axes",
+    [
+        ["sensor_timestamp_ns"],
+        [_AXIS, _AXIS],
+        [_AXIS, TimeAxis(_AXIS.field, "other_clock")],
+    ],
+)
+def test_invalid_axis_declarations_are_rejected(axes: list[TimeAxis]) -> None:
+    """Reject untyped declarations and ambiguous clocks before decoding any messages."""
+    with pytest.raises((TypeError, ValueError), match=r"TimeAxis|duplicate time axis"):
+        ProtobufDecoder(_SENSORS / "examples/gps_protobuf_mapping.yaml", data_type=GpsData, time_axes=axes)

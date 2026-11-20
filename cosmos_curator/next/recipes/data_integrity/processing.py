@@ -55,8 +55,6 @@ import pickle
 import pyarrow as pa  # type: ignore[import-untyped]
 from loguru import logger
 
-from cosmos_curator.core.sensors.data_integrity.instruments import instrument
-from cosmos_curator.core.sensors.data_integrity.results import CheckStatus, StreamResult, session_clock
 from cosmos_curator.next.recipes.data_integrity import store, store_schema
 from cosmos_curator.next.recipes.data_integrity.config import ResolvedDataIntegrityConfig
 from cosmos_curator.next.recipes.data_integrity.discovery import discover_streams
@@ -67,6 +65,8 @@ from cosmos_curator.next.recipes.data_integrity.session_runner import (
     session_metrics,
 )
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
+from cosmos_curator.sensors.data_integrity.instruments import instrument
+from cosmos_curator.sensors.data_integrity.results import CheckStatus, StreamResult, session_clock
 
 STREAM_DATASET = store_schema.STREAM_DATASET
 EVALUATION_DATASET = store_schema.EVALUATION_DATASET

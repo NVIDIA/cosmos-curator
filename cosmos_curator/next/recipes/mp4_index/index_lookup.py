@@ -34,8 +34,6 @@ import lance  # type: ignore[import-untyped]
 import pyarrow as pa
 from loguru import logger
 
-from cosmos_curator.core.sensors.data.mp4 import IndexedVideo, Mp4FrameIndex, Mp4Metadata
-from cosmos_curator.core.sensors.mp4.index_artifact import read_index_artifact
 from cosmos_curator.core.utils.storage.s3_client import S3Client, S3Prefix
 from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.core.utils.storage.storage_utils import (
@@ -53,6 +51,8 @@ from cosmos_curator.next.utils.lance_fragment_recovery import sql_string_literal
 from cosmos_curator.next.utils.lance_utils import open_dataset
 from cosmos_curator.next.utils.local_uri import local_path
 from cosmos_curator.next.utils.uris import normalize_location
+from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4FrameIndex, Mp4Metadata
+from cosmos_curator.sensors.containers.mp4.index_artifact import read_index_artifact
 
 #: The columns one lookup projects. ``media_size_bytes`` is compared against the
 #: object's current size before the row is used (see :meth:`Mp4IndexLookup.index_for`).

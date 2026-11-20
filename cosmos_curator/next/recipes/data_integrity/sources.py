@@ -16,11 +16,11 @@
 """Turn a URI into an open sensor and run the metrics over it.
 
 The IO wrapper around the per-stream engine
-(:mod:`cosmos_curator.core.sensors.data_integrity.engine`): the engine takes an
+(:mod:`cosmos_curator.sensors.data_integrity.engine`): the engine takes an
 already-open sensor and performs no IO, so resolving a local path or cloud URI into
 a stream, and constructing the sensor on it, happens here. That split is what keeps
 the sensor library backend-agnostic -- it never accepts a URI and imports no cloud
-client (see :mod:`cosmos_curator.core.sensors.utils.io`) -- and it is why these two
+client (see :mod:`cosmos_curator.sensors.containers.mp4.container`) -- and it is why these two
 functions sit in the recipe rather than beside the metrics they call.
 
 Both entry points build on :func:`run_checks` through the concurrent session runner
@@ -41,22 +41,16 @@ it or the row it has cannot be used. Recorded EOF/SOF/MOE clocks require an inde
 
 import pathlib
 import time
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import BinaryIO, cast, get_args
+from dataclasses import dataclass
+from fractions import Fraction
+from typing import BinaryIO, get_args
 
+import numpy as np
+import numpy.typing as npt
 from loguru import logger
 
-from cosmos_curator.core.sensors.data.mp4 import Mp4FrameIndex, Mp4Metadata
-from cosmos_curator.core.sensors.data_integrity.engine import run_metrics
-from cosmos_curator.core.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
-from cosmos_curator.core.sensors.data_integrity.results import CheckResult, ResolvedConfig, VideoInfo
-from cosmos_curator.core.sensors.sensors.camera_sensor import CameraSensor
-from cosmos_curator.core.sensors.sensors.streaming_camera_sensor import (
-    IndexRecordUnusableError,
-    StreamingCameraSensor,
-)
-from cosmos_curator.core.sensors.types.types import DataSource, VideoFrameAlignmentField
 from cosmos_curator.core.utils.storage.storage_utils import is_remote_path
 from cosmos_curator.core.utils.storage_cli import open_storage_source
 from cosmos_curator.next.recipes.data_integrity import storage_io
@@ -68,21 +62,18 @@ from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import (
     CameraAlignmentField,
     first_complete_alignment_field,
 )
+from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex, Mp4Metadata
+from cosmos_curator.sensors.containers.mp4.indexing import index_video
+from cosmos_curator.sensors.containers.video import make_index_and_metadata
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.data._validation import require_1d
+from cosmos_curator.sensors.data_integrity.engine import run_metrics
+from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
+from cosmos_curator.sensors.data_integrity.results import CheckResult, ResolvedConfig, VideoInfo
 
 #: The camera clock preference when a caller names none, matching the config default.
 DEFAULT_ALIGNMENT_FIELDS: tuple[CameraAlignmentField, ...] = ("eof_ns",)
 _CAMERA_ALIGNMENT_FIELDS: frozenset[str] = frozenset(get_args(CameraAlignmentField))
-
-
-def _as_data_source(stream: BinaryIO) -> DataSource:
-    """Cast a ``BinaryIO`` from :func:`open_source` to a ``DataSource``.
-
-    ``smart_open``'s S3 / Azure readers and a plain ``Path.open("rb")`` handle are all
-    seekable ``io.BufferedIOBase`` subclasses, so they satisfy the ``DataSource`` union
-    at runtime even though static typing only sees ``BinaryIO`` (mirrors
-    ``check_video_index``).
-    """
-    return cast("DataSource", stream)
 
 
 @contextmanager
@@ -99,13 +90,9 @@ def open_source(
     ``stream_wrapper``, when given, wraps that stream before it is yielded (a
     byte-counting reader for download progress, a cancellable one for Ctrl-C).
 
-    Local paths are opened here rather than handed to the sensor as a :class:`Path` so
-    that they get the same wrappers: the sensor library opens a ``Path`` into a Python
-    handle anyway (``open_file``), so libav sees the same callbacks either way and this
-    costs nothing measurable, while a path on a shared filesystem can be every bit as
-    slow to read as a cloud object. The trade is that the sensor now borrows one
-    stateful handle instead of being able to re-open the file, which matches what every
-    cloud source has always given it.
+    Both local and remote sources receive the same wrappers. This recipe owns
+    opening and closing storage; the sensor library borrows the resulting readable,
+    seekable binary stream and may change its position.
     """
     if is_remote_path(source):
         with open_storage_source(
@@ -222,11 +209,64 @@ def observed_size_bytes(
         return None
 
 
+@dataclass(frozen=True)
+class _CameraTimeline:
+    """Adapt container timestamps and video properties to the metrics interface, without a decoder."""
+
+    timestamps_ns: npt.NDArray[np.int64]
+    codec_name: str
+    has_bframes: bool
+    avg_frame_rate: Fraction
+    timestamp_source: TimestampSource
+
+    @property
+    def start_ns(self) -> int:
+        """First presentation-order timestamp, including a recorded clock's regressions."""
+        return int(self.timestamps_ns[0])
+
+    @property
+    def end_ns(self) -> int:
+        """Last presentation-order timestamp."""
+        return int(self.timestamps_ns[-1])
+
+    def stream_timestamps(self, batch_size: int = 0) -> Iterator[npt.NDArray[np.int64]]:
+        """Yield consecutive timestamp batches without sorting or decoding."""
+        if batch_size < 0:
+            msg = f"batch_size must be non-negative, got {batch_size}"
+            raise ValueError(msg)
+        if batch_size == 0:
+            yield self.timestamps_ns
+            return
+        for start in range(0, len(self.timestamps_ns), batch_size):
+            yield self.timestamps_ns[start : start + batch_size]
+
+
+def _index_timeline(index: Mp4FrameIndex, metadata: Mp4Metadata, field: str) -> _CameraTimeline:
+    """Read a complete index column in presentation order; retain the old metrics provenance."""
+    timestamps_ns = np.asarray(getattr(index, field))[index.pts_sort_order]
+    require_1d("timestamps_ns", timestamps_ns, np.int64)
+    if not len(timestamps_ns):
+        msg = "timestamps_ns must describe at least one observation"
+        raise ValueError(msg)
+    offsets = index.composition_offset_ticks
+    return _CameraTimeline(
+        timestamps_ns=timestamps_ns,
+        codec_name=metadata.codec_name,
+        has_bframes=offsets is not None and bool(np.any(offsets != 0)),
+        avg_frame_rate=Fraction(metadata.avg_frame_rate_num, metadata.avg_frame_rate_den)
+        if metadata.avg_frame_rate_den
+        else Fraction(0),
+        timestamp_source=TimestampSource.CONTAINER_PTS
+        if field in ("pts_ns", "edited_pts_ns")
+        else TimestampSource.SENSOR,
+    )
+
+
 def _indexed_sensor(
     source: str,
     record: tuple[Mp4FrameIndex, Mp4Metadata],
     alignment_fields: Sequence[str],
-) -> StreamingCameraSensor | None:
+) -> _CameraTimeline | None:
     """Build a sensor over *record* on the first complete field, or ``None`` to open the video.
 
     A row with none of *alignment_fields* is a finding about this stream, so it raises
@@ -252,11 +292,10 @@ def _indexed_sensor(
             f"{list(alignment_fields)}; set checks.camera_alignment_fields to include one it has"
         )
         raise ValueError(msg)
-    try:
-        return StreamingCameraSensor(metadata=metadata, frame_index=index, alignment_field=alignment_field)
-    except IndexRecordUnusableError:
-        logger.opt(exception=True).debug("mp4-index row for {} cannot answer; opening the video", source)
+    if len(index) == 0 or len(index) != metadata.frame_count:
+        logger.debug("mp4-index row for {} cannot answer; opening the video", source)
         return None
+    return _index_timeline(index, metadata, alignment_field)
 
 
 def _validate_alignment_fields(alignment_fields: Sequence[str]) -> tuple[str, ...]:
@@ -301,13 +340,23 @@ def _measure_media(  # noqa: PLR0913 -- the source, its clock preference, and th
             stream_wrapper=stream_wrapper,
         ) as src:
             t0 = time.perf_counter()
-            sensor: CameraSensor | StreamingCameraSensor
-            if field == VideoFrameAlignmentField.PTS_NS.value:
-                sensor = StreamingCameraSensor(
-                    _as_data_source(src), stream_idx=stream_idx, alignment_field=VideoFrameAlignmentField.PTS_NS
-                )
+            sensor: _CameraTimeline
+            if field == "pts_ns":
+                video = index_video(src, stream_idx=stream_idx)
+                sensor = _index_timeline(video.frame_index, video.metadata, field)
             else:
-                sensor = CameraSensor(_as_data_source(src), stream_idx=stream_idx)
+                # Preserve AUTO's full-demux fallback for reordered or unavailable header indexes.
+                index, metadata = make_index_and_metadata(src, stream_idx=stream_idx)
+                if not len(index.display_pts_ns):
+                    msg = "video stream contains no displayable frames"
+                    raise ValueError(msg)
+                sensor = _CameraTimeline(
+                    timestamps_ns=index.display_pts_ns,
+                    codec_name=metadata.codec_name,
+                    has_bframes=metadata.has_bframes,
+                    avg_frame_rate=metadata.avg_frame_rate,
+                    timestamp_source=TimestampSource.CONTAINER_PTS,
+                )
             if stats is not None:
                 stats["sensor_init_ms"] = (time.perf_counter() - t0) * 1000
             return run_metrics(
@@ -339,7 +388,7 @@ def run_checks(  # noqa: PLR0913
 ) -> tuple[list[CheckResult], VideoInfo, ResolvedConfig]:
     """Open ``source``, build a sensor over it, and run every metric on it.
 
-    The I/O wrapper around :func:`~cosmos_curator.core.sensors.data_integrity.engine.run_metrics`:
+    The I/O wrapper around :func:`~cosmos_curator.sensors.data_integrity.engine.run_metrics`:
     it resolves the local path or cloud stream, constructs the sensor, and delegates
     the compute. Any open / decode failure propagates as an exception for the caller
     to classify (``di`` records a per-stream ERROR; the pipeline additionally sorts
@@ -396,7 +445,7 @@ def run_checks(  # noqa: PLR0913
             endpoint_url=endpoint_url,
             stream_wrapper=stream_wrapper,
         ) as src:
-            return measure_gps(_as_data_source(src), gps=gps, thresholds=thresholds, batch_size=batch_size, stats=stats)
+            return measure_gps(src, gps=gps, thresholds=thresholds, batch_size=batch_size, stats=stats)
     fields = _validate_alignment_fields(alignment_fields)
     # A manifest row is keyed by file, not by track, so it only describes the stream
     # the indexer chose. Any other stream_idx is opened instead.

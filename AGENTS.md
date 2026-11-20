@@ -11,12 +11,14 @@ transition; retire them through explicit migration to Next.
 
 - `cosmos_curator/next/`: Reference recipes and shared components
 - `cosmos_curator/client/`: Deployment CLIs and pipeline config tooling
-- `cosmos_curator/core/`: Sensor library, interfaces, managers, and utilities
+- `cosmos_curator/sensors/`: Composable sensors, sensor data, parsing, sampling, and data-integrity kernel
+- `cosmos_curator/core/`: Legacy sensor library, interfaces, managers, and utilities
 - `cosmos_curator/models/`: Model implementations; register model artifacts in `cosmos_curator/configs/all_models.json`
 - `cosmos_curator/pipelines/`: Existing Xenna/legacy Ray Data pipelines plus shared pipeline CLI registration and runtime
 
 For changes to Next code or its mirrored tests, read [next/AGENTS.md](cosmos_curator/next/AGENTS.md).
-For sensor code or its mirrored tests, read [sensors/AGENTS.md](cosmos_curator/core/sensors/AGENTS.md).
+For sensor code or its mirrored tests, read [sensors/AGENTS.md](cosmos_curator/sensors/AGENTS.md).
+For legacy sensor code or its mirrored tests, read [legacy sensor guidance](cosmos_curator/core/sensors/AGENTS.md).
 
 ## Development
 

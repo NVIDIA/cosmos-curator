@@ -20,46 +20,77 @@ timestamp inside each message (the receiver's clock) in recorded order. A
 ``multimodal_split`` clip is refused: its timestamps are the clip's resampling grid.
 """
 
-import io
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import closing
 from fractions import Fraction
+from itertools import batched, chain
+from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import numpy.typing as npt
 
-from cosmos_curator.core.sensors.data.gps_data import GpsData
-from cosmos_curator.core.sensors.data_integrity.engine import run_metrics
-from cosmos_curator.core.sensors.data_integrity.instruments import GPS_INSTRUMENTS, Thresholds
-from cosmos_curator.core.sensors.data_integrity.results import CheckResult, ResolvedConfig, VideoInfo
-from cosmos_curator.core.sensors.sensors.gps_sensor import (
-    FOXGLOVE_LOCATION_FIX_MAPPING_PATH,
-    FOXGLOVE_LOCATION_FIX_SCHEMA_NAME,
-    RESAMPLED_FIX_SAMPLING_KEY,
-    GpsSensor,
-)
-from cosmos_curator.core.sensors.types.types import DataSource, TimestampSource
-from cosmos_curator.core.sensors.utils.mcap import McapProtobufMessageResolver, McapTopicAccessor
 from cosmos_curator.next.recipes.data_integrity.config import GpsConfig
+from cosmos_curator.sensors.containers.mcap.container import McapContainer
+from cosmos_curator.sensors.contracts import Packet, TimeAxis, TimestampSource
+from cosmos_curator.sensors.data.gps import GpsData
+from cosmos_curator.sensors.data_integrity.engine import run_metrics
+from cosmos_curator.sensors.data_integrity.instruments import GPS_INSTRUMENTS, Thresholds
+from cosmos_curator.sensors.data_integrity.results import CheckResult, ResolvedConfig, VideoInfo
+from cosmos_curator.sensors.decoders.protobuf import ProtobufDecoder, protobuf_message_class
+
+FOXGLOVE_LOCATION_FIX_SCHEMA_NAME = "foxglove.LocationFix"
+FOXGLOVE_LOCATION_FIX_MAPPING_PATH = (
+    Path(__file__).parents[3] / "sensors" / "examples" / "foxglove_location_fix_protobuf_mapping.yaml"
+)
+RESAMPLED_FIX_SAMPLING_KEY = "cosmos_curator.sampling"
+_GPS_TIME_AXIS = TimeAxis("sensor_timestamp_ns", "gps_receiver")
 
 #: Fixes decoded per batch; only each batch's timestamps outlive it.
 _READ_BATCH_SIZE = 4096
 
 
-def _resampled_fix_sampling(source: DataSource, topic: str) -> str | None:
-    """Return the resampling tag on the topic's first fix, or ``None``; a stream's position is restored."""
-    start = source.tell() if isinstance(source, io.BufferedIOBase) else None
-    accessor = McapTopicAccessor(source, topic)
-    resolver = McapProtobufMessageResolver(FOXGLOVE_LOCATION_FIX_SCHEMA_NAME, schema_label="GPS protobuf")
-    try:
-        for schema, channel, message in accessor.iter_messages_in_written_order():
-            fix = resolver.message_class_for_message(schema, channel, topic=topic).FromString(message.data)
-            entries = getattr(fix, "metadata", ())
-            return next((entry.value for entry in entries if entry.key == RESAMPLED_FIX_SAMPLING_KEY), None)
-        return None
-    finally:
-        if start is not None and isinstance(source, io.BufferedIOBase):
-            source.seek(start)
+def _resampling_method(packet: Packet) -> str | None:
+    """Validate the expected GPS schema and read the resampling method from the fix's metadata."""
+    if packet.metadata.schema_name != FOXGLOVE_LOCATION_FIX_SCHEMA_NAME:
+        msg = f"expected MCAP schema {FOXGLOVE_LOCATION_FIX_SCHEMA_NAME!r}, got {packet.metadata.schema_name!r}"
+        raise ValueError(msg)
+    fix = protobuf_message_class(packet.metadata).FromString(packet.data)
+    return next(
+        (entry.value for entry in getattr(fix, "metadata", ()) if entry.key == RESAMPLED_FIX_SAMPLING_KEY), None
+    )
+
+
+def _recorded_batches(container: McapContainer, topic: str) -> Generator[GpsData]:
+    """Decode in bounded batches, checking the first fix before continuing the same scan."""
+    decoder = ProtobufDecoder(FOXGLOVE_LOCATION_FIX_MAPPING_PATH, data_type=GpsData, time_axes=(_GPS_TIME_AXIS,))
+    with closing(container.scan(topic=topic)) as packets:
+        first = next(packets, None)
+        if first is None:
+            return
+        sampling = _resampling_method(first)
+        if sampling is not None:
+            msg = (
+                f"{topic!r} holds resampled fixes ({RESAMPLED_FIX_SAMPLING_KEY}={sampling!r}). Their timestamps "
+                "are a multimodal_split clip's grid, not the receiver's, so they cannot be checked as a recording."
+            )
+            raise ValueError(msg)
+
+        def checked_packets() -> Iterator[Packet]:
+            for packet in chain((first,), packets):
+                if (packet.metadata.schema_name, packet.metadata.schema_encoding, packet.metadata.schema_data) != (
+                    first.metadata.schema_name,
+                    first.metadata.schema_encoding,
+                    first.metadata.schema_data,
+                ):
+                    msg = f"MCAP topic {topic!r} changed protobuf schema"
+                    raise ValueError(msg)
+                yield packet
+
+        with closing(decoder.decode(checked_packets())) as observations:
+            for batch in batched(observations, _READ_BATCH_SIZE, strict=False):
+                yield decoder.batch(batch, time_axis=_GPS_TIME_AXIS)
 
 
 class GpsIntegritySensor:
@@ -125,7 +156,7 @@ class GpsIntegritySensor:
 
 
 def measure_gps(
-    source: DataSource,
+    source: BinaryIO,
     *,
     gps: GpsConfig,
     thresholds: Thresholds,
@@ -135,34 +166,22 @@ def measure_gps(
     """Decode one GPS recording and run the GPS metrics over it.
 
     Args:
-        source: the MCAP file as bytes, a path, or a seekable stream.
+        source: a borrowed readable, seekable binary MCAP stream; the caller closes it.
         gps: the topic to read and the expected fix rate.
         thresholds: pass/fail policy.
         batch_size: timestamps per metric update; ``0`` feeds all at once.
         stats: optional out-parameter for phase timings.
 
     Returns:
-        :func:`~cosmos_curator.core.sensors.data_integrity.engine.run_metrics`' tuple.
+        :func:`~cosmos_curator.sensors.data_integrity.engine.run_metrics`' tuple.
 
     Raises:
         ValueError: If the topic holds no fixes or holds resampled ``multimodal_split`` fixes.
 
     """
     t0 = time.perf_counter()
-    sampling = _resampled_fix_sampling(source, gps.topic)
-    if sampling is not None:
-        msg = (
-            f"{gps.topic!r} holds resampled fixes ({RESAMPLED_FIX_SAMPLING_KEY}={sampling!r}). Their timestamps "
-            "are a multimodal_split clip's grid, not the receiver's, so they cannot be checked as a recording."
-        )
-        raise ValueError(msg)
-    sensor = GpsSensor(
-        source,
-        topic=gps.topic,
-        schema_name=FOXGLOVE_LOCATION_FIX_SCHEMA_NAME,
-        protobuf_mapping=FOXGLOVE_LOCATION_FIX_MAPPING_PATH,
-    )
-    integrity = GpsIntegritySensor(sensor.iter_recorded(batch_size=_READ_BATCH_SIZE))
+    with McapContainer(source) as container:
+        integrity = GpsIntegritySensor(_recorded_batches(container, gps.topic))
     if not len(integrity.timestamps_ns):
         # Otherwise every check skips and the stream passes.
         msg = f"{gps.topic!r} holds no GPS fixes"

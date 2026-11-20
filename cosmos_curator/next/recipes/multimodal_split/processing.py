@@ -4,30 +4,22 @@
 """Split adjacent episode groups and assemble terminal results inside one actor."""
 
 import hashlib
+import io
 import os
 import tempfile
 from collections import defaultdict
 from collections.abc import Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from fractions import Fraction
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
-import attrs
 import numpy as np
 import pyarrow as pa
 
-from cosmos_curator.core.sensors.data.mp4 import IndexedVideo, Mp4FrameIndex
-from cosmos_curator.core.sensors.data.streaming_camera_data import StreamingCameraData
-from cosmos_curator.core.sensors.mp4.errors import InvalidFrameByteRangeError
-from cosmos_curator.core.sensors.mp4.index_artifact import FRAME_INDEX_SCHEMA
-from cosmos_curator.core.sensors.sampling.policy import NearestTimestampPolicy
-from cosmos_curator.core.sensors.sampling.sampler import find_closest_indices
-from cosmos_curator.core.sensors.sensors.streaming_camera_sensor import StreamingCameraSensor
-from cosmos_curator.core.sensors.types.types import VideoFrameAlignmentField
-from cosmos_curator.core.sensors.utils.video import make_streaming_decode_plan
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split import split
 from cosmos_curator.next.recipes.multimodal_split.camera_source import (
@@ -38,12 +30,10 @@ from cosmos_curator.next.recipes.multimodal_split.camera_source import (
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.contracts import SENSOR_OUTCOME_SCHEMA
 from cosmos_curator.next.recipes.multimodal_split.cpu_video_encode import encode_frames_to_path
-from cosmos_curator.next.recipes.multimodal_split.grids import sampling_grid_ns
-from cosmos_curator.next.recipes.multimodal_split.mcap_streams import McapSpanWriter
+from cosmos_curator.next.recipes.multimodal_split.index_input import timeline_sha256
 from cosmos_curator.next.recipes.multimodal_split.output_index import (
     find_output_index,
     index_descriptor,
-    output_index_uri,
     prepare_output_index,
     publish_prepared_output_index,
     validate_output_index,
@@ -60,10 +50,22 @@ from cosmos_curator.next.recipes.multimodal_split.storage import (
     retry_storage,
 )
 from cosmos_curator.next.recipes.multimodal_split.uris import clip_dir_uri, clip_media_uri
-from cosmos_curator.next.utils.storage import is_transient_storage_error, open_reader, write_media
-
-# shortcut: MCAP sources are buffered up to 2 GiB; use indexed streaming before supporting larger recordings.
-_MAX_MCAP_BYTES = 2 * 1024**3
+from cosmos_curator.next.utils.storage import is_transient_storage_error, open_reader, write_if_absent
+from cosmos_curator.next.utils.uris import normalize_location
+from cosmos_curator.sensors.containers.mcap.index import McapIndex
+from cosmos_curator.sensors.containers.mcap.index_artifact import McapIndexArtifact
+from cosmos_curator.sensors.containers.mcap.index_artifact import write_index_artifact as write_mcap_index
+from cosmos_curator.sensors.containers.mcap.writer import slice_mcap_index, write_mcap_window
+from cosmos_curator.sensors.containers.mp4.container import Mp4Container
+from cosmos_curator.sensors.containers.mp4.decode_plan import make_streaming_decode_plan
+from cosmos_curator.sensors.containers.mp4.errors import InvalidFrameByteRangeError
+from cosmos_curator.sensors.containers.mp4.index import Mp4Index
+from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.data.camera import CameraData
+from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecoder
+from cosmos_curator.sensors.sampling.camera import read_camera_windows
+from cosmos_curator.sensors.sampling.window import window_positions
+from cosmos_curator.sensors.sensor import Sensor
 
 
 class _CameraPublicationError(Exception):
@@ -135,56 +137,31 @@ class EpisodeSplitter:
                 partial(split.write_episode_manifest, plan, self.config, self.setup.storage_profile, self.setup)
             )
             yield outcome
+        mcap_sources: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for source in plans[0]["sources"]:
-            yield from self._read({"episode_plans": plans, "source": source})
-
-    def _read(self, work: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        if work["source"]["sensor_type"] == "camera":
-            yield from self._camera(work)
-            return
-
-        def read() -> bytes:
-            uri = work["source"]["sensor_uri"]
-            try:
-                with open_reader(
-                    uri,
-                    storage_profile=self.setup.storage_profile,
-                    read_buffer_bytes=self.config.execution.read_buffer_bytes,
-                    client=self.setup.client(uri),
-                ) as source:
-                    payload = source.read(_MAX_MCAP_BYTES + 1)
-            except FileNotFoundError as error:
-                raise InputDataError(str(error)) from error
-            if len(payload) > _MAX_MCAP_BYTES:
-                msg = "MCAP source exceeds the 2 GiB input limit"
-                raise InputDataError(msg)
-            return payload
-
-        try:
-            payload = retry_storage(read)
-        except Exception as error:  # noqa: BLE001 -- unreadable sources retain every episode's outcome
-            for plan in work["episode_plans"]:
-                yield _failed(work, plan["episode"], error, "read_sensor")
-            return
-        yield from self._mcap(payload, work)
+            if source["sensor_type"] == "camera":
+                yield from self._camera({"episode_plans": plans, "source": source})
+            else:
+                mcap_sources[source["sensor_uri"]].append(source)
+        for sources in mcap_sources.values():
+            yield from self._mcap(plans, sources)
 
     def _camera(self, work: dict[str, Any]) -> Iterator[dict[str, Any]]:  # noqa: C901, PLR0915 -- shared decode pass with per-clip retries
         source_spec = work["source"]
         uri = source_spec["sensor_uri"]
-        windows: Generator[StreamingCameraData] | None = None
+        windows: Generator[CameraData] | None = None
         stop = 0
         source: RangeReader | None = None
-        indexed: IndexedVideo | None = None
-        sensor: StreamingCameraSensor | None = None
+        indexed: Mp4Index | None = None
         size = 0
         with ExitStack() as streams:
             for position, plan in enumerate(work["episode_plans"]):
                 entry = plan["episode"]
 
                 def process(position: int = position, entry: dict[str, Any] = entry) -> dict[str, Any]:  # noqa: C901 -- shared pass lifetime and retries
-                    nonlocal windows, stop, source, indexed, sensor, size
+                    nonlocal windows, stop, source, indexed, size
                     try:
-                        if source_spec["mp4_index_uri"] != self.config.input.mp4_index_uri:
+                        if source_spec["source_index_uri"] != self.config.input.mp4_index_uri:
                             msg = "camera plan uses a different mp4-index manifest"
                             raise ValueError(msg)  # noqa: TRY301 -- close the shared pass on any failure
                         if windows is None:
@@ -199,19 +176,13 @@ class EpisodeSplitter:
                             except FileNotFoundError as error:
                                 raise InputDataError(str(error)) from error
                             size = source.seek(0, os.SEEK_END)
-                            indexed, fingerprint = self.setup.camera(uri, source_spec["camera_alignment_field"], size)
+                            indexed, fingerprint = self.setup.camera(uri, source_spec["timestamp_field"], size)
                             if fingerprint != source_spec["timeline_sha256"]:
                                 msg = "indexed camera timestamps changed since planning"
                                 raise ValueError(msg)  # noqa: TRY301 -- close the shared pass on any failure
-                            sensor = StreamingCameraSensor(
-                                metadata=indexed.metadata,
-                                frame_index=indexed.frame_index,
-                                alignment_field=VideoFrameAlignmentField(source_spec["camera_alignment_field"]),
-                            )
                         assert source is not None
                         assert indexed is not None
-                        assert sensor is not None
-                        existing = self._existing(work, entry, sensor)
+                        existing = self._existing(work, entry, indexed)
                         if existing is not None:
                             streams.close()
                             windows = None
@@ -219,16 +190,14 @@ class EpisodeSplitter:
                         if windows is None:
                             remaining = work["episode_plans"][position:]
                             try:
-                                windows = self._camera_windows(source, indexed, sensor, remaining, source_spec, size)
+                                windows = self._camera_windows(source, indexed, remaining, source_spec, size)
                                 stop = position + len(remaining)
                             except InvalidFrameByteRangeError:
                                 # Invalid later packet claims must not discard a readable prefix.
-                                windows = self._camera_windows(
-                                    source, indexed, sensor, remaining[:1], source_spec, size
-                                )
+                                windows = self._camera_windows(source, indexed, remaining[:1], source_spec, size)
                                 stop = position + 1
                             streams.callback(windows.close)
-                        result = self._encode_camera(next(windows), entry, source_spec)
+                        result = self._encode_camera(next(windows), entry, source_spec, indexed)
                         if position + 1 == stop:
                             streams.close()
                             windows = None
@@ -246,73 +215,60 @@ class EpisodeSplitter:
                 except Exception as error:  # noqa: BLE001 -- exhausted input/encode failures affect one clip
                     yield _failed(work, entry, error, "sample_and_encode")
 
-    def _camera_windows(  # noqa: PLR0913 -- source, indexed metadata, and planned clock/grid
+    def _camera_windows(
         self,
         source: RangeReader,
-        indexed: IndexedVideo,
-        sensor: StreamingCameraSensor,
+        indexed: Mp4Index,
         plans: list[dict[str, Any]],
         source_spec: dict[str, Any],
         size: int,
-    ) -> Generator[StreamingCameraData]:
-        spec = split.spec_for_spans(tuple(_span(p["episode"]) for p in plans), self.config)
-        positions = find_closest_indices(sensor.timestamps_ns, spec.grid.timestamps_ns)
-        decode_plan = make_streaming_decode_plan(indexed.frame_index, positions)
-        read_plan = make_video_read_plan(indexed.frame_index, decode_plan, size)
-        start, stop = read_plan.start_decode_index, read_plan.stop_decode_index
-        frames = pa.Table.from_arrays(
-            [
-                pa.nulls(stop - start, type=field.type)
-                if getattr(indexed.frame_index, field.name) is None
-                else pa.array(getattr(indexed.frame_index, field.name)[start:stop], type=field.type)
-                for field in FRAME_INDEX_SCHEMA
-            ],
-            schema=FRAME_INDEX_SCHEMA,
-        )
-        metadata = attrs.evolve(
-            indexed.metadata,
-            frame_count=len(frames),
-            keyframe_count=int(np.count_nonzero(frames["is_keyframe"].to_numpy())),
-        )
-        frame_index = Mp4FrameIndex.from_frame_index_table(
-            frames,
-            time_base_num=metadata.time_base_num,
-            time_base_den=metadata.time_base_den,
-            elst_bytes=metadata.elst_bytes,
-        )
+    ) -> Generator[CameraData]:
+        axis = TimeAxis(source_spec["timestamp_field"], source_spec["timestamp_clock"])
+        intervals = [(int(plan["episode"]["start_ns"]), int(plan["episode"]["exclusive_end_ns"])) for plan in plans]
+        positions = window_positions(indexed.timestamps_ns(axis), intervals[0][0], intervals[-1][1])
+        decode_plan = make_streaming_decode_plan(indexed.video.frame_index, positions)
+        read_plan = make_video_read_plan(indexed.video.frame_index, decode_plan, size)
         source.set_ranges(read_plan.ranges, file_size=read_plan.file_size)
-        return StreamingCameraSensor(
-            source,
-            metadata=metadata,
-            frame_index=frame_index,
-            alignment_field=VideoFrameAlignmentField(source_spec["camera_alignment_field"]),
-            moov_bytes=indexed.moov_bytes,
-        ).sample(spec, policy=NearestTimestampPolicy(max_delta_ns=self.config.video.max_delta_ns))
 
-    def _existing(
-        self, work: dict[str, Any], entry: dict[str, Any], sensor: StreamingCameraSensor
-    ) -> dict[str, Any] | None:
+        def windows() -> Generator[CameraData]:
+            with Mp4Container(cast("BinaryIO", source), index=indexed) as container:
+                camera: Sensor[object, CameraData] = Sensor(
+                    packets=container.packets(track_id=indexed.video.metadata.track_id),
+                    decoder=CpuVideoDecoder(),
+                    time_axis=axis,
+                )
+                yield from read_camera_windows(camera, intervals)
+
+        return windows()
+
+    def _existing(self, work: dict[str, Any], entry: dict[str, Any], indexed: Mp4Index) -> dict[str, Any] | None:
         destination = clip_media_uri(
             clip_dir_uri(self.config.output.path, entry["source_session_id"], entry["clip_id"]),
-            work["source"]["sensor_key"],
+            entry["source_session_location"],
+            work["source"]["sensor_uri"],
         )
-        uri = output_index_uri(destination)
+        clip_dir = clip_dir_uri(self.config.output.path, entry["source_session_id"], entry["clip_id"])
+        uri = f"{clip_dir}/{work['source']['index_relative_path']}"
         existing = find_output_index(destination, uri=uri, storage_profile=self.setup.storage_profile)
         if existing is None:
             return None
-        row = existing.to_pylist()[0]
-        grid = sampling_grid_ns(_span(entry), self.config)
-        positions = find_closest_indices(sensor.timestamps_ns, grid)
+        row = existing.provenance.to_pylist()[0]
+        spec = work["source"]
+        axis = TimeAxis(spec["timestamp_field"], spec["timestamp_clock"])
+        times = indexed.timestamps_ns(axis)
+        positions = window_positions(times, entry["start_ns"], entry["exclusive_end_ns"])
         if (
             row["split_contract_digest"] != self.setup.split_contract_digest
-            or row["alignment_timestamps_ns"] != grid.tolist()
-            or row["source_timestamps_ns"] != sensor.timestamps_ns[positions].tolist()
+            or row["source_frame_ids"] != indexed.observation_ids[positions].tolist()
+            or row["source_timestamps_ns"] != times[positions].tolist()
+            or row["timestamp_field"] != axis.field
+            or row["timestamp_clock"] != axis.clock
         ):
             msg = f"Output index conflicts with the current split contract: {destination}"
             raise ValueError(msg)
         try:
             validate_output_index(
-                existing, uri=uri, storage_profile=self.setup.storage_profile, client=self.setup.client(destination)
+                existing, storage_profile=self.setup.storage_profile, client=self.setup.client(destination)
             )
         except (FileNotFoundError, ValueError, OSError) as error:
             if is_transient_storage_error(error):
@@ -323,42 +279,48 @@ class EpisodeSplitter:
             entry,
             {
                 "clip_location": destination,
-                "clip_bytes": row["media_size_bytes"],
-                **index_descriptor(existing, uri=uri),
+                "clip_bytes": existing.artifact.media_size_bytes,
+                **index_descriptor(existing),
             },
         )
 
     def _encode_camera(
-        self, window: StreamingCameraData, entry: dict[str, Any], source_spec: dict[str, Any]
+        self, window: CameraData, entry: dict[str, Any], source_spec: dict[str, Any], indexed: Mp4Index
     ) -> dict[str, Any]:
+        if not len(window.sensor_timestamps_ns):
+            msg = "Camera has no frames in the episode interval"
+            raise InputDataError(msg)
         destination = clip_media_uri(
             clip_dir_uri(self.config.output.path, entry["source_session_id"], entry["clip_id"]),
-            source_spec["sensor_key"],
+            entry["source_session_location"],
+            source_spec["sensor_uri"],
         )
         with tempfile.TemporaryDirectory() as staging:
             local = Path(staging) / f"{entry['clip_id']}.mp4"
             written = encode_frames_to_path(
                 split.decode_window(window),
                 local,
-                fps=self.config.clip.sampling_fps,
+                fps=Fraction(indexed.video.metadata.avg_frame_rate_num, indexed.video.metadata.avg_frame_rate_den),
                 encoder=self.config.video.encoder.video_encoder,
                 bitrate=self.config.video.encoder.video_bitrate,
                 gop_size=self.config.video.encoder.gop_size,
                 faststart=self.config.video.encoder.faststart,
                 decode_pool=self.decode_pool,
             )
-            if written != entry["expected_row_count"] or not np.array_equal(
-                window.align_timestamps_ns, sampling_grid_ns(_span(entry), self.config)
-            ):
-                msg = "Encoded clip differs from its planned sampling grid"
+            axis = TimeAxis(source_spec["timestamp_field"], source_spec["timestamp_clock"])
+            times = indexed.timestamps_ns(axis)
+            positions = window_positions(times, entry["start_ns"], entry["exclusive_end_ns"])
+            if written != len(positions) or not np.array_equal(window.sensor_timestamps_ns, times[positions]):
+                msg = "Encoded clip differs from its indexed source selection"
                 raise ValueError(msg)
-            table, index_artifact = prepare_output_index(
+            clip_dir = clip_dir_uri(self.config.output.path, entry["source_session_id"], entry["clip_id"])
+            index, index_artifact = prepare_output_index(
                 local,
                 destination=destination,
-                uri=output_index_uri(destination),
-                session_id=entry["source_session_id"],
-                camera_key=source_spec["sensor_key"],
-                alignment_timestamps_ns=window.align_timestamps_ns,
+                uri=f"{clip_dir}/{source_spec['index_relative_path']}",
+                source_frame_ids=indexed.observation_ids[positions],
+                source_frame_index=indexed.video.frame_index,
+                time_axis=axis,
                 source_timestamps_ns=window.sensor_timestamps_ns,
                 split_contract_digest=entry["split_contract_digest"],
                 storage_profile=self.config.execution.storage_profile,
@@ -367,7 +329,7 @@ class EpisodeSplitter:
                 descriptor = retry_storage(
                     partial(
                         publish_prepared_output_index,
-                        table,
+                        index,
                         media=local,
                         index_artifact=index_artifact,
                         storage_profile=self.setup.storage_profile,
@@ -386,70 +348,121 @@ class EpisodeSplitter:
                 },
             )
 
-    def _mcap(self, payload: bytes, work: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        sensor = self.config.sensors[work["source"]["sensor_key"]]
+    def _mcap_index(self, sources: list[dict[str, Any]], axes: dict[int, TimeAxis]) -> McapIndex:
+        source_spec = sources[0]
+        uri = source_spec["sensor_uri"]
+        if any(
+            source["sensor_uri"] != uri
+            or source["source_index_uri"] != source_spec["source_index_uri"]
+            or source["index_relative_path"] != source_spec["index_relative_path"]
+            for source in sources
+        ):
+            msg = "MCAP channel groups must identify one indexed source"
+            raise ValueError(msg)
+        if any(
+            axes[source["channel_id"]] != TimeAxis(source["timestamp_field"], source["timestamp_clock"])
+            for source in sources
+        ):
+            msg = "Each MCAP channel must use one time axis"
+            raise ValueError(msg)
+        artifact, index = retry_storage(partial(self.setup.mcap, source_spec["source_index_uri"]))
+        if artifact.source_id != normalize_location(uri):
+            msg = "MCAP index identifies a different source"
+            raise InputDataError(msg)
+        for source in sources:
+            times = index.stream_indexes[source["channel_id"]].timestamps_ns(axes[source["channel_id"]])
+            if timeline_sha256(times) != source["timeline_sha256"]:
+                msg = "MCAP timeline changed since planning"
+                raise InputDataError(msg)
+        return index
+
+    def _mcap(self, plans: list[dict[str, Any]], sources: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+        source_spec = sources[0]
+        uri = source_spec["sensor_uri"]
+        axes = {
+            source["channel_id"]: TimeAxis(source["timestamp_field"], source["timestamp_clock"]) for source in sources
+        }
         try:
-            if sensor.sensor_type == "gps":
-                gps_writer, decoded = split.read_gps_payload(payload, sensor)
-                cuts = None
-            else:
-                writer = McapSpanWriter(payload, sensor.topic)
-                cuts = iter(writer.iter_spans([_span(p["episode"]) for p in work["episode_plans"]]))
-        except Exception as error:  # noqa: BLE001 -- malformed source affects every planned span
-            for plan in work["episode_plans"]:
-                yield _failed(work, plan["episode"], error, "split_sensor")
+            index = self._mcap_index(sources, axes)
+        except Exception as error:  # noqa: BLE001 -- one input defect affects every selected channel.
+            for plan in plans:
+                for source in sources:
+                    yield _failed({"source": source}, plan["episode"], error, "read_sensor")
             return
-        for position, plan in enumerate(work["episode_plans"]):
+        for plan in plans:
             entry = plan["episode"]
-            if cuts is not None:
+
+            clip_dir = clip_dir_uri(self.config.output.path, entry["source_session_id"], entry["clip_id"])
+            destination = clip_media_uri(clip_dir, entry["source_session_location"], uri)
+            index_uri = f"{clip_dir}/{source_spec['index_relative_path']}"
+
+            def read(
+                entry: dict[str, Any] = entry, destination: str = destination
+            ) -> tuple[bytes, bytes, dict[int, int]]:
                 try:
-                    cut = next(cuts)
-                except Exception as error:  # noqa: BLE001 -- a failed iterator cannot advance for later spans
-                    for pending in work["episode_plans"][position:]:
-                        yield _failed(work, pending["episode"], error, "split_sensor")
-                    return
-            try:
-                data = (
-                    split.aligned_clip_payload(
-                        gps_writer,
-                        decoded,
-                        split.gps_policy(sensor),
-                        _span(entry),
-                        sampling=str(sensor.sampling),
-                        config=self.config,
-                    )
-                    if cuts is None
-                    else split.mcap_clip_payload(writer, cut)
-                )
-                destination = clip_media_uri(
-                    clip_dir_uri(self.config.output.path, entry["source_session_id"], entry["clip_id"]),
-                    work["source"]["sensor_key"],
-                    ".mcap",
-                )
-                outcome = split.sensor_outcome(
-                    work["source"],
-                    entry,
-                    {
-                        "clip_location": destination,
-                        "clip_bytes": len(data),
-                        "media_sha256": hashlib.sha256(data).hexdigest(),
-                        "mp4_index_uri": None,
-                        "index_sha256": None,
-                    },
-                )
-                try:
-                    retry_storage(
-                        partial(
-                            write_media,
-                            destination,
-                            data,
+                    with (
+                        open_reader(
+                            uri,
                             storage_profile=self.setup.storage_profile,
-                            client=self.setup.client(destination, overwrite=True),
+                            read_buffer_bytes=self.config.execution.read_buffer_bytes,
+                            client=self.setup.client(uri),
+                        ) as source,
+                        io.BytesIO() as sink,
+                    ):
+                        channels = write_mcap_window(
+                            cast("BinaryIO", source),
+                            sink,
+                            index=index,
+                            time_axes=axes,
+                            start_ns=entry["start_ns"],
+                            exclusive_end_ns=entry["exclusive_end_ns"],
                         )
+                        sliced = slice_mcap_index(
+                            sink,
+                            index=index,
+                            channel_ids=channels,
+                            time_axes=axes,
+                            start_ns=entry["start_ns"],
+                            exclusive_end_ns=entry["exclusive_end_ns"],
+                        )
+                        artifact = McapIndexArtifact.from_index(sliced, source_id=normalize_location(destination))
+                        with io.BytesIO() as index_sink:
+                            write_mcap_index(artifact, index_sink)
+                            return sink.getvalue(), index_sink.getvalue(), channels
+                except (ValueError, FileNotFoundError) as error:
+                    raise InputDataError(str(error)) from error
+
+            stage = "split_sensor"
+            try:
+                data, index_data, channels = retry_storage(read)
+                media_sha256 = hashlib.sha256(data).hexdigest()
+                index_sha256 = hashlib.sha256(index_data).hexdigest()
+                stage = "upload_sensor"
+                retry_storage(partial(self._publish_mcap, destination, data, index_uri, index_data))
+                for source in sources:
+                    yield split.sensor_outcome(
+                        source,
+                        entry,
+                        {
+                            "clip_location": destination,
+                            "clip_bytes": len(data),
+                            "media_sha256": media_sha256,
+                            "index_uri": index_uri,
+                            "index_sha256": index_sha256,
+                            "channel_id": channels[source["channel_id"]],
+                        },
                     )
-                    result = outcome
-                except Exception as error:  # noqa: BLE001 -- an upload failure affects one clip
-                    result = _failed(work, entry, error, "upload_sensor")
-            except Exception as error:  # noqa: BLE001 -- represent per-clip failures
-                result = _failed(work, entry, error, "split_sensor")
-            yield result
+            except Exception as error:  # noqa: BLE001 -- a failed file retains every selected channel's outcome.
+                for source in sources:
+                    yield _failed({"source": source}, entry, error, stage)
+
+    def _publish_mcap(self, media_uri: str, data: bytes, index_uri: str, index_data: bytes) -> None:
+        for location, payload in ((media_uri, data), (index_uri, index_data)):
+            client = self.setup.client(location)
+            if not write_if_absent(location, payload, storage_profile=self.setup.storage_profile, client=client):
+                with open_reader(
+                    location, storage_profile=self.setup.storage_profile, client=client, read_buffer_bytes=1024**2
+                ) as existing:
+                    if hashlib.file_digest(existing, "sha256").hexdigest() != hashlib.sha256(payload).hexdigest():
+                        msg = f"Output payload already exists with different bytes: {location}"
+                        raise ValueError(msg)

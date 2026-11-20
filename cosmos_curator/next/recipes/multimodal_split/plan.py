@@ -21,9 +21,6 @@ import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
 
-from cosmos_curator.core.sensors.exceptions import AlignmentError, AlignmentFailureReason
-from cosmos_curator.core.sensors.sampling.sampler import find_closest_indices
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from cosmos_curator.next.recipes.multimodal_split.config import (
@@ -33,7 +30,6 @@ from cosmos_curator.next.recipes.multimodal_split.config import (
 from cosmos_curator.next.recipes.multimodal_split.grids import (
     clip_duration_ns,
     plan_clip_spans,
-    sampling_grid_ns,
     timeline_end_ns,
 )
 from cosmos_curator.next.recipes.multimodal_split.identities import (
@@ -43,7 +39,14 @@ from cosmos_curator.next.recipes.multimodal_split.identities import (
     make_source_id,
     make_split_contract_digest,
 )
-from cosmos_curator.next.recipes.multimodal_split.index_input import indexed_timeline, timeline_sha256
+from cosmos_curator.next.recipes.multimodal_split.index_input import (
+    indexed_mcap_channel,
+    indexed_timeline,
+    mcap_catalog_rows,
+    mp4_artifact_locations,
+    read_mcap_artifact,
+    timeline_sha256,
+)
 from cosmos_curator.next.recipes.multimodal_split.records import RECORD_SCHEMA_VERSION
 from cosmos_curator.next.recipes.multimodal_split.recovery import SESSION_CONTROL_SCHEMA, session_control
 from cosmos_curator.next.recipes.multimodal_split.reports import (
@@ -54,9 +57,12 @@ from cosmos_curator.next.recipes.multimodal_split.reports import (
 )
 from cosmos_curator.next.recipes.multimodal_split.storage import (
     list_relative_files,
-    load_mcap_bounds,
     resolve_sensor_pattern,
 )
+from cosmos_curator.next.recipes.multimodal_split.uris import clip_index_path, session_relative_path
+from cosmos_curator.next.utils.media_reader import MediaObjectError, MediaObjectReader
+from cosmos_curator.next.utils.uris import normalize_location
+from cosmos_curator.sensors.contracts import TimeAxis
 
 _PLANNED_SPAN_STRUCT = pa.struct(
     [
@@ -67,8 +73,7 @@ _PLANNED_SPAN_STRUCT = pa.struct(
         pa.field("source_session_location", pa.large_string(), nullable=False),
         pa.field("start_ns", pa.int64(), nullable=False),
         pa.field("exclusive_end_ns", pa.int64(), nullable=False),
-        pa.field("sampling_fps", pa.int32(), nullable=False),
-        pa.field("expected_row_count", pa.int64(), nullable=False),
+        pa.field("timestamp_clock", pa.string(), nullable=False),
         pa.field("timestamp_source", pa.string(), nullable=False),
         pa.field("record_schema_version", pa.int32(), nullable=False),
         pa.field("media_contract_version", pa.int32(), nullable=False),
@@ -91,9 +96,12 @@ _SOURCE_STRUCT = pa.struct(
         pa.field("sensor_key", pa.string(), nullable=False),
         pa.field("sensor_uri", pa.large_string(), nullable=False),
         pa.field("sensor_type", pa.string(), nullable=False),
-        pa.field("mp4_index_uri", pa.large_string()),
-        pa.field("camera_alignment_field", pa.string()),
-        pa.field("timeline_sha256", pa.string()),
+        pa.field("source_index_uri", pa.large_string(), nullable=False),
+        pa.field("index_relative_path", pa.string(), nullable=False),
+        pa.field("timestamp_field", pa.string(), nullable=False),
+        pa.field("timestamp_clock", pa.string(), nullable=False),
+        pa.field("timeline_sha256", pa.string(), nullable=False),
+        pa.field("channel_id", pa.int64()),
     ]
 )
 PLANNING_RESULT_SCHEMA = pa.schema(
@@ -143,12 +151,13 @@ def open_cameras(
             continue
         try:
             try:
-                index, metadata = index_lookup.require_index_for(uri, storage_profile=storage_profile)
+                indexed = index_lookup.require_indexed_video_for(uri, storage_profile=storage_profile)
             except (ValueError, FileNotFoundError) as error:
                 raise InputDataError(str(error)) from error
-            assert camera.camera_alignment_fields is not None
             timeline, alignment_field = indexed_timeline(
-                index, metadata, alignment_fields=camera.camera_alignment_fields
+                indexed.frame_index,
+                indexed.metadata,
+                time_axis=TimeAxis(camera.time_axis.field, camera.time_axis.clock),
             )
         except Exception as error:  # noqa: BLE001 -- one unreadable timeline is one failed sensor
             failures.append(terminal_failure(session_id, key, None, "open_sensor", error))
@@ -170,15 +179,14 @@ def open_mcap_sensors(
     *,
     config: ResolvedMultimodalSplitConfig,
     storage_profile: str,
-) -> tuple[dict[str, str], dict[str, tuple[int, int]], list[dict[str, Any]]]:
-    """Return resolved MCAP URIs, inclusive topic bounds, and sensor-specific failures.
-
-    Missing optional sensors are omitted. Known data failures produce diagnostics;
-    infrastructure and unclassified errors propagate. Payloads are not decoded.
-    """
-    sensor_uris: dict[str, str] = {}
-    bounds: dict[str, tuple[int, int]] = {}
-    failures: list[dict[str, Any]] = []
+) -> tuple[dict[str, str], dict[str, tuple[int, int]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Resolve indexed MCAP streams and their measurement-time coverage without reading payloads."""
+    if not config.mcap_sensors:
+        return {}, {}, {}, []
+    assert config.input.mcap_index_uri is not None
+    rows = mcap_catalog_rows(config.input.mcap_index_uri, session_uri, storage_profile=storage_profile)
+    reader = MediaObjectReader(storage_profile=storage_profile)
+    uris, bounds, sources, failures = {}, {}, {}, []
     for key, sensor in config.mcap_sensors.items():
         try:
             uri = resolve_sensor_pattern(
@@ -192,17 +200,39 @@ def open_mcap_sensors(
             failures.append(terminal_failure(session_id, key, None, "open_sensor", InputDataError(str(error))))
             continue
         try:
-            bounds[key] = load_mcap_bounds(
-                uri,
-                sensor.topic,
-                storage_profile=storage_profile,
-                read_buffer_bytes=config.execution.read_buffer_bytes,
+            row = rows.get(normalize_location(uri))
+            if row is None or row["error_stage"] is not None or not row["index_uri"]:
+                msg = f"No successful MCAP index for {uri}"
+                raise InputDataError(msg)
+            artifact = read_mcap_artifact(row["index_uri"], reader=reader)
+            artifact.validate_compatibility(
+                source_id=normalize_location(uri),
+                source_size_bytes=row["source_size_bytes"],
+                source_revision=row["source_revision"],
+                content_contract=artifact.content_contract,
             )
-        except Exception as error:  # noqa: BLE001 -- one unreadable sensor is one failed sensor
-            failures.append(terminal_failure(session_id, key, None, "open_sensor", error))
-            continue
-        sensor_uris[key] = uri
-    return sensor_uris, bounds, failures
+            channel_id = indexed_mcap_channel(artifact, sensor)
+            timeline = (
+                artifact.mcap_index()
+                .stream_indexes[channel_id]
+                .timestamps_ns(TimeAxis(sensor.time_axis.field, sensor.time_axis.clock))
+            )
+            sources[key] = {
+                "sensor_key": key,
+                "sensor_uri": uri,
+                "sensor_type": sensor.sensor_type,
+                "source_index_uri": row["index_uri"],
+                "index_relative_path": clip_index_path(session_uri, uri, normalize_location(row["index_uri"])),
+                "channel_id": channel_id,
+                "timestamp_field": sensor.time_axis.field,
+                "timestamp_clock": sensor.time_axis.clock,
+                "timeline_sha256": timeline_sha256(timeline),
+            }
+            bounds[key] = (int(timeline[0]), int(timeline[-1]))
+            uris[key] = uri
+        except (ValueError, FileNotFoundError, MediaObjectError) as error:
+            failures.append(terminal_failure(session_id, key, None, "open_sensor", InputDataError(str(error))))
+    return uris, bounds, sources, failures
 
 
 def span_planner(
@@ -224,7 +254,7 @@ def _plan_session(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return servable plans and diagnostics, including sessions with no servable episodes."""
     session_id = str(item["source_session_id"])
-    session_uri = str(item["session_uri"])
+    session_uri = normalize_location(str(item["session_uri"]))
 
     # One listing for the whole rig. Resolving twelve wildcard patterns one at a
     # time lists the same session twelve times, which the previous comment here
@@ -237,7 +267,7 @@ def _plan_session(
     sensor_uris, timelines, alignment_fields, failures = open_cameras(
         session_id, session_uri, session_paths, config=config, storage_profile=storage_profile
     )
-    mcap_uris, mcap_bounds, mcap_failures = open_mcap_sensors(
+    mcap_uris, mcap_bounds, mcap_sources, mcap_failures = open_mcap_sensors(
         session_id, session_uri, session_paths, config=config, storage_profile=storage_profile
     )
     failures.extend(mcap_failures)
@@ -256,9 +286,9 @@ def _plan_session(
     # Where the session is, not what it is called: two prefixes can each hold a
     # ``session-000``, and the name alone would key both into the same clips.
     source_id = make_source_id(session_uri)
-    servable, refused = partition_by_coverage(spans, timelines, config, session_id, source_id)
+    servable = spans
     if not servable:
-        return [], refused
+        return [], []
 
     # The cameras that resolved, not the cameras configured. An optional one that
     # did not open is absent from the clip, and naming it here would promise a
@@ -271,9 +301,9 @@ def _plan_session(
     # the whole episode CONTAINER_PTS -- there is no per-camera timestamp_source
     # on the row for a mixed episode to carry.
     timestamp_source = (
-        TimestampSource.CONTAINER_PTS
+        "container_pts"
         if any(field in ("pts_ns", "edited_pts_ns") for field in alignment_fields.values())
-        else TimestampSource.SENSOR
+        else "sensor"
     )
     planned: list[dict[str, Any]] = []
     for span in servable:
@@ -285,11 +315,8 @@ def _plan_session(
             "source_session_location": session_uri,
             "start_ns": span.start_ns,
             "exclusive_end_ns": span.end_ns,
-            "sampling_fps": config.clip.sampling_fps,
-            # The delivered half-open grid is authoritative. Publication
-            # regenerates it so a carried row count cannot diverge silently.
-            "expected_row_count": len(sampling_grid_ns(span, config)),
-            "timestamp_source": timestamp_source.value,
+            "timestamp_clock": next(iter(config.cameras.values())).time_axis.clock,
+            "timestamp_source": timestamp_source,
             "record_schema_version": RECORD_SCHEMA_VERSION,
             "media_contract_version": MEDIA_CONTRACT_VERSION,
             "split_contract_digest": split_contract_digest,
@@ -300,24 +327,38 @@ def _plan_session(
             "planned_sensor_keys": mcap_keys,
         }
         planned.append(entry)
+    source_indexes = mp4_artifact_locations(config.input.mp4_index_uri, session_uri, storage_profile=storage_profile)
     sources = [
         {
             "sensor_key": key,
             "sensor_uri": sensor_uris[key],
             "sensor_type": SENSOR_TYPE_CAMERA,
-            "mp4_index_uri": config.input.mp4_index_uri,
-            "camera_alignment_field": alignment_fields[key],
+            "source_index_uri": config.input.mp4_index_uri,
+            "index_relative_path": clip_index_path(
+                session_uri, sensor_uris[key], normalize_location(source_indexes[normalize_location(sensor_uris[key])])
+            ),
+            "timestamp_field": alignment_fields[key],
+            "timestamp_clock": config.sensors[key].time_axis.clock,
+            "channel_id": None,
             "timeline_sha256": timeline_sha256(timelines[key]),
         }
         for key in camera_keys
-    ] + [
-        {
-            "sensor_key": key,
-            "sensor_uri": mcap_uris[key],
-            "sensor_type": config.sensors[key].sensor_type,
-        }
-        for key in mcap_keys
+    ] + [mcap_sources[key] for key in mcap_keys]
+    camera_paths = [
+        session_relative_path(session_uri, source["sensor_uri"])
+        for source in sources
+        if source["sensor_type"] == SENSOR_TYPE_CAMERA
     ]
+    # Channels sharing an MCAP also share its output index.
+    index_paths = list({source["sensor_uri"]: source["index_relative_path"] for source in sources}.values())
+    media_paths = {session_relative_path(session_uri, source["sensor_uri"]) for source in sources}
+    if (
+        len(set(camera_paths)) != len(camera_paths)
+        or len(set(index_paths)) != len(index_paths)
+        or media_paths.intersection(index_paths)
+    ):
+        msg = "Configured sources collide in the preserved output layout"
+        raise ValueError(msg)
     return [
         {
             "source_session_id": session_id,
@@ -326,7 +367,7 @@ def _plan_session(
             "sources": sources,
         }
         for entry in planned
-    ], refused
+    ], []
 
 
 EPISODES_PER_GROUP = 4
@@ -410,49 +451,3 @@ def plan_common_spans(
     if config.clip.whole_session:
         return (Span(start_ns=start_ns, end_ns=end_ns),)
     return plan_clip_spans(start_ns=start_ns, end_ns=end_ns, duration_ns=clip_duration_ns(config))
-
-
-def partition_by_coverage(
-    spans: tuple[Span, ...],
-    timelines: dict[str, npt.NDArray[np.int64]],
-    config: ResolvedMultimodalSplitConfig,
-    session_id: str,
-    source_id: str,
-) -> tuple[tuple[Span, ...], list[dict[str, Any]]]:
-    """Return spans covered by every camera and diagnostic records for refused spans.
-
-    Each grid timestamp must have a source frame within ``video.max_delta_ns``
-    on every camera. Failure records include the session, sensor, and clip IDs.
-    """
-    servable: list[Span] = []
-    refused: list[dict[str, Any]] = []
-    for span in spans:
-        references = sampling_grid_ns(span, config)
-        missing = first_uncovered(references, timelines, config.video.max_delta_ns)
-        if missing is None:
-            servable.append(span)
-            continue
-        key, worst_ns = missing
-        error = AlignmentError(
-            AlignmentFailureReason.TOLERANCE_EXCEEDED,
-            f"camera {key!r} cannot serve this moment: its nearest source frame is {worst_ns} ns from a "
-            f"reference, further than the {config.video.max_delta_ns} ns the rig was given",
-            sensor_id=key,
-            align_timestamps_ns=references,
-        )
-        refused.append(terminal_failure(session_id, key, span, "coverage", error, make_clip_id(source_id, span)))
-    return tuple(servable), refused
-
-
-def first_uncovered(
-    references_ns: npt.NDArray[np.int64],
-    timelines: dict[str, npt.NDArray[np.int64]],
-    max_delta_ns: int,
-) -> tuple[str, int] | None:
-    """Return the first camera that cannot reach every reference, and by how far."""
-    for key, timestamps in timelines.items():
-        serving = timestamps[find_closest_indices(timestamps, references_ns)]
-        worst_ns = max(int(abs(int(left) - int(right))) for left, right in zip(serving, references_ns, strict=True))
-        if worst_ns > max_delta_ns:
-            return key, worst_ns
-    return None

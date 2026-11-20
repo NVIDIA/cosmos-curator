@@ -12,12 +12,12 @@ from typing import BinaryIO
 import attrs
 import numpy as np
 
-from cosmos_curator.core.sensors.data.mp4 import Mp4FrameIndex
-from cosmos_curator.core.sensors.mp4.errors import InvalidFrameByteRangeError
-from cosmos_curator.core.sensors.mp4.sample_validation import check_sample_data_range
-from cosmos_curator.core.sensors.utils.video import StreamingDecodePlan
 from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.next.utils.storage import byte_range_source
+from cosmos_curator.sensors.containers.mp4.decode_plan import StreamingDecodePlan
+from cosmos_curator.sensors.containers.mp4.errors import InvalidFrameByteRangeError
+from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex
+from cosmos_curator.sensors.containers.mp4.sample_validation import check_sample_data_range
 
 DEFAULT_RANGE_BUFFER_BYTES = 8 * 1024 * 1024
 

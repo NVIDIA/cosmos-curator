@@ -13,7 +13,6 @@ import lance
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.legacy.caption_fragment_recovery.bindings import CaptionInputBindings
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_caption import episode_input
@@ -44,9 +43,27 @@ from cosmos_curator.next.recipes.multimodal_caption.episode_input import (
     validate_ego_episode_input,
     validate_episode_input,
 )
-from cosmos_curator.next.recipes.multimodal_split.identities import MEDIA_CONTRACT_VERSION, make_episode_id
-from cosmos_curator.next.recipes.multimodal_split.records import RECORD_SCHEMA_VERSION
+from cosmos_curator.next.recipes.multimodal_split.aligned_records import (
+    MEDIA_CONTRACT_VERSION,
+    RECORD_SCHEMA_VERSION,
+)
+from cosmos_curator.next.recipes.multimodal_split.identities import make_episode_id
 from cosmos_curator.next.recipes.video_caption.inference import fetch_media_batch
+from cosmos_curator.sensors.contracts import TimestampSource
+
+
+def test_episode_fixture_digest_ignores_media_list_order(
+    episode_factory: Callable[..., dict[str, object]],
+    camera_factory: Callable[..., dict[str, object]],
+    sensor_factory: Callable[..., dict[str, object]],
+) -> None:
+    """Equivalent media descriptors produce the same fixture identity in either order."""
+    cameras = [camera_factory("front_wide", "2"), camera_factory("front_left", "1")]
+    sensors = [sensor_factory("ego_rear"), sensor_factory("ego_front")]
+    original = episode_factory(0, camera_media=cameras, sensor_media=sensors)
+    reordered = episode_factory(0, camera_media=list(reversed(cameras)), sensor_media=list(reversed(sensors)))
+
+    assert original == reordered
 
 
 def test_episode_input_accepts_canonical_unique_rows_and_resolves_exact_camera(
@@ -524,3 +541,14 @@ def test_ego_terminal_binding_revalidates_sensor_identity(
             metadata_field_name=metadata_name,
             ego_sensor_key="ego",
         )
+
+
+def test_source_window_contract_requires_indexed_time_support(
+    episode_dataset_factory: Callable[..., tuple[str, lance.LanceDataset]],
+    episode_factory: Callable[..., dict[str, object]],
+) -> None:
+    """Reject source windows before inference can mistake playback time for episode time."""
+    row = {**episode_factory(0), "record_schema_version": 6, "media_contract_version": 9}
+    uri, dataset = episode_dataset_factory(rows=[row])
+    with pytest.raises(ValueError, match="source-preserving windows require indexed-time support"):
+        validate_episode_input(dataset, uri=uri, camera_key="front_wide")

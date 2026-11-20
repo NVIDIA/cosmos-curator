@@ -16,7 +16,7 @@
 """Run the data-integrity engine over the streams of a single session.
 
 The per-stream work -- wiring the metric kernel and judging each measurement -- is
-the shared engine in :mod:`cosmos_curator.core.sensors.data_integrity.engine`,
+the shared engine in :mod:`cosmos_curator.sensors.data_integrity.engine`,
 reached through :mod:`.sources`, which opens the source it is pointed at. This
 module adds only the session layer on top of them: :func:`run_session` discovers a
 session's streams, runs the shared engine on each, classifies open/decode failures
@@ -31,7 +31,7 @@ callers disagree about is which failures are the stream's at all: see
 ``raise_infrastructure_errors`` and :class:`InfrastructureError`.
 
 :func:`run_stream` is a thin convenience over
-:func:`~cosmos_curator.core.sensors.data_integrity.engine.run_metrics` for an
+:func:`~cosmos_curator.sensors.data_integrity.engine.run_metrics` for an
 already-open sensor, packaging its output as a :class:`StreamResult`.
 """
 
@@ -43,25 +43,6 @@ from typing import BinaryIO, NamedTuple
 
 from loguru import logger
 
-from cosmos_curator.core.sensors.data_integrity.engine import (
-    run_metrics,
-    run_session_metrics,
-    validate_expected_hz,
-    validate_non_negative_int,
-    validate_positive_int,
-)
-from cosmos_curator.core.sensors.data_integrity.identity import SELECTOR_MCAP_TOPIC, SELECTOR_VIDEO_STREAM
-from cosmos_curator.core.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
-from cosmos_curator.core.sensors.data_integrity.results import (
-    SENSOR_TYPE_CAMERA,
-    SENSOR_TYPE_GPS,
-    CheckResult,
-    IntegritySensor,
-    SessionReport,
-    StreamResult,
-    contributing_bounds,
-    stream_result,
-)
 from cosmos_curator.next.recipes.data_integrity.cli_support import cancellable_reader, raise_if_interrupted
 from cosmos_curator.next.recipes.data_integrity.config import GpsConfig
 from cosmos_curator.next.recipes.data_integrity.discovery import discover_streams, is_mcap, missing_gps_source
@@ -72,6 +53,25 @@ from cosmos_curator.next.recipes.data_integrity.sources import (
     run_checks,
 )
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
+from cosmos_curator.sensors.data_integrity.engine import (
+    run_metrics,
+    run_session_metrics,
+    validate_expected_hz,
+    validate_non_negative_int,
+    validate_positive_int,
+)
+from cosmos_curator.sensors.data_integrity.identity import SELECTOR_MCAP_TOPIC, SELECTOR_VIDEO_STREAM
+from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
+from cosmos_curator.sensors.data_integrity.results import (
+    SENSOR_TYPE_CAMERA,
+    SENSOR_TYPE_GPS,
+    CheckResult,
+    IntegritySensor,
+    SessionReport,
+    StreamResult,
+    contributing_bounds,
+    stream_result,
+)
 
 
 def run_stream(
@@ -85,7 +85,7 @@ def run_stream(
     """Run all metrics over one already-open sensor and package a :class:`StreamResult`.
 
     Convenience wrapper over
-    :func:`~cosmos_curator.core.sensors.data_integrity.engine.run_metrics`;
+    :func:`~cosmos_curator.sensors.data_integrity.engine.run_metrics`;
     performs no I/O (the sensor is already open), so it never returns an ``ERROR``
     result.
 
@@ -98,7 +98,7 @@ def run_stream(
 
     Raises:
         ValueError: if ``expected_hz`` or ``batch_size`` is invalid (validated by
-            :func:`~cosmos_curator.core.sensors.data_integrity.engine.run_metrics`).
+            :func:`~cosmos_curator.sensors.data_integrity.engine.run_metrics`).
 
     """
     metrics, video_info, resolved_cfg = run_metrics(

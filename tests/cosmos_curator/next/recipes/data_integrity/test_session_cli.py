@@ -35,13 +35,6 @@ import attrs
 import pytest
 import yaml
 
-from cosmos_curator.core.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
-from cosmos_curator.core.sensors.data_integrity.results import (
-    CheckResult,
-    CheckStatus,
-    SessionReport,
-    StreamResult,
-)
 from cosmos_curator.core.utils.storage.storage_client import StorageStat
 from cosmos_curator.core.utils.storage_cli import StorageCliError
 from cosmos_curator.next.recipes.data_integrity import cli_support, session_cli
@@ -53,6 +46,8 @@ from cosmos_curator.next.recipes.data_integrity.cli_support import (
     interrupt_guard,
 )
 from cosmos_curator.next.recipes.data_integrity.config import DataIntegrityExecutionConfig
+from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
+from cosmos_curator.sensors.data_integrity.results import CheckResult, CheckStatus, SessionReport, StreamResult
 
 SESSION = "/data/session"
 

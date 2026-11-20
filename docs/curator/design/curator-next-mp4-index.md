@@ -84,16 +84,16 @@ artifact reads, with the credentials the manifest was opened with (a recipe `sto
 the CLI's S3 profile and endpoint). Consumers requiring indexed input use `open_required()` and
 `require_index_for()`; missing, ambiguous, stale, or invalid records or artifacts raise. Consumers
 that decode use `require_indexed_video_for()`, which returns the sensor library's `IndexedVideo`
-(frame index, metadata, and `moov`), the record `index_video()` builds from a source. Passing that
-`moov` to `StreamingCameraSensor` sets up the decoder without reading the source beyond packet byte
-ranges; multimodal splitting does so. Optional consumers use `open()` and `index_for()` to retain
+(frame index, metadata, and `moov`) from `cosmos_curator.sensors`, the record `index_video()` builds
+from a source. Consumers bind it to an `Mp4Index` with declared time axes and pass it to `Mp4Container`;
+its packet producer reads indexed byte ranges for decoding. Optional consumers use `open()` and `index_for()` to retain
 their fallback behavior: a missing or corrupt artifact is a miss, like a stale row, while an error
 reaching it (permissions, throttling, credentials) propagates, so data-integrity reports the stream
 as unreachable rather than as a finding. Timestamp selection belongs
-to the consumer: multimodal splitting and data-integrity checks both select EOF/SOF/MOE or explicit
-`pts_ns`/`edited_pts_ns` through `camera_alignment_fields`, the first field a record fully populates
-(`mp4_index.timestamp_field_selection`). The two differ in what they then require: splitting rejects a timeline that
-does not strictly ascend, while data-integrity measures it and reports the ordering violation.
+to the consumer: multimodal splitting uses each camera's configured `time_axis` and requires a complete,
+nondecreasing timeline. Data-integrity takes the first complete field in `camera_alignment_fields`
+(`mp4_index.timestamp_field_selection`) and reports ordering violations through its existing sensor.
+Its recipe boundary adapts the returned index to the legacy sensor's types.
 
 The ordinary `mp4-index` recipe leaves EOF/SOF/MOE fields null. Extensions can supply timing
 columns within the fixed shared frame schema; recorder-specific requirements and sentinel
@@ -104,7 +104,7 @@ without requiring EOF when SOF or MOE is present.
 
 ### Index artifacts
 
-[`core/sensors/mp4/index_artifact.py`](../../../cosmos_curator/core/sensors/mp4/index_artifact.py)
+[`sensors/containers/mp4/index_artifact.py`](../../../cosmos_curator/sensors/containers/mp4/index_artifact.py)
 defines the artifact and reads and writes it from bytes or a binary stream only. One row:
 
 | Column | Notes |
@@ -142,7 +142,7 @@ Failures append to `errors.lance` (`ERROR_SCHEMA`): `video_id`, `media_location`
 
 PyAV is the reference indexer: the published frames and timestamps are libav's reading of the
 video, with as little reinterpretation as possible.
-[`box_probe.index_from_boxes`](../../../cosmos_curator/core/sensors/mp4/box_probe.py) lays one
+[`box_probe.index_from_boxes`](../../../cosmos_curator/sensors/containers/mp4/box_probe.py) lays one
 video's extracted boxes out as a file the size of its source: the source's `ftyp` at offset 0 and
 `moov` right after it (`moov` at offset 0 for a source without `ftyp`), each `moof` at its source
 offset (a `trun` data offset may be relative to it), a `free` or `mdat` header spanning each gap, and

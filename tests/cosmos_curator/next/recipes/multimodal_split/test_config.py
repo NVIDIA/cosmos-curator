@@ -24,7 +24,6 @@ from cosmos_curator.next.recipes.multimodal_split.config import (
     MultimodalSplitInputConfig,
     MultimodalSplitOutputConfig,
     MultimodalSplitSensorConfig,
-    MultimodalSplitVideoConfig,
     ResolvedMultimodalSplitConfig,
 )
 
@@ -385,22 +384,31 @@ def _resolved(**sections: object) -> ResolvedMultimodalSplitConfig:
     rather than through either section alone.
     """
     payload: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "multimodal-split",
-        "input": {"input_path_prefix": "/data/recordings", "mp4_index_uri": "/data/mp4-index/manifest.lance"},
-        "sensors": {"front": {"sensor_type": "camera", "uri_pattern": "camera/front.mp4"}},
+        "input": {
+            "input_path_prefix": "/data/recordings",
+            "mp4_index_uri": "/data/mp4-index/manifest.lance",
+            "mcap_index_uri": "/data/mcap-index/manifest.lance",
+        },
+        "sensors": {
+            "front": {
+                "sensor_type": "camera",
+                "uri_pattern": "camera/front.mp4",
+                "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+            }
+        },
         "output": {"path": "/data/media"},
     }
     payload.update(sections)
     return ResolvedMultimodalSplitConfig.model_validate(payload)
 
 
-def test_clip_defaults_describe_ten_second_clips_at_thirty_fps() -> None:
+def test_clip_defaults_describe_ten_second_windows() -> None:
     """The defaults are the contract for a config that omits the clip section entirely."""
     clip = MultimodalSplitClipConfig()
 
     assert clip.duration_s == 10.0
-    assert clip.sampling_fps == 30
 
 
 def test_clip_config_is_frozen() -> None:
@@ -409,24 +417,6 @@ def test_clip_config_is_frozen() -> None:
 
     with pytest.raises(ValidationError, match="frozen"):
         clip.duration_s = 5.0
-
-
-@pytest.mark.parametrize("value", [0, -1])
-def test_sampling_fps_must_be_positive(value: int) -> None:
-    """A rate of zero or less names no frames at all."""
-    with pytest.raises(ValidationError, match="greater than or equal to 1"):
-        MultimodalSplitClipConfig(sampling_fps=value)
-
-
-@pytest.mark.parametrize("value", [30.0, 2.5, "30"])
-def test_sampling_fps_must_be_an_integer(value: object) -> None:
-    """Strict typing rejects a fractional or quoted rate instead of rounding it.
-
-    The episode timeline is built from a positive integer FPS, so ``30.0`` is not
-    silently narrowed and ``"30"`` is not silently parsed.
-    """
-    with pytest.raises(ValidationError, match="valid integer"):
-        MultimodalSplitClipConfig(sampling_fps=value)
 
 
 @pytest.mark.parametrize("duration_s", [0.0, -1.0])
@@ -460,44 +450,6 @@ def test_stride_and_minimum_duration_are_not_settings_here(field: str) -> None:
     """
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         MultimodalSplitClipConfig(**{field: 2.0})
-
-
-@pytest.mark.parametrize(("duration_s", "sampling_fps"), [(0.333, 30), (0.05, 30), (1.001, 30), (0.1, 24)])
-def test_a_duration_that_is_not_a_whole_number_of_frames_is_rejected(duration_s: float, sampling_fps: int) -> None:
-    """A clip is a whole number of output frames or it is not a valid clip.
-
-    0.333 s at 30 fps is 9.99 frames. Refusing the config preserves the requested
-    duration instead of silently dropping a partial frame during a run; the
-    delivered grid determines row count only after validation and nanosecond
-    normalization.
-    """
-    with pytest.raises(ValidationError, match="frames, which is not a whole number"):
-        MultimodalSplitClipConfig(duration_s=duration_s, sampling_fps=sampling_fps)
-
-
-@pytest.mark.parametrize(("duration_s", "sampling_fps"), [(10.0, 30), (0.5, 30), (2.5, 24), (0.04, 50)])
-def test_a_fractional_duration_yielding_whole_frames_is_accepted(duration_s: float, sampling_fps: int) -> None:
-    """The rule counts frames, not seconds, so a sub-second clip is fine when it lands on one.
-
-    0.5 s at 30 fps is exactly 15 frames. Requiring a whole number of seconds
-    instead would reject it for no reason.
-    """
-    clip = MultimodalSplitClipConfig(duration_s=duration_s, sampling_fps=sampling_fps)
-
-    assert clip.duration_s == duration_s
-
-
-def test_the_frame_count_is_computed_exactly_rather_than_in_binary_floating_point() -> None:
-    """0.28 s at 25 fps is exactly 7 frames, but ``0.28 * 25`` is 7.000000000000001.
-
-    Float and exact arithmetic disagree on which durations are whole frames for
-    about one in a thousand millisecond-resolution durations, so a float remainder
-    test would reject clips that are exact. The same hazard applies to the
-    nanosecond rule below it.
-    """
-    config = _resolved(clip={"duration_s": 0.28, "sampling_fps": 25})
-
-    assert config.clip.duration_s == 0.28
 
 
 def test_the_encoder_defaults_to_libopenh264_and_its_bitrate() -> None:
@@ -551,25 +503,11 @@ def test_audio_mode_is_not_a_setting_here() -> None:
 
 def test_a_camera_names_a_relative_artifact() -> None:
     """The one fact the split stage cannot infer: where in a session this camera's video is."""
-    camera = MultimodalSplitSensorConfig(sensor_type="camera", uri_pattern="camera/front.mp4")
+    camera = MultimodalSplitSensorConfig(
+        sensor_type="camera", uri_pattern="camera/front.mp4", time_axis={"field": "eof_ns", "clock": "sensor_clock"}
+    )
 
     assert camera.uri_pattern == "camera/front.mp4"
-
-
-@pytest.mark.parametrize(
-    ("max_delta_s", "expected_ns"),
-    [(0.05, 50_000_000), (0.001, 1_000_000), (1.0, 1_000_000_000), (0.0335, 33_500_000)],
-)
-def test_a_tolerance_in_seconds_reaches_the_policy_as_whole_nanoseconds(max_delta_s: float, expected_ns: int) -> None:
-    """The config is stated in the seconds every other duration here uses; the policy takes nanoseconds.
-
-    Sub-millisecond values are the reason this rounds rather than truncates: the
-    tolerance is a bound, and flooring it would quietly make it tighter than the
-    operator asked for.
-    """
-    video = MultimodalSplitVideoConfig(max_delta_s=max_delta_s)
-
-    assert video.max_delta_ns == expected_ns
 
 
 @pytest.mark.parametrize(
@@ -592,14 +530,9 @@ def test_a_camera_artifact_that_escapes_its_session_is_rejected(uri_pattern: str
     check would still look covered.
     """
     with pytest.raises(ValidationError, match=expected):
-        MultimodalSplitSensorConfig(sensor_type="camera", uri_pattern=uri_pattern)
-
-
-@pytest.mark.parametrize("max_delta_s", [0.0, -1.0])
-def test_a_non_positive_tolerance_is_rejected(max_delta_s: float) -> None:
-    """A tolerance of zero demands an exact timestamp match, which no real recording provides."""
-    with pytest.raises(ValidationError, match="greater than 0"):
-        MultimodalSplitVideoConfig(max_delta_s=max_delta_s)
+        MultimodalSplitSensorConfig(
+            sensor_type="camera", uri_pattern=uri_pattern, time_axis={"field": "eof_ns", "clock": "sensor_clock"}
+        )
 
 
 def test_exactly_one_camera_is_accepted() -> None:
@@ -624,7 +557,15 @@ def test_sensors_without_a_camera_are_rejected() -> None:
     exited successfully having written only error reports.
     """
     with pytest.raises(ValidationError, match="at least one camera"):
-        _resolved(sensors={"ego": {"sensor_type": "egotrajectory", "uri_pattern": "ego.mcap"}})
+        _resolved(
+            sensors={
+                "ego": {
+                    "sensor_type": "egotrajectory",
+                    "uri_pattern": "ego.mcap",
+                    "time_axis": {"field": "sensor_timestamp_ns", "clock": "sensor_clock"},
+                }
+            }
+        )
 
 
 def test_a_sensor_must_say_what_kind_it_is() -> None:
@@ -642,8 +583,16 @@ def test_a_sensor_kind_the_recipe_cannot_process_is_refused_at_load() -> None:
 def test_several_cameras_are_accepted() -> None:
     """A clip is a moment across every configured view, so the map carries more than one."""
     two = {
-        "front": {"sensor_type": "camera", "uri_pattern": "camera/front.mp4"},
-        "left": {"sensor_type": "camera", "uri_pattern": "camera/left.mp4"},
+        "front": {
+            "sensor_type": "camera",
+            "uri_pattern": "camera/front.mp4",
+            "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+        },
+        "left": {
+            "sensor_type": "camera",
+            "uri_pattern": "camera/left.mp4",
+            "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+        },
     }
 
     config = _resolved(sensors=two)
@@ -654,8 +603,16 @@ def test_several_cameras_are_accepted() -> None:
 def test_whole_session_requires_exactly_one_camera() -> None:
     """A whole-session clip skips the coverage check that arbitrates disagreement between views."""
     two = {
-        "front": {"sensor_type": "camera", "uri_pattern": "camera/front.mp4"},
-        "left": {"sensor_type": "camera", "uri_pattern": "camera/left.mp4"},
+        "front": {
+            "sensor_type": "camera",
+            "uri_pattern": "camera/front.mp4",
+            "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+        },
+        "left": {
+            "sensor_type": "camera",
+            "uri_pattern": "camera/left.mp4",
+            "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+        },
     }
     with pytest.raises(ValidationError, match="whole_session"):
         _resolved(sensors=two, clip={"whole_session": True})
@@ -666,8 +623,16 @@ def test_whole_session_rejects_an_mcap_sensor() -> None:
     with pytest.raises(ValidationError, match="whole_session"):
         _resolved(
             sensors={
-                "front": {"sensor_type": "camera", "uri_pattern": "camera/front.mp4"},
-                "ego": {"sensor_type": "egotrajectory", "uri_pattern": "ego.mcap"},
+                "front": {
+                    "sensor_type": "camera",
+                    "uri_pattern": "camera/front.mp4",
+                    "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+                },
+                "ego": {
+                    "sensor_type": "egotrajectory",
+                    "uri_pattern": "ego.mcap",
+                    "time_axis": {"field": "sensor_timestamp_ns", "clock": "sensor_clock"},
+                },
             },
             clip={"whole_session": True},
         )
@@ -688,7 +653,15 @@ def test_a_camera_key_that_cannot_be_a_path_segment_is_rejected(key: str) -> Non
     sit in one, so both need rejecting separately from the character rule.
     """
     with pytest.raises(ValidationError, match="single path segment"):
-        _resolved(sensors={key: {"sensor_type": "camera", "uri_pattern": "camera/front.mp4"}})
+        _resolved(
+            sensors={
+                key: {
+                    "sensor_type": "camera",
+                    "uri_pattern": "camera/front.mp4",
+                    "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+                }
+            }
+        )
 
 
 def test_the_output_path_is_canonicalized_like_the_input_prefix() -> None:
@@ -742,10 +715,20 @@ def test_a_file_uri_output_path_is_accepted() -> None:
 def test_a_config_without_a_camera_or_an_output_location_is_rejected(missing: str) -> None:
     """Neither has a defensible default, so omitting one has to fail rather than be guessed at."""
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "multimodal-split",
-        "input": {"input_path_prefix": "/data/recordings", "mp4_index_uri": "/data/mp4-index/manifest.lance"},
-        "sensors": {"front": {"sensor_type": "camera", "uri_pattern": "camera/front.mp4"}},
+        "input": {
+            "input_path_prefix": "/data/recordings",
+            "mp4_index_uri": "/data/mp4-index/manifest.lance",
+            "mcap_index_uri": "/data/mcap-index/manifest.lance",
+        },
+        "sensors": {
+            "front": {
+                "sensor_type": "camera",
+                "uri_pattern": "camera/front.mp4",
+                "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+            }
+        },
         "output": {"path": "/data/media"},
     }
     del payload[missing]
@@ -757,7 +740,9 @@ def test_a_config_without_a_camera_or_an_output_location_is_rejected(missing: st
 @pytest.mark.parametrize("pattern", ["*/camera_front.mp4", "recorder-00/*/front.mp4", "*/*/front.mp4"])
 def test_a_whole_path_segment_may_be_a_wildcard(pattern: str) -> None:
     """A rig's recorder layout is the rig's business, so a pattern need not name it."""
-    camera = MultimodalSplitSensorConfig(sensor_type="camera", uri_pattern=pattern)
+    camera = MultimodalSplitSensorConfig(
+        sensor_type="camera", uri_pattern=pattern, time_axis={"field": "eof_ns", "clock": "sensor_clock"}
+    )
 
     assert camera.uri_pattern == pattern
 
@@ -771,15 +756,26 @@ def test_a_wildcard_inside_a_segment_is_rejected(pattern: str) -> None:
     names change.
     """
     with pytest.raises(ValidationError, match="whole path segment"):
-        MultimodalSplitSensorConfig(sensor_type="camera", uri_pattern=pattern)
+        MultimodalSplitSensorConfig(
+            sensor_type="camera", uri_pattern=pattern, time_axis={"field": "eof_ns", "clock": "sensor_clock"}
+        )
 
 
 def test_a_sensor_is_required_unless_it_says_otherwise() -> None:
     """The default is what every config written before the flag existed meant."""
     config = _resolved(
         sensors={
-            "front": {"sensor_type": "camera", "uri_pattern": "front.mp4"},
-            "ego": {"sensor_type": "egotrajectory", "uri_pattern": "ego.mcap", "required": False},
+            "front": {
+                "sensor_type": "camera",
+                "uri_pattern": "front.mp4",
+                "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+            },
+            "ego": {
+                "sensor_type": "egotrajectory",
+                "uri_pattern": "ego.mcap",
+                "required": False,
+                "time_axis": {"field": "sensor_timestamp_ns", "clock": "sensor_clock"},
+            },
         }
     )
 
@@ -791,16 +787,34 @@ def test_a_sensor_is_required_unless_it_says_otherwise() -> None:
 
 def test_a_topic_on_a_camera_is_refused_rather_than_ignored() -> None:
     """Only an MCAP carries topics, and a config must not say what the run will not do."""
-    with pytest.raises(ValidationError, match="carries no topics"):
-        _resolved(sensors={"front": {"sensor_type": "camera", "uri_pattern": "front.mp4", "topic": "/front"}})
+    with pytest.raises(ValidationError, match="apply only to MCAP"):
+        _resolved(
+            sensors={
+                "front": {
+                    "sensor_type": "camera",
+                    "uri_pattern": "front.mp4",
+                    "topic": "/front",
+                    "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+                }
+            }
+        )
 
 
 def test_a_topic_on_an_mcap_sensor_is_accepted() -> None:
     """The one field that makes a multi-topic recording usable."""
     config = _resolved(
         sensors={
-            "front": {"sensor_type": "camera", "uri_pattern": "front.mp4"},
-            "ego": {"sensor_type": "egotrajectory", "uri_pattern": "ego.mcap", "topic": "/ego"},
+            "front": {
+                "sensor_type": "camera",
+                "uri_pattern": "front.mp4",
+                "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+            },
+            "ego": {
+                "sensor_type": "egotrajectory",
+                "uri_pattern": "ego.mcap",
+                "topic": "/ego",
+                "time_axis": {"field": "sensor_timestamp_ns", "clock": "sensor_clock"},
+            },
         }
     )
 
@@ -812,8 +826,17 @@ def test_an_imu_sensor_is_copied_like_egotrajectory() -> None:
     """IMU uses MCAP configuration without a sampling policy."""
     config = _resolved(
         sensors={
-            "front": {"sensor_type": "camera", "uri_pattern": "front.mp4"},
-            "imu": {"sensor_type": "imu", "uri_pattern": "imu.mcap", "topic": "/imu"},
+            "front": {
+                "sensor_type": "camera",
+                "uri_pattern": "front.mp4",
+                "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+            },
+            "imu": {
+                "sensor_type": "imu",
+                "uri_pattern": "imu.mcap",
+                "topic": "/imu",
+                "time_axis": {"field": "sensor_timestamp_ns", "clock": "sensor_clock"},
+            },
         }
     )
 
@@ -821,121 +844,48 @@ def test_an_imu_sensor_is_copied_like_egotrajectory() -> None:
     assert list(config.mcap_sensors) == ["imu"]
 
 
-def test_camera_alignment_fields_default_to_eof_only() -> None:
-    """Container-clock fallback requires an explicit entry in the camera's list."""
-    config = _resolved(sensors={"front": {"sensor_type": "camera", "uri_pattern": "front.mp4"}})
-
-    assert config.sensors["front"].camera_alignment_fields == ["eof_ns"]
-
-
-def test_camera_alignment_fields_preserve_the_requested_order() -> None:
-    """The first available complete column wins, so list order is meaningful."""
-    fields = ["moe_ns", "sof_ns", "eof_ns", "pts_ns", "edited_pts_ns"]
-    config = _resolved(
-        sensors={"front": {"sensor_type": "camera", "uri_pattern": "front.mp4", "camera_alignment_fields": fields}}
-    )
-
-    assert config.sensors["front"].camera_alignment_fields == fields
+@pytest.mark.parametrize("field", ["sampling_fps", "max_delta_s"])
+def test_alignment_controls_are_rejected(field: str) -> None:
+    """Old alignment settings cannot silently produce source windows."""
+    section = "clip" if field == "sampling_fps" else "video"
+    with pytest.raises(ValidationError, match=field):
+        _resolved(**{section: {field: 30}})
 
 
-@pytest.mark.parametrize("fields", [[], ["dts_ns"], ["not_a_clock"], [42]])
-def test_camera_alignment_fields_reject_empty_or_unknown_selections(fields: list[object]) -> None:
-    """A clock preference must name at least one supported camera column."""
-    with pytest.raises(ValidationError):
-        _resolved(
-            sensors={"front": {"sensor_type": "camera", "uri_pattern": "front.mp4", "camera_alignment_fields": fields}}
-        )
-
-
-@pytest.mark.parametrize("sensor_type", ["egotrajectory", "imu", "gps"])
-def test_camera_alignment_fields_are_refused_on_other_sensors(sensor_type: str) -> None:
-    """Camera exposure and container clocks do not apply to other modalities."""
-    with pytest.raises(ValidationError, match="camera_alignment_fields"):
+def test_mixed_clocks_are_rejected() -> None:
+    """Episode intervals require directly comparable source timelines."""
+    with pytest.raises(ValidationError, match="common source clock"):
         _resolved(
             sensors={
-                "front": {"sensor_type": "camera", "uri_pattern": "front.mp4"},
-                "ego": {
-                    "sensor_type": sensor_type,
-                    "uri_pattern": "ego.mcap",
-                    "topic": "/ego",
-                    "camera_alignment_fields": ["eof_ns"],
-                    **({"sampling": "nearest_neighbor"} if sensor_type == "gps" else {}),
+                "front": {
+                    "sensor_type": "camera",
+                    "uri_pattern": "front.mp4",
+                    "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+                },
+                "left": {
+                    "sensor_type": "camera",
+                    "uri_pattern": "left.mp4",
+                    "time_axis": {"field": "pts_ns", "clock": "media_clock"},
                 },
             }
         )
 
 
-def test_an_aligned_sensor_must_say_how_it_is_sampled() -> None:
-    """There is no defensible default, so the config has to choose.
-
-    ``nearest_neighbor`` reports only measurements that happened, carrying
-    whatever staleness the gap implies; ``interpolate`` reports values no
-    instrument did. Which is right depends on the source's accuracy and on the
-    consumer, and the choice is baked into the artifact, so picking one silently
-    would decide it for everyone downstream.
-    """
-    with pytest.raises(ValidationError, match="so sampling must be set"):
+def test_mcap_sensors_require_a_measurement_index_catalog() -> None:
+    """Packet selection cannot use envelope time in place of the measurement index."""
+    with pytest.raises(ValidationError, match="mcap_index_uri"):
         _resolved(
+            input={"input_path_prefix": "/input", "mp4_index_uri": "/index.lance"},
             sensors={
-                "front": {"sensor_type": "camera", "uri_pattern": "front.mp4"},
-                "gps": {"sensor_type": "gps", "uri_pattern": "gps.mcap"},
-            }
+                "front": {
+                    "sensor_type": "camera",
+                    "uri_pattern": "front.mp4",
+                    "time_axis": {"field": "eof_ns", "clock": "sensor_clock"},
+                },
+                "gps": {
+                    "sensor_type": "gps",
+                    "uri_pattern": "gps.mcap",
+                    "time_axis": {"field": "sensor_timestamp_ns", "clock": "sensor_clock"},
+                },
+            },
         )
-
-
-@pytest.mark.parametrize("sensor_type", ["camera", "egotrajectory", "imu"])
-def test_sampling_on_a_sensor_that_is_not_aligned_is_refused(sensor_type: str) -> None:
-    """A copied sensor is never placed on the grid, so naming a policy describes work that will not happen."""
-    sensors: dict[str, dict[str, object]] = {"front": {"sensor_type": "camera", "uri_pattern": "front.mp4"}}
-    sensors["other"] = {"sensor_type": sensor_type, "uri_pattern": "other.bin", "sampling": "interpolate"}
-
-    with pytest.raises(ValidationError, match="not placed on the clip grid"):
-        _resolved(sensors=sensors)
-
-
-@pytest.mark.parametrize(
-    ("sampling", "unused_bound"),
-    [("nearest_neighbor", "max_gap_ms"), ("interpolate", "max_delta_ms")],
-)
-def test_a_bound_belonging_to_the_other_policy_is_refused(sampling: str, unused_bound: str) -> None:
-    """Each bound applies to one policy, and a config must not state a tolerance the run ignores."""
-    with pytest.raises(ValidationError, match=f"{unused_bound} applies to"):
-        _resolved(
-            sensors={
-                "front": {"sensor_type": "camera", "uri_pattern": "front.mp4"},
-                "gps": {"sensor_type": "gps", "uri_pattern": "gps.mcap", "sampling": sampling, unused_bound: 900},
-            }
-        )
-
-
-@pytest.mark.parametrize("bound", ["max_delta_ms", "max_gap_ms"])
-@pytest.mark.parametrize("value", [float("inf"), float("nan")])
-def test_a_non_finite_bound_is_refused(bound: str, value: float) -> None:
-    """Rounding a non-finite bound to nanoseconds raises OverflowError, not a config error."""
-    sampling = "nearest_neighbor" if bound == "max_delta_ms" else "interpolate"
-    with pytest.raises(ValidationError):
-        _resolved(
-            sensors={
-                "front": {"sensor_type": "camera", "uri_pattern": "front.mp4"},
-                "gps": {"sensor_type": "gps", "uri_pattern": "gps.mcap", "sampling": sampling, bound: value},
-            }
-        )
-
-
-def test_the_sampling_bounds_default_to_the_fix_interval() -> None:
-    """Unset bounds resolve to figures derived from a 1 Hz source, in policy units.
-
-    Both sit between the jitter a healthy 1 Hz receiver shows and the roughly
-    two-second gap a dropped fix leaves, so neither refuses data that is fine.
-    """
-    config = _resolved(
-        sensors={
-            "front": {"sensor_type": "camera", "uri_pattern": "front.mp4"},
-            "gps": {"sensor_type": "gps", "uri_pattern": "gps.mcap", "sampling": "nearest_neighbor"},
-        }
-    )
-
-    gps = config.sensors["gps"]
-    assert gps.max_delta_ms is None
-    assert gps.max_delta_ns == 750_000_000
-    assert gps.max_gap_ns == 1_500_000_000

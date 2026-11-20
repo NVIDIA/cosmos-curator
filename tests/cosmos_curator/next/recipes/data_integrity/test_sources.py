@@ -28,12 +28,6 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from cosmos_curator.core.sensors.data.mp4 import Mp4FrameIndex, Mp4Metadata
-from cosmos_curator.core.sensors.data_integrity.instruments import NAME_ORDERING
-from cosmos_curator.core.sensors.data_integrity.results import CheckResult, CheckStatus
-from cosmos_curator.core.sensors.mp4.box_locate import get_moov_auto
-from cosmos_curator.core.sensors.mp4.moov import parse_video_track
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.next.recipes.data_integrity.cli_support import cancellable_reader
 from cosmos_curator.next.recipes.data_integrity.session_runner import is_infrastructure_error
 from cosmos_curator.next.recipes.data_integrity.sources import (
@@ -41,6 +35,12 @@ from cosmos_curator.next.recipes.data_integrity.sources import (
     open_source,
     run_checks,
 )
+from cosmos_curator.sensors.containers.mp4.box_locate import get_moov_auto
+from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex, Mp4Metadata
+from cosmos_curator.sensors.containers.mp4.moov import parse_video_track
+from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.sensors.data_integrity.instruments import NAME_ORDERING
+from cosmos_curator.sensors.data_integrity.results import CheckResult, CheckStatus
 
 
 def _open_local(path: pathlib.Path, wrapper: object = None) -> None:
@@ -597,6 +597,67 @@ def test_a_local_video_is_sized_without_being_read(tmp_path: pathlib.Path) -> No
     clip.write_bytes(b"0123456789")
 
     assert observed_size_bytes(str(clip)) == 10
+
+
+@pytest.mark.parametrize("field", ["pts_ns", "edited_pts_ns"])
+@pytest.mark.parametrize("indexed", [False, True])
+def test_camera_timing_never_constructs_a_video_decoder(
+    tmp_path: pathlib.Path,
+    h264_video: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    indexed: bool,  # noqa: FBT001
+) -> None:
+    """Both media fallback and manifest access measure B-frame timing without a decoder."""
+    clip = tmp_path / "front.mp4"
+    video_bytes = h264_video(frames=30, bframes=2)
+    clip.write_bytes(video_bytes)
+
+    def unexpected_decoder(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("timestamp-only checks constructed a video decoder")
+
+    monkeypatch.setattr("cosmos_curator.sensors.decoders.cpu_video.CpuVideoDecoder", unexpected_decoder)
+    monkeypatch.setattr("cosmos_curator.core.sensors.utils.video.CpuVideoDecoder", unexpected_decoder)
+    _, info, _ = run_checks(
+        str(clip),
+        expected_hz=None,
+        batch_size=7,
+        alignment_fields=(field,),
+        index_lookup=_StubLookup(str(clip), video_bytes) if indexed else None,  # type: ignore[arg-type]
+    )
+    assert info.num_samples == len(_index_for(video_bytes)[0])
+    assert info.timestamp_source is TimestampSource.CONTAINER_PTS
+
+
+def test_index_count_mismatch_falls_back_to_media(tmp_path: pathlib.Path, h264_video: Callable[..., bytes]) -> None:
+    """An unusable manifest row still falls back to the explicitly allowed container clock."""
+    clip = tmp_path / "front.mp4"
+    video_bytes = h264_video(frames=30)
+    clip.write_bytes(video_bytes)
+    lookup = _StubLookup(str(clip), video_bytes)
+    index, metadata = lookup._record
+    lookup._record = (index, attrs.evolve(metadata, frame_count=31))
+
+    _, info, _ = run_checks(
+        str(clip),
+        expected_hz=None,
+        alignment_fields=("edited_pts_ns",),
+        index_lookup=lookup,  # type: ignore[arg-type]
+    )
+    assert info.num_samples == 30
+
+
+def test_invalid_indexed_pts_is_rejected_before_measurement(
+    tmp_path: pathlib.Path, h264_video: Callable[..., bytes]
+) -> None:
+    """Promoting index access preserves the camera reader's timestamp dtype validation."""
+    clip = tmp_path / "front.mp4"
+    lookup = _StubLookup(str(clip), h264_video(frames=30))
+    index, metadata = lookup._record
+    lookup._record = (attrs.evolve(index, pts_ns=index.pts_ns.astype(np.float64)), metadata)
+
+    with pytest.raises(ValueError, match=r"timestamps_ns.*int64"):
+        run_checks(str(clip), expected_hz=None, alignment_fields=("pts_ns",), index_lookup=lookup)  # type: ignore[arg-type]
 
 
 def test_a_video_that_cannot_be_sized_reports_nothing_rather_than_raising(tmp_path: pathlib.Path) -> None:

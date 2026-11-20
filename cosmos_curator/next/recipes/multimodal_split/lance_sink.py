@@ -16,17 +16,18 @@
 """Canonical episode-table validation for downstream recipes."""
 
 import lance
+import pyarrow as pa
 
 from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from cosmos_curator.next.utils import lance_fragment_recovery
 from cosmos_curator.next.utils.lance_utils import LANCE_DATA_STORAGE_VERSION
 
 
-def validate_episode_table(dataset: lance.LanceDataset, *, uri: str) -> None:
+def validate_episode_table(dataset: lance.LanceDataset, *, uri: str, schema: pa.Schema = EPISODE_SCHEMA) -> None:
     """Require the episode base schema while allowing nullable enrichments."""
     lance_fragment_recovery.validate_table(
         dataset,
         uri=uri,
-        schema=EPISODE_SCHEMA,
+        schema=schema,
         data_storage_version=LANCE_DATA_STORAGE_VERSION,
     )

@@ -35,7 +35,6 @@ from pathlib import Path
 
 from loguru import logger
 
-from cosmos_curator.core.sensors.data_integrity import identity
 from cosmos_curator.core.utils.storage.azure_client import is_azure_path
 from cosmos_curator.core.utils.storage.s3_client import S3Prefix, is_s3path
 from cosmos_curator.core.utils.storage.storage_utils import list_child_directories
@@ -45,6 +44,7 @@ from cosmos_curator.next.recipes.data_integrity.config import (
     DataIntegrityExecutionConfig,
     DataIntegrityInputConfig,
 )
+from cosmos_curator.sensors.data_integrity import identity
 
 
 def _join(root: str, child: str) -> str:

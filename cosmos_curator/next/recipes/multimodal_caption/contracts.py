@@ -12,7 +12,6 @@ from typing import Any, Final, cast
 
 import pyarrow as pa
 
-from cosmos_curator.core.sensors.types.types import TimestampSource
 from cosmos_curator.models.registry import RegisteredModel, resolve_registered_model
 from cosmos_curator.next.recipes.multimodal_caption.config import EGO_PROMPT_SENTINEL, ContextVariant, ModelVariant
 from cosmos_curator.next.recipes.multimodal_caption.ego_context import (
@@ -23,8 +22,7 @@ from cosmos_curator.next.recipes.multimodal_caption.ego_context import (
     build_ego_trajectory_absolute_poses_with_relative_motion,
     build_ego_trajectory_summary,
 )
-from cosmos_curator.next.recipes.multimodal_split.identities import MEDIA_CONTRACT_VERSION
-from cosmos_curator.next.recipes.multimodal_split.records import RECORD_SCHEMA_VERSION
+from cosmos_curator.next.recipes.multimodal_split.aligned_records import MEDIA_CONTRACT_VERSION, RECORD_SCHEMA_VERSION
 from cosmos_curator.next.recipes.result_keys import is_valid_result_key
 from cosmos_curator.next.recipes.video_caption.contracts import (
     DEFAULT_PROMPT,
@@ -34,6 +32,7 @@ from cosmos_curator.next.recipes.video_caption.contracts import (
     resolved_sampling_params,
 )
 from cosmos_curator.next.utils.identity import canonical_digest
+from cosmos_curator.sensors.contracts import TimestampSource
 
 CAPTION_SCHEMA_VERSION: Final = 1
 RESULT_VERSION: Final = 1

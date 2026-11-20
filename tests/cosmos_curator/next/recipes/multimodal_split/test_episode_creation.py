@@ -27,13 +27,11 @@ import pyarrow as pa
 import pytest
 import ray
 
-from cosmos_curator.core.sensors.utils import video
-from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split import pipeline, processing
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
-from cosmos_curator.next.recipes.multimodal_split.grids import sampling_grid_ns
 from cosmos_curator.next.recipes.multimodal_split.plan import PLANNING_RESULT_SCHEMA, group_episode_plans, span_planner
 from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
+from cosmos_curator.sensors.containers.mp4.container import Mp4PacketProducer
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import read_index_rows, write_index_rows
 
 from .conftest import (
@@ -65,7 +63,7 @@ def test_plans_have_one_interval_and_all_sensors_without_full_timelines(
         assert [sensor["sensor_key"] for sensor in row["sources"]] == ["front", "ego"]
         assert all("timeline_ns" not in sensor for sensor in row["sources"])
         camera = row["sources"][0]
-        assert camera["mp4_index_uri"] == config.input.mp4_index_uri
+        assert camera["source_index_uri"] == config.input.mp4_index_uri
         assert len(camera["timeline_sha256"]) == 64
 
 
@@ -79,7 +77,7 @@ def test_episode_creation_matches_session_sensor_processing(
     *,
     grouped: bool,
 ) -> None:
-    """Frame repetition, indexed clocks, GPS alignment and MCAP brackets agree byte for byte."""
+    """Independent and grouped processing preserve source windows byte for byte."""
     session = make_session(tmp_path / "sessions", "one", fps=10, frames=30)
     make_session(session.parent, session.name, uri_pattern="camera/left.mp4", frames=90)
     make_ego_mcap(session, rate_hz=100, count=301)
@@ -87,11 +85,9 @@ def test_episode_creation_matches_session_sensor_processing(
     baseline_config = make_config(
         session.parent,
         tmp_path / "baseline",
-        max_delta_s=0.1,
         cameras={"front": "camera/front.mp4", "left": "camera/left.mp4"},
         mcap_sensors={"ego": "ego/egotrajectory.mcap"},
         gps_sensors={"gps": "gps/gps.mcap"},
-        sampling="interpolate",
     )
     item = {"source_session_id": session.name, "session_uri": str(session)}
     baseline = {}
@@ -129,14 +125,12 @@ def test_episode_creation_matches_session_sensor_processing(
             if key in ("front", "left"):
                 assert selected_source_timestamps(media) == selected_source_timestamps(expected)
                 record = output_index_record(media)
-                assert (
-                    record["alignment_timestamps_ns"]
-                    == sampling_grid_ns(
-                        Span(start_ns=result["start_ns"], end_ns=result["exclusive_end_ns"]), config
-                    ).tolist()
-                )
-        manifest = json.loads((Path(result["camera_media"][0]["media_location"]).parent / "clip.json").read_text())
-        assert manifest["camera_alignment_fields"] == {"front": "eof_ns", "left": "eof_ns"}
+                assert len(record["source_frame_ids"]) == len(set(record["source_frame_ids"]))
+        manifest = json.loads((Path(result["camera_media"][0]["media_location"]).parents[1] / "clip.json").read_text())
+        assert manifest["time_axes"] == {
+            key: {"field": "eof_ns" if key in ("front", "left") else "sensor_timestamp_ns", "clock": "sensor_clock"}
+            for key in ("front", "left", "ego", "gps")
+        }
 
 
 def test_later_episode_seeks_to_its_preceding_keyframe(
@@ -150,13 +144,13 @@ def test_later_episode_seeks_to_its_preceding_keyframe(
     config = make_config(session.parent, tmp_path / "clips")
     plans = span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config)
     starts = []
-    real_packets = video.iter_indexed_video_packets
+    real_packets = Mp4PacketProducer._packets
 
     def record_packets(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 -- transparent decoder spy
-        starts.append(int(args[1].offset[kwargs["start_decode_index"]]))
+        starts.append(int(args[0].index.video.frame_index.offset[args[1]]))
         return real_packets(*args, **kwargs)
 
-    monkeypatch.setattr(video, "iter_indexed_video_packets", record_packets)
+    monkeypatch.setattr(Mp4PacketProducer, "_packets", record_packets)
     result = LocalPipeline(config=config)(
         group_episode_plans(pa.Table.from_pylist(plans[-1:], schema=PLANNING_RESULT_SCHEMA))
     ).to_pylist()[0]

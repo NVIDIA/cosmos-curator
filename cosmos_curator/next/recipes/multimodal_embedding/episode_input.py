@@ -21,13 +21,13 @@ import lance
 import pyarrow as pa
 from lance.fragment import LanceFragment
 
-from cosmos_curator.next.recipes.multimodal_split.identities import MEDIA_CONTRACT_VERSION
-from cosmos_curator.next.recipes.multimodal_split.lance_sink import validate_episode_table
-from cosmos_curator.next.recipes.multimodal_split.records import (
+from cosmos_curator.next.recipes.multimodal_split.aligned_records import (
     EPISODE_SCHEMA,
+    MEDIA_CONTRACT_VERSION,
     RECORD_SCHEMA_VERSION,
-    resolve_camera_media,
 )
+from cosmos_curator.next.recipes.multimodal_split.lance_sink import validate_episode_table
+from cosmos_curator.next.recipes.multimodal_split.records import resolve_camera_media
 from cosmos_curator.next.utils.identity import canonical_digest
 
 _ROW_ADDRESS_FRAGMENT_SHIFT = 32
@@ -93,8 +93,8 @@ def validate_episode_cameras(  # noqa: C901 -- one scan checks identity, camera 
     additional camera would be missing from that first episode, so heterogeneous
     sets can be rejected without another discovery or validation scan.
     """
-    validate_episode_table(dataset, uri=uri)
     _validate_episode_identity(dataset, uri=uri)
+    validate_episode_table(dataset, uri=uri, schema=EPISODE_SCHEMA)
     media_locations: dict[str, str | None] = dict.fromkeys(sorted(selection)) if selection != "all" else {}
     first_episode_id: str | None = None
     for batch in dataset.scanner(columns=list(EPISODE_SOURCE_COLUMNS)).to_batches():
@@ -183,7 +183,8 @@ def _validate_episode_identity(dataset: lance.LanceDataset, *, uri: str) -> None
     if row_count and observed_versions != expected_versions:
         msg = (
             f"Canonical episode contract versions in {uri} must be "
-            f"record_schema_version={RECORD_SCHEMA_VERSION} and media_contract_version={MEDIA_CONTRACT_VERSION}"
+            f"record_schema_version={RECORD_SCHEMA_VERSION} and media_contract_version={MEDIA_CONTRACT_VERSION}; "
+            "source-preserving windows require indexed-time support before captioning or embedding"
         )
         raise ValueError(msg)
 

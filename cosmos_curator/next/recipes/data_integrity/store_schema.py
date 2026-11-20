@@ -52,7 +52,7 @@ metric can legitimately produce.
 
 import pyarrow as pa  # type: ignore[import-untyped]
 
-from cosmos_curator.core.sensors.data_integrity.instruments import (
+from cosmos_curator.sensors.data_integrity.instruments import (
     INSTRUMENTS,
     SESSION_INSTRUMENTS,
     FieldKind,
@@ -289,7 +289,7 @@ SESSION_SCHEMA: pa.Schema = pa.schema(
         # (or FAIL) until a later run measures it through.
         pa.field("num_unreachable", pa.int64(), nullable=False),
         # Which clock this session's streams were measured on, rolled up by
-        # :func:`~cosmos_curator.core.sensors.data_integrity.results.session_timestamp_source`:
+        # :func:`~cosmos_curator.sensors.data_integrity.results.session_timestamp_source`:
         # ``sensor`` only when every contributing stream had one, else ``container_pts``
         # or ``mixed``. Null means no stream contributed bounds -- an unlisted or empty
         # session has no clock rather than a bad one. This is what makes a never-ran

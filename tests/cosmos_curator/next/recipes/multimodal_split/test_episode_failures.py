@@ -16,8 +16,34 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 from cosmos_curator.next.recipes.multimodal_split import output_index, pipeline, processing, split, storage
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.plan import PLANNING_RESULT_SCHEMA, group_episode_plans, span_planner
+from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import read_index_rows, write_index_rows
 
-from .conftest import LocalPipeline
+from .conftest import LocalPipeline, input_manifest_uri
+
+
+def test_empty_camera_interval_fails_only_its_episode(
+    tmp_path: Path,
+    make_session: Callable[..., Path],
+    make_config: Callable[..., ResolvedMultimodalSplitConfig],
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """A camera gap cannot borrow neighboring frames or abort valid sibling episodes."""
+    root = tmp_path / "input"
+    session = make_session(root, "session", frames=90)
+    rows = read_index_rows(str(input_manifest_uri(root)))
+    frames = rows[0]["frames"]
+    start = frames[0]["eof_ns"]
+    for frame in frames[30:60]:
+        frame["eof_ns"] = start + 2_000_000_000
+    write_index_rows(rows, str(input_manifest_uri(root)))
+    config = make_config(root, tmp_path / "output")
+    plans = span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config)
+    result = LocalPipeline(config=config)(
+        group_episode_plans(pa.Table.from_pylist(plans, schema=PLANNING_RESULT_SCHEMA))
+    )
+    assert result["assembly_status"].to_pylist() == ["complete", "dropped", "complete"]
+    assert "Camera has no frames in the episode interval" in result["failures_json"][1].as_py()
+    assert "Failed session" in capfd.readouterr().err
 
 
 @pytest.fixture
@@ -112,29 +138,34 @@ def test_permanent_upload_errors_are_not_retried(
     assert "Failed session" not in capfd.readouterr().err
 
 
-def test_lost_camera_commit_response_reuses_the_receipt_without_reencoding(
+def test_lost_index_upload_response_reuses_encoded_media(
     episode_plans: tuple[ResolvedMultimodalSplitConfig, list[dict[str, Any]]],
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """An ambiguous successful write is resolved using the committed camera receipt."""
+    """Retry a lost index-upload response without re-encoding."""
     config, plans = episode_plans
-    original = output_index.lance.LanceDataset.commit
+    original = output_index.write_if_absent
+    lost = False
     encoder = Mock(wraps=processing.encode_frames_to_path)
 
-    def lose_response(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401 -- inject a lost commit response
-        original(*args, **kwargs)
-        message = "commit response lost"
-        raise OSError(message)
+    def lose_response(location: str, *args: Any, **kwargs: Any) -> bool:  # noqa: ANN401 -- publication boundary
+        nonlocal lost
+        created = original(location, *args, **kwargs)
+        if location.endswith(".arrow") and not lost:
+            lost = True
+            raise EndpointConnectionError(endpoint_url="https://lost-response.example")
+        return created
 
-    monkeypatch.setattr(output_index.lance.LanceDataset, "commit", lose_response)
+    monkeypatch.setattr(output_index, "write_if_absent", lose_response)
     monkeypatch.setattr(processing, "encode_frames_to_path", encoder)
     result = LocalPipeline(config=config)(
         group_episode_plans(pa.Table.from_pylist(plans[:1], schema=PLANNING_RESULT_SCHEMA))
     )
     assert result["assembly_status"].to_pylist() == ["complete"]
     encoder.assert_called_once()
-    assert "Failed session" not in capfd.readouterr().err
+    assert lost
+    assert "Storage operation failed" in capfd.readouterr().err
 
 
 def test_failed_camera_retains_the_other_cameras_artifact_and_accounting(

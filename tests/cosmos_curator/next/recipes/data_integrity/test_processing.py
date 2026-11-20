@@ -27,8 +27,6 @@ import pyarrow as pa
 import pytest
 from loguru import logger
 
-from cosmos_curator.core.sensors.data_integrity.instruments import INSTRUMENTS, NAME_ORDERING, SESSION_INSTRUMENTS
-from cosmos_curator.core.sensors.data_integrity.results import CheckStatus, StreamResult
 from cosmos_curator.next.recipes.data_integrity import processing, store, store_schema
 from cosmos_curator.next.recipes.data_integrity.config import GpsConfig, ResolvedDataIntegrityConfig
 from cosmos_curator.next.recipes.mp4_index import processing as mp4_index_processing
@@ -36,6 +34,8 @@ from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import CONTAINER_KIND_NONFRAGMENTED, make_video_id
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from cosmos_curator.next.utils.uris import normalize_location
+from cosmos_curator.sensors.data_integrity.instruments import INSTRUMENTS, NAME_ORDERING, SESSION_INSTRUMENTS
+from cosmos_curator.sensors.data_integrity.results import CheckStatus, StreamResult
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import read_index_rows, write_index_rows
 
 RUN_ID = "0" * 32

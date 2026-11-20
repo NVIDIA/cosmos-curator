@@ -19,8 +19,7 @@ SENSOR_OUTCOME_SCHEMA = pa.schema(
         pa.field("source_session_location", pa.large_string()),
         pa.field("start_ns", pa.int64()),
         pa.field("exclusive_end_ns", pa.int64()),
-        pa.field("sampling_fps", pa.int32()),
-        pa.field("expected_row_count", pa.int64()),
+        pa.field("timestamp_clock", pa.string()),
         pa.field("timestamp_source", pa.string()),
         pa.field("split_contract_digest", pa.string()),
         pa.field(
@@ -34,10 +33,14 @@ SENSOR_OUTCOME_SCHEMA = pa.schema(
         pa.field("sensor_key", pa.string()),
         pa.field("sensor_type", pa.string(), nullable=False),
         pa.field("source_media_location", pa.large_string()),
+        pa.field("source_index_uri", pa.large_string()),
+        pa.field("timestamp_field", pa.string()),
+        pa.field("source_channel_id", pa.int64()),
+        pa.field("channel_id", pa.int64()),
         pa.field("media_location", pa.large_string()),
         pa.field("media_size_bytes", pa.int64()),
         pa.field("media_sha256", pa.string()),
-        pa.field("mp4_index_uri", pa.large_string()),
+        pa.field("index_uri", pa.large_string()),
         pa.field("index_sha256", pa.string()),
     ]
 )

@@ -83,7 +83,6 @@ def test_no_setting_changes_the_clip_id(
     for field, value in (
         ("video_bitrate", "8M"),
         ("gop_size", 30),
-        ("max_delta_s", 0.02),
         ("memory_gb", 8.0),
         ("creator_num_cpus", 0.5),
         ("read_buffer_bytes", 1 << 20),
@@ -157,19 +156,17 @@ def test_episode_and_materialization_digest_fixtures(
 
     assert source_id == "e0f6ba3e1fd54cf7adc3e4491d1caca4e5337e9f86cbc2c5f0bf0175abd081d5"
     assert episode_id == "7bc8dd600c888cd42eb331f95b841438d9cc2db59e5468609956e61543d3c490"
-    assert split_clip_id == "48e86ff395e9ab835c288f44c178dfccbb5d314835f2be724a73ee9d45b3d052"
+    assert split_clip_id == "925b920b185266f14f5e764fc48b593183d963185a897fef24ceabca3c3dd187"
     # The manifest participates in the contract, so pin its location independently of tmp_path.
-    assert split_digest == "088545bcbc0d9626eaac2d4c1b807df4a04aa4ffc97fa66c9f6bc2c77f7b4dc5"
+    assert split_digest == "8d7b553d3f0bce683ee4bb55031b0a01fde6b9de865728dffa59245e7feeb34e"
     assert (
         make_materialization_digest(
             episode_id=episode_id,
             split_clip_id=split_clip_id,
             split_contract_digest=split_digest,
-            sampling_fps=30,
-            row_count=30,
             camera_media=camera_media,
         )
-        == "85340076e956e4ea805b620181f8fcffe52e813fadbf30b566bc6a816dd52565"
+        == "3ba7c90bd79043df04ea081c1da0c32bc89c4fd8ccc26c4d03e1dcb933693a4b"
     )
 
 
@@ -186,14 +183,14 @@ def test_split_contract_includes_rendering_but_excludes_execution(
     assert make_split_contract_digest(execution) == make_split_contract_digest(baseline)
 
 
-def test_camera_alignment_preferences_and_their_order_change_the_split_contract(
+def test_camera_time_axis_changes_the_split_contract(
     tmp_path: Path,
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
 ) -> None:
     """Changing clock preferences must not reconcile against the previous policy's output."""
     configs = [
-        make_config(tmp_path / "input", tmp_path / "output", camera_alignment_fields={"front": fields})
-        for fields in (["eof_ns"], ["eof_ns", "edited_pts_ns"], ["edited_pts_ns", "eof_ns"])
+        make_config(tmp_path / "input", tmp_path / "output", camera_time_fields={"front": field})
+        for field in ("eof_ns", "sof_ns", "edited_pts_ns")
     ]
 
     assert len({make_split_contract_digest(config) for config in configs}) == 3
@@ -234,7 +231,7 @@ def test_duration_s_is_inert_in_whole_session_mode(
 
 
 def _sensor(key: str, marker: str) -> dict[str, object]:
-    return {"sensor_key": key, "sensor_type": "egotrajectory", "media_sha256": marker * 64}
+    return {"sensor_key": key, "sensor_type": "egotrajectory", "media_sha256": marker * 64, "index_sha256": marker * 64}
 
 
 def test_a_trajectory_changes_the_materialization_digest() -> None:
@@ -255,8 +252,6 @@ def test_a_trajectory_changes_the_materialization_digest() -> None:
         "episode_id": "episode",
         "split_clip_id": "clip",
         "split_contract_digest": "contract",
-        "sampling_fps": 30,
-        "row_count": 30,
         "camera_media": camera_media,
     }
 
@@ -265,7 +260,10 @@ def test_a_trajectory_changes_the_materialization_digest() -> None:
     other_bytes = make_materialization_digest(**common, sensor_media=[_sensor("ego", "5")])
     other_key = make_materialization_digest(**common, sensor_media=[_sensor("imu", "4")])
 
-    assert len({without, with_ego, other_bytes, other_key}) == 4
+    other_index = make_materialization_digest(
+        **common, sensor_media=[{**_sensor("ego", "4"), "index_sha256": "6" * 64}]
+    )
+    assert len({without, with_ego, other_bytes, other_key, other_index}) == 5
 
 
 def test_the_split_contract_digest_binds_every_mcap_sensor_and_its_topic(
@@ -289,76 +287,3 @@ def test_the_split_contract_digest_binds_every_mcap_sensor_and_its_topic(
     digests = {make_split_contract_digest(config) for config in (camera_only, with_ego, other_topic, other_key)}
 
     assert len(digests) == 4
-
-
-def test_the_sampling_policy_changes_the_split_contract(
-    tmp_path: Path,
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-) -> None:
-    """The same span under each policy is different bytes, so it is a different contract.
-
-    Neither the episode id, which is geometry, nor the sensor set distinguishes
-    them. Without this a rerun that switched policy would find every episode
-    already canonical and never recut one.
-    """
-    cameras = {"front": "front.mp4"}
-    gps = {"gps": "gps.mcap"}
-
-    # Equal bounds, so only the policy differs. Under the defaults the bounds
-    # differ too, and the digest would move on the bound alone while the policy
-    # itself went unrecorded.
-    nearest = make_config(
-        tmp_path / "in",
-        tmp_path / "out",
-        cameras=cameras,
-        gps_sensors=gps,
-        sampling="nearest_neighbor",
-        max_delta_ms=750,
-    )
-    interpolate = make_config(
-        tmp_path / "in",
-        tmp_path / "out",
-        cameras=cameras,
-        gps_sensors=gps,
-        sampling="interpolate",
-        max_gap_ms=750,
-    )
-
-    assert nearest.sensors["gps"].sampling_bound_ns == interpolate.sensors["gps"].sampling_bound_ns
-    assert make_split_contract_digest(nearest) != make_split_contract_digest(interpolate)
-
-
-def test_the_sampling_bound_changes_the_split_contract(
-    tmp_path: Path,
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-) -> None:
-    """The bound decides which clips exist, by refusing the ones it will not serve."""
-    cameras = {"front": "front.mp4"}
-    gps = {"gps": "gps.mcap"}
-
-    default = make_config(tmp_path / "in", tmp_path / "out", cameras=cameras, gps_sensors=gps, sampling="interpolate")
-    widened = make_config(
-        tmp_path / "in", tmp_path / "out", cameras=cameras, gps_sensors=gps, sampling="interpolate", max_gap_ms=2000
-    )
-
-    assert make_split_contract_digest(default) != make_split_contract_digest(widened)
-
-
-def test_the_unused_bound_does_not_change_the_split_contract(
-    tmp_path: Path,
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-) -> None:
-    """Only the bound the policy consults is part of the identity.
-
-    A copied sensor consults neither, so its clips must digest alike however the
-    defaults move. Carrying both would let a setting that changes nothing about
-    the output change what the output is called.
-    """
-    cameras = {"front": "front.mp4"}
-    ego = {"ego": "ego.mcap"}
-
-    first = make_config(tmp_path / "in", tmp_path / "out", cameras=cameras, mcap_sensors=ego)
-    second = make_config(tmp_path / "in", tmp_path / "out", cameras=cameras, mcap_sensors=ego)
-
-    assert make_split_contract_digest(first) == make_split_contract_digest(second)
-    assert first.sensors["ego"].sampling_bound_ns is None

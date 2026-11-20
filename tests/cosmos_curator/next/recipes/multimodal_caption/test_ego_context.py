@@ -16,9 +16,6 @@ from foxglove_schemas_protobuf.PoseInFrame_pb2 import PoseInFrame
 from google.protobuf import descriptor_pb2
 from google.protobuf.descriptor import FileDescriptor
 
-from cosmos_curator.core.sensors.data.egotrajectory_data import EgoTrajectory
-from cosmos_curator.core.sensors.exceptions import AlignmentError, AlignmentFailureReason
-from cosmos_curator.core.sensors.sensors.ego_trajectory_sensor import EgoTrajectorySensor
 from cosmos_curator.next.legacy.caption_fragment_recovery.bindings import (
     CaptionPublicationBindings,
     CaptionResultBindings,
@@ -54,6 +51,8 @@ from cosmos_curator.next.recipes.video_caption.inference import (
     fetch_media_batch,
 )
 from cosmos_curator.next.utils.media_reader import MediaSystemicError
+from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
+from cosmos_curator.sensors.exceptions import AlignmentError, AlignmentFailureReason
 from tests.cosmos_curator.core.sensors.test_utils import McapSample, write_protobuf_mcap
 
 _SCHEMA_NAME = "foxglove.PoseInFrame"
@@ -262,13 +261,13 @@ def test_context_bytes_pin_summary_grid_halo_and_digest(tmp_path: Path) -> None:
     """Production mapping with divergent clocks pins alignment, provenance, and payload bytes."""
     mapping = pipeline._load_ego_mapping()
     payload = _mcap(tmp_path, [(90, 900, 9.0), (140, 1_400, 14.0), (200, 2_000, 20.0), (260, 2_600, 26.0)])
-    decoded = EgoTrajectorySensor(
+    decoded = ego_context._read_ego_trajectory(
         payload,
         topic=_TOPIC,
         schema_name=_SCHEMA_NAME,
         protobuf_mapping=mapping,
         frame=_FRAME,
-    ).read_all()
+    )
     assert decoded.align_timestamps_ns.tolist() == [90, 140, 200, 260]
     assert decoded.sensor_timestamps_ns.tolist() == [900, 1_400, 2_000, 2_600]
     context_bytes, digest = build_ego_trajectory_absolute_poses(
@@ -326,30 +325,86 @@ def test_context_bytes_pin_summary_grid_halo_and_digest(tmp_path: Path) -> None:
     assert summary_digest == "fd72ee8606ad1c536e45aab0db825ff1b8408488319a2b2de0ad2a1920ea1c19"
 
 
-def test_context_rejects_invalid_pose_and_maximum_delta(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """V1 rejects incompatible validity and unsupported grid requests."""
-    invalid = EgoTrajectory(
-        align_timestamps_ns=np.array([90, 100], dtype=np.int64),
-        sensor_timestamps_ns=np.array([90, 100], dtype=np.int64),
-        positions_m=np.zeros((2, 3), dtype=np.float64),
-        orientations_xyzw=np.array([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]], dtype=np.float64),
-        pose_valid=np.array([False, True], dtype=np.bool_),
-        frame=_FRAME,
+@pytest.mark.parametrize(
+    "builder",
+    [
+        build_ego_trajectory_absolute_poses,
+        build_ego_trajectory_summary,
+        build_ego_trajectory_absolute_poses_with_relative_motion,
+    ],
+)
+def test_context_bytes_and_digest_preserve_log_time_order(tmp_path: Path, builder: EgoContextBuilder) -> None:
+    """Reordering the recorded messages preserves every context variant's canonical result."""
+    samples = [(90, 900, 9.0), (140, 1_400, 14.0), (190, 1_900, 20.0)]
+    ordered = _mcap(tmp_path, samples)
+    shuffled = _mcap(tmp_path, [samples[2], samples[0], samples[1]])
+    kwargs = {
+        "episode_start_ns": 100,
+        "exclusive_end_ns": 250,
+        "topic": _TOPIC,
+        "schema_name": _SCHEMA_NAME,
+        "protobuf_mapping": _MAPPING,
+        "frame": _FRAME,
+        "policy": EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=60),
+    }
+    assert builder(shuffled, **kwargs) == builder(ordered, **kwargs)
+
+
+@pytest.mark.parametrize("bad_schema", [False, True])
+def test_empty_topic_still_validates_its_embedded_descriptor(tmp_path: Path, bad_schema: bool) -> None:  # noqa: FBT001
+    """An empty topic with an invalid descriptor must fail decoding, rather than qualify as empty data."""
+    path = tmp_path / "empty.mcap"
+    write_protobuf_mcap(
+        path, [], topic=_TOPIC, schema_name=_SCHEMA_NAME, schema_data=b"invalid" if bad_schema else _descriptor_set()
     )
-    monkeypatch.setattr(ego_context.EgoTrajectorySensor, "read_all", lambda _self: invalid)
-    with pytest.raises(ValueError, match="pose_valid=true"):
+    if bad_schema:
+        with pytest.raises(ValueError, match="invalid protobuf schema"):
+            ego_context._read_ego_trajectory(
+                path.read_bytes(), topic=_TOPIC, schema_name=_SCHEMA_NAME, protobuf_mapping=_MAPPING, frame=_FRAME
+            )
+    else:
+        decoded = ego_context._read_ego_trajectory(
+            path.read_bytes(), topic=_TOPIC, schema_name=_SCHEMA_NAME, protobuf_mapping=_MAPPING, frame=_FRAME
+        )
+        assert decoded.align_timestamps_ns.size == 0
+
+
+@pytest.mark.parametrize(("topic", "schema_name"), [("/missing", _SCHEMA_NAME), (_TOPIC, "wrong.Pose")])
+def test_context_rejects_missing_topic_or_unexpected_schema(tmp_path: Path, topic: str, schema_name: str) -> None:
+    """Decoding keeps the caller's exact topic and schema requirement and sanitizes failures."""
+    with pytest.raises(ValueError, match=r"^Failed to decode Ego trajectory \(ValueError\)$"):
         build_ego_trajectory_absolute_poses(
-            b"unused",
+            _mcap(tmp_path, [(100, 1_000, 1.0)]),
             episode_start_ns=100,
             exclusive_end_ns=200,
-            topic=_TOPIC,
-            schema_name=_SCHEMA_NAME,
+            topic=topic,
+            schema_name=schema_name,
             protobuf_mapping=_MAPPING,
             frame=_FRAME,
             policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=60),
         )
 
-    monkeypatch.undo()
+
+def test_context_rejects_invalid_pose_and_maximum_delta(tmp_path: Path) -> None:
+    """V1 rejects incompatible validity and unsupported grid requests."""
+    mapping = {
+        "fields": {
+            **_MAPPING["fields"],
+            "pose_valid": {"from": "pose.position.x", "type": "bool", "valid_when": {"equals": 1.0}},
+        }
+    }
+    with pytest.raises(ValueError, match="pose_valid=true"):
+        build_ego_trajectory_absolute_poses(
+            _mcap(tmp_path, [(90, 900, 0.0), (140, 1_400, 1.0)]),
+            episode_start_ns=100,
+            exclusive_end_ns=200,
+            topic=_TOPIC,
+            schema_name=_SCHEMA_NAME,
+            protobuf_mapping=mapping,
+            frame=_FRAME,
+            policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=60),
+        )
+
     payload = _mcap(tmp_path, [(100, 1_000, 1.0)])
     with pytest.raises(AlignmentError, match="max_delta_ns=10 exceeded"):
         build_ego_trajectory_absolute_poses(
@@ -997,15 +1052,11 @@ def test_adapter_sanitizes_decoder_source_values(monkeypatch: pytest.MonkeyPatch
     """Durable decoder errors retain a stable category but omit source values."""
     private_source_value = "123456789"
 
-    class FailingEgoTrajectorySensor:
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            pass
+    def fail_decode(*_args: object, **_kwargs: object) -> EgoTrajectory:
+        msg = f"invalid embedded timestamp {private_source_value}"
+        raise ValueError(msg)
 
-        def read_all(self) -> EgoTrajectory:
-            msg = f"invalid embedded timestamp {private_source_value}"
-            raise ValueError(msg)
-
-    monkeypatch.setattr(ego_context, "EgoTrajectorySensor", FailingEgoTrajectorySensor)
+    monkeypatch.setattr(ego_context, "_read_ego_trajectory", fail_decode)
     monkeypatch.setattr(ego_context_adapter, "read_and_validate_media", lambda *_args, **_kwargs: b"unused")
 
     row = append_ego_context_batch(

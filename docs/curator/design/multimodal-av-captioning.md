@@ -1,5 +1,8 @@
 # Multimodal AV Captioning
 
+This document describes the aligned episode contract. For current episode creation and compatibility, see
+the [multimodal-split recipe](../../../cosmos_curator/next/recipes/multimodal_split/README.md).
+
 ## Summary
 
 `multimodal-caption` enriches the canonical `episodes.lance` table produced by
@@ -187,6 +190,10 @@ calculation. The embedded timestamp is not an alignment coordinate and is not se
 context version 1. Both timestamp roles and the parsed mapping digest are contract identity. All Ego contexts configure
 the sensor key, topic, and frame; only the absolute poses with relative motion context additionally requires the
 pose-convention declaration.
+
+The recipe composes `McapContainer` and `ProtobufDecoder` from `cosmos_curator.sensors`. It decodes the complete
+artifact, orders observations by MCAP `log_time`, and retains the mapped alignment timestamps when building the
+trajectory batch. Predecessor halo poses remain available for nearest selection and validity checks.
 
 Captioning relies on the producer contract that Ego MCAP `log_time` and the episode clock share a session-local domain.
 `timestamp_source: sensor` identifies the recorded sensor timestamps as the source of the camera timelines rather than

@@ -1,4 +1,9 @@
-# Multimodal AV: End-to-End Guide
+# Multimodal AV: aligned episode workflow
+
+This guide describes the earlier aligned episode workflow used by captioning and embedding. For current
+episode creation and compatibility, see the
+[multimodal-split recipe](../../../cosmos_curator/next/recipes/multimodal_split/README.md).
+Use an earlier aligned-split release for the split commands below.
 
 Turn recordings into episodes, then add captions and video embeddings. Run `multimodal-split` to publish one
 `episodes.lance` table, inspect its rows and media, then run `multimodal-caption` and `multimodal-embedding` on that table.
@@ -17,7 +22,7 @@ this format (record schema 3, media contract 6); previous sidecar-based episode 
 For downstream frame/timestamp reads:
 
 ```python
-from cosmos_curator.next.recipes.multimodal_split.output_index import open_episode_camera
+from cosmos_curator.next.recipes.multimodal_split.output_index import open_episode_camera  # aligned-split release
 
 with open_episode_camera(episode_row, "front_wide") as window:
     for alignment_ns, source_ns, pixels in window.frames():
@@ -26,7 +31,7 @@ with open_episode_camera(episode_row, "front_wide") as window:
 
 ## Prepare recordings and configs
 
-Start with [the split example](../../../examples/multimodal-multicamera-split.yaml). Its three-camera map is
+Start with [the split example](../../../examples/multimodal-multicamera-aligned-split.yaml). Its three-camera map is
 illustrative: **enumerate every camera in your own rig**, including cameras you will not caption or embed. Make every
 camera and the Ego source required so incomplete spans cannot become canonical rows. Adapt filenames and keys to your
 source layout, for example:

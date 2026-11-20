@@ -143,7 +143,7 @@ def test_cached_camera_still_rejects_changed_source_or_plan(
         camera["timeline_sha256"] = "0" * 64
         expected = "timestamps changed"
     else:
-        camera["mp4_index_uri"] += ".different"
+        camera["source_index_uri"] += ".different"
         expected = "different mp4-index manifest"
     with pytest.raises(ValueError, match=expected):
         actor(group_episode_plans(pa.Table.from_pylist([plan], schema=PLANNING_RESULT_SCHEMA)))

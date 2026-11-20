@@ -13,22 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Selecting which camera timestamp field a consumer of ``mp4-index`` records reads, shared across recipes.
-
-``multimodal-split`` and ``data-integrity`` both let a config name an ordered preference of
-camera timestamp fields and take the first one an indexed record fully populates. The
-vocabulary and that selection rule live here so the two recipes cannot drift apart. What
-each recipe does with the chosen timeline -- reject a non-increasing one, or measure it --
-stays with the recipe.
-"""
+"""Select complete camera timestamp fields from an ordered preference."""
 
 from collections.abc import Sequence
 from typing import Literal
 
 import numpy as np
 
-from cosmos_curator.core.sensors.data.mp4 import Mp4FrameIndex
-from cosmos_curator.core.sensors.types.types import VideoFrameAlignmentField
+from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex
 
 #: Camera timestamp fields a config may prefer. Sensor clocks (EOF/SOF/MOE) come from an
 #: index extension; container PTS is read from the index or the media. ``dts_ns`` is
@@ -40,9 +32,7 @@ CameraAlignmentField = Literal["eof_ns", "moe_ns", "sof_ns", "pts_ns", "edited_p
 INDEX_ONLY_ALIGNMENT_FIELDS: frozenset[str] = frozenset({"sof_ns", "moe_ns"})
 
 
-def first_complete_alignment_field(
-    index: Mp4FrameIndex, alignment_fields: Sequence[str]
-) -> VideoFrameAlignmentField | None:
+def first_complete_alignment_field(index: Mp4FrameIndex, alignment_fields: Sequence[str]) -> str | None:
     """Return the first field in *alignment_fields* that *index* populates for every frame.
 
     ``None`` when none is complete. A partly populated column is skipped rather than used,
@@ -53,5 +43,5 @@ def first_complete_alignment_field(
         timestamps = getattr(index, field)
         if timestamps is None or (isinstance(timestamps, np.ma.MaskedArray) and np.any(timestamps.mask)):
             continue
-        return VideoFrameAlignmentField(field)
+        return field
     return None

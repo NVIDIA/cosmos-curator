@@ -1,39 +1,47 @@
-schema_version: 1
+# Source observations in half-open intervals; time axes declare one common clock.
+schema_version: 2
 kind: multimodal-split
 input:
-  # Requires recorded EOF from a recorder-specific index extension; ordinary mp4-index leaves it null.
   mp4_index_uri: /data/mp4-index/manifest.lance
   input_path_prefix: /data/recordings
-# Illustrative rig: enumerate EVERY camera in your rig, not only caption selections.
-# Expected layout: <source-id>/recorder-*/<media-file>; EOF values come from the index.
+  mcap_index_uri: /data/mcap-index/manifest.lance
 sensors:
   front_wide:
     sensor_type: camera
     uri_pattern: '*/front.mp4'
     required: true
+    time_axis:
+      field: eof_ns
+      clock: sensor_clock
   left_fisheye:
     sensor_type: camera
     uri_pattern: '*/side.mp4'
     required: true
+    time_axis:
+      field: eof_ns
+      clock: sensor_clock
   rear_fisheye:
     sensor_type: camera
     uri_pattern: '*/rear.mp4'
     required: true
+    time_axis:
+      field: eof_ns
+      clock: sensor_clock
   ego_pose:
     sensor_type: egotrajectory
     uri_pattern: '*/egotrajectory.mcap'
     required: true
     topic: /egotrajectory
-# Writes episodes.lance and a one-row .mp4.index.lance manifest per generated camera MP4.
-# Output timing lives in the index; use a fresh path for previous sidecar-based datasets.
+    time_axis:
+      field: sensor_timestamp_ns
+      clock: sensor_clock
+# Clips preserve source-relative media/index paths; camera provenance stays in the Arrow index.
 output:
   path: /data/curated/full-rig
 clip:
   whole_session: false
   duration_s: 10.0
-  sampling_fps: 30
 video:
-  max_delta_s: 0.05
   encoder:
     video_encoder: libopenh264
     video_bitrate: 4M
