@@ -7,12 +7,9 @@ import json
 from functools import partial
 from typing import Any, cast
 
-import ray
 from loguru import logger
 from ray.data.context import ShuffleStrategy
 
-from cosmos_curator.core.utils import environment
-from cosmos_curator.next.core.ray_autoscaling import configure_download_actor_autoscaling
 from cosmos_curator.next.core.ray_runtime import (
     configure_ray_data_progress,
     configure_ray_data_stability,
@@ -21,11 +18,11 @@ from cosmos_curator.next.core.ray_runtime import (
 )
 from cosmos_curator.next.enrichment.contracts import EnrichmentBindings
 from cosmos_curator.next.enrichment.execution import ProcessingScope, run_enrichment
+from cosmos_curator.next.media.fetch import MediaFetch
 from cosmos_curator.next.recipes.video_transcode.bindings import resolve_bindings
-from cosmos_curator.next.recipes.video_transcode.config import ResolvedVideoTranscodeConfig
+from cosmos_curator.next.recipes.video_transcode.config import ExecutionConfig, ResolvedVideoTranscodeConfig
 from cosmos_curator.next.recipes.video_transcode.contracts import READ_COLUMNS
 from cosmos_curator.next.recipes.video_transcode.processing import (
-    SourceDownloader,
     group_source_spans,
     transcode_source,
     upload_clips,
@@ -43,6 +40,17 @@ def start_ray(bindings: EnrichmentBindings, config: ResolvedVideoTranscodeConfig
     configure_ray_data_stability(disable_high_memory_detector=True)
 
 
+def source_media_fetch(execution: ExecutionConfig) -> MediaFetch:
+    """Require the source size recorded by video-cut before encoding any of its spans."""
+    return MediaFetch(
+        uri_column="source_uri",
+        expected_size_column="source_size_bytes",
+        storage_profile=execution.storage_profile,
+        max_attempts=execution.storage_attempts,
+        concurrency=execution.media_concurrency,
+    )
+
+
 def transcode_spans(processing: ProcessingScope, config: ResolvedVideoTranscodeConfig) -> None:
     """Execute one checkpointed plan with span filtering before source grouping."""
     execution = config.execution
@@ -51,7 +59,6 @@ def transcode_spans(processing: ProcessingScope, config: ResolvedVideoTranscodeC
     # Hash-shuffle actors retain CPU/memory reservations until the whole
     # execution ends. Sort tasks release theirs before downloads begin.
     spans.context.shuffle_strategy = ShuffleStrategy.SORT_SHUFFLE_PULL_BASED
-    configure_download_actor_autoscaling(spans.context)
     sources = spans.groupby("source_id").map_groups(
         group_source_spans,
         batch_format="pyarrow",
@@ -59,18 +66,7 @@ def transcode_spans(processing: ProcessingScope, config: ResolvedVideoTranscodeC
     )
     # Break size ties so equal-sized sources can occupy separate sort partitions.
     sources = sources.sort(["source_size_bytes", "source_id"], descending=[True, False])
-    # Ray Data's task submission budget does not account for curator_io.
-    # Actors acquire a slot before accepting work, bounding submission too.
-    # Leave the pool uncapped so late Slurm workers can contribute.
-    downloaded = sources.map(
-        cast("Any", SourceDownloader),
-        fn_constructor_kwargs={"config": config},
-        compute=ray.data.ActorPoolStrategy(
-            min_size=1, max_tasks_in_flight_per_actor=1, max_concurrent_calls_per_actor=1
-        ),
-        num_cpus=0.25,
-        resources={environment.CURATOR_IO_RESOURCE_NAME: 1.0},
-    )
+    downloaded = source_media_fetch(execution).apply(sources)
     encoded = downloaded.flat_map(
         cast("Any", transcode_source),
         fn_kwargs={"config": config},

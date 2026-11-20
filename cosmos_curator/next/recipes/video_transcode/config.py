@@ -10,7 +10,7 @@ from typing import Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 
-from cosmos_curator.next.core.config import ConfigSection, RecipeConfig
+from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
 from cosmos_curator.next.enrichment.config import EnrichmentExecutionConfig
 from cosmos_curator.next.utils.identity import canonical_digest
 from cosmos_curator.next.utils.uris import normalize_location
@@ -97,6 +97,10 @@ class ExecutionConfig(EnrichmentExecutionConfig):
         default=600, ge=1, description="Seconds allowed for each FFmpeg invocation, which may encode a batch of clips."
     )
     probe_timeout_s: int = Field(default=120, ge=1, description="Seconds allowed for each encoded clip's probe.")
+    media_concurrency: Concurrency = Field(
+        default="auto",
+        description="Maximum concurrent source download actors across the job. Auto follows live curator_io slots.",
+    )
     storage_attempts: int = Field(
         default=3, ge=1, description="Attempts per source download and per clip upload for transient storage faults."
     )

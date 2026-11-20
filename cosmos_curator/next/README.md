@@ -28,8 +28,13 @@ For vLLM inference, use the [shared inference transform](inference/README.md).
 Recipes supply their model settings and request/result hooks while the shared
 builder owns Ray processor construction and compatibility handling.
 
-For media access, start with [`MediaObjectReader`](utils/media_reader.py): capped and verified byte reads,
-worker-local file staging, classified failures, retries, and transport statistics. Its module examples show both
-access paths; recipes keep their own terminal-result policy.
+For a Ray Data step that fetches whole objects, use [`MediaFetch`](media/fetch.py).
+It adds encoded bytes to each input row and bounds concurrent reads by the workers' I/O slots.
+The [usage example](../../docs/curator/design/ray-data.md#large-source-downloads-and-curator_io) shows how to bind a
+source descriptor and tune concurrency.
+
+Within one worker, [`MediaObjectReader`](utils/media_reader.py) supports capped and verified byte reads and
+worker-local file staging. Both access paths share failure classification, retries, and transport statistics.
+Recipes choose which failures become terminal results.
 
 See [Cosmos Curator Next](../../docs/curator/design/curator-next.md) for the design direction.

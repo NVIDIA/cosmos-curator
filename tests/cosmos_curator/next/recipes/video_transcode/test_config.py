@@ -30,6 +30,7 @@ def test_defaults_and_cli_template() -> None:
     config = ResolvedVideoTranscodeConfig.resolve_data(
         template_config, overrides=["input.media_root=s3://test-bucket/actual-videos"]
     )
+    assert config.execution.media_concurrency == "auto"
     assert config.execution.rows_per_checkpoint == 1_000
     assert config.execution.transcode_memory_gib == 4.0
     assert config.execution.publication_memory_gib == 8.0
@@ -70,12 +71,14 @@ def test_encoding_identity_and_execution_overrides() -> None:
     tuned = ResolvedVideoTranscodeConfig.resolve_data(
         data,
         overrides=[
+            "execution.media_concurrency=3",
             "execution.rows_per_checkpoint=17",
             "execution.ffmpeg_batch_size=3",
             "execution.transcode_memory_gib=1.5",
             "execution.publication_memory_gib=2.0",
         ],
     )
+    assert tuned.execution.media_concurrency == 3
     assert tuned.execution.transcode_memory_gib == 1.5
     assert tuned.execution.publication_memory_gib == 2.0
     assert first.transcode.contract_id == tuned.transcode.contract_id
@@ -86,6 +89,7 @@ def test_encoding_identity_and_execution_overrides() -> None:
 @pytest.mark.parametrize(
     "override",
     [
+        "execution.media_concurrency=0",
         "execution.rows_per_checkpoint=0",
         "execution.transcode_memory_gib=0",
         "execution.transcode_memory_gib=-1",

@@ -105,8 +105,8 @@ network use.
 
 TransNetV2 needs every source's frames, so its download actors read local files or S3 objects and pass encoded bytes
 through Ray to decoding. Each actor reserves one `curator_io` slot and defaults to 0.25 CPU, following the
-[large-download guidance](ray-data.md#large-source-downloads-and-curator_io). The pool autoscales and accepts late
-workers without a startup-derived maximum.
+[large-download guidance](ray-data.md#large-source-downloads-and-curator_io). The shared `MediaFetch` pool grows as workers join when
+`execution.media_concurrency` is `auto`. A positive integer caps concurrent TransNetV2 source downloads across the job.
 
 Native checkpoints use `source_id` and advance in groups controlled by `rows_per_checkpoint`. Both methods default
 to 1,000 source plans per file. Lower this setting to reduce replay at the cost of more checkpoint writes; setting it

@@ -24,8 +24,9 @@ from ray.data._internal.execution.streaming_executor import StreamingExecutor
 from ray.data.context import DataContext
 
 from cosmos_curator.core.utils import environment
+from cosmos_curator.next.media import fetch
 from cosmos_curator.next.recipes.video_cut.contracts import make_source_id, make_span_id
-from cosmos_curator.next.recipes.video_transcode import pipeline, processing
+from cosmos_curator.next.recipes.video_transcode import pipeline
 from cosmos_curator.next.recipes.video_transcode.config import ResolvedVideoTranscodeConfig
 from cosmos_curator.next.recipes.video_transcode.contracts import make_clip_id
 from tests.cosmos_curator.next.recipes.video_transcode.test_ray_checkpoint import (
@@ -57,12 +58,12 @@ finally:
 """
 
 
-class _BlockedDownloader(processing.SourceDownloader):
+class _BlockedDownloader(fetch.FetchMediaBytes):
     """Hold each actor's first task so excess submissions cannot hide behind fast IO."""
 
     def __call__(self, source: dict[str, Any]) -> dict[str, Any]:
         """Report the worker incarnation, then wait for the controller to release reads."""
-        root = Path(self._config.input.media_root)
+        root = Path(source["source_uri"]).parent
         context = ray.get_runtime_context()
         assert context.get_assigned_resources()[environment.CURATOR_IO_RESOURCE_NAME] == 1
         (root / f"started-{context.get_node_id()}-{context.get_actor_id()}").touch()
@@ -142,7 +143,7 @@ def _assert_download_churn(config: ResolvedVideoTranscodeConfig, monkeypatch: py
         "memory": 16 * 1024**3,
         "object_store_memory": 128 * 1024**2,
     }
-    monkeypatch.setattr(pipeline, "SourceDownloader", _BlockedDownloader)
+    monkeypatch.setattr(fetch, "FetchMediaBytes", _BlockedDownloader)
     monkeypatch.setattr(pipeline, "transcode_source", _synthetic_transcode)
     monkeypatch.setattr(pipeline, "upload_clips", _upload_without_io_slot)
     future: Future[dict[str, object]] | None = None

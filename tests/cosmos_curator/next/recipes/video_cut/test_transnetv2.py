@@ -28,6 +28,7 @@ from cosmos_curator.next.append.attempts import AppendAttempt, reconcile_and_sel
 from cosmos_curator.next.append.execution import checkpointed_processing
 from cosmos_curator.next.core.ray_autoscaling import ReleasePendingDownloadActors
 from cosmos_curator.next.media.failures import InvalidMediaError, UnsupportedMediaError
+from cosmos_curator.next.media.fetch import FetchMediaBytes
 from cosmos_curator.next.media.ffmpeg import probe_video_path
 from cosmos_curator.next.recipes.video_cut import pipeline, transnetv2, transnetv2_nvdec
 from cosmos_curator.next.recipes.video_cut.bindings import resolve_bindings
@@ -98,8 +99,8 @@ def test_local_selection_reads_and_decodes_without_remote_storage(
     )
     source = discover_items(config).to_pylist()
     assert source == [{"source_id": make_source_id(str(video_path)), "source_uri": str(video_path)}]
-    downloaded = transnetv2.SourceDownloader(execution=config.execution)(source[0])
-    assert downloaded["video_bytes"] == video_path.read_bytes()
+    downloaded = FetchMediaBytes(transnetv2.source_media_fetch(config.execution))(source[0])
+    assert downloaded["media_bytes"] == video_path.read_bytes()
     decoded = transnetv2.decode_sources(pa.Table.from_pylist([downloaded]), execution=config.execution).to_pylist()[0]
     assert decoded["source_id"] == source[0]["source_id"]
     assert decoded["error_stage"] is None
@@ -110,17 +111,21 @@ def test_local_selection_reads_and_decodes_without_remote_storage(
 def test_decode_transport_preserves_frames_and_drops_encoded_bytes(video_path: Path) -> None:
     """Mixed success/error batches carry only small RGB frames and exact PTS across Arrow."""
     execution = ExecutionConfig()
-    source = {"source_id": make_source_id(_URI), "source_uri": _URI, "video_bytes": video_path.read_bytes()}
+    source = {"source_id": make_source_id(_URI), "source_uri": _URI, "media_bytes": video_path.read_bytes()}
     decoded = transnetv2.decode_sources(
         pa.Table.from_pylist(
             [
-                source | {"error_stage": None, "error_message": None},
-                source | {"video_bytes": b"", "error_stage": "source-read", "error_message": "missing source"},
+                source | {"media_error": None},
+                source
+                | {
+                    "media_bytes": None,
+                    "media_error": {"type": "MediaObjectError", "message": "missing source", "code": None},
+                },
             ]
         ),
         execution=execution,
     )
-    assert "video_bytes" not in decoded.column_names
+    assert "media_bytes" not in decoded.column_names
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, decoded.schema) as writer:
         writer.write_table(decoded)
@@ -148,9 +153,8 @@ def test_decode_failure_classification(
     source = {
         "source_id": make_source_id(_URI),
         "source_uri": _URI,
-        "video_bytes": video_path.read_bytes(),
-        "error_stage": None,
-        "error_message": None,
+        "media_bytes": video_path.read_bytes(),
+        "media_error": None,
     }
     batch = pa.Table.from_pylist([source])
     if failure is RuntimeError:
@@ -201,12 +205,12 @@ def test_download_failure_classification(code: str, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(
         media_reader, "s3_client", lambda _: SimpleNamespace(s3=SimpleNamespace(head_bucket=lambda **_: {}))
     )
-    downloader = transnetv2.SourceDownloader(execution=ExecutionConfig(media_attempts=1))
+    downloader = FetchMediaBytes(transnetv2.source_media_fetch(ExecutionConfig(media_attempts=1)))
     source = {"source_id": make_source_id(_URI), "source_uri": _URI}
     if terminal:
         result = downloader(source)
-        assert code in result["error_message"]
-        assert result["video_bytes"] == b""
+        assert code in result["media_error"]["message"]
+        assert result["media_bytes"] is None
     else:
         with pytest.raises((media_reader.MediaTransportError, media_reader.MediaSystemicError)):
             downloader(source)
@@ -217,12 +221,12 @@ def test_source_limit_can_be_raised_without_a_terminal_outcome(tmp_path: Path) -
     path = tmp_path / "source.mp4"
     path.write_bytes(b"media")
     source = {"source_id": make_source_id(_URI), "source_uri": path.as_uri()}
-    downloader = transnetv2.SourceDownloader(execution=ExecutionConfig(source_max_bytes=4))
+    downloader = FetchMediaBytes(transnetv2.source_media_fetch(ExecutionConfig(source_max_bytes=4)))
     with pytest.raises(media_reader.MediaSizeLimitError):
         downloader(source)
-    resumed = transnetv2.SourceDownloader(execution=ExecutionConfig(source_max_bytes=5))(source)
-    assert resumed["video_bytes"] == b"media"
-    assert resumed["error_stage"] is None
+    resumed = FetchMediaBytes(transnetv2.source_media_fetch(ExecutionConfig(source_max_bytes=5)))(source)
+    assert resumed["media_bytes"] == b"media"
+    assert resumed["media_error"] is None
 
 
 @pytest.mark.parametrize("nvdec", [False, True])
@@ -241,9 +245,8 @@ def test_actor_reuses_model_and_emits_common_source_results(
     source = {
         "source_id": make_source_id(_URI),
         "source_uri": _URI,
-        "video_bytes": video_path.read_bytes(),
-        "error_stage": None,
-        "error_message": None,
+        "media_bytes": video_path.read_bytes(),
+        "media_error": None,
     }
     decode_gpu = Mock(side_effect=partial(transnetv2.decode_frames, cpus=1))
     monkeypatch.setattr(transnetv2_nvdec, "decode_frames_nvdec", decode_gpu)
@@ -260,11 +263,17 @@ def test_actor_reuses_model_and_emits_common_source_results(
         assert row["spans"] == [
             {"span_id": make_span_id(source["source_id"], 0, duration_ns), "start_ns": 0, "end_ns": duration_ns}
         ]
-        assert row["source_size_bytes"] == len(source["video_bytes"])
+        assert row["source_size_bytes"] == len(source["media_bytes"])
     loader.assert_called_once()
     assert decode_gpu.call_count == (2 if nvdec else 0)
     missing = pa.Table.from_pylist(
-        [source | {"error_stage": "source-read", "error_message": "S3 source unavailable: 404"}]
+        [
+            source
+            | {
+                "media_bytes": None,
+                "media_error": {"type": "MediaObjectError", "message": "S3 source unavailable: 404", "code": None},
+            }
+        ]
     )
     if not nvdec:
         missing = transnetv2.decode_sources(missing, execution=ExecutionConfig())
@@ -282,9 +291,8 @@ def test_nvdec_invalid_pyav_input_becomes_source_error(video_path: Path, monkeyp
     source = {
         "source_id": make_source_id(_URI),
         "source_uri": _URI,
-        "video_bytes": video_path.read_bytes(),
-        "error_stage": None,
-        "error_message": None,
+        "media_bytes": video_path.read_bytes(),
+        "media_error": None,
     }
     row = transnetv2._decode_source(source, ExecutionConfig(), nvdec=True)
     assert row["error_stage"] == "source-decode"
@@ -325,9 +333,8 @@ def test_nvdec_stream_mismatch_becomes_terminal_source_error(tmp_path: Path, mon
     source = {
         "source_id": make_source_id(_URI),
         "source_uri": _URI,
-        "video_bytes": path.read_bytes(),
-        "error_stage": None,
-        "error_message": None,
+        "media_bytes": path.read_bytes(),
+        "media_error": None,
     }
     result = planner(pa.Table.from_pylist([source]))
     assert result.schema.equals(SOURCE_SCHEMA, check_metadata=True)
@@ -349,9 +356,8 @@ def test_nvdec_errors_preserve_retry_policy(
     source = {
         "source_id": make_source_id(_URI),
         "source_uri": _URI,
-        "video_bytes": video_path.read_bytes(),
-        "error_stage": None,
-        "error_message": None,
+        "media_bytes": video_path.read_bytes(),
+        "media_error": None,
     }
     if failure is RuntimeError:
         with pytest.raises(RuntimeError, match="NVDEC failed"):
@@ -370,9 +376,8 @@ def test_actor_keeps_model_failures_retryable(video_path: Path, monkeypatch: pyt
     source = {
         "source_id": make_source_id(_URI),
         "source_uri": _URI,
-        "video_bytes": video_path.read_bytes(),
-        "error_stage": None,
-        "error_message": None,
+        "media_bytes": video_path.read_bytes(),
+        "media_error": None,
     }
     decoded = transnetv2.decode_sources(pa.Table.from_pylist([source]), execution=ExecutionConfig())
     with pytest.raises(RuntimeError, match="inference failed"):
@@ -426,7 +431,7 @@ def test_transnetv2_actor_resources_and_checkpoint_scope(
     attempt = _cut_sources(config, fail=fail_write)
     assert attempt.processing_complete() is not fail_write
     download_args, download = plan.map.call_args
-    assert download_args == (transnetv2.SourceDownloader,)
+    assert download_args == (FetchMediaBytes,)
     assert download["resources"] == {"curator_io": 1.0}
     assert download["num_cpus"] == 0.25
     # Decoding, inference, then the shared validation before checkpointed staging.
@@ -465,13 +470,18 @@ def test_nvdec_shares_one_gpu_actor_with_inference(
     raw["split"] = {"method": "transnetv2", "decoder": "nvdec"}
     config = ResolvedVideoCutConfig.resolve_data(
         raw,
-        overrides=["execution.transnetv2.memory_gib=3", "execution.transnetv2.inference_memory_gib=2"],
+        overrides=[
+            "execution.media_concurrency=2",
+            "execution.transnetv2.memory_gib=3",
+            "execution.transnetv2.inference_memory_gib=2",
+        ],
     )
     dataset = Mock()
     dataset.context = DataContext.get_current().copy()
     dataset.map.return_value = dataset
     monkeypatch.setattr(transnetv2, "validate_weights", Mock())
     transnetv2.plan(dataset, config)
+    assert dataset.map.call_args.kwargs["compute"].max_size == 2
     dataset.map_batches.assert_called_once()
     args, settings = dataset.map_batches.call_args
     assert args == (transnetv2.TransNetV2Planner,)

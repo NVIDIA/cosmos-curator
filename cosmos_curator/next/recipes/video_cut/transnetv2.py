@@ -22,12 +22,11 @@ import pyarrow as pa
 import ray
 from av.video.reformatter import VideoReformatter
 
-from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.models.transnetv2 import predict_transitions
-from cosmos_curator.next.core.ray_autoscaling import configure_download_actor_autoscaling
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError
+from cosmos_curator.next.media.fetch import MediaFetch
 from cosmos_curator.next.media.ffmpeg import probe_video_path
 from cosmos_curator.next.media.spans import Span, fixed_stride_spans, seconds_to_nanoseconds
 from cosmos_curator.next.recipes.video_cut.config import ExecutionConfig, ResolvedVideoCutConfig, TransNetV2Config
@@ -40,7 +39,6 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
     media_fields,
     source_result,
 )
-from cosmos_curator.next.utils.media_reader import MediaObjectError, MediaObjectReader, MediaSizeLimitError
 
 _HEIGHT = 27
 _WIDTH = 48
@@ -66,27 +64,6 @@ def validate_weights() -> Path:
         msg = f"TransNetV2 checkpoint file is not staged at {path}"
         raise FileNotFoundError(msg)
     return path
-
-
-class SourceDownloader:
-    """One sequential source download per actor, passing the encoded bytes on for decoding."""
-
-    def __init__(self, *, execution: ExecutionConfig) -> None:
-        """Retain credentials configuration without retaining downloaded sources."""
-        self._reader = MediaObjectReader(
-            storage_profile=execution.storage_profile, max_attempts=execution.media_attempts
-        )
-        self._max_bytes = execution.source_max_bytes
-
-    def __call__(self, row: dict[str, Any]) -> dict[str, Any]:
-        """Carry missing-object outcomes to the same source checkpoint as successes."""
-        try:
-            payload = self._reader.read(row["source_uri"], max_bytes=self._max_bytes)
-        except MediaSizeLimitError:
-            raise  # An execution limit must remain tunable on resume.
-        except MediaObjectError as exc:
-            return {**row, "video_bytes": b"", "error_stage": "source-read", "error_message": str(exc)}
-        return {**row, "video_bytes": payload, "error_stage": None, "error_message": None}
 
 
 def normalize_frame_timestamps(timestamps_ns: list[int]) -> npt.NDArray[np.int64]:
@@ -140,13 +117,13 @@ def _decode_source(row: dict[str, Any], execution: ExecutionConfig, *, nvdec: bo
         "error_stage": None,
         "error_message": None,
     }
-    if row["error_stage"] is not None:
-        return result | error_details(row["error_stage"], row["error_message"])
+    if row["media_error"] is not None:
+        return result | error_details("source-read", row["media_error"]["message"])
     error_stage = "source-probe"
     try:
         with TemporaryDirectory(prefix="curator_transnetv2_") as directory:
             path = Path(directory) / "source.mp4"
-            path.write_bytes(row.pop("video_bytes"))
+            path.write_bytes(row.pop("media_bytes"))
             media = media_fields(probe_video_path(path, timeout_s=execution.probe_timeout_s), path.stat().st_size)
             error_stage = "source-decode"
             if nvdec:
@@ -239,22 +216,24 @@ class TransNetV2Planner:
         return source_result(row, spans)
 
 
+def source_media_fetch(execution: ExecutionConfig) -> MediaFetch:
+    """Keep unusable sources as outcomes and allow an interrupted run to raise its read limit."""
+    return MediaFetch(
+        uri_column="source_uri",
+        max_bytes=execution.source_max_bytes,
+        on_object_error="record",
+        storage_profile=execution.storage_profile,
+        max_attempts=execution.media_attempts,
+        concurrency=execution.media_concurrency,
+    )
+
+
 def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig) -> ray.data.Dataset:
     """Download sources, decode them on CPUs unless NVDEC shares the GPU actor, and plan scenes on GPUs."""
     split = config.split
     assert isinstance(split, TransNetV2Config)
     validate_weights()
-    configure_download_actor_autoscaling(sources.context)
-    downloaded = sources.map(
-        cast("Any", SourceDownloader),
-        fn_constructor_kwargs={"execution": config.execution},
-        compute=ray.data.ActorPoolStrategy(min_size=1, max_tasks_in_flight_per_actor=1),
-        num_cpus=0.25,
-        resources={environment.CURATOR_IO_RESOURCE_NAME: 1.0},
-        max_concurrency=1,
-        max_restarts=-1,
-        max_task_retries=3,
-    )
+    downloaded = source_media_fetch(config.execution).apply(sources)
     execution = config.execution.transnetv2
     decoded = downloaded
     inference_memory_gib = execution.inference_memory_gib

@@ -6,6 +6,7 @@
 from unittest.mock import Mock
 
 import pytest
+import ray
 from ray.data import ActorPoolStrategy
 from ray.data._internal.execution.execution_callback import ExecutionCallback
 from ray.data.context import DataContext
@@ -14,17 +15,24 @@ from cosmos_curator.next.core.ray_autoscaling import ReleasePendingDownloadActor
 from cosmos_curator.next.enrichment import inputs
 from cosmos_curator.next.enrichment.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.enrichment.execution import checkpointed_processing
-from cosmos_curator.next.recipes.video_transcode import pipeline, processing
+from cosmos_curator.next.media.fetch import FetchMediaBytes
+from cosmos_curator.next.recipes.video_transcode import pipeline
 from cosmos_curator.next.recipes.video_transcode.config import ResolvedVideoTranscodeConfig
 
 
 @pytest.mark.usefixtures("no_ray_stats")
+@pytest.mark.parametrize(("concurrency", "max_actors"), [("auto", float("inf")), (2, 2)])
 def test_download_admission_is_actor_bound_and_plan_scoped(
     config: ResolvedVideoTranscodeConfig,
     enrichment_input: inputs.EnrichmentInput,
     monkeypatch: pytest.MonkeyPatch,
+    concurrency: str | int,
+    max_actors: float,
 ) -> None:
-    """Ready actors own the IO budget; neither startup capacity nor ambient settings fix the pool size."""
+    """Ready actors own the IO budget, up to the recipe's configured ceiling."""
+    config = ResolvedVideoTranscodeConfig.resolve_data(
+        config.model_dump(mode="json"), overrides=[f"execution.media_concurrency={concurrency}"]
+    )
     context = DataContext.get_current()
     monkeypatch.setattr(context, "custom_execution_callback_classes", [ExecutionCallback])
     monkeypatch.setattr(context.autoscaling_config, "actor_pool_util_upscaling_threshold", 1.75)
@@ -36,22 +44,24 @@ def test_download_admission_is_actor_bound_and_plan_scoped(
         plan.context = context.copy()
         return plan
 
-    monkeypatch.setattr(pipeline.ray.data, "read_datasource", read)
+    monkeypatch.setattr(ray.data, "read_datasource", read)
     snapshot = Mock(side_effect=AssertionError("Download admission must not snapshot cluster resources"))
-    monkeypatch.setattr(pipeline.ray, "cluster_resources", snapshot)
+    monkeypatch.setattr(ray, "cluster_resources", snapshot)
     with checkpointed_processing(reconcile_and_select_attempt(enrichment_input)) as scope:
         pipeline.transcode_spans(scope, config)
 
     plan.map.assert_called_once()
     args, kwargs = plan.map.call_args
-    assert args == (processing.SourceDownloader,)
-    assert kwargs["fn_constructor_kwargs"] == {"config": config}
+    assert args == (FetchMediaBytes,)
+    (fetch,) = kwargs["fn_constructor_args"]
+    assert fetch.expected_size_column == "source_size_bytes"
+    assert fetch.on_object_error == "raise"
     assert kwargs["num_cpus"] == 0.25
     assert kwargs["resources"] == {"curator_io": 1.0}
     strategy = kwargs["compute"]
     assert isinstance(strategy, ActorPoolStrategy)
     assert strategy.min_size == strategy.initial_size == 1
-    assert strategy.max_size == float("inf")
+    assert strategy.max_size == max_actors
     assert strategy.max_concurrent_calls_per_actor == 1
     assert strategy.max_tasks_in_flight_per_actor == 1
     assert plan.context.autoscaling_config.actor_pool_util_upscaling_threshold == 1.0

@@ -13,6 +13,7 @@ import pytest
 
 from cosmos_curator.next.enrichment.execution import selection_datasource
 from cosmos_curator.next.enrichment.inputs import open_enrichment_input
+from cosmos_curator.next.media.fetch import FetchMediaBytes
 from cosmos_curator.next.media.ffmpeg import assert_video_encoder_available, probe_video_path
 from cosmos_curator.next.recipes.video_transcode import processing
 from cosmos_curator.next.recipes.video_transcode.bindings import resolve_bindings
@@ -23,7 +24,7 @@ from tests.cosmos_curator.next.enrichment.helpers import attempt_all, publish_at
 
 @pytest.mark.integration
 def test_real_ffmpeg_clips_publish_and_probe(
-    config: ResolvedVideoTranscodeConfig, dataset: lance.LanceDataset, source_path: Path
+    config: ResolvedVideoTranscodeConfig, dataset: lance.LanceDataset, source_path: Path, fetch_source: FetchMediaBytes
 ) -> None:
     """A four-second MP4 becomes four readable clips while span rows stay unchanged."""
     ffmpeg = shutil.which("ffmpeg")
@@ -60,7 +61,7 @@ def test_real_ffmpeg_clips_publish_and_probe(
     result_schema = attempt.input.bindings.spec.result_schema
     datasource = selection_datasource(attempt, columns=READ_COLUMNS)
     inputs = pa.concat_tables([batch for task in datasource.get_read_tasks(2) for batch in task()])
-    downloaded = processing.download_source(processing.group_source_spans(inputs).to_pylist()[0], config=config)
+    downloaded = fetch_source(processing.group_source_spans(inputs).to_pylist()[0])
     encoded = pa.Table.from_pylist(list(processing.transcode_source(downloaded, config=config)))
     results = processing.upload_clips(encoded, config=config, result_schema=result_schema)
     assert results.schema.equals(result_schema, check_metadata=True)

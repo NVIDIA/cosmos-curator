@@ -148,6 +148,36 @@ converge on Next recipes and shared components, then retire Xenna and the legacy
 
 ### Large source downloads and `curator_io`
 
+[`MediaFetch`](../../../cosmos_curator/next/media/fetch.py) hands complete encoded objects to the next Ray Data
+operator. Video-transcode fetches one object per group of spans.
+
+```python
+from cosmos_curator.next.media.fetch import MediaFetch
+
+downloaded = MediaFetch(
+    uri_column="source_uri",
+    expected_size_column="source_size_bytes",
+    storage_profile=execution.storage_profile,
+    max_attempts=execution.storage_attempts,
+    concurrency=execution.media_concurrency,
+).apply(sources)
+```
+
+The input columns travel with two new columns, `media_bytes` and `media_error`. A success carries bytes and a null
+error. Supply `max_bytes` when size is unknown. When both bounds are available, the smaller one limits the read.
+An optional `expected_sha256_column` enables checksum verification. The default propagates failures. With
+`on_object_error="record"`, an unusable object carries null bytes and an error with `type`, `message`, and a
+nullable integrity `code`. The recipe maps that error into its own result. Exceeding the execution byte limit raises
+when increasing it could admit the object. Exhausted transport retries and systemic faults also raise.
+Ray retries interrupted actor tasks through worker loss. A finite
+task retry budget can expire while Ray is still detecting a lost node. Replacement actors reopen their storage clients.
+
+Video-transcode and the TransNetV2 path in video-cut each have one fetch pool. `--set execution.media_concurrency=N`
+caps its concurrent reads across all nodes. The default `auto` lets the pool grow as workers join. Multiple fetch
+operators have independent pool limits and share each node's `curator_io` slots. Compare fresh runs on the same
+sources using processed items or rows per processing second. The `Map(FetchMediaBytes)` entry in `processing_stats`
+reports concurrency, backpressure, and peak task memory.
+
 Large downloads use little CPU but can hold substantial memory, so fractional CPU reservations can admit excessive
 concurrency. Reserve one `curator_io` slot per concurrent source download (default: 16 per node), including retries,
 and keep CPU/GPU processing in a separate stage. Ray's backpressure regulates queued payloads; bounded downstream
@@ -168,12 +198,12 @@ separate concerns.
 Ray 2.60's backlog-aware autoscaler can request multiple actors in one decision, while its resource budget still
 does not account for `curator_io`. The shared download configuration limits each scale-up decision to one actor,
 preserving bounded pending actor requests when IO slots are full. Pending actors count toward utilization and stop
-further scale-up until capacity becomes available. This limit applies to the media dataset context, including other
-actor pools in that plan, without changing the ambient context or imposing a fixed pool maximum.
+further scale-up until capacity becomes available. Actor pools and branches derived from the same source dataset
+share these scaling settings. Separately read datasets, such as the publication plan, keep their own context.
 
 Ray 2.58 also suppresses utilization-based scale-down while an actor is pending. If idle actors hold all IO slots,
-an extra pending actor can therefore prevent the pool from shrinking. Video-cut's TransNetV2 plan and video-transcode
-use `next.core.ray_autoscaling.configure_download_actor_autoscaling` on their media dataset contexts. Its execution
+an extra pending actor can therefore prevent the pool from shrinking. `MediaFetch.apply` installs
+`next.core.ray_autoscaling.configure_download_actor_autoscaling` on the media dataset's context. Its execution
 callback cancels a surplus pending IO actor only when ready actors have spare capacity and utilization reaches Ray's
 scale-down threshold. Ray still owns the cooldown, minimum pool size, retirement of idle actors, and future scale-up.
 This workaround depends on the pinned Ray executor and actor-pool interfaces; revisit it when upgrading Ray.

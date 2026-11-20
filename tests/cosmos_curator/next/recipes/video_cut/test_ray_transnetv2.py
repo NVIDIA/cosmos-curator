@@ -17,6 +17,7 @@ from ray.data.context import DataContext
 
 from cosmos_curator.next.append.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.append.execution import checkpointed_processing
+from cosmos_curator.next.media import fetch
 from cosmos_curator.next.recipes.video_cut import pipeline, transnetv2
 from cosmos_curator.next.recipes.video_cut.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_cut.config import (
@@ -43,7 +44,7 @@ class _CPUPlanner(transnetv2.TransNetV2Planner):
         resources = ray.get_runtime_context().get_assigned_resources()
         assert resources["CPU"] == 0.25
         assert "curator_io" not in resources
-        assert "video_bytes" not in batch.column_names
+        assert "media_bytes" not in batch.column_names
         with patch.object(transnetv2, "predict_transitions", partial(transnetv2.predict_transitions, device="cpu")):
             return super().__call__(batch)
 
@@ -81,11 +82,13 @@ def test_separate_decode_transport_and_terminal_errors(
 ) -> None:
     """Downloads hold IO slots and decode tasks their own CPUs; terminal errors keep source recovery boundaries."""
     del curator_io_cluster
-    uris = [
-        "s3://test-bucket/missing.mp4",
-        "s3://test-bucket/invalid.mp4",
-        *[f"s3://test-bucket/video-{index}.mp4" for index in range(4)],
-    ]
+    missing = video_path.with_name("missing.mp4")
+    invalid = video_path.with_name("invalid.mp4")
+    invalid.write_bytes(b"invalid video")
+    valid = [video_path.with_name(f"video-{i}.mp4") for i in range(4)]
+    for path in valid:
+        path.hardlink_to(video_path)
+    uris = [str(path) for path in (missing, invalid, *valid)]
     # Only the model and its GPU reservation are replaced; production stage
     # assembly, decode, schemas, and sinks execute.
     config = _without_gpus(_scene_config(config, uris=uris))
@@ -93,21 +96,13 @@ def test_separate_decode_transport_and_terminal_errors(
     monkeypatch.setattr(transnetv2, "TransNetV2Planner", _CPUPlanner)
     monkeypatch.setattr(transnetv2, "validate_weights", Mock())
     monkeypatch.setattr(DataContext.get_current(), "enable_progress_bars", False)
-    payload = video_path.read_bytes()
 
-    class LocalDownloader(transnetv2.SourceDownloader):
+    class LocalDownloader(fetch.FetchMediaBytes):
         def __call__(self, row: dict[str, Any]) -> dict[str, Any]:
             resources = ray.get_runtime_context().get_assigned_resources()
             assert resources["CPU"] == 0.25
             assert resources["curator_io"] == 1
-            if row["source_uri"].endswith("missing.mp4"):
-                return row | {
-                    "video_bytes": b"",
-                    "error_stage": "source-read",
-                    "error_message": "S3 source unavailable: 404",
-                }
-            data = b"invalid video" if row["source_uri"].endswith("invalid.mp4") else payload
-            return row | {"video_bytes": data, "error_stage": None, "error_message": None}
+            return super().__call__(row)
 
     decode = transnetv2.decode_sources
 
@@ -118,7 +113,7 @@ def test_separate_decode_transport_and_terminal_errors(
         assert "curator_io" not in resources
         return decode(batch, execution=execution)
 
-    monkeypatch.setattr(transnetv2, "SourceDownloader", LocalDownloader)
+    monkeypatch.setattr(fetch, "FetchMediaBytes", LocalDownloader)
     monkeypatch.setattr(transnetv2, "decode_sources", decode_on_cpu)
     attempt = reconcile_and_select_attempt(resolve_bindings(config), lambda: discover_items(config))
     assert attempt.workspace is not None
@@ -129,29 +124,26 @@ def test_separate_decode_transport_and_terminal_errors(
     assert outcomes.schema.equals(resolve_bindings(config).spec.result_fields, check_metadata=True)
     rows = {row["source_uri"]: row for row in outcomes.to_pylist()}
     assert len(rows) == len(uris)
-    assert rows["s3://test-bucket/missing.mp4"]["error_stage"] == "source-read"
-    assert rows["s3://test-bucket/invalid.mp4"]["error_stage"] == "source-probe"
+    assert rows[str(missing)]["error_stage"] == "source-read"
+    assert rows[str(invalid)]["error_stage"] == "source-probe"
     assert sum(row["error_stage"] is None for row in rows.values()) == 4
     assert all(len(row["spans"]) == (row["error_stage"] is None) for row in rows.values())
 
 
-def assert_transnetv2_resume(config_json: str, log_dir: str, video_path: str, phase: str) -> None:
+def assert_transnetv2_resume(config_json: str, log_dir: str, phase: str) -> None:
     """Run the shared fresh-cluster scenario through the download, decode, and inference stages."""
     config = _without_gpus(ResolvedVideoCutConfig.model_validate_json(config_json))
     logs = Path(log_dir)
-    payload = Path(video_path).read_bytes()
     steps = ("download", "decode", "infer")
 
     def record(step: str, source_ids: list[str]) -> None:
         with (logs / f"{step}.txt").open("a") as log:
             log.writelines(f"{source_id}\n" for source_id in source_ids)
 
-    class RecordingDownloader(transnetv2.SourceDownloader):
+    class RecordingDownloader(fetch.FetchMediaBytes):
         def __call__(self, row: dict[str, Any]) -> dict[str, Any]:
             record("download", [row["source_id"]])
-            if row["source_uri"].endswith("error.mp4"):
-                return row | {"video_bytes": b"", "error_stage": "source-read", "error_message": "synthetic missing"}
-            return row | {"video_bytes": payload, "error_stage": None, "error_message": None}
+            return super().__call__(row)
 
     decode = transnetv2.decode_sources
 
@@ -170,13 +162,15 @@ def assert_transnetv2_resume(config_json: str, log_dir: str, video_path: str, ph
             for step in steps
         }
 
-    transnetv2.SourceDownloader = RecordingDownloader
+    fetch.FetchMediaBytes = RecordingDownloader
     transnetv2.decode_sources = recording_decode
     transnetv2.TransNetV2Planner = RecordingPlanner
     transnetv2.validate_weights = lambda: Path("/config/models/unused.pth")
     transnetv2.ray_data_gpu_runtime_env = lambda _: {}
     # The shared retune revalidates, which would restore the GPU reservation.
-    recipe = attrs.evolve(RECIPE, retune=partial(_without_gpus, rows_per_checkpoint=3, rows_per_fragment=5))
+    recipe = attrs.evolve(
+        RECIPE, retune=partial(_without_gpus, rows_per_checkpoint=3, rows_per_fragment=5, media_concurrency=1)
+    )
     if phase == "checkpoint":
         checkpoint_first_item(recipe, config, process=pipeline.cut_sources, num_cpus=4)
         return
@@ -189,11 +183,16 @@ def test_fresh_cluster_resumes_scene_checkpoints(
     config: ResolvedVideoCutConfig, video_path: Path, tmp_path: Path
 ) -> None:
     """Each scene-cutting stage runs once per source across an interrupted run and a fresh cluster."""
+    uris = []
+    for filename in ("long.mp4", "long-2.mp4", "short.mp4", "error.mp4"):
+        path = tmp_path / filename
+        if filename != "error.mp4":
+            path.hardlink_to(video_path)
+        uris.append(str(path))
     for phase in ("checkpoint", "resume"):
         run_in_fresh_driver(
             "tests.cosmos_curator.next.recipes.video_cut.test_ray_transnetv2:assert_transnetv2_resume",
-            _scene_config(config).model_dump_json(),
+            _scene_config(config, uris=uris).model_dump_json(),
             str(tmp_path),
-            str(video_path),
             phase,
         )

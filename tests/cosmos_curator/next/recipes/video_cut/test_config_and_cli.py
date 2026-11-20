@@ -35,8 +35,11 @@ def test_normalization_and_contract_scope(config: ResolvedVideoCutConfig) -> Non
             "execution.max_items=2",
             "execution.source_max_bytes=1234",
             "execution.media_attempts=5",
+            "execution.media_concurrency=2",
         ],
     )
+    assert config.execution.media_concurrency == "auto"
+    assert tuned.execution.media_concurrency == 2
     assert tuned.execution.max_items == 2
     assert tuned.input == config.input
     assert tuned.split.cutting_contract == config.split.cutting_contract
@@ -161,6 +164,7 @@ def test_root_config_renders_without_discovery(tmp_path: Path, monkeypatch: pyte
         "execution.max_items=0",
         "execution.source_max_bytes=0",
         "execution.media_attempts=0",
+        "execution.media_concurrency=0",
         "execution.fixed_stride.probe_mode=auto",
         "execution.typo=1",
         "kind=video_cut",

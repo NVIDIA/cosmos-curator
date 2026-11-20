@@ -11,6 +11,7 @@ import pyarrow as pa
 import pytest
 
 from cosmos_curator.next.enrichment.inputs import EnrichmentInput, open_enrichment_input
+from cosmos_curator.next.media.fetch import FetchMediaBytes
 from cosmos_curator.next.recipes.video_cut.contracts import SPAN_SCHEMA, make_source_id, make_span_id
 from cosmos_curator.next.recipes.video_transcode import pipeline
 from cosmos_curator.next.recipes.video_transcode.bindings import resolve_bindings
@@ -45,9 +46,16 @@ def config(tmp_path: Path) -> ResolvedVideoTranscodeConfig:
 @pytest.fixture
 def source_path(tmp_path: Path) -> Path:
     """Provide immutable bytes; media unit tests replace FFmpeg at its boundary."""
-    path = tmp_path / "source.mp4"
+    path = tmp_path / "media" / "source.mp4"
+    path.parent.mkdir()
     path.write_bytes(b"source-video")
     return path
+
+
+@pytest.fixture
+def fetch_source(config: ResolvedVideoTranscodeConfig) -> FetchMediaBytes:
+    """Use the recipe's fetch operator directly in processing tests."""
+    return FetchMediaBytes(pipeline.source_media_fetch(config.execution))
 
 
 @pytest.fixture
@@ -127,7 +135,9 @@ def results(config: ResolvedVideoTranscodeConfig, dataset: lance.LanceDataset, r
 
 
 def _retune(config: ResolvedVideoTranscodeConfig) -> ResolvedVideoTranscodeConfig:
-    execution = config.execution.model_copy(update={"rows_per_checkpoint": 2, "transcode_memory_gib": 0.75})
+    execution = config.execution.model_copy(
+        update={"rows_per_checkpoint": 2, "transcode_memory_gib": 0.75, "media_concurrency": 1}
+    )
     return config.model_copy(update={"execution": execution})
 
 

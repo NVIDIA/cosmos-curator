@@ -20,6 +20,7 @@ from cosmos_curator.core.utils import environment
 from cosmos_curator.next.enrichment.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.enrichment.execution import ProcessingScope, checkpointed_processing
 from cosmos_curator.next.enrichment.inputs import open_enrichment_input
+from cosmos_curator.next.media import fetch
 from cosmos_curator.next.recipes.video_cut.contracts import make_source_id, make_span_id
 from cosmos_curator.next.recipes.video_transcode import pipeline, processing
 from cosmos_curator.next.recipes.video_transcode.bindings import resolve_bindings
@@ -63,7 +64,7 @@ def test_native_span_resume_across_source_and_fragment_boundaries(
     )
 
 
-class _RecordingDownloader(processing.SourceDownloader):
+class _RecordingDownloader(fetch.FetchMediaBytes):
     """Exercise the real download actor with one source and the IO reservation."""
 
     def __call__(self, source: dict[str, Any]) -> dict[str, Any]:
@@ -77,7 +78,7 @@ class _RecordingDownloader(processing.SourceDownloader):
         assert resources["CPU"] == 0.25
         assert resources[environment.CURATOR_IO_RESOURCE_NAME] == 1
         downloaded = super().__call__(source)
-        with Path(self._config.input.media_root, "downloaded.jsonl").open("a") as log:
+        with Path(source["source_uri"]).with_name("downloaded.jsonl").open("a") as log:
             log.write(
                 json.dumps(
                     {
@@ -96,7 +97,7 @@ class _StreamingDownloader(_RecordingDownloader):
 
     def __call__(self, source: dict[str, Any]) -> dict[str, Any]:
         """Require the actor task to stream before completing its input partition."""
-        media_root = Path(self._config.input.media_root)
+        media_root = Path(source["source_uri"]).parent
         if (media_root / "downloaded.jsonl").exists():
             deadline = time.monotonic() + 30
             while not (media_root / "processed.jsonl").exists():
@@ -126,7 +127,7 @@ def _synthetic_transcode(source: dict[str, Any], *, config: ResolvedVideoTransco
     assert resources["memory"] == int(config.execution.transcode_memory_gib * 1024**3)
     assert environment.CURATOR_IO_RESOURCE_NAME not in resources
     spans = source["spans"]
-    assert source["source_bytes"] == Path(source["source_uri"]).read_bytes()
+    assert source["media_bytes"] == Path(source["source_uri"]).read_bytes()
     with Path(config.input.media_root, "processed.jsonl").open("a") as log:
         log.write(json.dumps([row["span_id"] for row in spans]) + "\n")
     for row in spans:
@@ -175,7 +176,7 @@ def assert_span_resume(config_json: str) -> None:
         }
 
     with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(pipeline, "SourceDownloader", _RecordingDownloader)
+        monkeypatch.setattr(fetch, "FetchMediaBytes", _RecordingDownloader)
         monkeypatch.setattr(pipeline, "transcode_source", _synthetic_transcode)
         monkeypatch.setattr(pipeline, "upload_clips", _upload_without_io_slot)
         assert_fresh_cluster_resume(
@@ -233,7 +234,7 @@ def test_sources_in_one_partition_stream_from_one_download_task(
         data_storage_version="2.2",
     )
     config = config.model_copy(update={"execution": config.execution.model_copy(update={"source_partitions": 1})})
-    monkeypatch.setattr(pipeline, "SourceDownloader", _StreamingDownloader)
+    monkeypatch.setattr(fetch, "FetchMediaBytes", _StreamingDownloader)
     monkeypatch.setattr(pipeline, "transcode_source", _synthetic_transcode)
     monkeypatch.setattr(pipeline, "upload_clips", _upload_without_io_slot)
     attempt = reconcile_and_select_attempt(open_enrichment_input(resolve_bindings(config)))

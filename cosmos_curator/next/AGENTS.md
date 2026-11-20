@@ -45,6 +45,12 @@ Only `MediaTransportError` is retried inside the reader. Recipes map `MediaObjec
 and propagate `MediaSystemicError`; propagate `MediaSizeLimitError` too when the cap is execution tuning that can
 be raised on resume. Specialized probes use `classify_media_error` rather than maintaining provider error-code lists.
 
+For large whole-source reads that pass bytes to another Ray operator, use [`MediaFetch`](media/fetch.py).
+Bind the URI and byte limit or recorded size, apply it to the dataset, and consume `media_bytes` in the next
+operator. Use `on_object_error="record"` when the recipe turns an unusable object into a terminal outcome.
+Expose `execution.media_concurrency` to cap the fetch pool across all nodes and default it to `auto` so late workers can
+contribute. See the [example and tuning guidance](../../docs/curator/design/ray-data.md#large-source-downloads-and-curator_io).
+
 For checkpointing and recovery, `video_transcode` and `video_embed` (enrichment), `video_cut` (append), and their shared
 components are the canonical reference. Migrate other recipes and older recovery helpers toward that pattern, but check
 the [extensions it lacks](../../docs/curator/design/curator-next-checkpoint-recovery.md#expansion-across-curator-next)

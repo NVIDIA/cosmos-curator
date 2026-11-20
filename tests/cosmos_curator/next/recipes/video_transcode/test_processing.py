@@ -14,6 +14,7 @@ from cosmos_curator.core.utils.misc import retry_utils
 from cosmos_curator.next.enrichment import inputs
 from cosmos_curator.next.enrichment.execution import selection_datasource
 from cosmos_curator.next.media.failures import ProbeError
+from cosmos_curator.next.media.fetch import FetchMediaBytes
 from cosmos_curator.next.media.ffmpeg import TranscodeError, VideoMetadata
 from cosmos_curator.next.recipes.video_transcode import processing
 from cosmos_curator.next.recipes.video_transcode.config import ResolvedVideoTranscodeConfig
@@ -31,6 +32,7 @@ def _read_spans(enrichment_input: inputs.EnrichmentInput) -> pa.Table:
 
 
 def test_download_once_and_stream_bounded_clips(
+    fetch_source: FetchMediaBytes,
     config: ResolvedVideoTranscodeConfig,
     enrichment_input: inputs.EnrichmentInput,
     source_path: Path,
@@ -58,13 +60,13 @@ def test_download_once_and_stream_bounded_clips(
     monkeypatch.setattr(
         processing, "probe_video_path", lambda *_args, **_kwargs: VideoMetadata(1_000_000_000, 64, 64, 10.0, 10, "h264")
     )
-    downloaded = processing.SourceDownloader(config=config)(processing.group_source_spans(spans).to_pylist()[0])
+    downloaded = fetch_source(processing.group_source_spans(spans).to_pylist()[0])
     assert calls == ["download"]
     source_path.unlink()
     iterator = processing.transcode_source(downloaded, config=config)
     first = next(iterator)
     assert calls == ["download", "encode-2"]
-    assert "source_bytes" not in downloaded
+    assert "media_bytes" not in downloaded
     rows = [first, *iterator]
     assert calls == ["download", "encode-2", "encode-2"]
     assert len(rows) == 4
@@ -94,17 +96,17 @@ def test_upload_batch_preserves_result_schema(
 
 
 def test_download_rejects_changed_source(
-    config: ResolvedVideoTranscodeConfig, enrichment_input: inputs.EnrichmentInput, source_path: Path
+    fetch_source: FetchMediaBytes, enrichment_input: inputs.EnrichmentInput, source_path: Path
 ) -> None:
     """A size mismatch fails in the download stage before scheduling any encoding."""
     spans = _read_spans(enrichment_input)
     source_path.write_bytes(b"changed")
     with pytest.raises(MediaIntegrityError, match="Media size mismatch"):
-        processing.SourceDownloader(config=config)(processing.group_source_spans(spans).to_pylist()[0])
+        fetch_source(processing.group_source_spans(spans).to_pylist()[0])
 
 
 def test_download_failure_produces_no_source(
-    config: ResolvedVideoTranscodeConfig, enrichment_input: inputs.EnrichmentInput, monkeypatch: pytest.MonkeyPatch
+    fetch_source: FetchMediaBytes, enrichment_input: inputs.EnrichmentInput, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An exhausted source read cannot reach transcoding or a durable checkpoint."""
     spans = _read_spans(enrichment_input)
@@ -115,7 +117,7 @@ def test_download_failure_produces_no_source(
 
     monkeypatch.setattr(MediaObjectReader, "_download", fail)
     with pytest.raises(MediaTransportError, match="download unavailable"):
-        processing.SourceDownloader(config=config)(processing.group_source_spans(spans).to_pylist()[0])
+        fetch_source(processing.group_source_spans(spans).to_pylist()[0])
 
 
 def test_upload_failure_produces_no_result(
@@ -140,7 +142,10 @@ def test_upload_failure_produces_no_result(
 
 
 def test_failed_ffmpeg_batch_falls_back_to_individual_spans(
-    config: ResolvedVideoTranscodeConfig, enrichment_input: inputs.EnrichmentInput, monkeypatch: pytest.MonkeyPatch
+    fetch_source: FetchMediaBytes,
+    config: ResolvedVideoTranscodeConfig,
+    enrichment_input: inputs.EnrichmentInput,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Multi-output FFmpeg failures are retried per span without losing identity."""
     spans = _read_spans(enrichment_input)
@@ -158,7 +163,7 @@ def test_failed_ffmpeg_batch_falls_back_to_individual_spans(
     monkeypatch.setattr(
         processing, "probe_video_path", lambda *_args, **_kwargs: VideoMetadata(1_000_000_000, 64, 64, 10.0, 10, "h264")
     )
-    downloaded = processing.download_source(processing.group_source_spans(spans).to_pylist()[0], config=config)
+    downloaded = fetch_source(processing.group_source_spans(spans).to_pylist()[0])
     output = pa.Table.from_pylist(list(processing.transcode_source(downloaded, config=config)))
     assert sizes == [2, 1, 1, 2, 1, 1]
     assert set(output["span_id"].to_pylist()) == set(spans["span_id"].to_pylist())
@@ -169,6 +174,7 @@ def test_failed_ffmpeg_batch_falls_back_to_individual_spans(
 @pytest.mark.parametrize("ffmpeg_batch_size", [1, 2])
 @pytest.mark.parametrize("probe_recovers", [True, False])
 def test_clip_probe_retries_reuse_encoded_media(
+    fetch_source: FetchMediaBytes,
     config: ResolvedVideoTranscodeConfig,
     enrichment_input: inputs.EnrichmentInput,
     monkeypatch: pytest.MonkeyPatch,
@@ -206,7 +212,7 @@ def test_clip_probe_retries_reuse_encoded_media(
     monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
     monkeypatch.setattr(processing, "_encode", encode)
     monkeypatch.setattr(processing, "probe_video_path", probe)
-    source = processing.download_source(processing.group_source_spans(spans).to_pylist()[0], config=config)
+    source = fetch_source(processing.group_source_spans(spans).to_pylist()[0])
     with closing(processing.transcode_source(source, config=config)) as clips:
         if probe_recovers:
             clip = next(clips)

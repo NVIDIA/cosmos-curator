@@ -17,7 +17,7 @@
 
 Progress, stability, and autoscaling settings affect the process-global
 ``ray.data.DataContext`` and every dataset built afterward. ``ACTOR_RESTART_BOUNDS``
-is the per-stage restart policy for actor-backed map stages. Scoped checkpoint
+bounds restarts for model actors. MediaFetch allows replay through worker loss. Scoped checkpoint
 ownership lives in ``ray_checkpoints``.
 """
 
@@ -43,7 +43,7 @@ from cosmos_curator.core.utils import environment
 # is absent, so bounding the restarts alone leaves a task retrying forever
 # against a pool with no replacements left to land on - a stage that neither
 # progresses nor raises while holding its whole reservation. Anything adding an
-# actor-backed stage spreads this mapping rather than picking a key from it.
+# actor-backed stage with a finite restart budget spreads this mapping.
 #
 # ``max_restarts`` must stay NON-ZERO, and zero is not available as a way to
 # silence Ray's actor-restart warning about constructor arguments in the object

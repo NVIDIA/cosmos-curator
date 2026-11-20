@@ -5,7 +5,7 @@
 
 import tempfile
 from collections.abc import Iterator
-from functools import lru_cache, partial
+from functools import partial
 from itertools import batched
 from pathlib import Path
 from typing import Any
@@ -30,7 +30,6 @@ from cosmos_curator.next.recipes.video_transcode.contracts import (
     SPAN_WORK_SCHEMA,
     make_clip_id,
 )
-from cosmos_curator.next.utils.media_reader import MediaObjectReader
 from cosmos_curator.next.utils.storage import upload_bytes
 
 
@@ -77,36 +76,6 @@ def group_source_spans(batch: pa.Table) -> pa.Table:
     )
 
 
-@lru_cache(maxsize=8)
-def _source_reader(storage_profile: str, attempts: int) -> MediaObjectReader:
-    return MediaObjectReader(storage_profile=storage_profile, max_attempts=attempts)
-
-
-def download_source(source: dict[str, Any], *, config: ResolvedVideoTranscodeConfig) -> dict[str, Any]:
-    """Download source bytes for handoff to a transcode task on any worker node."""
-    source_uri = source["source_uri"]
-    expected_size = source["source_size_bytes"]
-    if not isinstance(expected_size, int) or expected_size < 1:
-        msg = f"Source requires a positive byte size from video-cut: {source_uri}"
-        raise ValueError(msg)
-    payload = _source_reader(config.execution.storage_profile, config.execution.storage_attempts).read(
-        source_uri, max_bytes=expected_size, expected_size=expected_size
-    )
-    return source | {"source_bytes": payload}
-
-
-class SourceDownloader:
-    """Download rows through a Ray Data actor that owns an IO slot."""
-
-    def __init__(self, *, config: ResolvedVideoTranscodeConfig) -> None:
-        """Keep only configuration so a replacement actor can replay any input."""
-        self._config = config
-
-    def __call__(self, source: dict[str, Any]) -> dict[str, Any]:
-        """Read one source without retaining its payload between calls."""
-        return download_source(source, config=self._config)
-
-
 def transcode_source(source: dict[str, Any], *, config: ResolvedVideoTranscodeConfig) -> Iterator[dict[str, Any]]:
     """Stream encoded clips from downloaded sources without fetching remote media.
 
@@ -120,7 +89,7 @@ def transcode_source(source: dict[str, Any], *, config: ResolvedVideoTranscodeCo
         root = Path(directory)
         source_path = root / "source.mp4"
         # Release the Python copy after staging; Ray still owns the input block.
-        source_path.write_bytes(source.pop("source_bytes"))
+        source_path.write_bytes(source.pop("media_bytes"))
         for group in batched(source["spans"], execution.ffmpeg_batch_size, strict=False):
             outputs = tuple(
                 (Span(start_ns=row["start_ns"], end_ns=row["end_ns"]), root / f"{row['span_id']}.mp4") for row in group

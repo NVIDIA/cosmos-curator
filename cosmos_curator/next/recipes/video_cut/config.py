@@ -12,7 +12,7 @@ from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.next.append.config import AppendExecutionConfig
-from cosmos_curator.next.core.config import ConfigSection, RecipeConfig
+from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
 from cosmos_curator.next.media.spans import seconds_to_nanoseconds
 from cosmos_curator.next.utils.local_uri import uri_scheme
 from cosmos_curator.next.utils.uris import normalize_location, normalize_s3_uri
@@ -252,6 +252,10 @@ class ExecutionConfig(AppendExecutionConfig):
     """
 
     probe_timeout_s: int = Field(default=120, ge=1, description="Seconds allowed for each source probe.")
+    media_concurrency: Concurrency = Field(
+        default="auto",
+        description="Job-wide cap on TransNetV2 download actors. Auto follows live curator_io slots.",
+    )
     media_attempts: int = Field(
         default=3, ge=1, description="Attempts per source download for transient storage faults."
     )
