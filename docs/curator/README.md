@@ -67,6 +67,10 @@ This directory collects documentation for Cosmos Curator. It is organized by the
   canonical multimodal episodes.
 - [Multimodal AV Video Embedding](design/multimodal-av-video-embedding.md) - independent video vectors for selected
   cameras, published together to canonical multimodal episodes.
+- [Alpamayo CoC API Integration Contract](design/alpamayo-coc-integration-api.md) - adopted component contract for
+  event planning, prompts, and Curator integration boundaries.
+- [Multimodal AV Alpamayo CoC Labeling](design/multimodal-av-alpamayo-coc-labeling.md) - proposed recipe design for
+  motion preparation, CoC inference, and episode-associated explanations.
 - [Release Versioning Design](design/release-versioning.md) - tag-derived release and package versioning.
 - [Ray Data Design](design/ray-data.md) - Ray Data direction and implementation notes.
 - [Ray Data Captioning Design](design/ray-data-captioning.md) - Qwen captioning through Ray Data LLM.
