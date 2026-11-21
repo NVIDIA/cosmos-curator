@@ -247,6 +247,17 @@ settings reach every actor pool in the plan, including vLLM's CPU stages and a r
 one autoscaling configuration to a whole plan, so a plan that holds a download pool, such as video-cut's TransNetV2
 plan or multimodal-embedding, keeps the download settings instead; each helper refuses a context the other configured.
 
+### Operator resource reservations
+
+Ray Data reserves `DataContext.op_resource_reservation_ratio` (0.5 by default) of the cluster's CPUs, GPUs, and memory,
+split evenly across a plan's operators, and lets an operator use only its own slice plus a share of the rest. The
+checkpoint writer's repartition and write steps are operators too, so a plan whose work sits in one CPU-heavy stage
+keeps CPUs idle in slices that those light steps never use. Video-cut's TransNetV2 decoding stayed near 60% of the
+cluster this way. Its plan sets the ratio to zero on the plan's context, so each operator reserves only one task's
+resources and the busy stage can use the rest; downstream operators still receive budget first. To check a plan, read
+the `alloc=` and `budget=` fields that Ray Data's topology dumps in `ray-data.log` print for each operator every five
+seconds.
+
 ### Reading execution statistics
 
 Curator Next recipes report `processing_stats` in their run summary: Ray Data's statistics for the main plan the

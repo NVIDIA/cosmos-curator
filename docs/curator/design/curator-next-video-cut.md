@@ -32,6 +32,8 @@ Inputs are explicit MP4 sources (`input.uris`) or a recursive root (`input.root_
 URIs, local paths, and `file://` URIs. A root is an S3 prefix or a local directory, also accepting `file://`.
 `discovery.discover_items(config)` normalizes, sorts, and deduplicates selected URIs, preserves literal S3 keys,
 and returns identified work items in `INPUT_SCHEMA`. Production and the conformance suite use this same entry point.
+Each work item also carries `listed_size_bytes`, the size from the S3 listing or a local `stat`, which only orders
+TransNetV2 processing. Explicit S3 URIs have none, because finding one would cost a request per object.
 The invocation opens the target table and reconciles saved work
 before discovery. An unfinished selection resumes without listing. For new work, listing failures propagate before
 selection or Ray starts; an empty target table may already have been created. A successful empty listing selects no
@@ -87,7 +89,9 @@ This section describes what video-cut adds.
 
 Both cutting methods read the selected sources through the shared processing scope, one source per read block, so
 native checkpoint filtering skips completed sources before media access, each probe or download task handles one
-source, and a task retry repeats only that source. Both emit one canonical `SOURCE_SCHEMA` row per source. Each method
+source, and a task retry repeats only that source. Both emit one canonical `SOURCE_SCHEMA` row per source. TransNetV2
+starts the largest listed sources first, so long sources do not trail the end of a run, and runs at most 64 of its
+one-source read tasks at once, so they leave the CPUs to decoding at startup. Each method
 owns its execution graph and uses the shared media reader in
 [`media_reader.py`](../../../cosmos_curator/next/utils/media_reader.py):
 
@@ -138,10 +142,17 @@ checkpoint-filtered source blocks -> download actors (curator_io)
   -> one complete source plan -> checkpointed Arrow IPC -> shared Lance append
 ```
 
-PyAV decode tasks default to 3 CPUs (`execution.transnetv2.cpus`) and 2 GiB of host memory (`memory_gib`). Inference
-actors use 1 CPU (`inference_cpus`), 0.25 GPU (`gpus`), and 2 GiB of host memory (`inference_memory_gib`). The
-different resource requests keep Ray from fusing decoding back into inference, so CPU decode concurrency can grow
-independently of the model pool.
+PyAV decode tasks default to 1 CPU (`execution.transnetv2.cpus`) and 2 GiB of host memory (`memory_gib`), with one
+decoder thread; on GB200 nodes, three-thread tasks kept only about 2.5 of their 3 CPUs busy. A source expected to run
+longer than 20,000 frames per thread decodes on more threads, up to eight, beyond its reservation, and resizes frames
+on a helper thread so the decoder stays fed. Largest-first order starts these few sources early. Inference actors use
+1 CPU (`inference_cpus`), 0.25 GPU (`gpus`), and 2 GiB of host memory (`inference_memory_gib`). Each accepts a second
+source while it infers one, so the next source's frames arrive in the meantime. The different resource requests keep
+Ray from fusing decoding back into inference, so CPU decode concurrency can grow independently of the model pool.
+
+The plan sets `op_resource_reservation_ratio` to zero on its Ray Data context. Ray Data otherwise reserves an even
+slice of half the cluster for every operator, and the checkpoint writer's repartition and write steps, which never
+use more than a CPU, kept CPUs that decoding needed. Decoding then stayed near 60% of the cluster.
 
 Set `split.decoder: nvdec` to opt into GPU preprocessing. Encoded bytes flow directly from download actors to GPU
 actors, where NVDEC decoding and inference share the same actor and GPU reservation. The actor's host memory
@@ -187,7 +198,8 @@ respective stage boundaries, with Ray's normal backpressure bounding queued work
 the same cutting contract; changing these execution settings does not invalidate existing progress.
 
 Inference uses 100-frame windows with a 50-frame stride, repeating edge frames for padding and retaining only each
-window's central 50 predictions. `window_batch_size` defaults to one and controls the number of windows per model call.
+window's central 50 predictions. `window_batch_size` controls the number of windows per model call. It defaults to 16:
+on a GB200, one window per call took 4.6 ms per window and 16 took about 1 ms.
 Windowing and inference live in `cosmos_curator.models.transnetv2` and are shared with the legacy splitters, which now
 also repeat the last frame to pad their final windows. This corrects their missing end padding and can change legacy
 predictions near the end of a source.
@@ -196,6 +208,24 @@ transition runs are omitted, a source without transitions forms one scene, and a
 Long scenes are tiled into `max_duration_s` spans, and scenes/tails shorter than `min_duration_s` are dropped. The final
 scene includes the last frame and ends at the probed source duration. There is no extra boundary crop or frame-count
 minimum. These semantics are versioned independently of the legacy splitter.
+
+The checkpoint uses FP32 weights. In the GB200 runtime below, PyTorch enables TF32 for cuDNN convolutions and disables
+it for CUDA matrix multiplication. A small change in a predicted score near `split.threshold` can flip a frame's
+transition decision. That can split or merge scenes or put a scene below the minimum duration.
+
+In the November 2026 Lustre benchmark, 16 of 22,051 successfully processed sources had different cuts between the
+original and tuned runs. Seven changed span count and nine changed only boundaries. One span start moved by 1.53 s,
+and another source's 39.76 s span split in two. All 16 source error outcomes matched.
+
+A GB200 replay (Slurm job `9219653`) decoded each of those 16 videos once and kept the runtime's TF32 defaults.
+One window per model call reproduced every original interval, and 16 windows per call reproduced every tuned interval.
+In each video, one frame crossed the 0.4 threshold. Repeating the one-window pass gave identical scores. For example,
+at 112.8 s in `Mdgfy41f3JU.mp4`, the score was 0.399996 with one window and 0.400005 with 16. At one window,
+changing only the matrix multiplication setting to TF32 raised the score to 0.400051.
+
+With both TF32 controls disabled, an earlier replay produced identical spans at both batch sizes on these 16 videos.
+A separate single-video benchmark at 16 windows per call measured 0.98 ms per window with both controls enabled and
+5.96 ms with both disabled.
 
 Inference failures never become successful empty plans. If NVDEC selects a different video stream from the required
 first video stream, the source receives a terminal `source-decode` error. Rerun those sources with
@@ -218,8 +248,8 @@ and reused all three source checkpoints.
 
 Revision `7861ebb3` processed the same 22,067 sources from `s3://nemo-curation-mvp/benchmark-input-data/` on
 `oci-aga-slurm-2`, with 10 worker nodes and four GB200 GPUs per worker (40 GPUs total). Both configurations used
-`execution.transnetv2.gpus: 1.0` and `window_batch_size: 2`; these measurements do not cover the default GPU sharing
-(`gpus: 0.25`) or window batching (`window_batch_size: 1`).
+`execution.transnetv2.gpus: 1.0` and `window_batch_size: 2`; these measurements predate the current decode and
+inference defaults.
 
 | Decoder | Pipeline runtime | Slurm wall time | Published spans | Source errors |
 | --- | ---: | ---: | ---: | ---: |
@@ -236,6 +266,24 @@ intervals and 5,553 (25.2%) differ in boundaries or counts; 1,578 have different
 156 spans therefore does not establish equivalent output. These results support PyAV as the default while NVDEC
 remains an explicit choice with a separate cutting contract. GPU sharing, larger inference batches, and keeping
 resized frames on the GPU are follow-up performance experiments; visual checks of differing cuts remain outstanding.
+
+#### Managed Slurm tuning (2026-11-20)
+
+On `oci-hsg-cs-001`, a head and ten worker nodes with four GB200 GPUs each (1,584 CPUs and 44 GPUs in all) cut the
+same 22,067 sources (994 GB, 179 million frames) from Lustre with PyAV, all nodes present from the start. The
+processing phase took 825 seconds before tuning and about 600 seconds after it. Run-to-run variation was about 5%.
+
+| Change | Processing |
+| --- | ---: |
+| Before tuning | 825 s |
+| Shared CPU pool, bounded reads, 16 windows per inference call | 723 s |
+| One decoder thread per CPU, more threads for long sources, two sources per inference actor | 617 s |
+| Largest sources first | 606 s, 602 s |
+
+With the same logging, the round-4 largest-first plan spent 602 seconds processing and finished in 638 seconds after
+all nodes were ready. The plan with the later scheduling and frame-transfer changes spent 650 seconds processing and
+finished in 674 seconds. The final implementation combines the round-4 processing plan with a faster local scan
+that reduced selection from about 20 seconds to a few seconds in separate runs.
 
 ## Media access and failure policy
 
@@ -335,12 +383,12 @@ split:
   max_duration_s: 60.0
 execution:
   transnetv2:
-    cpus: 3
+    cpus: 1
     memory_gib: 2.0
     gpus: 0.25
     inference_cpus: 1.0
     inference_memory_gib: 2.0
-    window_batch_size: 1
+    window_batch_size: 16
 ```
 
 Use a separate output location when changing methods or cutting settings. A Lance table is bound to one cutting

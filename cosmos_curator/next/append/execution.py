@@ -117,7 +117,9 @@ class ProcessingScope:
         """Return the canonical recipe result schema; the writer owns its storage representation."""
         return self._writer.result_schema
 
-    def read(self, *, num_cpus: float | None = None) -> ray.data.Dataset:
+    def read(
+        self, *, num_cpus: float | None = None, concurrency: int | None = None, largest_first: str | None = None
+    ) -> ray.data.Dataset:
         """Read the selected work items, with checkpoint filtering before expensive work.
 
         Each item is its own read block, so per-item stages parallelize across
@@ -125,12 +127,25 @@ class ProcessingScope:
         the CPUs present when the plan starts. Pass the first stage's
         ``num_cpus`` when that task stage sets no other remote args: Ray then
         fuses each read into it instead of running a read task per block.
+        Otherwise each item's read is its own tiny task, and ``concurrency``
+        bounds how many run at once. Unbounded, they claim every free CPU at
+        startup, ahead of the stages that do the plan's work.
+
+        ``largest_first`` names a numeric input field estimating each item's
+        work. Ray Data starts items in read order, so reading the largest first
+        keeps long items from trailing at the end of a run; items without an
+        estimate go last. Selection and recovery keep item-ID order.
         """
         selection = self._attempt.selection
+        if largest_first is not None:
+            selection = selection.sort_by([(largest_first, "descending")])
         return cast(
             "ray.data.Dataset",
             ray.data.read_datasource(
-                SelectionDatasource(selection), override_num_blocks=selection.num_rows, num_cpus=num_cpus
+                SelectionDatasource(selection),
+                override_num_blocks=selection.num_rows,
+                num_cpus=num_cpus,
+                concurrency=concurrency,
             ),
         )
 

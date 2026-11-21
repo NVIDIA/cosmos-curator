@@ -80,10 +80,30 @@ def test_short_scenes_and_tails_are_dropped() -> None:
 
 def test_decode_retains_native_pts_and_resizes(video_path: Path) -> None:
     """Decoding does not replace variable frame timing with average-FPS estimates."""
-    frames, timestamps = transnetv2.decode_frames(video_path, cpus=1)
+    frames, timestamps = transnetv2.decode_frames(video_path, threads=1)
     assert frames.shape == (4, 27, 48, 3)
     assert frames.dtype == np.uint8
     np.testing.assert_array_equal(timestamps, [0, 40_000_000, 120_000_000, 240_000_000])
+
+
+def test_threaded_decode_resizes_frames_in_order(video_path: Path) -> None:
+    """A long source's extra decoder threads and resize thread reproduce single-threaded output."""
+    frames, timestamps = transnetv2.decode_frames(video_path, threads=1)
+    threaded_frames, threaded_timestamps = transnetv2.decode_frames(video_path, threads=4)
+    np.testing.assert_array_equal(threaded_frames, frames)
+    np.testing.assert_array_equal(threaded_timestamps, timestamps)
+
+
+@pytest.mark.parametrize(
+    ("duration_s", "frame_rate", "threads"),
+    [(600, 30.0, 1), (700, 30.0, 2), (3600, 30.0, 6), (7200, 60.0, 8), (None, 30.0, 1), (600, None, 1)],
+)
+def test_long_sources_decode_on_more_threads(duration_s: int | None, frame_rate: float | None, threads: int) -> None:
+    """Most sources keep one efficient thread; long ones add threads so they do not hold up a run."""
+    media = {"source_duration_ns": None if duration_s is None else duration_s * 1_000_000_000}
+    media["source_frame_rate"] = frame_rate
+    assert transnetv2.decoder_threads(1, media) == threads
+    assert transnetv2.decoder_threads(3, media) == max(3, threads)
 
 
 def test_local_selection_reads_and_decodes_without_remote_storage(
@@ -98,7 +118,13 @@ def test_local_selection_reads_and_decodes_without_remote_storage(
         media_reader, "get_storage_client", lambda *_a, **_k: pytest.fail("local source must not access remote storage")
     )
     source = discover_items(config).to_pylist()
-    assert source == [{"source_id": make_source_id(str(video_path)), "source_uri": str(video_path)}]
+    assert source == [
+        {
+            "source_id": make_source_id(str(video_path)),
+            "source_uri": str(video_path),
+            "listed_size_bytes": video_path.stat().st_size,
+        }
+    ]
     downloaded = FetchMediaBytes(transnetv2.source_media_fetch(config.execution))(source[0])
     assert downloaded["media_bytes"] == video_path.read_bytes()
     decoded = transnetv2.decode_sources(pa.Table.from_pylist([downloaded]), execution=config.execution).to_pylist()[0]
@@ -130,7 +156,7 @@ def test_decode_transport_preserves_frames_and_drops_encoded_bytes(video_path: P
     with pa.ipc.new_stream(sink, decoded.schema) as writer:
         writer.write_table(decoded)
     rows = pa.ipc.open_stream(sink.getvalue()).read_all().to_pylist()
-    frames, timestamps = transnetv2.decode_frames(video_path, cpus=execution.transnetv2.cpus)
+    frames, timestamps = transnetv2.decode_frames(video_path, threads=execution.transnetv2.cpus)
     np.testing.assert_array_equal(np.frombuffer(rows[0]["frame_bytes"], dtype=np.uint8).reshape(frames.shape), frames)
     np.testing.assert_array_equal(rows[0]["timestamps_ns"], timestamps)
     assert rows[0]["source_size_bytes"] == video_path.stat().st_size
@@ -248,7 +274,7 @@ def test_actor_reuses_model_and_emits_common_source_results(
         "media_bytes": video_path.read_bytes(),
         "media_error": None,
     }
-    decode_gpu = Mock(side_effect=partial(transnetv2.decode_frames, cpus=1))
+    decode_gpu = Mock(side_effect=partial(transnetv2.decode_frames, threads=1))
     monkeypatch.setattr(transnetv2_nvdec, "decode_frames_nvdec", decode_gpu)
     decoded = pa.Table.from_pylist([source])
     if not nvdec:
@@ -418,7 +444,11 @@ def test_transnetv2_actor_resources_and_checkpoint_scope(
 
     def read(*_args: object, **kwargs: object) -> Mock:
         assert context.checkpoint_config.id_column == "source_id"
-        assert kwargs == {"override_num_blocks": len(SOURCE_URIS), "num_cpus": None}
+        assert kwargs == {
+            "override_num_blocks": len(SOURCE_URIS),
+            "num_cpus": None,
+            "concurrency": transnetv2.READ_CONCURRENCY,
+        }
         plan.context = context.copy()
         return plan
 
@@ -438,7 +468,7 @@ def test_transnetv2_actor_resources_and_checkpoint_scope(
     assert plan.map_batches.call_count == 3
     decode_args, decode = plan.map_batches.call_args_list[0]
     assert decode_args == (transnetv2.decode_sources,)
-    assert (decode["num_cpus"], decode["num_gpus"], decode["memory"]) == (3, 0, 2 * 1024**3)
+    assert (decode["num_cpus"], decode["num_gpus"], decode["memory"]) == (1, 0, 2 * 1024**3)
     assert decode["batch_size"] == 1
     assert decode["fn_kwargs"] == {"execution": config.execution}
     assert "resources" not in decode
@@ -453,13 +483,31 @@ def test_transnetv2_actor_resources_and_checkpoint_scope(
     for stage in (download, inference):
         assert isinstance(stage["compute"], ActorPoolStrategy)
         assert stage["compute"].max_size == float("inf")
-        assert stage["compute"].max_tasks_in_flight_per_actor == 1
+    assert download["compute"].max_tasks_in_flight_per_actor == 1
+    assert inference["compute"].max_tasks_in_flight_per_actor == 2
     assert plan.context.autoscaling_config.actor_pool_util_upscaling_threshold == 1.0
     assert plan.context.custom_execution_callback_classes == [ExecutionCallback, ReleasePendingDownloadActors]
     assert context.custom_execution_callback_classes == [ExecutionCallback]
     assert context.autoscaling_config.actor_pool_util_upscaling_threshold == 1.75
     assert context.checkpoint_config is None
     snapshot.assert_not_called()
+
+
+def test_plan_shares_cpus_reserved_for_idle_steps(
+    config: ResolvedVideoCutConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Idle writer steps would otherwise keep reserved CPUs that decoding needs, on this plan only."""
+    raw = config.model_dump(mode="json")
+    raw["split"] = {"method": "transnetv2"}
+    config = ResolvedVideoCutConfig.resolve_data(raw)
+    dataset = Mock()
+    dataset.context = DataContext.get_current().copy()
+    dataset.map.return_value = dataset
+    dataset.map_batches.return_value = dataset
+    monkeypatch.setattr(transnetv2, "validate_weights", Mock())
+    transnetv2.plan(dataset, config)
+    assert dataset.context.op_resource_reservation_ratio == 0.0
+    assert DataContext.get_current().op_resource_reservation_ratio != 0.0
 
 
 def test_nvdec_shares_one_gpu_actor_with_inference(

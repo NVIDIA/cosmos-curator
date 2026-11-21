@@ -84,9 +84,9 @@ class _ListedSources:
     def __init__(self, listing: Path) -> None:
         self._listing = listing
 
-    def list_recursive_with_suffixes(self, root: S3Prefix, suffixes: tuple[str, ...]) -> list[S3Prefix]:
-        assert (root.path, suffixes) == ("s3://test-bucket/", (".mp4",))
-        return [S3Prefix(uri) for uri in json.loads(self._listing.read_text())]
+    def list_recursive(self, root: S3Prefix) -> list[dict[str, object]]:
+        assert root.path == "s3://test-bucket/"
+        return [{"Key": S3Prefix(uri).prefix, "Size": 1024} for uri in json.loads(self._listing.read_text())]
 
 
 def _interrupted_commit(

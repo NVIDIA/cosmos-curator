@@ -39,7 +39,7 @@ def _write_clip(path: Path, codec: str, b_frames: int) -> Path:
 def test_nvdec_preserves_native_timestamps_and_drains_delayed_frames(tmp_path: Path, codec: str, b_frames: int) -> None:
     """All frames survive GPU decode, including frames buffered by B-frame reordering."""
     path = _write_clip(tmp_path / "variable.mp4", codec, b_frames)
-    _, cpu_times = decode_frames(path, cpus=1)
+    _, cpu_times = decode_frames(path, threads=1)
     frames, gpu_times = decode_frames_nvdec(path)
     assert frames.shape == (len(_OFFSETS), 27, 48, 3)
     assert frames.dtype == np.uint8

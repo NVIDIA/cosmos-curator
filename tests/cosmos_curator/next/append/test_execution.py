@@ -7,7 +7,7 @@ import pickle
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import attrs
 import lance
@@ -101,7 +101,7 @@ def test_processing_scope_owns_checkpoint_and_sink(
             processing.write(processing.read())
 
     ((datasource, kwargs, checkpoint),) = reads
-    assert kwargs == {"override_num_blocks": 2, "num_cpus": None}
+    assert kwargs == {"override_num_blocks": 2, "num_cpus": None, "concurrency": None}
     rows = [row for task in datasource.get_read_tasks(4) for table in task() for row in table.to_pylist()]
     assert [row["item_id"] for row in rows] == ["a", "b"]
     assert checkpoint.id_column == "item_id"
@@ -116,12 +116,33 @@ def test_processing_scope_owns_checkpoint_and_sink(
     assert attempt.processing_complete() is not fail_write
 
 
+def test_processing_can_start_the_largest_items_first(bindings: contracts.AppendBindings, items: pa.Table) -> None:
+    """A recipe's size estimate orders reads without changing selection order; unknown sizes go last."""
+    sized = items.append_column("size", pa.array([None, 5, 9] + [1] * (items.num_rows - 3), pa.int64()))
+    spec = attrs.evolve(bindings.spec, input_fields=sized.schema)
+    attempt = select(attrs.evolve(bindings, spec=spec), sized)
+    datasource = None
+
+    def read(source: execution.SelectionDatasource, **_kwargs: object) -> Mock:
+        nonlocal datasource
+        datasource = source
+        return Mock()
+
+    with patch.object(execution.ray.data, "read_datasource", read), execution.checkpointed_processing(attempt) as scope:
+        scope.read(largest_first="size")
+    assert datasource is not None
+    order = [task() for task in datasource.get_read_tasks(sized.num_rows)]
+    sizes = [next(iter(block))["size"][0].as_py() for block in order]
+    assert sizes == [9, 5, None]
+    assert attempt.selected == tuple(sorted(sized["item_id"].to_pylist()))
+
+
 def test_processing_reads_one_block_per_selected_item(
     bindings: contracts.AppendBindings, items: pa.Table, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The block count follows the selection, never the CPUs present when the plan starts.
 
-    A read may reserve its first stage's CPUs so Ray fuses the two.
+    A read may reserve its first stage's CPUs so Ray fuses the two, or bound its tiny unfused tasks.
     """
     attempt = select(bindings, items, max_items=2)
     reads: list[dict[str, object]] = []
@@ -134,9 +155,11 @@ def test_processing_reads_one_block_per_selected_item(
     with execution.checkpointed_processing(attempt) as processing:
         processing.read()
         processing.read(num_cpus=0.25)
+        processing.read(concurrency=8)
     assert reads == [
-        {"override_num_blocks": 2, "num_cpus": None},
-        {"override_num_blocks": 2, "num_cpus": 0.25},
+        {"override_num_blocks": 2, "num_cpus": None, "concurrency": None},
+        {"override_num_blocks": 2, "num_cpus": 0.25, "concurrency": None},
+        {"override_num_blocks": 2, "num_cpus": None, "concurrency": 8},
     ]
 
 

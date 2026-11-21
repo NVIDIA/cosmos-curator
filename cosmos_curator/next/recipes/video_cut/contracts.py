@@ -30,9 +30,13 @@ INPUT_SCHEMA = pa.schema(
     [
         pa.field("source_id", pa.string(), nullable=False),
         pa.field("source_uri", pa.string(), nullable=False),
+        # The size discovery listed, when it lists one; TransNetV2 starts the largest
+        # sources first. Results carry the probed size instead.
+        pa.field("listed_size_bytes", pa.int64()),
     ]
 )
-_SOURCE_FIELDS = [*INPUT_SCHEMA, pa.field("stream_index", pa.int32(), nullable=False)]
+SOURCE_IDENTITY_FIELDS = [INPUT_SCHEMA.field("source_id"), INPUT_SCHEMA.field("source_uri")]
+_SOURCE_FIELDS = [*SOURCE_IDENTITY_FIELDS, pa.field("stream_index", pa.int32(), nullable=False)]
 MEDIA_FIELDS = [
     pa.field("source_size_bytes", pa.int64()),
     pa.field("source_duration_ns", pa.int64()),

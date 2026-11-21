@@ -41,7 +41,8 @@ def cut_sources(processing: ProcessingScope, config: ResolvedVideoCutConfig) -> 
         # PyTorch loads only for scene cuts.
         from cosmos_curator.next.recipes.video_cut import transnetv2  # noqa: PLC0415
 
-        planned = transnetv2.plan(processing.read(), config)
+        sources = processing.read(concurrency=transnetv2.READ_CONCURRENCY, largest_first="listed_size_bytes")
+        planned = transnetv2.plan(sources, config)
     else:
         # Reading with the probe task's CPUs lets Ray run each source's read and probe as one task.
         sources = processing.read(num_cpus=config.execution.fixed_stride.probe_cpus)

@@ -175,7 +175,14 @@ type SplitConfig = Annotated[FixedStrideConfig | TransNetV2Config, Field(discrim
 class TransNetV2ExecutionConfig(ConfigSection):
     """Source-local decode and inference tuning; weights use the registered runtime directory."""
 
-    cpus: int = Field(default=3, ge=1, description="CPU reservation and decoder thread count per PyAV decode task.")
+    cpus: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "CPU reservation and decoder thread count per PyAV decode task. A source longer than 20,000 frames "
+            "per thread decodes on more threads, up to 8, beyond this reservation."
+        ),
+    )
     memory_gib: float = Field(
         default=2.0,
         gt=0,
@@ -187,7 +194,7 @@ class TransNetV2ExecutionConfig(ConfigSection):
     inference_memory_gib: float = Field(
         default=2.0, gt=0, allow_inf_nan=False, description="Host memory reservation per GPU actor."
     )
-    window_batch_size: int = Field(default=1, ge=1, description="Number of 100-frame windows per model call.")
+    window_batch_size: int = Field(default=16, ge=1, description="Number of 100-frame windows per model call.")
 
 
 class OutputConfig(ConfigSection):

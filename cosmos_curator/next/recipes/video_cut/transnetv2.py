@@ -11,6 +11,10 @@ persistent progress belongs to the shared source checkpoints and append
 publication.
 """
 
+import math
+from collections import deque
+from collections.abc import Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
@@ -31,8 +35,8 @@ from cosmos_curator.next.media.ffmpeg import probe_video_path
 from cosmos_curator.next.media.spans import Span, fixed_stride_spans, seconds_to_nanoseconds
 from cosmos_curator.next.recipes.video_cut.config import ExecutionConfig, ResolvedVideoCutConfig, TransNetV2Config
 from cosmos_curator.next.recipes.video_cut.contracts import (
-    INPUT_SCHEMA,
     MEDIA_FIELDS,
+    SOURCE_IDENTITY_FIELDS,
     SOURCE_SCHEMA,
     error_details,
     error_result,
@@ -42,12 +46,22 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
 
 _HEIGHT = 27
 _WIDTH = 48
+# Each selected source is its own tiny read task ahead of the download pool. A
+# bound keeps them from claiming every free CPU at startup, ahead of decoding.
+READ_CONCURRENCY = 64
+# One decoder thread keeps its task's reserved CPU busy; three-thread tasks kept
+# about 2.5 of their 3 CPUs busy. A long source adds a thread per this many
+# expected frames, beyond its task's CPU reservation, so it finishes sooner.
+_FRAMES_PER_DECODE_THREAD = 20_000
+_MAX_DECODE_THREADS = 8
+# Decoded full-resolution frames that may wait for the resize thread.
+_RESIZE_QUEUE_FRAMES = 32
 
 # Transient, Arrow-native transport between CPU tasks and GPU actors. Packed RGB
 # bytes avoid nested Python pixel lists and support different source frame counts.
 _DECODED_SOURCE_SCHEMA = pa.schema(
     [
-        *INPUT_SCHEMA,
+        *SOURCE_IDENTITY_FIELDS,
         *MEDIA_FIELDS,
         pa.field("frame_bytes", pa.large_binary(), nullable=False),
         pa.field("timestamps_ns", pa.large_list(pa.int64()), nullable=False),
@@ -79,28 +93,51 @@ def normalize_frame_timestamps(timestamps_ns: list[int]) -> npt.NDArray[np.int64
     return times
 
 
-def decode_frames(path: Path, *, cpus: int) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.int64]]:
-    """Decode the first video stream at native cadence, retaining relative frame PTS."""
-    frames = []
-    timestamps = []
+def decoder_threads(cpus: int, media: Mapping[str, Any]) -> int:
+    """Return a probed source's decoder threads: its CPU reservation, or more for a long source."""
+    duration_ns, frame_rate = media["source_duration_ns"], media["source_frame_rate"]
+    if not duration_ns or not frame_rate:
+        return cpus
+    expected_frames = float(duration_ns) / 1_000_000_000 * float(frame_rate)
+    return max(cpus, min(_MAX_DECODE_THREADS, math.ceil(expected_frames / _FRAMES_PER_DECODE_THREAD)))
+
+
+def decode_frames(path: Path, *, threads: int) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.int64]]:
+    """Decode the first video stream at native cadence, retaining relative frame PTS.
+
+    With several decoder threads, a helper thread resizes frames in order so this
+    thread keeps the decoder fed; PyAV releases the GIL while scaling.
+    """
+    frames: list[npt.NDArray[np.uint8]] = []
+    timestamps: list[int] = []
+    # Reuse scaling state and avoid automatic threading for tiny output frames.
+    reformatter = VideoReformatter()
+
+    def resize(frame: av.VideoFrame) -> npt.NDArray[np.uint8]:
+        rgb = reformatter.reformat(frame, width=_WIDTH, height=_HEIGHT, format="rgb24", threads=1)
+        return cast("npt.NDArray[np.uint8]", rgb.to_ndarray())
+
     try:
-        with av.open(str(path)) as container:
+        with av.open(str(path)) as container, ThreadPoolExecutor(max_workers=1) as resizer:
             if not container.streams.video:
                 msg = "Source has no video stream"
                 raise InvalidMediaError(msg)
             stream = container.streams.video[0]
             stream.thread_type = "AUTO"
-            stream.codec_context.thread_count = cpus
-            # Reuse scaling state and avoid automatic threading for tiny output frames.
-            reformatter = VideoReformatter()
+            stream.codec_context.thread_count = threads
+            pending: deque[Future[npt.NDArray[np.uint8]]] = deque()
             for frame in container.decode(stream):
                 if frame.pts is None or frame.time_base is None:
                     msg = "Decoded video frame has no presentation timestamp"
                     raise InvalidMediaError(msg)
                 timestamps.append(round(frame.pts * frame.time_base * 1_000_000_000))
-                frames.append(
-                    reformatter.reformat(frame, width=_WIDTH, height=_HEIGHT, format="rgb24", threads=1).to_ndarray()
-                )
+                if threads == 1:
+                    frames.append(resize(frame))
+                    continue
+                pending.append(resizer.submit(resize, frame))
+                if len(pending) > _RESIZE_QUEUE_FRAMES:
+                    frames.append(pending.popleft().result())
+            frames.extend(future.result() for future in pending)
     except av.error.InvalidDataError as exc:
         msg = "Source contains invalid video data"
         raise InvalidMediaError(msg) from exc
@@ -131,7 +168,8 @@ def _decode_source(row: dict[str, Any], execution: ExecutionConfig, *, nvdec: bo
 
                 frames, timestamps = decode_frames_nvdec(path)
             else:
-                frames, timestamps = decode_frames(path, cpus=execution.transnetv2.cpus)
+                threads = decoder_threads(execution.transnetv2.cpus, media)
+                frames, timestamps = decode_frames(path, threads=threads)
     except MediaError as exc:
         return result | error_details(error_stage, str(exc))
     return result | media | {"frame_bytes": frames.tobytes(), "timestamps_ns": timestamps.tolist()}
@@ -233,6 +271,10 @@ def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig) -> ray.data.
     split = config.split
     assert isinstance(split, TransNetV2Config)
     validate_weights()
+    # Ray Data reserves an even slice of half the cluster for every operator, including the
+    # checkpoint writer's repartition and write steps, which never use more than a CPU. Decoding
+    # needs nearly every CPU, so operators share one pool beyond the resources of a single task.
+    sources.context.op_resource_reservation_ratio = 0.0
     downloaded = source_media_fetch(config.execution).apply(sources)
     execution = config.execution.transnetv2
     decoded = downloaded
@@ -256,7 +298,9 @@ def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig) -> ray.data.
         fn_constructor_kwargs={"split": split, "execution": config.execution},
         batch_size=1,
         batch_format="pyarrow",
-        compute=ray.data.ActorPoolStrategy(min_size=1, max_tasks_in_flight_per_actor=1),
+        # A second source waits at each actor, so its frames arrive while the first is
+        # inferred, and a backlog can start several actors at once instead of one at a time.
+        compute=ray.data.ActorPoolStrategy(min_size=1, max_tasks_in_flight_per_actor=2),
         num_cpus=execution.inference_cpus,
         num_gpus=execution.gpus,
         memory=int(inference_memory_gib * 1024**3),

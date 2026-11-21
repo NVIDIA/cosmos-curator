@@ -525,6 +525,13 @@ happens during publication. Empty results and terminal errors must never disappe
 task stage sets only `num_cpus`, pass the same value to `read` so Ray can fuse the read and processing task. Packing
 remains independent of media processing and checkpoint groups.
 
+When the first stage cannot fuse, such as a download actor pool, every item's read is its own small task. Pass
+`concurrency` to bound how many run at once; unbounded, they claim every free CPU at startup, ahead of the stages that
+do the plan's work. Ray Data starts items in read order, so a recipe whose items vary widely in cost can pass
+`largest_first`, a numeric input field that estimates each item's work, to start the largest first and keep long items
+from trailing at the end of a run. Items without an estimate start last. Selection, `max_items`, and recovery keep
+item-ID order.
+
 ### Table binding and pending items
 
 `open_target` creates or validates the table before source discovery. Schema metadata under

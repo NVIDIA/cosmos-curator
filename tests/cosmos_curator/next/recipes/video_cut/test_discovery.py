@@ -45,7 +45,7 @@ def test_explicit_sources_do_not_access_storage(
     items = discovery.discover_items(config)
     assert items.schema.equals(INPUT_SCHEMA)
     assert items.to_pylist() == [
-        {"source_id": make_source_id(uri), "source_uri": uri}
+        {"source_id": make_source_id(uri), "source_uri": uri, "listed_size_bytes": None}
         for uri in (str(local), "s3://test-bucket/a.mp4", "s3://test-bucket/b.mp4")
     ]
 
@@ -103,7 +103,9 @@ def test_local_symlink_selection_uses_the_resolved_suffix(
     config = config.model_copy(update={"input": InputConfig(root_uri=str(root))})
     discovered = discovery.discover_items(config)
     assert discovered.to_pylist() == (
-        [{"source_id": make_source_id(str(target)), "source_uri": str(target)}] if accepted else []
+        [{"source_id": make_source_id(str(target)), "source_uri": str(target), "listed_size_bytes": 0}]
+        if accepted
+        else []
     )
     for uri in (str(alias), alias.as_uri()):
         if accepted:
@@ -197,6 +199,23 @@ def test_root_selects_all_mp4_pages_and_preserves_keys(
         "s3://test-bucket/raw/nested/z.MP4",
     ]
     assert profiles == ["training"]
+
+
+def test_listed_sizes_order_work_without_extra_requests(
+    storage: Stubber, config: ResolvedVideoCutConfig, tmp_path: Path
+) -> None:
+    """S3 listings and local files supply the sizes that start the largest sources first."""
+    storage.add_response(
+        "list_objects_v2",
+        {"IsTruncated": False, "Contents": [{"Key": "raw/a.mp4", "Size": 7}, {"Key": "raw/b.mp4", "Size": 3}]},
+        {"Bucket": "test-bucket", "Prefix": "raw/"},
+    )
+    config = config.model_copy(update={"input": InputConfig(root_uri="s3://test-bucket/raw")})
+    assert discovery.discover_items(config)["listed_size_bytes"].to_pylist() == [7, 3]
+    local = tmp_path / "local.mp4"
+    local.write_bytes(b"12345")
+    config = config.model_copy(update={"input": InputConfig(root_uri=str(tmp_path))})
+    assert discovery.discover_items(config)["listed_size_bytes"].to_pylist() == [5]
 
 
 def test_bucket_root_selects_top_level_and_nested_mp4s(storage: Stubber, config: ResolvedVideoCutConfig) -> None:
