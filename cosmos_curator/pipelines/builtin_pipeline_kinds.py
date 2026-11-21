@@ -39,6 +39,7 @@ BUILTIN_PIPELINE_KINDS = PipelineKindRegistry(
         "robot-action-split": "cosmos_curator.next.recipes.robot_action_split.pipeline_kind:PIPELINE_KIND",
         "video-caption": "cosmos_curator.next.recipes.video_caption.pipeline_kind:PIPELINE_KIND",
         "video-cut": "cosmos_curator.next.recipes.video_cut.pipeline_kind:PIPELINE_KIND",
+        "video-decide": "cosmos_curator.next.recipes.video_decide.pipeline_kind:PIPELINE_KIND",
         "video-dedup": "cosmos_curator.next.recipes.video_dedup.pipeline_kind:PIPELINE_KIND",
         "video-embed": "cosmos_curator.next.recipes.video_embed.pipeline_kind:PIPELINE_KIND",
         "video-transcode": "cosmos_curator.next.recipes.video_transcode.pipeline_kind:PIPELINE_KIND",

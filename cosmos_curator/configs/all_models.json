@@ -139,6 +139,17 @@
         "precision": "BF16",
         "nvcf_model_id": "cosmos3_super_64b"
     },
+    "d3": {
+        "model_id": "vllm-sr/d3",
+        "version": "62f07e54c6c3a5ff5f695107377edc43e1a86ea8",
+        "filelist": null,
+        "sha256": {
+            "config.json": "7e16284fafd2d54b73c10073c0391bfd6804886ceaf2cbe37fdb62d4c6813dea",
+            "decision_config.json": "6b80ca11bd6ba481df4b3c187db8a5d1983786563ca05e2edccb0bdac0d2fc4f",
+            "readout.safetensors": "5319cbf3ccdc5d3ba348b318d7b54acfc3a861d3ff94b578e787852c8726055a"
+        },
+        "precision": "BF16"
+    },
     "dinov2_small": {
         "model_id": "facebook/dinov2-small",
         "version": "ed25f3a31f01632728cabb09d1542f84ab7b0056",

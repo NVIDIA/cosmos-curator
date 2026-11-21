@@ -101,3 +101,59 @@ completed work.
 See [`video_caption/inference.py`](../recipes/video_caption/inference.py) and
 [`robot_action_caption/inference.py`](../recipes/robot_action_caption/inference.py)
 for the two adoptions.
+
+## Typed decisions
+
+For typed questions answered with probabilities (yes/no `noul`, `choice`, and
+`score`, as in the System One protocol), use `build_decision_transform` from
+[`decisions.py`](decisions.py), not the generation transform. A recipe config
+embeds a `QuestionSet` from [`decision_questions.py`](decision_questions.py),
+which also derives the Arrow answers struct (`answers_type`) and converts
+answers to it (`canonical_answers`).
+
+Each actor owns one vLLM engine on one GPU. It answers every question of the set
+for each row through vLLM's read strategy for the model, the code behind vLLM's
+own `/v1/systemone`. A whole row goes to the strategy at once, so a strategy that
+shares a row's state across its questions, through prefix caching or a shared
+media read, can do so. A per-question Ray LLM row could not.
+
+Only strategies in `QUALIFIED_READ_STRATEGIES` run, today Decision 3.0's (d3).
+vLLM's other strategies differ in what a contract has to record: Clef's truncates
+long states, and chat models read through answer labels allow at most 26 options
+per choice and report how much probability landed on a label. Add one by putting
+its limits in config validation and its semantics in the result contract.
+
+Rows are repartitioned to `batch_size` per block, so an actor call is one batch:
+small calls let late replicas take queued work and bound what an actor's loss
+repeats. A dead engine exits its actor, and Ray Data's unlimited restarts bring
+it back to retry its calls. Size the pool with `replica_range` and configure the
+plan's autoscaling as for the generation transform, with one GPU per replica:
+
+```python
+from cosmos_curator.next.core.ray_autoscaling import configure_model_actor_autoscaling
+from cosmos_curator.next.inference.decisions import VllmDecisionConfig, build_decision_transform
+from cosmos_curator.next.inference.vllm import replica_range
+
+configure_model_actor_autoscaling(rows.context)
+decide = build_decision_transform(
+    VllmDecisionConfig(
+        model=str(model_dir),
+        concurrency=replica_range(
+            execution.inference_concurrency,
+            rows=processing.selected_rows,
+            batch_size=execution.inference_batch_size,
+            gpus_per_replica=1,
+            available_gpus=float(ray.available_resources().get("GPU", 0.0)),
+        ),
+        batch_size=execution.inference_batch_size,
+        max_model_len=32_768,
+    ),
+    questions,
+    state_column="caption",
+    answers_column="answers",
+    input_tokens_column="input_tokens",
+)
+decided = decide(rows)  # null states keep null answers
+```
+
+See [`video_decide/pipeline.py`](../recipes/video_decide/pipeline.py) for the adoption.

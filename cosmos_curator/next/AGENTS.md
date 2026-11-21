@@ -37,7 +37,9 @@ Scope extractions and adoptions to the task. Document shared assumptions and gua
 when semantics change, with tests for new and existing consumers.
 
 For vLLM inference, use the [shared transform](inference/README.md) rather than constructing a recipe-local Ray LLM
-processor. Keep model semantics, media fetching, result conversion, and publication in the recipe.
+processor. Keep model semantics, media fetching, result conversion, and publication in the recipe. For typed decisions
+(System One `noul`, `choice`, and `score` questions answered with probabilities), use the
+[shared decision transform](inference/README.md#typed-decisions).
 
 For media access, reuse [`MediaObjectReader`](utils/media_reader.py). `read` handles capped byte reads and optional
 size/checksum validation; `local_path` borrows a local file or stages a remote source for one worker-local context.
