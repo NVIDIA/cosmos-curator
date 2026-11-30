@@ -247,19 +247,14 @@ vllm = "==0.34.0" # not available on conda-forge
 # dependency tree (including openai-whisper) is needed only by StyleTransferStage.
 # Pin its matching vLLM here so regular inference upgrades do not change this pair.
 [feature.vllm-omni.dependencies]
-huggingface_hub = ">=1.31.0" # vLLM 0.32.0 requires this floor; keep the conda solve compatible
-transformers = ">=5.16.1,<5.20.0" # keep the conda solve within Omni's supported range
-
-[feature.vllm-omni.target.linux-aarch64.dependencies]
-# conda-forge has no CUDA 13.0 build of triton 3.8, so torch 2.14 in the vllm feature takes
-# triton from PyPI; keep this pair's conda triton until Omni moves to torch 2.14.
-triton = "==3.7.1" # torch 2.13 requires triton==3.7.1
+huggingface_hub = ">=2.0.0" # vLLM 0.34.0 requires this floor; keep the conda solve compatible
+transformers = ">=5.16.1,<5.23.0" # keep the conda solve within Omni's supported range
 
 [feature.vllm-omni.pypi-dependencies]
-torch = "==2.13.0" # vLLM 0.32.0 requires torch==2.13.0
-torchvision = "==0.28.0"
-vllm = "==0.32.0" # keep paired with the Omni release
-vllm-omni = "==0.32.0" # not available on conda-forge
+torch = "==2.14.0" # vLLM 0.34.0 requires torch==2.14.0
+torchvision = "==0.29.0"
+vllm = "==0.34.0" # keep paired with the Omni release
+vllm-omni = "==0.34.0" # not available on conda-forge
 
 [feature.cuml]
 channels = ["nvidia"]
