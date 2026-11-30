@@ -21,6 +21,7 @@ import attrs
 import numpy as np
 import numpy.typing as npt
 
+from cosmos_curator.sensors.calibration.pose import NCoreEdge, same_static_mounting, validate_static_edge
 from cosmos_curator.sensors.data._arrays import as_optional_readonly_view, as_readonly_view
 from cosmos_curator.sensors.data._validation import (
     bool_batch,
@@ -343,4 +344,12 @@ class GpsData:
             _batch_lengths,
             _source_brackets_contain_alignment_timestamps,
         ),
+    )
+
+    # Caller-selected mounting metadata.
+    extrinsics: NCoreEdge | None = attrs.field(
+        default=None,
+        converter=validate_static_edge,
+        repr=False,
+        eq=attrs.cmp_using(eq=same_static_mounting, require_same_type=False),
     )

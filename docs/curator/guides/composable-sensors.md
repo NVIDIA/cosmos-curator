@@ -14,6 +14,7 @@ sampling policies, and exceptions within the same package; matching names do not
 | `containers/mp4/`, `containers/mcap/` | Container readers, stream-bound packet producers, indexes, and writers |
 | `decoders/` | Encoded payloads to typed measurements |
 | `data/` | Camera frames and measurement batches |
+| `calibration/` | Static mountings, native NCore ITAR reads, and frame transforms |
 | `sampling/` | Reference grids and existing alignment policies |
 | `sensor.py`, `contracts.py` | Generic composition and shared protocols |
 | `group.py`, `data/aligned_frame.py` | Shared-grid sampling and validated multi-sensor output |
@@ -122,6 +123,43 @@ index, source reads scan and materialize observations before selection. Indexed 
 chunks, retaining one chunk per active iterator. Indexing supports stateless decoding with one observation per
 message; it preserves source timestamps rather than evaluating their quality.
 
+## Static extrinsics
+
+A static mounting maps coordinates from a named source frame into a named target frame. Install
+Curator's `sensors` extra to use native NCore calibration. Select the static relationships you want from
+one or more NCore V4 ITAR archives by component name and stored endpoint pair. NCore composes or
+inverts the selected relationships to resolve the requested direction.
+
+```python
+from cosmos_curator.sensors.calibration.itar import read_itar_extrinsics
+
+with open("calibration.zarr.itar", "rb") as archive:
+    mounting = read_itar_extrinsics(
+        [(archive, [("mounting", "imu", "rig")])],
+        source_frame="imu",
+        target_frame="rig",
+    )
+```
+
+For remote archives, supply a readable, seekable binary stream opened by the caller. The reader restores
+the stream position and the native NCore edge remains usable after the stream closes.
+
+Pass the edge as `extrinsics=mounting` when constructing a `Sensor`. Camera, GPS, IMU, and ego
+trajectory batches carry that metadata through reads and supported sampling. Sensors and batches can
+share the same edge, so treat its endpoints and matrix as read-only. The caller verifies that
+the mounting's source frame matches the decoded measurement frame. Attaching calibration leaves the
+measurements as decoded, including camera pixels and GPS antenna positions.
+
+For camera rays in the target frame, pass a camera-to-target edge's matrix to the NCore camera model.
+Use `np.asarray(mounting.T_source_target, dtype=np.float64)` to supply a native-endian matrix, including
+when the caller supplied a byte-swapped edge.
+
+Use `rebase_trajectory` to express the target body origin and orientation in the same world frame.
+Use `rotate_imu` to express vectors and covariances in target axes at the original measurement origin.
+For an IMU batch with orientations or orientation covariance, explicitly declare the
+`orientation_world_from_sensor=True` convention, with covariance expressed in local sensor axes.
+These operations are available through Python. Recipe configuration does not apply them.
+
 ## Aligned sensor groups
 
 `SensorGroup` samples named sensors on one reference grid, using an explicit policy for each sensor.
@@ -217,8 +255,5 @@ artifacts and catalogs. The latter can write and reopen one MP4 and three MCAP w
 
 ## Package promotion status
 
-Shared MP4 parsers and indexes, sensor data and validation, alignment policies and algorithms, protobuf
-field mapping, and the data-integrity kernel live in `cosmos_curator.sensors`. Remaining legacy readers
-import those canonical implementations while their workflows migrate to the composable API. The
-legacy GPS `log_times_ns` field and keyed protobuf field selectors remain supported. No algorithmic
-fixes are bundled into this relocation; inherited issues are tracked separately.
+The legacy package still supports the GPS `log_times_ns` field and keyed protobuf field selectors.
+Workflows adopt the composable API by switching to its readers and data types together.

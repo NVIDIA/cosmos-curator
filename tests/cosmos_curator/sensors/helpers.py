@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fixtures for composable sensor timestamps and embedded protobuf schemas."""
+"""Helpers for composable sensor test inputs."""
 
 import re
 from pathlib import Path
@@ -11,6 +11,7 @@ import numpy.typing as npt
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.message import Message
 
+from cosmos_curator.sensors.calibration.pose import NCoreEdge
 from cosmos_curator.sensors.sampling.grid import SamplingGrid
 from cosmos_curator.sensors.sampling.spec import SamplingSpec
 
@@ -89,6 +90,13 @@ def protobuf_message_class(
     for file_descriptor in descriptor_set.file:
         pool.Add(file_descriptor)
     return cast("type[Message]", message_factory.GetMessageClass(pool.FindMessageTypeByName(message_name)))
+
+
+def identity_mounting(source_frame: str) -> NCoreEdge:
+    """Make a sensor-to-rig edge without importing NCore during collection."""
+    from ncore.impl.common.transformations import PoseGraphInterpolator  # noqa: PLC0415
+
+    return PoseGraphInterpolator.Edge(source_frame, "rig", np.eye(4), timestamps_us=None)
 
 
 def one_window_spec(start_ns: int, exclusive_end_ns: int) -> SamplingSpec:

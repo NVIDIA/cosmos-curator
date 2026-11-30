@@ -8,6 +8,8 @@ import attrs
 import numpy as np
 import numpy.typing as npt
 
+from cosmos_curator.sensors.calibration.pose import NCoreEdge, same_static_mounting, validate_static_edge
+
 # One aligned row: the reference timestamp being served, the selected timestamp
 # of the source frame chosen for it, and that frame's pixels.
 type CameraFrame = tuple[int, int, npt.NDArray[np.uint8]]
@@ -31,6 +33,14 @@ class CameraData:
     sensor_timestamps_ns: npt.NDArray[np.int64] = attrs.field()
     _walk: Generator[CameraFrame] = attrs.field(alias="walk")
     _consumed: bool = attrs.field(init=False, default=False)
+
+    # Caller-selected mounting metadata.
+    extrinsics: NCoreEdge | None = attrs.field(
+        default=None,
+        converter=validate_static_edge,
+        repr=False,
+        eq=attrs.cmp_using(eq=same_static_mounting, require_same_type=False),
+    )
 
     def frames(self) -> Generator[CameraFrame]:
         """Decode this window, yielding ``(align_timestamp_ns, source_timestamp_ns, frame)`` per reference.

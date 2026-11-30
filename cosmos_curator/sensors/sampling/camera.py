@@ -52,7 +52,9 @@ def read_camera_windows(
             left, right = np.searchsorted(timestamps, [start, end])
             remaining = int(right - left)
             with closing(frames(remaining)) as window_frames:
-                yield CameraData(timestamps[left:right], timestamps[left:right], walk=window_frames)
+                yield CameraData(
+                    timestamps[left:right], timestamps[left:right], walk=window_frames, extrinsics=batch.extrinsics
+                )
                 if remaining:
                     msg = "consume each camera window before requesting the next"
                     raise RuntimeError(msg)

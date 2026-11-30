@@ -60,6 +60,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 
+[project.optional-dependencies]
+sensors = ["nvidia-ncore==19.9.0"]
+
 [project.urls]
 Homepage = "https://github.com/nvidia-cosmos/cosmos-curate"
 Repository = "https://github.com/nvidia-cosmos/cosmos-curate.git"

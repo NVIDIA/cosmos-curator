@@ -8,6 +8,7 @@ import attrs
 import numpy as np
 import numpy.typing as npt
 
+from cosmos_curator.sensors.calibration.pose import NCoreEdge, same_static_mounting, validate_static_edge
 from cosmos_curator.sensors.data._arrays import as_optional_readonly_view, as_readonly_view
 from cosmos_curator.sensors.data._validation import (
     bool_batch,
@@ -195,9 +196,10 @@ def _batch_lengths(
 class ImuData:
     """IMU point samples stored as structure-of-arrays batches.
 
-    Required vector fields use SI units in the IMU sensor frame. Optional bias
-    estimates use the corresponding measurement units and are stored without
-    correction; downstream consumers subtract valid biases when appropriate.
+    Required vector fields use SI units. When known, ``axes_frame`` names the
+    axes used to express the vectors and ``measurement_origin`` names the
+    frame at whose origin they were measured. Downstream consumers subtract
+    valid bias estimates when appropriate.
     """
 
     __hash__ = None  # type: ignore[assignment]
@@ -301,4 +303,16 @@ class ImuData:
             _batch_lengths,
             _measurement_value_finiteness,
         ),
+    )
+
+    # Vector axes and physical measurement location can differ after rotation.
+    axes_frame: str | None = None
+    measurement_origin: str | None = None
+
+    # Original sensor mounting, retained as provenance after axis rotation.
+    extrinsics: NCoreEdge | None = attrs.field(
+        default=None,
+        converter=validate_static_edge,
+        repr=False,
+        eq=attrs.cmp_using(eq=same_static_mounting, require_same_type=False),
     )

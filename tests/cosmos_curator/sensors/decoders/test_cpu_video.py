@@ -5,6 +5,7 @@
 import io
 from collections.abc import Generator, Iterator
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 
 import attrs
@@ -13,11 +14,13 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
+from cosmos_curator.sensors.calibration.pose import NCoreEdge
 from cosmos_curator.sensors.containers.mcap.container import McapContainer
 from cosmos_curator.sensors.containers.mp4.container import Mp4Container
 from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4Index
 from cosmos_curator.sensors.containers.mp4.indexing import index_video
 from cosmos_curator.sensors.contracts import Packet, TimeAxis
+from cosmos_curator.sensors.data.camera import CameraData
 from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecodeConfig, CpuVideoDecoder
 from cosmos_curator.sensors.decoders.protobuf import ProtobufDecoder
@@ -30,7 +33,7 @@ from cosmos_curator.sensors.sampling.nearest import NearestTimestampSampler
 from cosmos_curator.sensors.sampling.policy import GpsInterpolationPolicy, NearestTimestampPolicy
 from cosmos_curator.sensors.sampling.spec import SamplingSpec
 from cosmos_curator.sensors.sensor import Sensor
-from tests.cosmos_curator.sensors.helpers import make_sampling_grid, one_window_spec
+from tests.cosmos_curator.sensors.helpers import identity_mounting, make_sampling_grid, one_window_spec
 from tests.cosmos_curator.sensors.test_sensor import _SENSORS, _recording
 
 _VIDEO_ROOT = Path(__file__).parents[2] / "pipelines/video/data"
@@ -60,12 +63,13 @@ def video(request: pytest.FixtureRequest) -> tuple[bytes, Mp4Index]:
     return data, Mp4Index(indexed, {_AXIS.field: _AXIS.clock})
 
 
-def _camera(container: Mp4Container, index: Mp4Index) -> Sensor:
+def _camera(container: Mp4Container, index: Mp4Index, *, extrinsics: NCoreEdge | None = None) -> Sensor:
     return Sensor(
         packets=container.packets(track_id=index.video.metadata.track_id),
         decoder=CpuVideoDecoder(CpuVideoDecodeConfig(thread_type="SLICE", thread_count=1)),
         time_axis=_AXIS,
         sampler=NearestTimestampSampler(),
+        extrinsics=extrinsics,
     )
 
 
@@ -94,11 +98,13 @@ def test_metadata_and_sample_selection_do_not_read_media(video: tuple[bytes, Mp4
             duration_ns=boundary - int(references[0]),
         )
     )
+    mounting = identity_mounting("camera")
     with source, Mp4Container(source, index=index) as container:
-        camera = _camera(container, index)
+        camera = _camera(container, index, extrinsics=mounting)
         assert (camera.start_ns, camera.end_ns) == (int(times[0]), int(times[-1]))
         np.testing.assert_array_equal(np.concatenate(list(camera.stream_timestamps(batch_size=37))), times)
         (batch,) = camera.sample(spec, policy=NearestTimestampPolicy(max_delta_ns=1))
+        assert batch.extrinsics is camera.extrinsics is mounting
         np.testing.assert_array_equal(batch.align_timestamps_ns, references)
         np.testing.assert_array_equal(batch.sensor_timestamps_ns, times[[15, 15, 17]])
         assert source.reads == []
@@ -148,8 +154,10 @@ def test_source_read_yields_exact_decoded_frames(video: tuple[bytes, Mp4Index]) 
     data, index = video
     source = _CountingSource(data)
     times = index.timestamps_ns(_AXIS)
+    mounting = identity_mounting("camera")
     with Mp4Container(source, index=index) as container:
-        (batch,) = _camera(container, index).read(int(times[15]), int(times[17]))
+        (batch,) = _camera(container, index, extrinsics=mounting).read(int(times[15]), int(times[17]))
+        assert batch.extrinsics is mounting
         assert not source.reads
         expected = _reference_pixels(data, {15, 16})
         for position, row in zip((15, 16), batch.frames(), strict=True):
@@ -320,12 +328,15 @@ def test_consecutive_windows_share_one_decode(
 
     monkeypatch.setattr(CpuVideoDecoder, "_decode", staticmethod(tracked))
     expected = _reference_pixels(data, set(range(31)))
+    mounting = identity_mounting("camera")
     with _CountingSource(data) as source, Mp4Container(source, index=index) as container:
         windows = read_camera_windows(
-            _camera(container, index), [(int(times[0]), int(times[20])), (int(times[20]), int(times[30]))]
+            _camera(container, index, extrinsics=mounting),
+            [(int(times[0]), int(times[20])), (int(times[20]), int(times[30]))],
         )
         with closing(windows):
             for ordinal, batch in enumerate(windows):
+                assert batch.extrinsics is mounting
                 positions = list(range(20)) if ordinal == 0 else list(range(20, 30))
                 np.testing.assert_array_equal(batch.sensor_timestamps_ns, times[positions])
                 with closing(batch.frames()) as frames:
@@ -430,3 +441,43 @@ def test_invalid_axis_declarations_fail_before_reading(axes: list[TimeAxis]) -> 
         with pytest.raises((TypeError, ValueError), match=r"TimeAxis|duplicate time axis"):
             Mp4Container(source, time_axes=axes)
         assert not source.reads
+
+
+def test_empty_camera_sample_keeps_mounting(video: tuple[bytes, Mp4Index]) -> None:
+    """A calibrated empty sample consumes no media and remains single-use."""
+    data, index = video
+    source = _CountingSource(data)
+    times = index.timestamps_ns(_AXIS)
+    start, duration = int(times[15]), int(times[18] - times[15])
+    spec = SamplingSpec(make_sampling_grid(np.array([start], dtype=np.int64), duration, duration))
+    mounting = identity_mounting("camera")
+    with source, Mp4Container(source, index=index) as container:
+        camera = _camera(container, index, extrinsics=mounting)
+        (batch,) = camera.sample(spec, policy=NearestTimestampPolicy())
+        assert batch.extrinsics is camera.extrinsics is mounting
+        assert list(batch.frames()) == []
+        assert not source.reads
+        with pytest.raises(RuntimeError, match="single-use"):
+            batch.frames()
+
+
+def test_decoder_mounting_reaches_camera_reads_and_windows(
+    video: tuple[bytes, Mp4Index], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Propagate calibration supplied by the decoder through both camera read paths."""
+    data, index = video
+    start, middle, end = map(int, index.timestamps_ns(_AXIS)[15:18])
+    mounting = identity_mounting("camera")
+    monkeypatch.setattr(
+        "cosmos_curator.sensors.decoders.cpu_video.CameraData", partial(CameraData, extrinsics=mounting)
+    )
+    with io.BytesIO(data) as source, Mp4Container(source, index=index) as container:
+        camera = _camera(container, index)
+        (batch,) = camera.read(start, middle)
+        assert batch.extrinsics is mounting
+        list(batch.frames())
+        with closing(read_camera_windows(camera, [(start, middle), (middle, end)])) as windows:
+            for _ in range(2):
+                window = next(windows)
+                assert window.extrinsics is mounting
+                list(window.frames())

@@ -76,3 +76,33 @@ def test_generic_sensor_has_no_concrete_decoder_or_container_imports() -> None:
         if isinstance(node, ast.ImportFrom)
     ]
     assert not any(module and module.startswith((_PREFIX + ".containers", _PREFIX + ".decoders")) for module in imports)
+
+
+def test_uncalibrated_sensor_imports_without_ncore() -> None:
+    """Sensor types can be imported and inspected without geometry dependencies."""
+    script = textwrap.dedent(
+        """
+        import importlib.abc
+        import sys
+        from typing import get_type_hints
+
+        class Boundary(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname.split('.')[0] in {'ncore', 'torch', 'ray', 'lance'}:
+                    raise ImportError('Blocked runtime dependency: ' + fullname)
+
+        sys.meta_path.insert(0, Boundary())
+        from cosmos_curator.sensors.data.camera import CameraData
+        from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
+        from cosmos_curator.sensors.data.gps import GpsData
+        from cosmos_curator.sensors.data.imu import ImuData
+        from cosmos_curator.sensors.sensor import Sensor
+
+        for sensor_type in (CameraData, EgoTrajectory, GpsData, ImuData, Sensor.__init__):
+            assert "extrinsics" in get_type_hints(sensor_type)
+        """
+    )
+    result = subprocess.run(  # noqa: S603 -- fixed interpreter and import-check script.
+        [sys.executable, "-c", script], cwd=_ROOT, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

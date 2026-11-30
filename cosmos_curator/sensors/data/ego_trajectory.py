@@ -8,6 +8,7 @@ import attrs
 import numpy as np
 import numpy.typing as npt
 
+from cosmos_curator.sensors.calibration.pose import NCoreEdge, same_static_mounting, validate_static_edge
 from cosmos_curator.sensors.data._arrays import as_optional_readonly_view, as_readonly_view
 from cosmos_curator.sensors.data._validation import (
     bool_batch,
@@ -94,15 +95,16 @@ def _invalid_poses_are_identity(
 
 @attrs.define(hash=False, frozen=True)
 class EgoTrajectory:
-    """Sensor-origin trajectory rows stored as position plus XYZW quaternion.
+    """Body trajectory rows stored as position plus XYZW quaternion.
 
-    Each row describes ``T_worldENU_from_sensorBody`` in a clip-local ENU
-    ``frame``. ``as_homogeneous_matrices`` provides the equivalent row-major
+    Each row describes ``T_worldENU_from_body`` in a clip-local ENU
+    ``frame``. When known, ``body_frame`` names the moving body. Rebasing can
+    change the body origin and axes within the same world frame.
+    ``as_homogeneous_matrices`` provides the equivalent row-major
     ``(N, 4, 4)`` transforms for matrix-based consumers.
 
-    Quaternion signs are preserved from the source and are not guaranteed to
-    be hemisphere-aligned across rows: ``q`` and ``-q`` represent the same
-    rotation. Consumers that interpolate, differentiate, or otherwise operate
+    Quaternion signs can vary across rows because ``q`` and ``-q`` represent the
+    same rotation. Consumers that interpolate, differentiate, or otherwise operate
     directly in quaternion space must align consecutive valid rows themselves.
     """
 
@@ -144,8 +146,19 @@ class EgoTrajectory:
         ),
     )
 
+    # The world coordinate system is named by frame, independently of the body.
+    body_frame: str | None = attrs.field(default=None, validator=attrs.validators.optional(nonempty_str))
+
+    # Original sensor mounting, retained as provenance after rebasing.
+    extrinsics: NCoreEdge | None = attrs.field(
+        default=None,
+        converter=validate_static_edge,
+        repr=False,
+        eq=attrs.cmp_using(eq=same_static_mounting, require_same_type=False),
+    )
+
     def as_homogeneous_matrices(self) -> npt.NDArray[np.float64]:
-        """Return row-major ``T_worldENU_from_sensorBody`` matrices."""
+        """Return row-major ``T_worldENU_from_body`` matrices."""
         x, y, z, w = self.orientations_xyzw.T
         xx, yy, zz = x * x, y * y, z * z
         xy, xz, yz = x * y, x * z, y * z

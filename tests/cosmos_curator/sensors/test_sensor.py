@@ -14,6 +14,7 @@ import pytest
 from mcap.reader import make_reader
 from mcap.writer import CompressionType, IndexType, Writer
 
+from cosmos_curator.sensors.calibration.pose import NCoreEdge
 from cosmos_curator.sensors.containers.mcap.container import McapContainer
 from cosmos_curator.sensors.contracts import Observation, TimeAxis
 from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
@@ -106,7 +107,13 @@ def recording(request: pytest.FixtureRequest) -> Iterator[tuple[io.BytesIO, dict
         yield source, channels
 
 
-def _sensor(container: McapContainer, channels: dict[str, int], modality: str) -> Sensor:
+def _sensor(
+    container: McapContainer,
+    channels: dict[str, int],
+    modality: str,
+    *,
+    extrinsics: NCoreEdge | None = None,
+) -> Sensor:
     mapping = _SENSORS / "examples" / f"{modality}_protobuf_mapping.yaml"
     if modality == "gps":
         decoder = ProtobufDecoder(mapping, time_axes=_TIME_AXES, data_type=GpsData)
@@ -118,7 +125,11 @@ def _sensor(container: McapContainer, channels: dict[str, int], modality: str) -
         decoder = ProtobufDecoder(mapping, time_axes=_TIME_AXES, data_type=EgoTrajectory)
         sampler = EgoTrajectorySampler()
     return Sensor(
-        packets=container.packets(channel_id=channels[modality]), decoder=decoder, time_axis=_AXIS, sampler=sampler
+        packets=container.packets(channel_id=channels[modality]),
+        decoder=decoder,
+        time_axis=_AXIS,
+        sampler=sampler,
+        extrinsics=extrinsics,
     )
 
 

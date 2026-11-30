@@ -428,7 +428,12 @@ protobuf = "*" # GPS messages are protobuf; from PyPI as in `core`, which gets i
 # same mechanism `unit-test` and `run-pipeline` rely on).
 di = "python -m cosmos_curator.next.recipes.data_integrity.session_cli"
 
+[feature.sensors.target.linux-aarch64.dependencies]
+# Zarr 2 needs numcodecs <0.16. Use the prebuilt conda package on ARM, where PyPI falls back to a source build.
+numcodecs = ">=0.14,<0.16"
+
 [feature.sensors.pypi-dependencies]
+nvidia-ncore = "==19.9.0" # Native static calibration and geometry
 hydra4 = "==0.2.0" # Hesai Pandar UDP decoder; alpha upstream, pin exactly
 pypcd4 = "*" # direct import in hesai_lidar_parser; declare, don't inherit
 

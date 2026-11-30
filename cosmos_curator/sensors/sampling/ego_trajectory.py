@@ -89,6 +89,7 @@ def align_ego_trajectory_nearest(
             )
 
     return EgoTrajectory(
+        extrinsics=source.extrinsics,
         align_timestamps_ns=np.array(requested_timestamps_ns, copy=True),
         sensor_timestamps_ns=source.sensor_timestamps_ns[indices],
         positions_m=source.positions_m[indices],
@@ -97,6 +98,7 @@ def align_ego_trajectory_nearest(
         host_timestamps_ns=_select_optional(source.host_timestamps_ns, indices),
         sequence_counter=_select_optional(source.sequence_counter, indices),
         frame=source.frame,
+        body_frame=source.body_frame,
     )
 
 

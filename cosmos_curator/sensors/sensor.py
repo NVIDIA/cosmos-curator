@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Source reads and aligned sampling over composable packet decoders."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
 
 import numpy as np
 import numpy.typing as npt
 
+from cosmos_curator.sensors.calibration.binding import batch_extrinsics, bind_extrinsics
+from cosmos_curator.sensors.calibration.pose import NCoreEdge, validate_static_edge
 from cosmos_curator.sensors.contracts import (
     Decoder,
     IndexedDecoder,
@@ -34,8 +36,13 @@ class Sensor[SampleT, BatchT]:
         decoder: Decoder[SampleT, BatchT] | IndexedDecoder[BatchT],
         time_axis: TimeAxis,
         sampler: Sampler[BatchT] | IndexedSampler | None = None,
+        extrinsics: NCoreEdge | None = None,
     ) -> None:
-        """Bind a producer, decoder, declared clock, and optional sampling operation."""
+        """Bind a producer, decoder, clock, sampling policy, and optional mounting.
+
+        Extrinsics is caller-selected metadata carried on emitted batches.
+        Reading and sampling do not numerically transform the measurements.
+        """
         if isinstance(packets, IndexedPacketProducer):
             axes = packets.index.time_axes
         else:
@@ -53,6 +60,15 @@ class Sensor[SampleT, BatchT]:
         self._decoder = decoder
         self._time_axis = time_axis
         self._sampler = sampler
+        self._extrinsics = validate_static_edge(extrinsics)
+
+    @property
+    def extrinsics(self) -> NCoreEdge | None:
+        """Return the caller-selected mounting."""
+        return self._extrinsics
+
+    def _decoded_batch(self, decoder: Decoder[SampleT, BatchT], observations: Sequence[Observation[SampleT]]) -> BatchT:
+        return bind_extrinsics(decoder.batch(observations, time_axis=self._time_axis), self._extrinsics)
 
     @property
     def time_axis(self) -> TimeAxis:
@@ -110,14 +126,15 @@ class Sensor[SampleT, BatchT]:
             raise TypeError(msg)
         if not isinstance(self._decoder, IndexedDecoder):
             observations, _ = self._source(positions)
-            return self._decoder.batch(observations, time_axis=self._time_axis)
-        return self._decoder.decode_indexed(
+            return self._decoded_batch(self._decoder, observations)
+        batch = self._decoder.decode_indexed(
             self._packets.read(positions),
             index=self._packets.index,
             positions=positions,
             time_axis=self._time_axis,
             reference_timestamps_ns=references_ns,
         )
+        return bind_extrinsics(batch, self._extrinsics)
 
     @property
     def start_ns(self) -> int:
@@ -168,7 +185,7 @@ class Sensor[SampleT, BatchT]:
             else:
                 assert observations is not None
                 assert not isinstance(self._decoder, IndexedDecoder)
-                yield self._decoder.batch([observations[int(index)] for index in positions], time_axis=self._time_axis)
+                yield self._decoded_batch(self._decoder, [observations[int(index)] for index in positions])
 
     def supports_sampling_policy(self, policy: object) -> bool:
         """Report whether an aligned operation is configured for this policy."""
@@ -204,9 +221,11 @@ class Sensor[SampleT, BatchT]:
                     else np.empty(0, dtype=np.int64)
                 )
                 source = self._indexed_batch(positions)
-                yield sampler.sample(source, window.timestamps_ns, policy=policy)
+                mounting = batch_extrinsics(source)
+                yield bind_extrinsics(sampler.sample(source, window.timestamps_ns, policy=policy), mounting)
             return
         observations, _ = self._source()
-        source = self._decoder.batch(observations, time_axis=self._time_axis)
+        source = self._decoded_batch(self._decoder, observations)
+        mounting = batch_extrinsics(source)
         for window in spec.grid:
-            yield sampler.sample(source, window.timestamps_ns, policy=policy)
+            yield bind_extrinsics(sampler.sample(source, window.timestamps_ns, policy=policy), mounting)

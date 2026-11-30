@@ -24,7 +24,7 @@ from cosmos_curator.sensors.data.imu import ImuData
 from cosmos_curator.sensors.decoders.protobuf import ProtobufDecoder
 from cosmos_curator.sensors.sampling.policy import GpsInterpolationPolicy, NearestTimestampPolicy
 from cosmos_curator.sensors.sensor import Sensor
-from tests.cosmos_curator.sensors.helpers import one_window_spec
+from tests.cosmos_curator.sensors.helpers import identity_mounting, one_window_spec
 from tests.cosmos_curator.sensors.test_sensor import _AXIS, _EPOCH, _SENSORS, _TIME_AXES, _recording, _sensor
 
 
@@ -94,8 +94,9 @@ def test_indexed_bounds_reads_and_brackets(
 ) -> None:
     """Use the shared Sensor and existing decoders, reading only the selected message records or chunks."""
     data, channels, index = indexed_recording
+    mounting = identity_mounting(modality)
     with _CountingSource(data) as source, McapContainer(source, index=index) as container:
-        sensor = _sensor(container, channels, modality)
+        sensor = _sensor(container, channels, modality, extrinsics=mounting)
         assert (sensor.start_ns, sensor.end_ns) == (_EPOCH + 10, _EPOCH + 40)
         np.testing.assert_array_equal(
             np.concatenate(list(sensor.stream_timestamps(batch_size=3))), _EPOCH + np.array([10, 20, 30, 40])
@@ -105,6 +106,7 @@ def test_indexed_bounds_reads_and_brackets(
             type(container.packets(channel_id=channels[modality])), "scan", side_effect=AssertionError("scan")
         ):
             (batch,) = sensor.read(_EPOCH + 20, _EPOCH + 31)
+        assert batch.extrinsics is mounting
         np.testing.assert_array_equal(batch.sensor_timestamps_ns, _EPOCH + np.array([20, 30]))
         np.testing.assert_array_equal(batch.host_timestamps_ns, _EPOCH + np.array([501, 502]))
         locations = index.stream_indexes[channels[modality]].locations[1:3]
@@ -132,11 +134,13 @@ def test_indexed_sampling_matches_full_scan(
 ) -> None:
     """Sampling fetches supporting observations outside the tiny reference interval."""
     data, channels, index = indexed_recording
+    mounting = identity_mounting(modality)
     spec = one_window_spec(_EPOCH + 25, _EPOCH + 26)
     with io.BytesIO(data) as baseline, McapContainer(baseline) as scanned:
-        (expected,) = _sensor(scanned, channels, modality).sample(spec, policy=policy)
+        (expected,) = _sensor(scanned, channels, modality, extrinsics=mounting).sample(spec, policy=policy)
     with _CountingSource(data) as source, McapContainer(source, index=index) as container:
-        (observed,) = _sensor(container, channels, modality).sample(spec, policy=policy)
+        (observed,) = _sensor(container, channels, modality, extrinsics=mounting).sample(spec, policy=policy)
+        assert observed.extrinsics is expected.extrinsics is mounting
         np.testing.assert_array_equal(observed.align_timestamps_ns, expected.align_timestamps_ns)
         np.testing.assert_array_equal(observed.sensor_timestamps_ns, expected.sensor_timestamps_ns)
         value_field = "altitude_m" if modality == "gps" else "positions_m"

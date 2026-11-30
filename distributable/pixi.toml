@@ -256,7 +256,11 @@ memray = ">=1.14"
 kernels = "==0.14.1"
 transformers = ">=5.6.0,<6.0.0"
 
+[feature.sensors.target.linux-aarch64.dependencies]
+numcodecs = ">=0.14,<0.16"
+
 [feature.sensors.pypi-dependencies]
+nvidia-ncore = "==19.9.0"
 hydra4 = "==0.2.0"
 pypcd4 = "*"
 

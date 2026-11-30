@@ -194,6 +194,7 @@ def align_gps_nearest(
             )
 
     return GpsData(
+        extrinsics=source.extrinsics,
         align_timestamps_ns=np.array(requested_timestamps_ns, copy=True),
         sensor_timestamps_ns=source.sensor_timestamps_ns[indices],
         latitude_deg=source.latitude_deg[indices],
@@ -223,9 +224,10 @@ def align_gps_nearest(
     )
 
 
-def _empty_interpolated_gps_data() -> GpsData:
+def _empty_interpolated_gps_data(source: GpsData) -> GpsData:
     """Build an empty derived GPS batch with interpolation's fixed schema."""
     return GpsData(
+        extrinsics=source.extrinsics,
         align_timestamps_ns=np.empty(0, dtype=np.int64),
         sensor_timestamps_ns=np.empty(0, dtype=np.int64),
         latitude_deg=np.empty(0, dtype=np.float64),
@@ -259,7 +261,7 @@ def align_gps_interpolated(
     require_1d("requested_timestamps_ns", requested_timestamps_ns, np.int64)
     require_strictly_increasing("requested_timestamps_ns", requested_timestamps_ns)
     if not len(requested_timestamps_ns):
-        return _empty_interpolated_gps_data()
+        return _empty_interpolated_gps_data(source)
 
     source_timestamps_ns = source.align_timestamps_ns
     # The bracket search needs sorted, distinct support times.
@@ -353,6 +355,7 @@ def align_gps_interpolated(
     altitude_m[exact_matches] = source.altitude_m[lower_indices[exact_matches]]
 
     return GpsData(
+        extrinsics=source.extrinsics,
         align_timestamps_ns=np.array(requested_timestamps_ns, copy=True),
         sensor_timestamps_ns=np.array(requested_timestamps_ns, copy=True),
         latitude_deg=latitude_deg,
