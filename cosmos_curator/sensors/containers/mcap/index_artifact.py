@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Persist MCAP measurement indexes with source and extraction contracts."""
 
+import io
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Buffer, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, BinaryIO, cast
 
@@ -326,7 +327,7 @@ def _validate_stream(
 
 def _lists(arrays: Sequence[pa.Array], dtype: pa.DataType) -> pa.LargeListArray:
     offsets = np.cumsum([0, *(len(array) for array in arrays)], dtype=np.int64)
-    values = pa.concat_arrays(arrays) if arrays else pa.array([], type=dtype)
+    values = arrays[0] if len(arrays) == 1 else pa.concat_arrays(arrays) if arrays else pa.array([], type=dtype)
     return pa.LargeListArray.from_arrays(pa.array(offsets), values, type=_many(dtype))
 
 
@@ -518,10 +519,34 @@ class McapIndexArtifact:
         return McapIndex(self.source_size_bytes, metadata, indexes, schemas, channels, chunks, self.content_contract)
 
 
+class _ArrowSink(io.BufferedIOBase):
+    """Adapt a borrowed write/tell stream to Arrow's Python file interface."""
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+
+    def writable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._stream.tell()
+
+    def write(self, data: Buffer) -> int:
+        view = memoryview(data).cast("B")
+        written = 0
+        while written < len(view):
+            size = self._stream.write(view[written:])
+            if size is None or size <= 0:
+                msg = "Arrow sink stopped accepting bytes"
+                raise OSError(msg)
+            written += size
+        return written
+
+
 def write_index_artifact(artifact: McapIndexArtifact, sink: BinaryIO) -> None:
     """Write a complete Arrow IPC artifact, leaving the borrowed sink open."""
     _validate_table(artifact.table)
-    with ipc.new_file(sink, artifact.table.schema) as writer:
+    with ipc.new_file(_ArrowSink(sink), artifact.table.schema) as writer:
         writer.write_table(artifact.table)
 
 

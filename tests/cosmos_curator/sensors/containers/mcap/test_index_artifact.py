@@ -23,6 +23,7 @@ from cosmos_curator.sensors.containers.mcap.container import McapContainer
 from cosmos_curator.sensors.containers.mcap.index_artifact import (
     InvalidIndexArtifactError,
     McapIndexArtifact,
+    _lists,
     read_index_artifact,
     write_index_artifact,
 )
@@ -367,3 +368,41 @@ def test_contract_matches_time_axes(artifact: McapIndexArtifact) -> None:
     }
     with pytest.raises(InvalidIndexArtifactError, match="contract"):
         read_index_artifact(_ipc_bytes(artifact.table.replace_schema_metadata(metadata)))
+
+
+@pytest.mark.parametrize("max_write", [None, 7])
+def test_write_borrows_a_minimal_non_owning_stream(max_write: int | None) -> None:
+    """Arrow serialization accepts write/tell-only streams such as queued multipart writers."""
+    _, artifact = _artifact()
+    underlying = io.BytesIO()
+
+    class Sink:
+        """Expose only the operations promised by the streaming transport."""
+
+        def write(self, data: bytes) -> int:
+            """Accept the next serialized bytes."""
+            return underlying.write(data if max_write is None else data[:max_write])
+
+        def tell(self) -> int:
+            """Return the byte count without seeking."""
+            return underlying.tell()
+
+    write_index_artifact(artifact, Sink())  # type: ignore[arg-type] -- structural file-like transport.
+    assert not underlying.closed
+    assert read_index_artifact(underlying.getvalue()).source_id == artifact.source_id
+
+
+@pytest.mark.parametrize("result", [None, 0, -1])
+def test_write_rejects_a_stalled_sink(artifact: McapIndexArtifact, result: int | None) -> None:
+    """A transport that stops accepting bytes fails instead of producing a truncated artifact."""
+    sink = Mock(write=Mock(return_value=result), tell=Mock(return_value=0))
+    with pytest.raises(OSError, match="stopped accepting bytes"):
+        write_index_artifact(artifact, sink)
+    sink.close.assert_not_called()
+
+
+def test_single_channel_locations_retain_arrow_buffers() -> None:
+    """Artifact assembly does not duplicate a single channel's location columns."""
+    values = pa.array([1, 2, 3], type=pa.int64())
+    nested = _lists([values], pa.int64())
+    assert nested.values.buffers()[1].address == values.buffers()[1].address

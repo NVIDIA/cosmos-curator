@@ -97,3 +97,17 @@ artifact input closes. Writers finalize Arrow IPC before returning; callers own 
 Artifact validation does not prove every source payload is readable or meets rate/value-quality policies.
 Data-integrity checks remain separate. Discovery, checkpointing, and catalog publication belong to the
 [`mcap-index` recipe](../../../cosmos_curator/next/recipes/mcap_index/README.md).
+
+### Collecting an index while writing an MCAP
+
+[`RecordingIndex`](../../../cosmos_curator/sensors/containers/mcap/recording_index.py) collects timelines while
+a caller writes a chunked MCAP with native message indexes. Register every channel and its complete timeline
+declarations, then call `append` once per written message with its payload length and timestamp values. After
+the MCAP writer finishes, `finish` pairs those values with physical locations from the native indexes. It reads
+the summary and message indexes without decompressing media chunks. Wrapping the output with `sink` before
+starting the writer also collects native message-index records as they are written, avoiding their reread.
+
+Message metadata is spooled to private temporary files; media payloads are not retained. Serialize the resulting
+`McapIndexArtifact` before closing the collector because its arrays borrow those files. Arrow artifact assembly
+can still allocate memory proportional to the number of indexed messages. The MCAP and Arrow sinks remain
+caller-owned; Arrow serialization also accepts write/tell-only sinks and completes partial writes.
