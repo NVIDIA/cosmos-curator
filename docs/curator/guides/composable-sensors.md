@@ -57,8 +57,10 @@ provenance. Missing timestamps remain missing; there is no automatic receipt-tim
 
 Independent sensor reads can yield different observation counts and batch boundaries. Decoding may require
 earlier packets, but those dependencies do not add measurements outside the requested interval to its output.
-IMU and egotrajectory batch validation currently rejects duplicate or decreasing timestamps; see
-[CVC-1594](https://nvidia.atlassian.net/browse/CVC-1594).
+Measurement batches preserve duplicate and decreasing timestamps in source order, including IMU and
+trajectory batches. Their validators check array shapes, dtypes and row counts without evaluating timestamp
+quality. Data-integrity checks can report duplicates and resets; nearest selection and interpolation validate
+the ordering their searches require. Sampling grids and video indexes retain their own ordering requirements.
 
 ## Camera frames
 

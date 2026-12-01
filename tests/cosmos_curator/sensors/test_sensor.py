@@ -47,6 +47,7 @@ def _recording(
     *,
     indexed: bool,
     times: tuple[int, ...] = (10, 20, 30, 40),
+    log_times: tuple[int, ...] | None = None,
     compression: CompressionType = CompressionType.ZSTD,
     chunk_size: int = 256,
     repeat_metadata: bool = True,
@@ -90,7 +91,10 @@ def _recording(
                 message.orientation_xyzw.extend((0, 0, 0, 1))
                 message.pose_valid = True
             writer.add_message(
-                channels[modality], _EPOCH + 1000 + sequence, message.SerializeToString(), _EPOCH + 900 + sequence
+                channels[modality],
+                _EPOCH + (log_times[sequence] if log_times is not None else 1000 + sequence),
+                message.SerializeToString(),
+                _EPOCH + 900 + sequence,
             )
     writer.finish()
     source.seek(0)

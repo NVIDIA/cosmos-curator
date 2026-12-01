@@ -11,6 +11,9 @@ import numpy.typing as npt
 class SensorData(Protocol):
     """Minimum interface for all sensor data structures.
 
+    Measurement batches preserve timestamp duplicates and resets. Operations that
+    require ordered timestamps validate that precondition themselves.
+
     Attributes:
         align_timestamps_ns: 1-D alignment timeline (ns) each row is aligned to;
             same length as ``sensor_timestamps_ns``

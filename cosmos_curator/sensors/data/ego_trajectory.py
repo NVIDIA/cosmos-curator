@@ -13,11 +13,10 @@ from cosmos_curator.sensors.data._arrays import as_optional_readonly_view, as_re
 from cosmos_curator.sensors.data._validation import (
     bool_batch,
     float64_batch,
-    nondecreasing_int64_array,
+    int64_array,
     nonempty_str,
     optional_int64_array,
     optional_uint64_array,
-    strictly_increasing_int64_array,
     unit_quaternion_batch,
 )
 
@@ -112,11 +111,11 @@ class EgoTrajectory:
 
     align_timestamps_ns: npt.NDArray[np.int64] = attrs.field(
         converter=as_readonly_view,
-        validator=strictly_increasing_int64_array,
+        validator=int64_array,
     )
     sensor_timestamps_ns: npt.NDArray[np.int64] = attrs.field(
         converter=as_readonly_view,
-        validator=nondecreasing_int64_array,
+        validator=int64_array,
     )
     positions_m: npt.NDArray[np.float64] = attrs.field(
         converter=as_readonly_view,

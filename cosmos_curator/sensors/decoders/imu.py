@@ -35,7 +35,7 @@ class DecodedImuSample:
     temperature_valid: bool | None = None
 
 
-def _imu_data_from_samples(  # noqa: C901, PLR0913
+def _imu_data_from_samples(  # noqa: PLR0913
     samples: list[DecodedImuSample],
     *,
     host: bool,
@@ -46,9 +46,6 @@ def _imu_data_from_samples(  # noqa: C901, PLR0913
 ) -> ImuData:
     """Build an ``ImuData`` batch from decoded IMU samples."""
     align = np.array([sample.align_timestamp_ns for sample in samples], dtype=np.int64)
-    if np.any(align[1:] <= align[:-1]):
-        msg = "IMU samples require strictly increasing align_timestamp_ns"
-        raise ValueError(msg)
     seq_values = [sample.sequence_counter for sample in samples]
     if sequence and any(v is None or int(v) < 0 or int(v) > int(np.iinfo(np.uint64).max) for v in seq_values):
         msg = "sequence_counter values must be present and fit uint64"

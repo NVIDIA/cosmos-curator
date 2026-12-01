@@ -236,8 +236,8 @@ def test_imu_data_does_not_mutate_caller_owned_arrays() -> None:
 @pytest.mark.parametrize(
     ("field_name", "value", "match"),
     [
-        ("align_timestamps_ns", np.array([2, 1], dtype=np.int64), "strictly sorted"),
-        ("sensor_timestamps_ns", np.array([2, 1], dtype=np.int64), "sorted in ascending order"),
+        ("align_timestamps_ns", np.array([2, 1], dtype=np.float64), "dtype int64"),
+        ("sensor_timestamps_ns", np.array([[2, 1]], dtype=np.int64), "must be 1-D"),
         ("angular_velocity_rad_s", np.zeros((2,), dtype=np.float64), r"shape \(N, 3\)"),
         ("linear_acceleration_m_s2", np.zeros((2, 2), dtype=np.float64), r"shape \(N, 3\)"),
         ("angular_velocity_rad_s", np.zeros((2, 3), dtype=np.float32), "dtype float64"),
@@ -409,3 +409,14 @@ def test_imu_data_accepts_bias_value_without_validity(value_name: str) -> None:
     imu_data = _make_imu_data(**{value_name: np.zeros((2, 3), dtype=np.float64)})
 
     np.testing.assert_array_equal(getattr(imu_data, value_name), np.zeros((2, 3), dtype=np.float64))
+
+
+@pytest.mark.parametrize("field_name", ["align_timestamps_ns", "sensor_timestamps_ns"])
+@pytest.mark.parametrize("times", [[200, 100], [100, 100]], ids=["reset", "duplicates"])
+def test_timestamp_fields_preserve_recorded_order(field_name: str, times: list[int]) -> None:
+    """Each timestamp field can retain resets or duplicates independently of the other."""
+    values = np.array(times, dtype=np.int64)
+    batch = _make_imu_data(**{field_name: values})
+    np.testing.assert_array_equal(getattr(batch, field_name), values)
+    assert np.shares_memory(getattr(batch, field_name), values)
+    assert not getattr(batch, field_name).flags.writeable

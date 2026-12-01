@@ -84,8 +84,8 @@ def test_ego_trajectory_arrays_are_readonly() -> None:
     [
         (
             "align_timestamps_ns",
-            np.array([100, 100], dtype=np.int64),
-            "strictly sorted in ascending order with no duplicates",
+            np.array([100, 100], dtype=np.float64),
+            "dtype int64",
         ),
         ("positions_m", np.zeros((2, 3), dtype=np.float32), "dtype float64"),
         ("positions_m", np.zeros((2, 4), dtype=np.float64), r"shape \(N, 3\)"),
@@ -185,3 +185,14 @@ def test_ego_trajectory_adapts_quaternions_to_homogeneous_matrices() -> None:
     )
     np.testing.assert_allclose(matrices[1], np.eye(4, dtype=np.float64), atol=1e-12)
     assert matrices.flags.writeable is False
+
+
+@pytest.mark.parametrize("field_name", ["align_timestamps_ns", "sensor_timestamps_ns"])
+@pytest.mark.parametrize("times", [[200, 100], [100, 100]], ids=["reset", "duplicates"])
+def test_timestamp_fields_preserve_recorded_order(field_name: str, times: list[int]) -> None:
+    """Each timestamp field can retain resets or duplicates independently of the other."""
+    values = np.array(times, dtype=np.int64)
+    batch = _make_ego_trajectory(**{field_name: values})
+    np.testing.assert_array_equal(getattr(batch, field_name), values)
+    assert np.shares_memory(getattr(batch, field_name), values)
+    assert not getattr(batch, field_name).flags.writeable

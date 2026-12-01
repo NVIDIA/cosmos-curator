@@ -580,7 +580,7 @@ def test_adapter_translates_duplicate_alignment_timestamps(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The real decoder's strict-order ValueError becomes one item terminal error."""
+    """The caption builder's strict-order ValueError becomes one item terminal error."""
     payload = _mcap(tmp_path, [(100, 1_000, 1.0), (100, 2_000, 2.0)])
     batch = _adapter_batch()
     batch = batch.set_column(

@@ -17,6 +17,7 @@ from mcap.exceptions import McapError
 
 from cosmos_curator.sensors.containers.mcap.container import McapContainer
 from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.data._validation import require_strictly_increasing
 from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
 from cosmos_curator.sensors.decoders.protobuf import ProtobufDecoder, protobuf_message_class
 from cosmos_curator.sensors.sampling.ego_trajectory import align_ego_trajectory_nearest
@@ -235,6 +236,8 @@ def _build_ego_trajectory_payload(  # noqa: PLR0913 -- all decoder inputs are ex
             protobuf_mapping=protobuf_mapping,
             frame=frame,
         )
+        # Caption sampling requires an unambiguous ordered alignment timeline.
+        require_strictly_increasing("source.align_timestamps_ns", source.align_timestamps_ns)
     except McapError as exc:
         msg = f"Failed to decode Ego MCAP container ({type(exc).__name__})"
         raise ValueError(msg) from exc
