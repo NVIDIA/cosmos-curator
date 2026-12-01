@@ -78,7 +78,7 @@ pyasn1 = ">=0.6.5" # CVE remediation: 0.6.5 fixes CVE-2026-119194/119195/119196/
 pybase64 = ">=1.5.0" # SIMD base64 for bulk per-row data-URL encode; matches the version vllm already pins
 pylance = ">=14.0.2,<15.0.0" # conda-forge package is too old
 pulp = "*" # conda-forge package is too old
-ray = { version = "==2.60.0", extras = ["default", "data"] } # conda-forge package pulls in an old version of protobuf
+ray = { version = "==2.60.1", extras = ["default", "data"] } # conda-forge package pulls in an old version of protobuf
 webdataset = "*" # conda-forge package pulls in pytorch
 
 [feature.core.tasks]
@@ -235,7 +235,7 @@ nvidia-nvtx = "*"
 huggingface_hub = ">=2.0.0" # vLLM 0.34.0 requires this floor; keep the conda solve compatible
 transformers = ">=5.16.1,<5.23.0" # keep the conda solve within vLLM's supported range
 
-# Ray 2.60.0's ray.data.llm multimodal stage imports vLLM's chat utilities from their
+# Ray 2.60.1's ray.data.llm multimodal stage imports vLLM's chat utilities from their
 # pre-0.32 path; cosmos_curator/next/core/ray_llm_compat.py bridges it until Ray catches up.
 [feature.vllm.pypi-dependencies]
 torch = "==2.14.0" # vLLM 0.34.0 requires torch==2.14.0
