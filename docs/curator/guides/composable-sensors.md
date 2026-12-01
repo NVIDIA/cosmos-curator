@@ -120,6 +120,12 @@ The decoder builds message classes from each stream's embedded protobuf descript
 mapper validates fields against that message's descriptor before constructing typed observations.
 MCAP log and publish times stay distinct from payload measurement and host times.
 
+Mapped optional scalars and scalar `oneof` members must be present in each decoded message;
+absence raises a mapping error, as it does for absent mapped message fields. Explicit zero and
+`False` values are preserved. Proto3 scalars without presence tracking retain their protobuf defaults,
+and explicit YAML `default` mappings do not require a source value. Omitting a paired validity mapping
+defaults validity to `True` for successfully mapped values.
+
 Supply an existing `McapIndex` to reuse persisted metadata without scanning payloads. Without a measurement
 index, source reads scan and materialize observations before selection. Indexed MCAP reads decompress selected
 chunks, retaining one chunk per active iterator. Indexing supports stateless decoding with one observation per

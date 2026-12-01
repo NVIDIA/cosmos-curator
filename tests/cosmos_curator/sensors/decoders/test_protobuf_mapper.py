@@ -247,6 +247,35 @@ def _envelope_message_class() -> type[Message]:
     return message_factory.GetMessageClass(pool.FindMessageTypeByName(_ENVELOPE_SCHEMA_NAME))
 
 
+def _scalar_presence_message_class(presence: str) -> type[Message]:
+    file_descriptor = descriptor_pb2.FileDescriptorProto(
+        name="scalar_presence.proto",
+        package="mapper_presence_test",
+        syntax="proto2" if presence == "proto2_optional" else "proto3",
+    )
+    message_descriptor = file_descriptor.message_type.add(name="Measurement")
+    for number, (name, field_type) in enumerate(
+        (("temperature", _FIELD.TYPE_DOUBLE), ("flag", _FIELD.TYPE_BOOL)), start=1
+    ):
+        field = message_descriptor.field.add(name=name, number=number, label=_FIELD.LABEL_OPTIONAL, type=field_type)
+        if presence in {"proto3_optional", "oneof"}:
+            field.oneof_index = len(message_descriptor.oneof_decl)
+            message_descriptor.oneof_decl.add(name=f"_{name}")
+            if presence == "proto3_optional":
+                field.proto3_optional = True
+            else:
+                message_descriptor.field.add(
+                    name=f"{name}_alternative",
+                    number=number + 2,
+                    label=_FIELD.LABEL_OPTIONAL,
+                    type=field_type,
+                    oneof_index=field.oneof_index,
+                )
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(file_descriptor)
+    return message_factory.GetMessageClass(pool.FindMessageTypeByName("mapper_presence_test.Measurement"))
+
+
 def _message(**fields: object) -> Message:
     message = _message_class()()
     for name, value in fields.items():
@@ -579,6 +608,73 @@ def test_protobuf_row_mapper_converts_scalar_types() -> None:
     row = mapper(_message(count=7, flag=True, temperature=22.5))
 
     assert row == _MixedRow(count=7, flag=True, temperature=22.5)
+
+
+@pytest.mark.parametrize("presence", ["proto3_optional", "proto2_optional", "oneof"])
+@pytest.mark.parametrize(("source", "value_type"), [("temperature", "float"), ("flag", "bool")])
+def test_protobuf_row_mapper_preserves_explicit_scalar_presence(presence: str, source: str, value_type: str) -> None:
+    """Missing explicit scalars fail, while explicitly supplied zero and False survive decoding."""
+    message_cls = _scalar_presence_message_class(presence)
+    fields = {"count": {"default": 0}, "temperature": {"default": 0.0}, "flag": {"default": False}}
+    fields[source] = {"from": source, "type": value_type}
+    mapper = ProtobufRowMapper({"fields": fields}, target_cls=_MixedRow, message_cls=message_cls)
+    message = message_cls()
+
+    with pytest.raises(ValueError, match=rf"fields\.{source} path '{source}' was not found in protobuf message"):
+        mapper(message_cls.FromString(message.SerializeToString()))
+
+    if presence == "oneof":
+        setattr(message, f"{source}_alternative", False if value_type == "bool" else 0.0)
+        with pytest.raises(ValueError, match=rf"fields\.{source} path '{source}' was not found in protobuf message"):
+            mapper(message_cls.FromString(message.SerializeToString()))
+
+    setattr(message, source, False if value_type == "bool" else 0.0)
+    assert mapper(message_cls.FromString(message.SerializeToString())) == _MixedRow(
+        count=0, flag=False, temperature=0.0
+    )
+
+
+@pytest.mark.parametrize("presence", ["proto3_optional", "proto2_optional", "oneof", "implicit"])
+@pytest.mark.parametrize("map_validity", [False, True])
+def test_protobuf_row_mapper_preserves_scalar_validity_behavior(presence: str, *, map_validity: bool) -> None:
+    """Present zero keeps inferred validity, and explicitly mapped False stays False."""
+    message_cls = _scalar_presence_message_class(presence)
+    fields = {
+        "sensor_timestamp_ns": {"default": 0},
+        "align_timestamp_ns": {"default": 0},
+        "temperature_c": {"from": "temperature", "type": "float"},
+    }
+    if map_validity:
+        fields["temperature_valid"] = {"from": "flag", "type": "bool"}
+    mapper = ProtobufRowMapper({"fields": fields}, target_cls=_OptionalTemperatureRow, message_cls=message_cls)
+    message = message_cls(temperature=0.0, flag=False)
+
+    row = mapper(message_cls.FromString(message.SerializeToString()))
+
+    assert row.temperature_c == 0.0
+    assert row.temperature_valid is (not map_validity)
+
+    if presence != "implicit":
+        with pytest.raises(ValueError, match=r"fields\.temperature_c path 'temperature' was not found"):
+            mapper(message_cls(flag=False))
+
+
+def test_protobuf_row_mapper_preserves_implicit_scalar_defaults() -> None:
+    """Unset proto3 scalars without presence continue to supply their protobuf defaults."""
+    message_cls = _scalar_presence_message_class("implicit")
+    mapper = ProtobufRowMapper(
+        {
+            "fields": {
+                "count": {"default": 0},
+                "temperature": {"from": "temperature", "type": "float"},
+                "flag": {"from": "flag", "type": "bool"},
+            }
+        },
+        target_cls=_MixedRow,
+        message_cls=message_cls,
+    )
+
+    assert mapper(message_cls()) == _MixedRow(count=0, flag=False, temperature=0.0)
 
 
 def test_protobuf_row_mapper_allows_only_non_lossy_numeric_conversions() -> None:

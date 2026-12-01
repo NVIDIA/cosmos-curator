@@ -569,7 +569,7 @@ def _source_field_value(
 
 
 def _resolve_path(root: object, path_segments: tuple[str, ...]) -> tuple[object, bool]:
-    """Read a descriptor-validated path while preserving message presence."""
+    """Read a descriptor-validated path while preserving explicit field presence."""
     current = cast("Message", root)
     for index, segment in enumerate(path_segments):
         field_name, key = _key_selector(segment)
@@ -582,7 +582,7 @@ def _resolve_path(root: object, path_segments: tuple[str, ...]) -> tuple[object,
         field = current.DESCRIPTOR.fields_by_name[field_name]
         if field.is_repeated:
             return getattr(current, field_name), True
-        if field.message_type is not None and not current.HasField(field_name):
+        if field.has_presence and not current.HasField(field_name):
             return MISSING, False
         value = getattr(current, field_name)
         if index == len(path_segments) - 1:
