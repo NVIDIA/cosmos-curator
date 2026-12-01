@@ -71,7 +71,7 @@ ngcsdk = "*"
 pillow = ">=13.0.0"
 pyasn1 = ">=0.6.5"
 pybase64 = ">=1.5.0"
-pylance = ">=14.0.2,<15.0.0"
+pylance = ">=15.0.0,<16.0.0"
 pulp = "*"
 ray = { version = "==2.60.1", extras = ["default", "data"] }
 webdataset = "*"
@@ -180,7 +180,7 @@ tqdm = "*"
 [feature.cuml.pypi-dependencies]
 ngcsdk = "*"
 pyasn1 = ">=0.6.5"
-pylance = ">=14.0.2,<15.0.0"
+pylance = ">=15.0.0,<16.0.0"
 
 [feature.faiss.pypi-dependencies]
 faiss-cpu = "==1.16.0"

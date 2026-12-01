@@ -210,6 +210,23 @@ def protected_binding_fingerprint(metadata: FragmentMetadata, protected_field_id
     return canonical_digest(identity)
 
 
+def field_ids(dataset: lance.LanceDataset, field_names: tuple[str, ...]) -> set[int]:
+    """Return all Lance field IDs beneath the named top-level fields, including containers."""
+    ids: set[int] = set()
+    fields_by_name = {field.name(): field for field in dataset.lance_schema.fields()}
+    for name in field_names:
+        field = fields_by_name[name]
+        ids.update(_subtree_field_ids(field))
+    return ids
+
+
+def _subtree_field_ids(field: Any) -> set[int]:  # noqa: ANN401 -- pylance's LanceField is not exposed in its type stubs
+    ids = {int(field.id())}
+    for child in field.children():
+        ids.update(_subtree_field_ids(child))
+    return ids
+
+
 def leaf_field_ids(dataset: lance.LanceDataset, field_names: tuple[str, ...]) -> set[int]:
     """Return Lance IDs for primitive leaves beneath the named top-level fields."""
     ids: set[int] = set()

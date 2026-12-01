@@ -538,7 +538,7 @@ def test_camera_publication_allows_disjoint_writers_and_rejects_overlap(  # noqa
     assert summary["published_fragments"] == 2
     transaction = latest.read_transaction(latest.version)
     modified = set(transaction.operation.fields_modified)
-    winning_ids = publication.leaf_field_ids(latest, tuple(winner_columns))
+    winning_ids = publication.field_ids(latest, tuple(winner_columns))
     assert not modified & winning_ids
     monkeypatch.setattr(
         pipeline,

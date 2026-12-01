@@ -20,6 +20,7 @@ from cosmos_curator.next.legacy.caption_fragment_recovery.lance_state import (
     capture_attempt,
     classify_fragment,
     ensure_caption_fields,
+    field_ids,
     leaf_field_ids,
 )
 from cosmos_curator.next.recipes.video_caption.contracts import CaptionModelSpec, terminal_metadata
@@ -92,6 +93,9 @@ def test_registration_adds_both_fields_in_one_version_and_is_idempotent(
         assert registered.schema.field(expected.name).equals(expected, check_metadata=True)
     expected_ids = leaf_field_ids(registered, (caption_spec.caption_field_name, caption_spec.metadata_field_name))
     assert len(expected_ids) == 11
+    all_ids = field_ids(registered, (caption_spec.caption_field_name, caption_spec.metadata_field_name))
+    assert len(all_ids) == 12
+    assert expected_ids < all_ids
 
 
 def test_partial_or_conflicting_field_sets_fail(

@@ -76,7 +76,7 @@ ngcsdk = "*" # not available on conda-forge
 pillow = ">=13.0.0"  # CVE remediation: 13.0.0 fixes the 12.3.0 advisory set (CVE-2026-96639, CVE-2026-112398, and the rest); vLLM 0.33 already requires this floor
 pyasn1 = ">=0.6.5" # CVE remediation: 0.6.5 fixes CVE-2026-119194/119195/119196/119197
 pybase64 = ">=1.5.0" # SIMD base64 for bulk per-row data-URL encode; matches the version vllm already pins
-pylance = ">=14.0.2,<15.0.0" # conda-forge package is too old
+pylance = ">=15.0.0,<16.0.0" # conda-forge package is too old
 pulp = "*" # conda-forge package is too old
 ray = { version = "==2.60.1", extras = ["default", "data"] } # conda-forge package pulls in an old version of protobuf
 webdataset = "*" # conda-forge package pulls in pytorch
@@ -282,7 +282,7 @@ tqdm = "*"
 [feature.cuml.pypi-dependencies]
 ngcsdk = "*" # not available on conda-forge
 pyasn1 = ">=0.6.5" # CVE remediation: 0.6.5 fixes CVE-2026-119194/119195/119196/119197 (cuml env; same floor as core)
-pylance = ">=14.0.2,<15.0.0" # conda-forge package is too old
+pylance = ">=15.0.0,<16.0.0" # conda-forge package is too old
 
 # e-means clustering for video-dedup (faiss.contrib.e_means), first released in faiss 1.16.0.
 # conda-forge stops at 1.14.3, so take the PyPI wheel. On GPUs e-means runs through torch and
@@ -419,7 +419,7 @@ smart_open = "*"
 tqdm = "*"
 
 [feature.di.pypi-dependencies]
-pylance = ">=14.0.2,<15.0.0" # conda-forge package is too old; keep in step with `core`
+pylance = ">=15.0.0,<16.0.0" # conda-forge package is too old; keep in step with `core`
 protobuf = "*" # GPS messages are protobuf; from PyPI as in `core`, which gets it via foxglove-schemas-protobuf
 
 [feature.di.tasks]

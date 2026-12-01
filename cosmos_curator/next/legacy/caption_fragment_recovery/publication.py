@@ -26,6 +26,7 @@ from cosmos_curator.next.legacy.caption_fragment_recovery.lance_state import (
     CaptionAttempt,
     FragmentCaptionState,
     classify_fragment,
+    field_ids,
     fragment_fingerprint,
     fragment_metadata_json,
     leaf_field_ids,
@@ -283,7 +284,7 @@ def prepare_fragment_update(
     """Write uncommitted caption column files and return their constrained descriptor."""
     source_metadata = fragment.metadata
     result = bindings.result
-    expected_modified = leaf_field_ids(dataset, tuple(result.fields.names))
+    expected_modified = field_ids(dataset, tuple(result.fields.names))
     pending_fields = (
         *bindings.publication.protected_field_names,
         *result.fields.names,
@@ -405,7 +406,7 @@ def _publish_one_fragment(  # noqa: C901, PLR0913 -- reconciliation state is del
                 continue
         validate_descriptor(
             descriptor,
-            leaf_field_ids(
+            field_ids(
                 current,
                 tuple(bindings.result.fields.names),
             ),

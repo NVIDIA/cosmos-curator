@@ -278,3 +278,11 @@ def test_receipts_prove_only_owned_column_updates_of_distinct_fragments(
         assert prepared == {0: fragments[0], 1: fragments[1]}
     else:
         assert prepared is None
+
+
+def test_field_ids_includes_container_and_leaf_ids(dataset: lance.LanceDataset, spec: contracts.EnrichmentSpec) -> None:
+    """Enrichment field IDs match the full subtree reported by ``update_columns``."""
+    mapping = inputs.field_ids(dataset, spec.output_fields.names)
+    assert set(mapping) == {"result", "metadata", "metadata.status", "metadata.error"}
+    candidates = prepare_items(dataset, spec, (0,))
+    assert set(candidates[0].fields_modified) == set(mapping.values())

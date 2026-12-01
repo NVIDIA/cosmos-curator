@@ -53,9 +53,9 @@ from cosmos_curator.next.legacy.caption_fragment_recovery.lance_state import (
     CaptionAttempt,
     FragmentCaptionState,
     classify_fragment,
+    field_ids,
     fragment_fingerprint,
     fragment_metadata_json,
-    leaf_field_ids,
 )
 from cosmos_curator.next.legacy.caption_fragment_recovery.publication import (
     AttemptFragmentGuard,
@@ -632,7 +632,7 @@ def _assert_atomic_inputs(
         *bindings.publication.protected_field_names,
         *bindings.result.fields.names,
     )
-    if leaf_field_ids(original, protected) != leaf_field_ids(current, protected):
+    if field_ids(original, protected) != field_ids(current, protected):
         msg = "Input or result field identities changed during atomic publication"
         raise PublicationError(msg)
     for fragment_id, guard in guards.items():
@@ -746,7 +746,7 @@ def _publish_atomic_fragments(  # noqa: C901, PLR0912, PLR0913, PLR0915 -- guard
         }
     )
     expected_modified = {
-        fragment_id: leaf_field_ids(
+        fragment_id: field_ids(
             original,
             tuple(
                 name

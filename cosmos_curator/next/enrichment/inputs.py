@@ -126,16 +126,13 @@ def input_is_validated(dataset: lance.LanceDataset, *, fingerprint: str) -> bool
 
 
 def field_ids(dataset: lance.LanceDataset, names: Sequence[str]) -> dict[str, int]:
-    """Map field paths to Lance leaf IDs, including nested result metadata."""
+    """Map field paths to Lance field IDs, including container and nested fields."""
     result: dict[str, int] = {}
 
     def visit(field: Any, path: str) -> None:  # noqa: ANN401 -- LanceField has no public type stub
-        children = field.children()
-        if children:
-            for child in children:
-                visit(child, f"{path}.{child.name()}")
-        else:
-            result[path] = int(field.id())
+        result[path] = int(field.id())
+        for child in field.children():
+            visit(child, f"{path}.{child.name()}")
 
     for field in dataset.lance_schema.fields():
         if field.name() in names:
