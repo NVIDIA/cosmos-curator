@@ -77,13 +77,12 @@ so the request `Range` header doesn't carry the response size.
 
 ## Results
 
-Numbers below were measured on darwin 25.4.0 against
-`s3://dtzeng-cosmos-test-bucket/cloud-validation/...` with the
-`cosmos-curator-dev` AWS profile, fixture `test_clip_10s.mp4` (see
-appendix). The S3 wall times are network-snapshot-sensitive (residential
-broadband; per-`GetObject` RTT dominates) — treat them as
-order-of-magnitude markers, not benchmarks. Bytes-read, reads, seek
-counts, and S3 GetObject counts are stable across runs.
+Numbers below were measured against an S3 test bucket using fixture
+`test_clip_10s.mp4` (see appendix). The S3 wall times are
+network-snapshot-sensitive (residential broadband; per-`GetObject` RTT
+dominates) — treat them as order-of-magnitude markers, not benchmarks.
+Bytes-read, reads, seek counts, and S3 GetObject counts are stable across
+runs.
 
 ### Faststart MP4 (`moov` first; ~1.76 MB total)
 

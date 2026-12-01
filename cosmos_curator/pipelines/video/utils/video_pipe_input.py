@@ -316,14 +316,14 @@ def format_session_videos_tree(
 
     Example output:
         s3://bucket/samples-trimmed/
-        ├── SplitPipeTask(0c99dbb9-646e-44b8-9583-2448310cd6a6)
+        ├── SplitPipeTask(00000000-0000-0000-0000-000000000001)
         │   ├── recorder-00/
         │   │   ├── camera_front_tele_30fov.mp4
         │   │   └── camera_front_wide_120fov.mp4
         │   └── recorder-10/
         │       ├── camera_front_fisheye_200fov.mp4
         │       └── camera_rear_left_70fov.mp4
-        └── SplitPipeTask(a778bacd-6d5e-4401-b060-f4281c28d4c6)
+        └── SplitPipeTask(00000000-0000-0000-0000-000000000002)
             ├── recorder-00/
             │   └── camera_front_wide_120fov.mp4
             └── recorder-10/

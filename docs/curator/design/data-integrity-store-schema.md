@@ -525,7 +525,7 @@ overlap is the one quantity here a session wants more of.
 
 The spread default is the one number in the tool with no first-principles basis. Every other default is a real limit
 (zero backward steps, zero gaps); a perfectly synchronised rig spreads by `0`, but no real rig does, so `0` would
-fail everything. One second is a placeholder. For scale, one internal 12-camera session measured 133 ms of spread
+fail everything. One second is a placeholder. For scale, a sample 12-camera session measured 133 ms of spread
 and 1.3% non-overlap on its sensor clock, so the default is roughly 7× the observed skew — the right order of
 magnitude, and loose enough that it would catch only gross failures.
 

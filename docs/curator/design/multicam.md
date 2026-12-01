@@ -26,7 +26,7 @@ A `relative_path` attribute will be added to a video. This is used to preserve t
 For example, if the input session has the structure:
 
 ```text
-0c99dbb9-646e-44b8-9583-2448310cd6a6
+00000000-0000-0000-0000-000000000001
 ├── subdir-00/
 │   ├── camera_01.mp4
 │   └── camera_02.mp4

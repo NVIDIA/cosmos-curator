@@ -212,12 +212,12 @@ def test_execution_settings_reach_the_runtime_rather_than_being_accepted_and_ign
     monkeypatch.setattr(pipeline, "configure_ray_data_progress", lambda *, progress: seen.update(progress=progress))
     root = tmp_path / "recordings"
     make_session(root, "session-000")
-    config = make_config(root, tmp_path / "media", progress=True, storage_profile="hyperion")
+    config = make_config(root, tmp_path / "media", progress=True, storage_profile="custom-profile")
 
     run_config(config)
 
     assert seen["progress"] is True
-    assert config.execution.storage_profile == "hyperion"
+    assert config.execution.storage_profile == "custom-profile"
 
 
 def test_the_progress_bar_is_off_unless_asked_for() -> None:

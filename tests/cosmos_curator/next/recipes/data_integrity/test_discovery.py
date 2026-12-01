@@ -159,14 +159,14 @@ def test_cloud_prefix_delegates_to_listing_with_video_suffixes(monkeypatch: pyte
 
     monkeypatch.setattr(discovery, "list_storage_objects", _fake_list)
 
-    found = discover_streams(prefix, limit=5, s3_profile_name="maglev", endpoint_url="https://endpoint.io")
+    found = discover_streams(prefix, limit=5, s3_profile_name="test-profile", endpoint_url="https://endpoint.io")
 
     assert found == [f"{prefix}recorder-00/a.mp4", f"{prefix}recorder-01/b.mp4"]
     assert captured["prefix"] == prefix
     assert captured["limit"] == 5
     assert captured["suffixes"] == discovery.VIDEO_SUFFIXES
     assert captured["endpoint_url"] == "https://endpoint.io"
-    assert captured["s3_profile_name"] == "maglev"
+    assert captured["s3_profile_name"] == "test-profile"
 
 
 @pytest.mark.parametrize("scheme", ["s3", "az"])
@@ -242,11 +242,11 @@ def test_a_named_cloud_video_resolves_to_that_object_rather_than_a_prefix(
     monkeypatch.setattr(discovery, "storage_object_exists", _fake_exists)
     monkeypatch.setattr(discovery, "list_storage_objects", _fail_if_listed)
 
-    found = discover_streams("s3://b/camera.mp4", s3_profile_name="maglev", endpoint_url="https://endpoint.io")
+    found = discover_streams("s3://b/camera.mp4", s3_profile_name="test-profile", endpoint_url="https://endpoint.io")
 
     assert found == ["s3://b/camera.mp4"]
     assert captured["uri"] == "s3://b/camera.mp4"
-    assert captured["s3_profile_name"] == "maglev"
+    assert captured["s3_profile_name"] == "test-profile"
     assert captured["endpoint_url"] == "https://endpoint.io"
 
 

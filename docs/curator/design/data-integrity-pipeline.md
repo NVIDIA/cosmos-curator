@@ -370,8 +370,8 @@ to an input selection that realizes nothing.
 Root expansion needs a delimiter listing, `list_objects_v2(Delimiter="/")`, and nothing
 shared offered one: `S3Client.list_recursive_directory` in
 `core/utils/storage/s3_client.py` pages every object beneath a prefix, and so does the
-CLI listing wrapped around it. [MR 1104][mr1104] added exactly the listing this recipe needs, for
-`multimodal-split`, but private to that recipe: `_list_child_session_ids` in
+CLI listing wrapped around it. `multimodal-split` already had the listing this recipe needs,
+private to that recipe: `_list_child_session_ids` in
 `next/recipes/multimodal_split/discovery.py`, S3 through a paginated delimited list and local
 through a `scandir` of immediate children. The primitive is storage-level rather than
 recipe-level, so it is hoisted once and consumed twice rather than written a second time
@@ -416,7 +416,7 @@ Consuming it settles four smaller things:
   sort; this config's caps streams per session, and keeps that meaning. A session cap is
   worth having here too, but it has to arrive as `session_limit` rather than widening
   `limit` into a field that means whichever the reader assumes.
-- **Local sessions stay absolute paths, not `file://` URIs.** MR 1104 resolves them with
+- **Local sessions stay absolute paths, not `file://` URIs.** The shared local lister resolves them with
   `os.path.abspath`, which is what `identity.normalize_source` does to a scheme-less source.
   A `file://` URI would keep its scheme verbatim there and hash to a different `stream_id`
   than the same file named by path.
@@ -1018,8 +1018,8 @@ thousand-session run cannot afford to do it silently.
 1 on a data-quality FAIL. `pipeline.py` keeps an argparse `main()` for local iteration, but
 it mirrors the runtime's contract.
 
-**A recipe-local delimiter lister.** Rejected because `multimodal-split` has the same listing
-([MR 1104][mr1104]): `curator-next.md`'s rule is that reuse waits until something else needs
+**A recipe-local delimiter lister.** Rejected because `multimodal-split` already has the same
+listing: `curator-next.md`'s rule is that reuse waits until something else needs
 it, and something else now does.
 
 ---
@@ -1131,6 +1131,5 @@ The first implementation is complete when:
   this recipe. Sensor timestamps later took the store to version 3 non-additively, on their
   own terms — see [data-integrity-store-schema.md][store-schema] section 2.)
 
-[mr1104]: https://gitlab-master.nvidia.com/aidot/cosmos-curator-public/cosmos-curator/-/merge_requests/1104
 [store-schema]: data-integrity-store-schema.md
 [metrics-provenance]: data-integrity-metrics.md#timestamp-provenance

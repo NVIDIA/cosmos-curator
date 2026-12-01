@@ -92,7 +92,7 @@ and `progress` use the shared append settings. These tuning knobs do not change 
 The index format supports stateless channels producing exactly one observation per message. Index building retains source
 timestamp ordering, duplicates, and resets; rate and value-quality evaluation belong to data-integrity workflows.
 The recipe currently uses full sensor decoders to extract timestamps. Stateful/aggregated payloads, native
-proprietary Hyperion readers, and timestamp-only decoding remain separate work.
+proprietary AV readers, and timestamp-only decoding remain separate work.
 
 Restart recovery is tested on local Ray. Managed-worker churn and large-cluster performance remain unqualified.
 See the [artifact contract](../../../../docs/curator/reference/sensor-library-mcap-index-artifact.md).

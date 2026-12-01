@@ -213,14 +213,14 @@ The checkpoint uses FP32 weights. In the GB200 runtime below, PyTorch enables TF
 it for CUDA matrix multiplication. A small change in a predicted score near `split.threshold` can flip a frame's
 transition decision. That can split or merge scenes or put a scene below the minimum duration.
 
-In the November 2026 Lustre benchmark, 16 of 22,051 successfully processed sources had different cuts between the
+In a 22,067-source Lustre benchmark, 16 of 22,051 successfully processed sources had different cuts between the
 original and tuned runs. Seven changed span count and nine changed only boundaries. One span start moved by 1.53 s,
 and another source's 39.76 s span split in two. All 16 source error outcomes matched.
 
-A GB200 replay (Slurm job `9219653`) decoded each of those 16 videos once and kept the runtime's TF32 defaults.
+A GB200 replay decoded each of those 16 videos once and kept the runtime's TF32 defaults.
 One window per model call reproduced every original interval, and 16 windows per call reproduced every tuned interval.
 In each video, one frame crossed the 0.4 threshold. Repeating the one-window pass gave identical scores. For example,
-at 112.8 s in `Mdgfy41f3JU.mp4`, the score was 0.399996 with one window and 0.400005 with 16. At one window,
+at 112.8 s in one affected video, the score was 0.399996 with one window and 0.400005 with 16. At one window,
 changing only the matrix multiplication setting to TF32 raised the score to 0.400051.
 
 With both TF32 controls disabled, an earlier replay produced identical spans at both batch sizes on these 16 videos.
@@ -246,10 +246,9 @@ and reused all three source checkpoints.
 
 #### Managed Slurm comparison (2026-09-28)
 
-Revision `7861ebb3` processed the same 22,067 sources from `s3://nemo-curation-mvp/benchmark-input-data/` on
-`oci-aga-slurm-2`, with 10 worker nodes and four GB200 GPUs per worker (40 GPUs total). Both configurations used
-`execution.transnetv2.gpus: 1.0` and `window_batch_size: 2`; these measurements predate the current decode and
-inference defaults.
+An earlier benchmark run processed 22,067 S3 sources on a managed Slurm cluster with 10 worker nodes and four GB200
+GPUs per worker (40 GPUs total). Both configurations used `execution.transnetv2.gpus: 1.0` and `window_batch_size: 2`;
+these measurements predate the current decode and inference defaults.
 
 | Decoder | Pipeline runtime | Slurm wall time | Published spans | Source errors |
 | --- | ---: | ---: | ---: | ---: |
@@ -257,8 +256,7 @@ inference defaults.
 | NVDEC | 26m58s | 28m50s | 546,023 | 16 |
 
 Pipeline runtime runs from the logged pipeline command launch to the final result summary, including Lance publication.
-Slurm wall time includes cluster startup and shutdown. Both runs exited successfully. The managed run IDs are
-`cc-ray-be2d0573e5ad` for PyAV (head job `41119`) and `cc-ray-147e55c5cd6a` for NVDEC (head job `41130`).
+Slurm wall time includes cluster startup and shutdown. Both runs exited successfully.
 
 Both runs recorded the same 16 sources with non-increasing decoded timestamps. Both produced spans for the same
 22,029 sources, with no duplicate, nonpositive, or overlapping intervals. Of those sources, 16,476 have identical
@@ -269,8 +267,8 @@ resized frames on the GPU are follow-up performance experiments; visual checks o
 
 #### Managed Slurm tuning (2026-11-20)
 
-On `oci-hsg-cs-001`, a head and ten worker nodes with four GB200 GPUs each (1,584 CPUs and 44 GPUs in all) cut the
-same 22,067 sources (994 GB, 179 million frames) from Lustre with PyAV, all nodes present from the start. The
+On a managed Slurm cluster with a head and ten worker nodes with four GB200 GPUs each (1,584 CPUs and 44 GPUs in all),
+PyAV cut the same 22,067 sources (994 GB, 179 million frames) from Lustre, with all nodes present from the start. The
 processing phase took 825 seconds before tuning and about 600 seconds after it. Run-to-run variation was about 5%.
 
 | Change | Processing |

@@ -137,13 +137,13 @@ def test_otlp_run_attributes_map_parses_json_object() -> None:
     args = parser.parse_args(
         [
             "--otlp-run-attributes-map",
-            '{"customer":"nvidia","cluster":"cs-oci-ord:interactive_singlenode"}',
+            '{"customer":"example","cluster":"example-cluster:interactive"}',
         ],
     )
     settings = CommonPipelineSettings.from_namespace(args)
     assert settings.otlp_run_attributes_map == {
-        "customer": "nvidia",
-        "cluster": "cs-oci-ord:interactive_singlenode",
+        "customer": "example",
+        "cluster": "example-cluster:interactive",
     }
 
 

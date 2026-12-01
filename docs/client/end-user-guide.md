@@ -212,7 +212,7 @@ cosmos-curator local launch --image-name cosmos-curator --image-tag 1.0.0 -- pix
        - If your videos are under `~/cosmos_curator_local_workspace/raw_videos/` and you want the output to be under `~/cosmos_curator_local_workspace/output_clips/`, you should specify `--input-video-path /config/raw_videos/` and `--output-clip-path /config/output_clips/`.
      - When giving an S3 path, it need to start with `s3://`.
        - Right now, space is not allowed in a video's S3 path.
-       - For example, you can give `--input-video-path s3://cosmos-curator-oss/raw_videos/` & `--output-clip-path s3://cosmos-curator-oss/output_clips/` to read from `s3://cosmos-curator-oss/raw_videos/` and write to `s3://cosmos-curator-oss/output_clips/`.
+       - For example, you can give `--input-video-path s3://example-bucket/raw_videos/` & `--output-clip-path s3://example-bucket/output_clips/` to read from `s3://example-bucket/raw_videos/` and write to `s3://example-bucket/output_clips/`.
        - Please make sure your `~/.aws/credentials` file is configured properly as explained in [Initial Setup](#initial-setup) section above.
    - **`--limit` option**
      - `limit` specifies how many input videos under `input_video_path` to process.

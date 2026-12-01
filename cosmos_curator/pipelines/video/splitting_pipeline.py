@@ -281,7 +281,7 @@ def build_input_data(
             tree_output = format_session_videos_tree(input_tasks, args.input_video_path, limit=3)
             logger.info(tree_output)
 
-        # TODO(jbowles): input_videos_relative is used for summary writing, which needs to be
+        # TODO: input_videos_relative is used for summary writing, which needs to be
         # updated to support multicam. See docs/curator/design/multicam.md for the plan for
         # this update.
         input_videos_relative: list[str] = []

@@ -6,7 +6,7 @@ input:
   source_dataset: vitra_epic
 split:
   # VITRA episodes are sub-second single hand-actions: 0.58-2.2 s, median 0.86 s.
-  # The 4-20 s mecka defaults would reject every one of them.
+  # The 4-20 s defaults would reject every one of them.
   min_duration_s: 0.4
   max_duration_s: 3.0
   max_keep_per_description: 3

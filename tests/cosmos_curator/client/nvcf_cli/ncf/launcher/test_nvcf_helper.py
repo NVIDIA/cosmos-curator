@@ -2554,18 +2554,20 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
                 "requestStatus": {
                     "requestId": "abcd1234-567890",
                     "statusCode": "INVALID_REQUEST",
-                    "statusDescription": "GPU type L4 and instance type AWS.L40.foo not found in cluster vfm-eks",
+                    "statusDescription": (
+                        "GPU type L4 and instance type AWS.L40.foo not found in cluster example-cluster"
+                    ),
                 }
             },
             "function with name 'test-function'",
-            ["Details: GPU type L4 and instance type AWS.L40.foo not found in cluster vfm-eks"],
+            ["Details: GPU type L4 and instance type AWS.L40.foo not found in cluster example-cluster"],
         ),
         (
             400,
             "Bad Request",
             {
                 "cause": (
-                    "403 FORBIDDEN, ProblemDetail[type='urn:kaizen:problem-details:forbidden', "
+                    "403 FORBIDDEN, ProblemDetail[type='urn:nvcf:problem-details:forbidden', "
                     "title='Forbidden', status=403, detail='From upstream endpoint "
                     "'https://api.ngc.nvidia.com/v2/org/example-org/team/dev/helm-charts/"
                     "cosmos-curator/versions/2.1.1': "
@@ -2577,7 +2579,7 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
                 "instance": "/v2/nvcf/accounts/test-account-id/functions",
                 "status": 400,
                 "title": "Bad Request",
-                "type": "urn:kaizen:problem-details:bad-request",
+                "type": "urn:nvcf:problem-details:bad-request",
             },
             "function with name 'test-function'",
             ["Function '12345678-1234-5678-9abc-123456789abc': Invalid artifact provided"],
@@ -2597,7 +2599,7 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
                 "instance": "/v2/nvcf/accounts/test-account-id/functions",
                 "status": 400,
                 "title": "Bad Request",
-                "type": "urn:kaizen:problem-details:bad-request",
+                "type": "urn:nvcf:problem-details:bad-request",
             },
             "function with name 'test-function'",
             ["Account 'test-account-id'", "Missing CONTAINER registry"],
@@ -2608,7 +2610,7 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
             {
                 "detail": (
                     "JSON parse error: Cannot deserialize value of type "
-                    "`java.util.HashSet<com.nvidia.kaizen.nvcf.rest.function.management.dto.ArtifactDto>` "
+                    "`java.util.HashSet<com.example.nvcf.rest.function.management.dto.ArtifactDto>` "
                     "from String value (token `JsonToken.VALUE_STRING`)"
                 ),
                 "instance": "/v2/nvcf/accounts/test-account-id/functions",
@@ -2634,7 +2636,7 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
                 ),
                 "status": 400,
                 "title": "Bad Request",
-                "type": "urn:kaizen:problem-details:bad-request",
+                "type": "urn:nvcf:problem-details:bad-request",
             },
             "function with name 'test-function'",
             [
@@ -2657,7 +2659,7 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
                 ),
                 "status": 400,
                 "title": "Bad Request",
-                "type": "urn:kaizen:problem-details:bad-request",
+                "type": "urn:nvcf:problem-details:bad-request",
             },
             "function with name 'test-function'",
             ["Function id '11111111-2222-3333-4444-555555555555'", "Status DEPLOYING, use PUT to update"],
@@ -2676,7 +2678,7 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
                 ),
                 "status": 400,
                 "title": "Bad Request",
-                "type": "urn:kaizen:problem-details:bad-request",
+                "type": "urn:nvcf:problem-details:bad-request",
             },
             (
                 "Function with Id '11111111-2222-3333-4444-555555555555' "
@@ -2698,7 +2700,7 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
                 ),
                 "status": 404,
                 "title": "Not Found",
-                "type": "urn:kaizen:problem-details:not-found",
+                "type": "urn:nvcf:problem-details:not-found",
             },
             "function with ID '12345678-1234-5678-9abc-123456789abc'",
             [
@@ -2713,9 +2715,9 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
             "Conflict",
             {
                 "cause": (
-                    "409 CONFLICT, ProblemDetail[type='urn:kaizen:problem-details:exists', "
+                    "409 CONFLICT, ProblemDetail[type='urn:nvcf:problem-details:exists', "
                     "title='Conflict', status=409, detail='From upstream endpoint "
-                    "'https://spot.gdn.nvidia.com/v1/si': "
+                    "'https://upstream.example.invalid/v1/si': "
                     '{"error":"There are no available clusters with capacity for  L4 GPU or '
                     'AWS.GPU.L4_1x instance type"}'
                     "', instance='null', properties='null']"
@@ -2724,8 +2726,9 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
                     "Function id '11111111-2222-3333-4444-555555555555', "
                     "version 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee': Failed to deploy, "
                     "reverting state to 'INACTIVE': 409 CONFLICT, "
-                    "ProblemDetail[type='urn:kaizen:problem-details:exists', "
-                    "title='Conflict', status=409, detail='From upstream endpoint 'https://spot.gdn.nvidia.com/v1/si': "
+                    "ProblemDetail[type='urn:nvcf:problem-details:exists', "
+                    "title='Conflict', status=409, detail='From upstream endpoint "
+                    "'https://upstream.example.invalid/v1/si': "
                     '{"error":"There are no available clusters with capacity for  L4 GPU or '
                     'AWS.GPU.L4_1x instance type"}'
                     "', instance='null', properties='null']"
@@ -2736,7 +2739,7 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
                 ),
                 "status": 409,
                 "title": "Conflict",
-                "type": "urn:kaizen:problem-details:exists",
+                "type": "urn:nvcf:problem-details:exists",
             },
             "function with ID '11111111-2222-3333-4444-555555555555'",
             ["Function id '11111111-2222-3333-4444-555555555555'", "Failed to deploy, reverting state to 'INACTIVE'"],
@@ -2746,15 +2749,15 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
             "Conflict",
             {
                 "issue": {
-                    "type": "urn:kaizen:problem-details:exists",
+                    "type": "urn:nvcf:problem-details:exists",
                     "title": "Conflict",
                     "detail": (
                         "Function id '11111111-2222-3333-4444-555555555555', "
                         "version 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee': Failed to deploy, "
                         "reverting state to 'INACTIVE': 409 CONFLICT, "
-                        "ProblemDetail[type='urn:kaizen:problem-details:exists', "
+                        "ProblemDetail[type='urn:nvcf:problem-details:exists', "
                         "title='Conflict', status=409, detail='From upstream endpoint "
-                        "'https://spot.gdn.nvidia.com/v1/si': "
+                        "'https://upstream.example.invalid/v1/si': "
                         '{"error":"There are no available clusters with capacity for  L4 GPU or '
                         'AWS.GPU.L4_1x instance type"}'
                         "', instance='null', properties='null']"
@@ -2764,9 +2767,9 @@ def test_nvcf_helper_get_request_status_new_success(monkeypatch: MonkeyPatch, tm
                         "11111111-2222-3333-4444-555555555555/versions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
                     ),
                     "cause": (
-                        "409 CONFLICT, ProblemDetail[type='urn:kaizen:problem-details:exists', "
+                        "409 CONFLICT, ProblemDetail[type='urn:nvcf:problem-details:exists', "
                         "title='Conflict', status=409, detail='From upstream endpoint "
-                        "'https://spot.gdn.nvidia.com/v1/si': "
+                        "'https://upstream.example.invalid/v1/si': "
                         '{"error":"There are no available clusters with capacity for  L4 GPU or '
                         'AWS.GPU.L4_1x instance type"}'
                         "', instance='null', properties='null']"

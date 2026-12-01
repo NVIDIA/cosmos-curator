@@ -61,8 +61,8 @@ def _minimal_raw(execution: dict[str, object] | None = None, **sections: dict[st
 
 def test_input_profile_defaults_to_the_execution_profile() -> None:
     """A single-store config names one profile, and both sides use it."""
-    config = ResolvedRobotActionSplitConfig.model_validate(_minimal_raw({"storage_profile": "team-gcs-cosmos"}))
-    assert (config.input.storage_profile, config.execution.storage_profile) == ("team-gcs-cosmos", "team-gcs-cosmos")
+    config = ResolvedRobotActionSplitConfig.model_validate(_minimal_raw({"storage_profile": "source-store"}))
+    assert (config.input.storage_profile, config.execution.storage_profile) == ("source-store", "source-store")
 
 
 def test_input_profile_defaults_when_execution_absent() -> None:
@@ -73,9 +73,9 @@ def test_input_profile_defaults_when_execution_absent() -> None:
 
 def test_input_profile_overrides_the_execution_profile() -> None:
     """Sources in another object store keep their own profile; outputs use the execution profile."""
-    raw = _minimal_raw({"storage_profile": "aidot"}, input={"storage_profile": "team-gcs-cosmos"})
+    raw = _minimal_raw({"storage_profile": "output-store"}, input={"storage_profile": "source-store"})
     config = ResolvedRobotActionSplitConfig.model_validate(raw)
-    assert (config.input.storage_profile, config.execution.storage_profile) == ("team-gcs-cosmos", "aidot")
+    assert (config.input.storage_profile, config.execution.storage_profile) == ("source-store", "output-store")
 
 
 @pytest.mark.parametrize("profile", ["", None])
@@ -88,7 +88,7 @@ def test_an_explicit_empty_input_profile_is_rejected_not_backfilled(profile: str
 @pytest.mark.parametrize(
     "execution",
     [
-        {"output_storage_profile": "aidot"},
+        {"output_storage_profile": "output-store"},
         {"clips_per_publish_batch": 10},
         {"max_segments_per_batch": 10},
         {"ray_data": False},
@@ -170,7 +170,6 @@ def test_no_progress_timeout_is_positive_or_disabled(timeout: float, *, valid: b
     [
         "examples/robot-action-split-lerobot.yaml",
         "examples/vitra-epic-split.yaml",
-        "examples/slurm/robot-action-split-draco-oci-1-batch01.yaml",
     ],
 )
 def test_tracked_examples_resolve(example: str) -> None:

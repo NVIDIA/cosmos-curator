@@ -24,12 +24,12 @@ _RETRY_INTERVAL = 120  # seconds
 _NVCF_SPECIAL_REQ_ID = "12345678-1234-1234-1234-123456789abc"
 _DRY_RUN_RESPONSE = {
     "invoke": [
-        "ReqId: c8223660-f041-4023-9ba0-8b6bb86bdd71, Status: 'in-progress', Completed: None",
+        "ReqId: 00000000-0000-0000-0000-000000000001, Status: 'in-progress', Completed: None",
     ],
     "status": [
-        "[15:29:15] INFO     ReqId: c8223660-f041-4023-9ba0-8b6bb86bdd71, Status: 'in-progress', Completed: None",
-        "[15:29:15] INFO     ReqId: c8223660-f041-4023-9ba0-8b6bb86bdd71, Status: 'failed', Completed: 10.0%",
-        "[15:29:15] INFO     ReqId: c8223660-f041-4023-9ba0-8b6bb86bdd71, Status: 'fulfilled', Completed: 100.0%",
+        "[15:29:15] INFO     ReqId: 00000000-0000-0000-0000-000000000001, Status: 'in-progress', Completed: None",
+        "[15:29:15] INFO     ReqId: 00000000-0000-0000-0000-000000000001, Status: 'failed', Completed: 10.0%",
+        "[15:29:15] INFO     ReqId: 00000000-0000-0000-0000-000000000001, Status: 'fulfilled', Completed: 100.0%",
     ],
     "terminate": [
         "12345678-1234-1234-1234-123456789abc terminated successfully",

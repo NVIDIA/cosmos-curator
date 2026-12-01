@@ -68,6 +68,23 @@ them with `--check`.
   `unnormalized_scores`. Avoid vague names such as `raw` when a more specific name improves understanding. Preserve
   established technical terminology and compatibility, and avoid unrelated renames.
 
+## Public Repository Hygiene
+
+This repository mirrors to public GitHub, and `MANIFEST.in` packages `examples/` into distributions. Never commit
+internal infrastructure or personal details into code, tests, docs, or examples (CI config under `.gitlab/` and
+`.gitlab-ci.yml` excepted):
+
+- **Clusters & Slurm**: No internal cluster/host names, accounts, partition quotas, Slurm job IDs, or managed Ray run
+  IDs. Keep benchmark numbers and hardware shapes; omit cluster and job identifiers.
+- **Storage & paths**: Use generic buckets (`s3://example-bucket/...`), generic profile names (`default`,
+  `test-profile`), and relative/placeholder paths (`~`, `/data/...`) — never real buckets, `/lustre/...`, `/home/<user>`,
+  or `/Users/<user>`.
+- **URLs, trackers & services**: No internal GitLab/Jira/Confluence/service URLs, internal MR numbers, or internal
+  backend codenames/class paths (including pasted HTTP error payloads in tests).
+- **People & identifiers**: No employee usernames/initials in `TODO(...)` comments, personal test buckets, real dataset
+  filenames, or real service UUIDs — use obvious placeholders (e.g., `00000000-0000-0000-0000-000000000001`).
+- **Examples**: Do not commit personal or production-batch configs to `examples/`.
+
 ## Existing Xenna Pipelines
 
 Use this section when maintaining Xenna pipelines. New recipes follow the Next guide above.
@@ -124,7 +141,8 @@ comments, and avoid duplicating findings. With `glab`, start with
 `glab mr view <id> --comments`; use `glab api` for additional MR or discussion details.
 
 - Focus agent reviews on design and engineering judgment: appropriate abstractions, clear interfaces, consistency
-  across recipes, user experience, unnecessary complexity, and substantive correctness or operational risks.
+  across recipes, user experience, unnecessary complexity, substantive correctness or operational risks, and accidental
+  leaks of internal infrastructure details.
 - Skip trivial style issues and routine mechanical checks covered by the bots or CI. Report actionable issues with
   concrete consequences; a review does not need findings just to fill a checklist.
 - Review work does not require rerunning lint, type checks, or tests already covered by CI. Investigate validation only

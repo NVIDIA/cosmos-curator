@@ -94,10 +94,10 @@ def test_a_remote_camera_is_opened_with_the_configured_storage_profile(monkeypat
     monkeypatch.setattr(storage_module, "get_storage_client", fake_get_storage_client)
     monkeypatch.setattr(storage_module.smart_open, "open", fake_open)
 
-    with storage_module.open_reader("s3://bucket/session-000/camera/front.mp4", storage_profile="hyperion"):
+    with storage_module.open_reader("s3://bucket/session-000/camera/front.mp4", storage_profile="custom-profile"):
         pass
 
-    assert opened["profile_name"] == "hyperion"
+    assert opened["profile_name"] == "custom-profile"
     assert opened["uri"] == "s3://bucket/session-000/camera/front.mp4"
     assert opened["mode"] == "rb"
     assert opened["transport_params"] == {"client": "boto3-client-sentinel"}

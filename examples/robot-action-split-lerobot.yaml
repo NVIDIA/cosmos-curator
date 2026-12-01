@@ -10,12 +10,12 @@ input:
   # ActionBinarySpec that defines the action field layout for .bin encoding.
   # If your dataset is not listed, add "<your-folder-name>": "<spec>" to
   # ACTION_BINARY_SPEC_BY_DATASET before running.
-  source_dataset: feb_08_500hr_lerobot_no_bframes
+  source_dataset: libero_10
   # Caps the number of data chunk directories (data/chunk-NNN/) discovery reads,
   # NOT the number of output clips — each directory's data files can reference
-  # several chunk MP4s per view, each with many spans (subtask segments). On one
-  # production mecka dataset, limit: 1 alone produced 805 clips, so a small
-  # limit here can still yield a much larger clip count than expected.
+  # several chunk MP4s per view, each with many spans (subtask segments). On a
+  # large dataset, limit: 1 alone can still produce hundreds of clips, so a small
+  # limit here can yield a much larger clip count than expected.
   # Remove entirely for a full run.
   limit: 10
 split:
