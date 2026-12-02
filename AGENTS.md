@@ -67,6 +67,10 @@ them with `--check`.
 - Prefer names that make the relevant representation or processing state clear, such as `response_bytes` or
   `unnormalized_scores`. Avoid vague names such as `raw` when a more specific name improves understanding. Preserve
   established technical terminology and compatibility, and avoid unrelated renames.
+- Use comments for details a maintainer could miss, such as why two operations must happen in order. A sentence usually
+  suffices. Omit comments that paraphrase the code.
+- In Markdown, lead with the answer or action the reader needs. Link to existing guidance for background. Cut preambles
+  and recaps that repeat the body.
 
 ## Public Repository Hygiene
 
@@ -124,6 +128,15 @@ See `cosmos_curator/pipelines/examples/hello_world_pipeline.py` and `docs/curato
 
 **Merge Requests**:
 
+- Plan each MR around one outcome a reviewer can evaluate on its own. Keep the implementation, required caller updates,
+  tests, and docs for that outcome together.
+- When structural refactors, renames, file moves, or type cleanups would obscure a behavior change, propose a small,
+  behavior-preserving prep MR first. Leave unrelated cleanup and extra consumer migrations for separate MRs.
+- Outside tests and generated files, propose a split before editing (with a merge order that keeps CI passing) if the
+  change will span multiple top-level packages or exceed roughly 10 files or 400 lines. Reassess whether to split as
+  soon as scope grows during implementation. Before `glab mr create`, check the committed diff against the MR's target
+  branch (e.g., `git diff --stat origin/nvidia/main...HEAD`). If the pieces are clearly easier to review together,
+  briefly explain why in the description.
 - Create using `glab mr create` targeting branch `nvidia/main`, assign to `@me`, with `--remove-source-branch --squash-before-merge`
 - Describe the problem, resulting behavior, and significant design decisions or risks. Mention affected CLIs, recipes,
   or environments when useful to the reviewer; link relevant issues.

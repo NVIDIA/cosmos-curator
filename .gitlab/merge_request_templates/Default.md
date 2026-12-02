@@ -1,6 +1,7 @@
 ## Description
-<!-- Provide a standalone description of changes in this PR. -->
-<!-- Reference any issues closed by this PR with "closes #1234". -->
+<!-- What single outcome does this MR deliver? Give enough context for the description to stand on its own.
+     If your answer includes a second, independent outcome, consider moving it to a separate MR. -->
+<!-- Reference any issues closed by this MR with "closes #1234". -->
 
 ## Checklist
 - [ ] I am familiar with the [Contributing Guidelines](https://github.com/nvidia-cosmos/cosmos-curate/CONTRIBUTING.md).
