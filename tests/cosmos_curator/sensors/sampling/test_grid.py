@@ -24,7 +24,7 @@ import numpy.typing as npt
 import pytest
 
 from cosmos_curator.sensors.data._validation import INT64_MAX
-from cosmos_curator.sensors.sampling.grid import SamplingGrid, SamplingWindow, make_ts_grid
+from cosmos_curator.sensors.sampling.grid import GridResolutionError, SamplingGrid, SamplingWindow, make_ts_grid
 from tests.cosmos_curator.sensors.helpers import (
     EPOCH_ODD_NS,
     EPOCH_ROUND_NS,
@@ -294,14 +294,16 @@ def test_make_ts_grid_single_timestamp(origin_ns: int) -> None:
 @pytest.mark.parametrize("sample_rate_hz", [0.0, -1.0])
 def test_make_ts_grid_raises_on_non_positive_sample_rate(sample_rate_hz: float) -> None:
     """make_ts_grid should reject zero or negative sampling rates with ValueError."""
-    with pytest.raises(ValueError, match="sample_rate_hz must be greater than 0"):
+    with pytest.raises(ValueError, match="sample_rate_hz must be greater than 0") as exc_info:
         make_ts_grid(0, 1_000_000_000, sample_rate_hz)
+    assert not isinstance(exc_info.value, GridResolutionError)
 
 
 def test_make_ts_grid_raises_when_end_precedes_start() -> None:
     """make_ts_grid should reject intervals whose end precedes the start."""
-    with pytest.raises(ValueError, match="end_ns must be greater than or equal to start_ns"):
+    with pytest.raises(ValueError, match="end_ns must be greater than or equal to start_ns") as exc_info:
         make_ts_grid(10, 0, 1.0)
+    assert not isinstance(exc_info.value, GridResolutionError)
 
 
 # Rates spanning every shape the exact interval can take: exactly representable in
@@ -456,19 +458,20 @@ def test_make_ts_grid_matches_exact_on_an_hour_long_grid(origin_ns: int) -> None
 )
 def test_make_ts_grid_rejects_offsets_that_leave_int64(start_ns: int, end_ns: int, sample_rate_hz: float) -> None:
     """A span whose offsets overflow int64 must be rejected, not silently wrapped."""
-    with pytest.raises(ValueError, match="outside signed int64 nanoseconds"):
+    with pytest.raises(GridResolutionError, match="outside signed int64 nanoseconds"):
         make_ts_grid(start_ns, end_ns, sample_rate_hz)
 
 
 def test_make_ts_grid_raises_when_grid_leaves_int64() -> None:
     """A grid that would run past int64 must raise rather than wrap silently.
 
-    ValueError, not OverflowError: every other make_ts_grid rejection is a ValueError,
-    and VideoIndex.with_timestamp_offset raises ValueError for the same condition.
+    GridResolutionError, a ValueError subclass, not OverflowError: every other
+    make_ts_grid rejection is a ValueError, and VideoIndex.with_timestamp_offset
+    raises ValueError for the same condition.
     """
     start_ns = 2**63 - 1 - 10
 
-    with pytest.raises(ValueError, match="outside signed int64 nanoseconds"):
+    with pytest.raises(GridResolutionError, match="outside signed int64 nanoseconds"):
         make_ts_grid(start_ns, start_ns + 5, 30.0)
 
 
@@ -504,14 +507,15 @@ def test_make_ts_grid_rejects_a_grid_whose_float_offsets_wrap_int64() -> None:
     assert start_ns + exact_last_offset_ns == INT64_MAX
     assert round(np.float64(1_000_000_000.0 / sample_rate_hz) * last_index) == exact_last_offset_ns + 1
 
-    with pytest.raises(ValueError, match="wrapped past signed int64 nanoseconds"):
+    with pytest.raises(GridResolutionError, match="wrapped past signed int64 nanoseconds"):
         make_ts_grid(start_ns, end_ns, sample_rate_hz)
 
 
 def test_make_ts_grid_raises_when_rounding_makes_grid_non_increasing() -> None:
     """make_ts_grid should reject sample rates that cannot produce a strictly increasing ns grid."""
-    with pytest.raises(ValueError, match="does not produce a strictly increasing nanosecond grid"):
+    with pytest.raises(GridResolutionError, match="does not produce a strictly increasing nanosecond grid"):
         make_ts_grid(0, 10, 1.5e9)
+    assert issubclass(GridResolutionError, ValueError)
 
 
 @pytest.mark.parametrize(
@@ -606,20 +610,23 @@ def test_make_ts_grid_exclusive_end_with_sampling_grid(origin_ns: int) -> None:
 
 def test_make_ts_grid_raises_when_both_ends_supplied() -> None:
     """make_ts_grid should reject having both end_ns and exclusive_end_ns supplied."""
-    with pytest.raises(ValueError, match="exactly one of end_ns or exclusive_end_ns"):
+    with pytest.raises(ValueError, match="exactly one of end_ns or exclusive_end_ns") as exc_info:
         make_ts_grid(0, 1_000_000_000, 30.0, exclusive_end_ns=1_000_000_000)
+    assert not isinstance(exc_info.value, GridResolutionError)
 
 
 def test_make_ts_grid_raises_when_neither_end_supplied() -> None:
     """make_ts_grid should reject having neither end_ns nor exclusive_end_ns supplied."""
-    with pytest.raises(ValueError, match="exactly one of end_ns or exclusive_end_ns"):
+    with pytest.raises(ValueError, match="exactly one of end_ns or exclusive_end_ns") as exc_info:
         make_ts_grid(0, sample_rate_hz=30.0)
+    assert not isinstance(exc_info.value, GridResolutionError)
 
 
 def test_make_ts_grid_raises_when_exclusive_end_le_start() -> None:
     """make_ts_grid should reject exclusive_end_ns that is not strictly greater than start_ns."""
-    with pytest.raises(ValueError, match="exclusive_end_ns must be greater than start_ns"):
+    with pytest.raises(ValueError, match="exclusive_end_ns must be greater than start_ns") as exc_info:
         make_ts_grid(100, sample_rate_hz=30.0, exclusive_end_ns=100)
+    assert not isinstance(exc_info.value, GridResolutionError)
 
 
 def _expected_window_count(first: int, last: int, stride_ns: int) -> int:

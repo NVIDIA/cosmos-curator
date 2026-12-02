@@ -50,6 +50,7 @@ from cosmos_curator.sensors.data_integrity.results import (
     stream_result,
 )
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import expanded_row, write_index_rows
+from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as real_mp4
 
 HZ_100_PERIOD_NS = 10_000_000  # one sample every 10 ms at 100 Hz
 
@@ -257,6 +258,12 @@ def h264_video() -> Callable[..., bytes]:
         return buffer.getvalue()
 
     return _make
+
+
+@pytest.fixture(scope="session")
+def short_header_video() -> bytes:
+    """Return a DASH MP4 whose header index ends before its 600-packet stream."""
+    return real_mp4.mpeg4_part2_clip("frag_keyframe+empty_moov+default_base_moof+dash", frame_count=600, gop_size=30)
 
 
 #: Epoch-scale, so a sensor timeline cannot be mistaken for a container's own: PTS is

@@ -16,10 +16,11 @@ from cosmos_curator.sensors.containers.mp4.box_primitives import (
     read_box_header,
     require_ftyp_size,
 )
-from cosmos_curator.sensors.containers.mp4.box_probe import check_frame_byte_ranges, index_from_boxes
+from cosmos_curator.sensors.containers.mp4.box_probe import index_from_boxes
 from cosmos_curator.sensors.containers.mp4.fragment_table import parse_fragment_table
 from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4FrameIndex, Mp4Metadata
 from cosmos_curator.sensors.containers.mp4.moov import parse_video_track
+from cosmos_curator.sensors.containers.mp4.probing import check_frame_byte_ranges
 
 
 class Mp4Indexer(enum.Enum):

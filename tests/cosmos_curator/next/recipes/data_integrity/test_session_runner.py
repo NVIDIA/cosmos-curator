@@ -490,6 +490,18 @@ def test_run_session_captures_open_errors(tmp_path: pathlib.Path) -> None:
     assert report.status is OverallStatus.ERROR
 
 
+def test_run_session_records_short_header_remediation(tmp_path: pathlib.Path, short_header_video: bytes) -> None:
+    """An edited-PTS short-header refusal records the mp4-index and remux remedies."""
+    (tmp_path / "dash.mp4").write_bytes(short_header_video)
+
+    (stream,) = run_session(str(tmp_path), alignment_fields=("edited_pts_ns",)).streams
+
+    assert stream.status is OverallStatus.ERROR
+    assert stream.error is not None
+    assert "input.mp4_index_uri for stream 0" in stream.error
+    assert "stream-copy remux" in stream.error
+
+
 def test_run_session_empty_dir_is_error(tmp_path: pathlib.Path) -> None:
     """A session with no discoverable streams reports ERROR and no streams."""
     report = run_session(str(tmp_path))

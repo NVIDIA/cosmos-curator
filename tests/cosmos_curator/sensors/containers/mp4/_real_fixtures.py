@@ -133,18 +133,18 @@ def audio_then_two_video_tracks_clip() -> bytes:
 
 
 @functools.cache
-def mpeg4_part2_clip(movflags: str = "") -> bytes:
-    """Encode 24 black 64x48 frames as MPEG-4 Part 2 (``mp4v``), a keyframe every 8, muxed with *movflags*.
+def mpeg4_part2_clip(movflags: str = "", *, frame_count: int = 24, gop_size: int = 8) -> bytes:
+    """Encode *frame_count* black 64x48 frames as MPEG-4 Part 2 (``mp4v``), muxed with *movflags*.
 
-    libav learns an ``mp4v`` frame size only from frame data.
+    A keyframe starts every *gop_size* frames. libav learns an ``mp4v`` frame size only from frame data.
     """
     buffer = io.BytesIO()
     with av.open(buffer, mode="w", format="mp4", options={"movflags": movflags} if movflags else {}) as sink:
         stream = sink.add_stream("mpeg4", rate=24)
         stream.width, stream.height, stream.pix_fmt = 64, 48, "yuv420p"
-        stream.codec_context.gop_size = 8
+        stream.codec_context.gop_size = gop_size
         black = av.VideoFrame.from_ndarray(np.zeros((48, 64, 3), dtype=np.uint8), format="rgb24")
-        for index in range(24):
+        for index in range(frame_count):
             frame = black.reformat(format="yuv420p")
             frame.pts = index
             sink.mux(stream.encode(frame))

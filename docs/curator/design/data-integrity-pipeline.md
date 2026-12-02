@@ -257,8 +257,10 @@ gps:                        # optional; omit (or null) to check cameras only
 `cosmos-curator pipeline template data-integrity` checks cameras in `input.sessions` and
 writes to `output.store_root`. Its clock preference is `[eof_ns, edited_pts_ns]`, so a
 first run can measure ordinary MP4s using container presentation times without building an
-index. To require recorded EOF timestamps, supply `input.mp4_index_uri` and use
-`[eof_ns]`, the model default. Add the `gps` block to check GPS files as well.
+index. A DASH or other `sidx` MP4 without recorder clocks instead ends in a stream ERROR
+on that first run unless `input.mp4_index_uri` supplies stream 0 or the file is remuxed.
+To require recorded EOF timestamps, supply `input.mp4_index_uri` and use `[eof_ns]`, the
+model default. Add the `gps` block to check GPS files as well.
 `cosmos-curator pipeline schema data-integrity` documents every setting.
 
 `execution.no_progress_timeout_s` widens Ray Data's own 30-minute window, which is far too
@@ -806,9 +808,10 @@ after `eof_ns` to keep measuring them on container PTS.
 engine rather than constructing a camera sensor or video decoder. A usable manifest row
 supplies timestamps and video metadata without opening the video. Otherwise, raw PTS uses
 the promoted MP4 header indexer; edited PTS retains the video indexer's `AUTO` behavior,
-including a full packet demux when B-frames, composition offsets, or unavailable header
-entries require it. Neither path decodes video frames. Timestamp batches preserve the
-existing presentation order, duplicates, and recorded-clock regressions.
+including a full packet demux for B-frames, composition offsets, and non-MOV/MP4 containers.
+A MOV/MP4 header index that ends before the stream produces a stream ERROR with the
+`input.mp4_index_uri` or stream-copy-remux remedies. Neither path decodes video frames.
+Timestamp batches preserve the existing presentation order, duplicates, and recorded-clock regressions.
 
 **Recorded clocks require an index.** Data-integrity never probes or reads timestamp NPY
 sidecars or derived-clip marker files. A stream without a usable index cannot supply

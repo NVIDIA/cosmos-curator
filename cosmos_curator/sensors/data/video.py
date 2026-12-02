@@ -156,6 +156,15 @@ class VideoIndex:
     increasing — it is a per-packet lookup (``offset[i]`` is the byte
     position of the packet with ``pts_ns[i]``), not a sequential scan order.
 
+    A PTS marks a frame's start. The next PTS closes that frame; the index does
+    not carry the final frame's end. ``pts_to_ns`` floors fractional
+    nanoseconds, so an index time can be up to 1 ns below the same instant
+    converted by rounding elsewhere; a comparison between the representations
+    must accept equality. ``is_discard`` comes from the demuxed packet or
+    header-index entry: such packets participate in decoding but not display.
+    The cached ``display_pts_*`` views exclude them, making the first display
+    PTS the natural origin of a relative display timeline.
+
     Attributes:
         offset: byte-offset in the file for this packet (complete packet-level index;
             not used for seeks in this library).  Not monotonically increasing for
@@ -403,11 +412,12 @@ class VideoMetadata:
             Indicates chroma subsampling and bit depth; relevant when callers
             need to reason about color precision or GPU texture formats.
         bit_rate_bps: actual video bitrate in bits per second, computed from
-            total packet byte sizes and stream duration extracted from the
-            container index.  More reliable than the header-declared bitrate,
-            which is often absent or inaccurate in camera-recorder output.
-            ``0`` if the stream contains fewer than two frames (duration
-            indeterminate).
+            total indexed packet bytes times eight, divided by the time from
+            the first frame's start to the last frame's end. The last frame
+            lasts as long as the spacing before it, following the stream's own
+            cadence. More reliable than the header-declared bitrate, which is
+            often absent or inaccurate in camera-recorder output. ``0`` if the
+            stream contains fewer than two frames (duration indeterminate).
 
     """
 

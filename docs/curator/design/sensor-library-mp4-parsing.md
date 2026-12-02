@@ -354,7 +354,7 @@ and as its cause. Callers decide whether that exception represents invalid sourc
 | `moov.py` | Nonfragmented sample-table parsing |
 | `fragment_table.py` | Fragmented sample-index assembly |
 | `sample_validation.py` | Source-size validation and pre-expansion sample-data bounds |
-| `errors.py` | Source-format error base class |
+| `errors.py` | Source-format error base class and byte-range refusal (`cosmos_curator.sensors.containers.mp4.errors` also defines the shared video-reader stream refusals) |
 | `data/mp4.py` | Typed metadata and frame-index interpretation |
 
 Tests live under `tests/cosmos_curator/core/sensors/mp4/` and

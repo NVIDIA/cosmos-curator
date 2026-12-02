@@ -18,9 +18,12 @@
 import pathlib
 from collections.abc import Callable
 
+import av
+import numpy as np
 import pytest
 
 from cosmos_curator.next.recipes.data_integrity.check_video_index import (
+    MISMATCH_EXIT_CODE,
     PASS_EXIT_CODE,
     IndexVerdict,
     _check_video_index,
@@ -52,6 +55,23 @@ def test_bframe_file_is_header_bypassed_not_corrupt(tmp_path: pathlib.Path, h264
     source = _write(tmp_path, "bframe.mp4", h264_video(bframes=2))
 
     assert _verdict(source) is IndexVerdict.HEADER_BYPASSED
+
+
+def test_avi_uses_full_scan_and_is_not_reported_as_corrupt(tmp_path: pathlib.Path) -> None:
+    """A valid AVI bypasses its offset-incompatible header index."""
+    path = tmp_path / "source.avi"
+    with av.open(str(path), mode="w", format="avi") as sink:
+        stream = sink.add_stream("mpeg4", rate=24)
+        stream.width, stream.height, stream.pix_fmt = 64, 48, "yuv420p"
+        stream.codec_context.gop_size = 8
+        frame = av.VideoFrame.from_ndarray(np.zeros((48, 64, 3), dtype=np.uint8), format="rgb24")
+        for pts in range(48):
+            encoded = frame.reformat(format="yuv420p")
+            encoded.pts = pts
+            sink.mux(stream.encode(encoded))
+        sink.mux(stream.encode(None))
+
+    assert _verdict(str(path)) is IndexVerdict.HEADER_BYPASSED
 
 
 def test_no_bframe_file_is_consistent(tmp_path: pathlib.Path, h264_video: Callable[..., bytes]) -> None:
@@ -87,3 +107,21 @@ def test_main_passes_consistent_file(
     out = capsys.readouterr().out
     assert code == PASS_EXIT_CODE
     assert "consistent" in out.lower()
+
+
+def test_main_refuses_a_short_mov_mp4_header(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    short_header_video: bytes,
+) -> None:
+    """A short MOV/MP4 header is a stdout FAIL with exit 1 and both remedies."""
+    source = _write(tmp_path, "dash.mp4", short_header_video)
+
+    code = main(["--source", source])
+
+    captured = capsys.readouterr()
+    assert code == MISMATCH_EXIT_CODE
+    assert captured.err == ""
+    assert "FAIL: the embedded header index ends before the video does." in captured.out
+    assert "ffmpeg -i input.mp4 -c copy output.mp4" in captured.out
+    assert "input.mp4_index_uri" in captured.out

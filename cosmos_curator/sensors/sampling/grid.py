@@ -26,6 +26,45 @@ class _HasHalfOpenWindowBounds(Protocol):
     exclusive_end_ns: int
 
 
+class GridResolutionError(ValueError):
+    """Report a grid whose nanosecond timestamps collide or leave the signed int64 range."""
+
+
+def _ts_grid_sample_interval_count(
+    start_ns: int,
+    inclusive_end_ns: int,
+    sample_rate_hz: float,
+) -> int:
+    """Return how many grid values ``make_ts_grid`` builds through ``inclusive_end_ns``, boundary marker included."""
+    sample_interval = 1.0 / sample_rate_hz
+    span_s = (inclusive_end_ns - start_ns) / 1_000_000_000
+
+    # Calculate the number of samples needed to cover the range, guarding against
+    # floating-point roundoff at exact boundaries. The span is a relative
+    # nanosecond count rather than an absolute timestamp, so this stays clear of
+    # the hundreds-of-nanoseconds float64 spacing at epoch scale.
+    intervals_to_end = np.nextafter(span_s / sample_interval, np.inf)
+    return int(max(2, math.floor(intervals_to_end) + 2))
+
+
+def ts_grid_timestamp_count(
+    start_ns: int,
+    *,
+    sample_rate_hz: float,
+    exclusive_end_ns: int,
+) -> int:
+    """Return how many timestamps ``make_ts_grid`` includes for the same bounds when it accepts them."""
+    if sample_rate_hz <= 0:
+        msg = f"sample_rate_hz must be greater than 0, got {sample_rate_hz=}"
+        raise ValueError(msg)
+    if exclusive_end_ns <= start_ns:
+        msg = f"exclusive_end_ns must be greater than start_ns, got {start_ns=} {exclusive_end_ns=}"
+        raise ValueError(msg)
+    # Counted without building the grid, so a span too long to materialize costs O(1). make_ts_grid's
+    # int64-range and strictly-increasing refusals guard the array it builds and are not repeated here.
+    return _ts_grid_sample_interval_count(start_ns, exclusive_end_ns - 1, sample_rate_hz) - 1
+
+
 def _end_ns_ge_start_ns(
     instance: _HasHalfOpenWindowBounds,
     _attribute: object,
@@ -106,11 +145,12 @@ def make_ts_grid(
         ``timestamps_ns`` is a strictly ascending, read-only ``int64`` array.
 
     Raises:
+        GridResolutionError: If rounding to nanoseconds does not produce a
+            strictly increasing grid, or if the grid extends outside or wraps
+            past signed int64 nanoseconds.
         ValueError: if neither or both of ``end_ns`` and ``exclusive_end_ns``
             are supplied, if ``sample_rate_hz`` is missing or non-positive,
-            if the supplied bound precedes ``start_ns``, if the grid would
-            extend outside signed int64 nanoseconds, or if rounding to
-            nanoseconds does not produce a strictly increasing grid.
+            or if the supplied bound precedes ``start_ns``.
 
     """
     if sample_rate_hz is None or sample_rate_hz <= 0:
@@ -137,15 +177,7 @@ def make_ts_grid(
         msg = "exactly one of end_ns or exclusive_end_ns must be supplied, got neither"
         raise ValueError(msg)
 
-    sample_interval = 1.0 / sample_rate_hz
-    span_s = (inclusive_end_ns - start_ns) / 1_000_000_000
-
-    # Calculate the number of samples needed to cover the range, guarding against
-    # floating-point roundoff at exact boundaries. The span is a relative
-    # nanosecond count rather than an absolute timestamp, so this stays clear of
-    # the hundreds-of-nanoseconds float64 spacing at epoch scale.
-    intervals_to_end = np.nextafter(span_s / sample_interval, np.inf)
-    sample_intervals_to_end = max(2, math.floor(intervals_to_end) + 2)
+    sample_intervals_to_end = _ts_grid_sample_interval_count(start_ns, inclusive_end_ns, sample_rate_hz)
 
     # Range-check in exact Python arithmetic *before* building anything. Reading the
     # bound back off the constructed array cannot work: the offsets are int64 and wrap
@@ -161,7 +193,7 @@ def make_ts_grid(
             "grid extends outside signed int64 nanoseconds, got "
             f"{start_ns=} last_ns={last_ns} last_offset_ns={last_offset_ns}"
         )
-        raise ValueError(msg)
+        raise GridResolutionError(msg)
 
     # start_ns is deliberately absent from the arithmetic below: at epoch magnitudes
     # adjacent float64 values are 256 ns apart, while across a clip-length offset they
@@ -184,7 +216,7 @@ def make_ts_grid(
             "sample_rate_hz does not produce a strictly increasing nanosecond grid after rounding, "
             f"got {sample_rate_hz=}"
         )
-        raise ValueError(msg)
+        raise GridResolutionError(msg)
 
     # The pre-check bounds round(interval_ns * k) in exact arithmetic; the offsets above
     # come from round(step_ns * k) in float64, rounded into int64. The two agree to 1 ns,
@@ -193,7 +225,7 @@ def make_ts_grid(
     # independent of how the offsets were built.
     if int(retval[-1]) <= start_ns:
         msg = f"grid wrapped past signed int64 nanoseconds, got {start_ns=} last_ns={int(retval[-1])}"
-        raise ValueError(msg)
+        raise GridResolutionError(msg)
 
     retval.flags.writeable = False
 

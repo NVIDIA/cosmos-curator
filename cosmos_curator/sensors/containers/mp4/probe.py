@@ -60,7 +60,7 @@ class VideoProbe:
         offset: byte offset of each sample's data in the file.
         size: byte size of each sample's data.
         duration: each packet's duration in stream ticks, ``0`` where the container states none,
-            or ``None`` when ``index_method`` is ``FROM_HEADER``, which reads no packets.
+            or ``None`` when ``index_method`` is ``FROM_HEADER``, which does not retain packet durations.
         is_discard: samples the demuxer marks as decoded but not displayed.
         codec_name: codec name as reported by libavcodec, e.g. ``'h264'``.
         extradata: codec configuration record, e.g. the ``avcC`` payload.

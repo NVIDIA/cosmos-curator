@@ -47,7 +47,7 @@ from cosmos_curator.next.recipes.mp4_index.contracts import (
 from cosmos_curator.next.recipes.mp4_index.placement import index_artifact_location
 from cosmos_curator.next.utils.storage import read_media_if_present, write_if_absent, write_media
 from cosmos_curator.sensors.containers.mp4 import box_locate
-from cosmos_curator.sensors.containers.mp4.box_probe import check_frame_byte_ranges, index_from_boxes
+from cosmos_curator.sensors.containers.mp4.box_probe import index_from_boxes
 from cosmos_curator.sensors.containers.mp4.box_traversal import UuidCallbackError, UuidHandler
 from cosmos_curator.sensors.containers.mp4.byte_range import FetchRange
 from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
@@ -63,6 +63,7 @@ from cosmos_curator.sensors.containers.mp4.index_artifact import (
 from cosmos_curator.sensors.containers.mp4.moof_walk import NoFragmentsFoundError, walk_moofs
 from cosmos_curator.sensors.containers.mp4.moov import parse_video_track
 from cosmos_curator.sensors.containers.mp4.moov_track import VideoTrack
+from cosmos_curator.sensors.containers.mp4.probing import check_frame_byte_ranges
 
 #: Every VIDEO_MANIFEST_SCHEMA field a failed video carries as None.
 _VIDEO_ONLY_FIELDS = tuple(set(VIDEO_MANIFEST_SCHEMA.names) - {"video_id", "media_location"})

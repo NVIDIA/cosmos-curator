@@ -8,7 +8,6 @@ from collections.abc import Sequence
 import attrs
 import av
 import numpy as np
-import numpy.typing as npt
 from av.container import InputContainer
 
 from cosmos_curator.sensors.containers.mp4.box_layout import boxes_only_stream
@@ -20,13 +19,14 @@ from cosmos_curator.sensors.containers.mp4.box_primitives import (
     find_box_bytes,
     read_box_header,
 )
-from cosmos_curator.sensors.containers.mp4.errors import InvalidFrameByteRangeError, UnindexableVideoError
+from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
 from cosmos_curator.sensors.containers.mp4.index import Mp4Metadata
 from cosmos_curator.sensors.containers.mp4.moov_track import EmptySampleTableError, MediaHeader, trak_track_id
 from cosmos_curator.sensors.containers.mp4.probe import VideoProbe
 from cosmos_curator.sensors.containers.mp4.probing import (
     HeaderIndexUnavailableError,
     IncompletePacketError,
+    check_frame_byte_ranges,
     mp4_track_id,
     probe_open_video_stream,
 )
@@ -52,23 +52,6 @@ class BoxProbeMismatchError(UnindexableVideoError):
 
 class UnsupportedTimescaleError(UnindexableVideoError):
     """The ``mdhd`` timescale is one libav replaces with 1 while keeping the ticks counted in it."""
-
-
-def check_frame_byte_ranges(offset: npt.NDArray[np.int64], size: npt.NDArray[np.int64], file_size: int) -> None:
-    """Raise unless every frame's byte range ``[offset, offset + size)`` lies within the source.
-
-    Raises:
-        InvalidFrameByteRangeError: naming the first frame whose range does not.
-
-    """
-    # Subtract from the file size to avoid overflowing int64 when a range extends past EOF.
-    remaining = file_size - offset.clip(min=0)
-    invalid = (offset < 0) | (size < 0) | (size > remaining)
-    if invalid.any():
-        index = int(invalid.argmax())
-        start, length = int(offset[index]), int(size[index])
-        msg = f"Frame {index} has byte range [{start}, {start + length}) outside media size {file_size}"
-        raise InvalidFrameByteRangeError(msg)
 
 
 @attrs.define(frozen=True)
@@ -155,8 +138,13 @@ def _index_video_stream(
     if not 0 < trak.timescale < _LIBAV_TIMESCALE_LIMIT:
         msg = f"mdhd timescale {trak.timescale} is one libav replaces with 1, keeping the ticks counted in it"
         raise UnsupportedTimescaleError(msg)
+    # The header index supplies only sync flags, and only once the loop below has found it equal to
+    # the full demux on dts, offset, and size, so an incomplete index fails there. The frame-count
+    # proof the fast path needs would refuse every fragmented input: fragments declare no count.
     try:
-        header = probe_open_video_stream(container, position, VideoIndexCreationMethod.FROM_HEADER)
+        header = probe_open_video_stream(
+            container, position, VideoIndexCreationMethod.FROM_HEADER, require_complete_header=False
+        )
     except HeaderIndexUnavailableError as exc:
         # libav builds no header index for an empty track, so only a demux tells emptiness apart.
         if not len(probe_open_video_stream(container, position, VideoIndexCreationMethod.FULL_DEMUX)):

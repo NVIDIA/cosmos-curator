@@ -64,6 +64,7 @@ from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import (
 )
 from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex, Mp4Metadata
 from cosmos_curator.sensors.containers.mp4.indexing import index_video
+from cosmos_curator.sensors.containers.mp4.probing import HeaderIndexUnavailableError
 from cosmos_curator.sensors.containers.video import make_index_and_metadata
 from cosmos_curator.sensors.contracts import TimestampSource
 from cosmos_curator.sensors.data._validation import require_1d
@@ -345,8 +346,20 @@ def _measure_media(  # noqa: PLR0913 -- the source, its clock preference, and th
                 video = index_video(src, stream_idx=stream_idx)
                 sensor = _index_timeline(video.frame_index, video.metadata, field)
             else:
-                # Preserve AUTO's full-demux fallback for reordered or unavailable header indexes.
-                index, metadata = make_index_and_metadata(src, stream_idx=stream_idx)
+                # Preserve AUTO's full demux for reordered or non-MOV/MP4 streams; restate a
+                # short-header refusal with data integrity's own remedies.
+                try:
+                    index, metadata = make_index_and_metadata(src, stream_idx=stream_idx)
+                except HeaderIndexUnavailableError as e:
+                    # The library's text also offers FULL_DEMUX, which data integrity has no setting for.
+                    # With AUTO and header fallback, the only error reaching here is AUTO's short MOV/MP4
+                    # header refusal, so the reason is stated here instead of copied from the library.
+                    msg = (
+                        f"video stream {stream_idx} MOV/MP4 header index ends before the stream; to measure "
+                        "edited_pts_ns, index this file with the mp4-index recipe and pass input.mp4_index_uri "
+                        "for stream 0, or use a stream-copy remux"
+                    )
+                    raise HeaderIndexUnavailableError(msg) from e
                 if not len(index.display_pts_ns):
                     msg = "video stream contains no displayable frames"
                     raise ValueError(msg)

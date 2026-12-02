@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MP4 parsing and index validation failures."""
+"""Shared ``UnindexableVideoError`` base, frame byte-range refusal, and PyAV stream refusals.
+
+Holds the stream refusals raised for any container on ``make_index_and_metadata`` and ``video_probe`` paths;
+box-parser refusals stay beside the parser that raises them.
+"""
 
 
 class UnindexableVideoError(ValueError):
@@ -9,3 +13,23 @@ class UnindexableVideoError(ValueError):
 
 class InvalidFrameByteRangeError(UnindexableVideoError):
     """An indexed frame or sample run's byte range lies outside the source media."""
+
+
+class MissingTimeBaseError(UnindexableVideoError):
+    """The video stream declares no time base."""
+
+
+class InvalidVideoDimensionsError(UnindexableVideoError):
+    """The video stream declares a non-positive width or height."""
+
+
+class NoValidPtsError(UnindexableVideoError):
+    """The video stream contains no packets with a valid presentation timestamp."""
+
+
+class NoKeyframeError(UnindexableVideoError):
+    """The video stream contains no keyframes."""
+
+
+class DuplicatePtsError(UnindexableVideoError):
+    """The video stream contains packets with duplicate presentation timestamps."""

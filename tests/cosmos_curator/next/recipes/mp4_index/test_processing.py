@@ -222,11 +222,17 @@ def test_process_one_video_rejects_invalid_sample_ranges_without_demuxing(
         sys.stderr.write(message.format(*args) + "\n")
 
     def header_index_only(
-        container: InputContainer, stream_idx: int, index_method: VideoIndexCreationMethod
+        container: InputContainer,
+        stream_idx: int,
+        index_method: VideoIndexCreationMethod,
+        *,
+        require_complete_header: bool = True,
     ) -> VideoProbe:
         if index_method is not VideoIndexCreationMethod.FROM_HEADER:
             pytest.fail("Invalid sample ranges must be rejected from the header index, without a demux")
-        return probe_open_video_stream(container, stream_idx, index_method)
+        return probe_open_video_stream(
+            container, stream_idx, index_method, require_complete_header=require_complete_header
+        )
 
     monkeypatch.setattr(processing.logger, "warning", captured_warning)
     monkeypatch.setattr(box_probe, "probe_open_video_stream", header_index_only)

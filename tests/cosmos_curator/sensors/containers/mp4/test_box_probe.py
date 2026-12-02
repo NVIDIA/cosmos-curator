@@ -313,12 +313,18 @@ def test_index_from_boxes_takes_sync_flags_from_the_header_index(monkeypatch: py
     """A demux of zero-filled media is not trusted for keyframes, so a missing header index is refused."""
 
     def no_header_index(
-        container: InputContainer, stream_idx: int, index_method: VideoIndexCreationMethod
+        container: InputContainer,
+        stream_idx: int,
+        index_method: VideoIndexCreationMethod,
+        *,
+        require_complete_header: bool = True,
     ) -> VideoProbe:
         if index_method is VideoIndexCreationMethod.FROM_HEADER:
             msg = "stream does not expose header index entries"
             raise HeaderIndexUnavailableError(msg)
-        return probe_open_video_stream(container, stream_idx, index_method)
+        return probe_open_video_stream(
+            container, stream_idx, index_method, require_complete_header=require_complete_header
+        )
 
     monkeypatch.setattr(box_probe, "probe_open_video_stream", no_header_index)
 

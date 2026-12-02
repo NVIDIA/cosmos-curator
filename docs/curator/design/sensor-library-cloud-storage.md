@@ -123,14 +123,15 @@ lifecycle the GetObject count is unchanged at 34 because the new
 `seek(0)`s land on a stream that's already at 0 (start-of-phase) and
 smart_open elides them.
 
-### Header-fallback fixture
+### Short-header refusal fixture
 
 Not measured. The obvious "truncate to N bytes" approach corrupts the
 container before the header-index branch is reached. A reliable fixture
-(fragmented MP4 with `frag_keyframe+empty_moov`, or MKV without cues) is
-captured as a follow-up. Behavior in code is well-defined: `FROM_HEADER`
-raises `HeaderIndexUnavailableError` and `make_index_and_metadata`
-silently falls back to `FULL_DEMUX` unless `allow_header_fallback=False`.
+is a valid `sidx`/DASH MOV/MP4 whose open-time index ends before stream duration;
+a generic fragmented MP4 may expose a complete index, while MKV/WebM routes
+`AUTO` to `FULL_DEMUX` before this check. In code, `AUTO` raises
+`HeaderIndexUnavailableError` without a whole-file read, while explicit
+`FROM_HEADER` falls back to `FULL_DEMUX` unless `allow_header_fallback=False`.
 
 ### Fragmented MP4 and the Block Cache
 
@@ -256,8 +257,8 @@ HTTP-free because the stream is already at offset 0 when each phase starts.
 - **(S) Verify Azure end-to-end.** Harness already supports
   `--azure-profile-name`; this is a measurement gap, not a code gap.
   Repeat the matrix against an Azure container.
-- **(S) Build a reliable header-fallback fixture** (fragmented MP4 or
-  MKV without cues) and measure it. Behavior is well-defined; this is
+- **(S) Measure short-header `AUTO` refusal.** Build a valid `sidx`/DASH
+  MOV/MP4 whose open-time index ends before its declared duration; this is
   empirical confirmation and a regression net.
 - **(M) Support `gs://` (GCS).** Mirrors the s3/azure code path; would
   need a parallel `GcsClient` under `cosmos_curator.core.utils.storage`.

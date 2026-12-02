@@ -130,18 +130,42 @@ in a few milliseconds.
 
 `make_index_and_metadata` exposes this via `VideoIndexCreationMethod`:
 
-- **`FROM_HEADER`** (default): libavformat reads the `stbl` sub-boxes from `moov` as
-  described above.  No encoded bitstream is read.  Milliseconds, O(MB).
+- **`FROM_HEADER`**: libavformat reads the `stbl` sub-boxes from `moov` as
+  described above, then reads the last indexed packet to prove duration coverage
+  and seeks back to the first. No full scan or frame decoding. Milliseconds, O(MB).
 
 - **`FULL_DEMUX`**: walks every packet in the file, building the index from actual
   demuxed packet headers.  Produces identical results for well-formed MP4s but requires
-  reading and partially parsing the entire file.  Use only for validation or for
-  containers without a complete `stbl` (e.g. truncated recordings or MPEG-TS streams,
-  which have no random-access index at all).
+  reading and partially parsing the entire file.  `AUTO` picks it whenever the header
+  index cannot be trusted: a container outside the MOV/MP4 demuxer, signaled B-frames,
+  or a composition offset in the probed prefix. A MOV/MP4 header index that ends before
+  the stream is refused instead of triggering a full read. `FULL_DEMUX` is also the only
+  choice for containers without a complete `stbl`, such as MPEG-TS.
 
-`FROM_HEADER` is what makes sparse decode practical: the per-frame PTS and keyframe
-information needed to build a complete seek plan is available in the container header
-alone, before any video data is read.
+In `cosmos_curator.sensors.containers`, before choosing an index method, the sensor library checks every libav index
+entry of the selected MOV/MP4 video stream against the source size, and it checks again once the index is read,
+because, in a fragmented MP4 with a `sidx`, libav lists a fragment's samples only when demuxing reaches that fragment.
+An entry that names bytes past the source
+end is invalid media under `FROM_HEADER`, `FULL_DEMUX`, and `AUTO`; the library refuses it rather than salvaging the
+packets a full demux can still read. In that package, `make_index_and_metadata` refuses media it cannot index with
+`UnindexableVideoError` subclasses (`InvalidFrameByteRangeError`, `MissingTimeBaseError`,
+`InvalidVideoDimensionsError`, `NoValidPtsError`, `NoKeyframeError`, and `DuplicatePtsError`), and media libav cannot
+open or demux raises libav's own `av.FFmpegError`, whose `InvalidDataError` is also a `ValueError`.
+`HeaderIndexUnavailableError` is a `ValueError` as well, yet neither a caller fault nor unindexable media: `AUTO`
+raises it when a MOV/MP4 header index ends before the stream, while explicit `FROM_HEADER` still falls back unless
+`allow_header_fallback=False`. A plain `ValueError` from `make_index_and_metadata` means a caller fault, such as a
+source that is not readable and seekable or an unsupported index method; `video_probe` raises
+`MissingTimeBaseError` for a stream with no time base.
+
+`FROM_HEADER` is used, and `AUTO` (the default) picks it, only when the final indexed packet reaches the stream's
+declared duration. A classic MP4 or MOV, a fragmented MP4 without `sidx`, and a hybrid without `sidx` normally pass.
+A fragmented or hybrid MP4 with `sidx` normally fails because its open-time index ends early; `AUTO` refuses that
+layout rather than silently reading the whole file.
+
+`FROM_HEADER` makes sparse decode practical: the container header supplies the
+per-frame PTS and keyframe information needed for a complete seek plan. Its bounded
+completeness check reads one indexed packet to verify duration coverage, then seeks
+back; it still avoids a full scan and frame decoding.
 
 ## Architecture
 

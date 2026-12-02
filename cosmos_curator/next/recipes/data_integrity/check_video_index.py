@@ -47,12 +47,12 @@ class IndexVerdict(enum.Enum):
 
     The check answers "is the fast ``FROM_HEADER`` path safe for this file?":
 
-    - ``CONSISTENT``: no B-frames and the header index matches the full scan, so
-      the fast header path is exact.
-    - ``HEADER_BYPASSED``: the fast header path is not exact for this stream
-      (B-frames or a ``ctts`` composition offset), so the library indexes it with
-      a full demux (PTS order) by default; the header's DTS-ordered index is
-      expected to differ and is intentionally not used. Not a defect.
+    - ``CONSISTENT``: the library uses the fast header path and the header index
+      matches the full scan, so the fast header path is exact.
+    - ``HEADER_BYPASSED``: the library does not rely on the fast header path for
+      this stream (B-frames, a ``ctts`` composition offset, or a container other
+      than MOV/MP4 such as Matroska), so it indexes the stream with a full demux
+      (PTS order) by default; the header index may differ and is intentionally not used. Not a defect.
     - ``PROBLEM``: the library uses the fast header path, yet the header index is
       missing or disagrees with the full scan — a genuinely inconsistent header.
     """
@@ -128,15 +128,30 @@ def _format_header_bypassed_message(details: list[str]) -> str:
     detail_lines = "\n".join(f"  - {detail}" for detail in details)
     return f"""PASS: the fast header index is intentionally bypassed for this file.
 
-The fast header path is not exact for this stream (it has B-frames or a ctts
-composition offset), so the library indexes it with a full packet scan in
-presentation-time (PTS) order by default. The container's fast header index is
-stored in decode-time (DTS) order, which differs from presentation order in that
-case. That difference is expected, not corruption, and the library does not use
-the header index for this file.
+The library does not rely on the fast header path for this stream, so it indexes
+it with a full packet scan in presentation-time (PTS) order by default. Either
+the stream has B-frames or a ctts composition offset, and its fast header index,
+stored in decode-time (DTS) order, differs from presentation order; or its
+container is not MOV/MP4, as with Matroska. Any difference below is expected,
+not corruption, and the library does not use the header index for this file.
 
 Detail:
 {detail_lines}
+"""
+
+
+def _format_header_refusal_message() -> str:
+    """Format a short MOV/MP4 header refusal with its supported remedies."""
+    return f"""FAIL: the embedded header index ends before the video does.
+
+DASH and fragmented MP4 files with a segment index (sidx) use this layout by design. The library
+refuses such a file rather than reading the whole file.
+
+What to do:
+  - A stream-copy remux writes a complete header index: `ffmpeg -i input.mp4 -c copy output.mp4`
+  - Or index the file with the mp4-index recipe and use that index.
+    Data integrity reads it through `input.mp4_index_uri`.
+  - For more detail, see: {VIDEO_REQUIREMENTS_DOCS_URL}
 """
 
 
@@ -157,8 +172,8 @@ What this means for you:
 What to do:
   - For simple header/index issues, a stream-copy remux may be enough:
     `ffmpeg -i input.mp4 -c copy output.mp4`
-  - Some videos, including DASH/fMP4 inputs or files with incorrect header
-    tables, may need a full re-export or re-encode to a standard MP4.
+  - Some videos with incorrect header tables may need a full re-export or
+    re-encode to a standard MP4.
   - For more detail, see: {VIDEO_REQUIREMENTS_DOCS_URL}
 
 Mismatch detail (for advanced users):
@@ -221,10 +236,11 @@ def _check_video_index(  # noqa: PLR0913
             return index
 
     # Ask the library which index method AUTO would pick for this file, using the
-    # exact same routing (B-frames *or* a ctts composition offset → FULL_DEMUX).
-    # When the library bypasses the fast header path, its DTS-ordered header index
-    # is expected to differ and is never used, so comparing the two would be a
-    # false positive.
+    # exact same routing (B-frames, a ctts composition offset, or a container other
+    # than MOV/MP4 -> FULL_DEMUX). When the library bypasses the fast header path,
+    # its header index may differ and is never used, so reporting a difference would
+    # be a false positive. A MOV/MP4 header index that ends before the stream raises,
+    # which main reports as FAIL with exit 1.
     with _open() as src:
         resolved = resolve_auto_index_method_for_source(src, stream_idx, video_format)
 
@@ -259,8 +275,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Check whether an MP4's fast header index is safe to use (matches a full packet scan).",
         epilog=(
-            "Exit codes: 0 = header path safe (consistent, or bypassed because the stream has B-frames); "
-            "1 = inconsistent header index; 2 = input, configuration, or runtime error."
+            "Exit codes: 0 = header path safe (consistent) or not relied upon for the stream (bypassed); "
+            "1 = inconsistent header index or a MOV/MP4 header index that ends before the stream; "
+            "2 = input, configuration, or runtime error, including a source the library cannot index, such as a "
+            "MOV/MP4 cut through its sample data."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -290,7 +308,15 @@ def main(argv: list[str] | None = None) -> int:
     except StorageCliError as e:
         sys.stderr.write(f"error: {e}\n")
         return ERROR_EXIT_CODE
+    except HeaderIndexUnavailableError:
+        # The library's refusal text also offers FULL_DEMUX, which this CLI has no option for, so only
+        # this module's remedies are printed.
+        sys.stdout.write(_format_header_refusal_message())
+        return MISMATCH_EXIT_CODE
     except Exception as e:  # noqa: BLE001
+        # A source the library refuses to index (UnindexableVideoError) lands here on purpose, even for an index entry
+        # outside the file: the header-versus-scan comparison never ran, so it is an ERROR, as ``session_cli`` reports
+        # a stream it cannot measure.
         sys.stderr.write(f"error: could not check video index for {args.source!r}: {e}\n")
         return ERROR_EXIT_CODE
 
