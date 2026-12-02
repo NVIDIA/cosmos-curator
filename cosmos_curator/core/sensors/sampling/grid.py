@@ -48,7 +48,7 @@ def _end_ns_ge_start_ns(
         raise ValueError(msg)
 
 
-def make_ts_grid(
+def make_ts_grid(  # noqa: C901
     start_ns: int,
     end_ns: int | None = None,
     sample_rate_hz: float | None = None,
@@ -158,6 +158,11 @@ def make_ts_grid(
     # the hundreds-of-nanoseconds float64 spacing at epoch scale.
     intervals_to_end = np.nextafter(span_s / sample_interval, np.inf)
     sample_intervals_to_end = max(2, math.floor(intervals_to_end) + 2)
+    # The count holds on the unrounded grid; rounding can pull the boundary marker down
+    # onto inclusive_end_ns, so extend by one sample when it no longer lands beyond it.
+    step_ns = 1_000_000_000.0 / sample_rate_hz
+    if round(step_ns * (sample_intervals_to_end - 1)) <= inclusive_end_ns - start_ns:
+        sample_intervals_to_end += 1
 
     # Range-check in exact Python arithmetic *before* building anything. Reading the
     # bound back off the constructed array cannot work: the offsets are int64 and wrap
@@ -187,7 +192,6 @@ def make_ts_grid(
     #     nanosecond step makes every sample inherit all prior truncation -- 36 us per
     #     hour at 30 Hz -- which pulls the boundary marker below end_ns and breaks the
     #     half-open contract on spans as ordinary as one second.
-    step_ns = 1_000_000_000.0 / sample_rate_hz
     offsets_ns = np.round(step_ns * np.arange(sample_intervals_to_end, dtype=np.float64)).astype(np.int64)
     offsets_ns += np.int64(start_ns)
     retval = offsets_ns

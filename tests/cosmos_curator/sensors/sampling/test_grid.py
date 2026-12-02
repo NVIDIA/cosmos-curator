@@ -24,7 +24,13 @@ import numpy.typing as npt
 import pytest
 
 from cosmos_curator.sensors.data._validation import INT64_MAX
-from cosmos_curator.sensors.sampling.grid import GridResolutionError, SamplingGrid, SamplingWindow, make_ts_grid
+from cosmos_curator.sensors.sampling.grid import (
+    GridResolutionError,
+    SamplingGrid,
+    SamplingWindow,
+    make_ts_grid,
+    ts_grid_timestamp_count,
+)
 from tests.cosmos_curator.sensors.helpers import (
     EPOCH_ODD_NS,
     EPOCH_ROUND_NS,
@@ -46,6 +52,8 @@ def exact_ts_grid(start_ns: int, inclusive_end_ns: int, sample_rate_hz: float) -
     # rate or span must be added to _ZERO_BASE_GRID_CASES below, which checks for that.
     n = max(2, int(Fraction(inclusive_end_ns - start_ns) * Fraction(sample_rate_hz) // 1_000_000_000) + 2)
     interval_ns = Fraction(1_000_000_000) / Fraction(sample_rate_hz)
+    if round(interval_ns * (n - 1)) <= inclusive_end_ns - start_ns:
+        n += 1
     full = np.array([start_ns + round(interval_ns * k) for k in range(n)], dtype=np.int64)
     return int(full[0]), int(full[-1]), full[:-1]
 
@@ -163,6 +171,7 @@ _ZERO_BASE_GRID_CASES = [
     (42, 42 + 1_000_000, 1_000.0),
     (42, 42, 30.0),
     (42, 42 + 1_000_000_000, 30.0),
+    (0, 33_333_333, 30.0),
 ]
 
 
@@ -235,6 +244,53 @@ def test_make_ts_grid_brackets_end_ns(start_ns: int, end_ns: int, sample_rate_hz
     assert got_start_ns == start_ns
     assert len(got_timestamps_ns) >= 2
     assert int(got_timestamps_ns[-1]) <= end_ns < got_exclusive_end_ns
+
+
+def test_make_ts_grid_keeps_end_ns_when_the_boundary_marker_rounds_onto_it() -> None:
+    """A boundary marker at 33333333.33 ns rounds onto end_ns; the grid must extend past it."""
+    _, exclusive_end_ns, timestamps_ns = make_ts_grid(0, 33_333_333, 30.0)
+    assert timestamps_ns.tolist() == [0, 33_333_333]
+    assert exclusive_end_ns == 66_666_667
+
+    _, exclusive_end_ns, timestamps_ns = make_ts_grid(0, sample_rate_hz=30.0, exclusive_end_ns=33_333_334)
+    assert timestamps_ns.tolist() == [0, 33_333_333]
+    assert exclusive_end_ns == 33_333_334
+
+
+def _pts_ns_30fps(frame: int) -> int:
+    """Frame timestamp of a 30 fps stream with time_base 1/15360 (512 ticks per frame)."""
+    return round(Fraction(frame * 512, 15360) * 1_000_000_000)
+
+
+@pytest.mark.parametrize("sample_rate_hz", [15.0, 30.0])
+@pytest.mark.parametrize("first_frame", [0, 1, 2, 17])
+def test_make_ts_grid_brackets_end_ns_on_a_coinciding_source_timeline(sample_rate_hz: float, first_frame: int) -> None:
+    """Sampling a 30 fps timeline at a rate whose grid coincides with it must bracket every clip end."""
+    start_ns = _pts_ns_30fps(first_frame)
+    for frame_count in range(2, 600):
+        end_ns = _pts_ns_30fps(first_frame + frame_count - 1)
+        _, exclusive_end_ns, timestamps_ns = make_ts_grid(start_ns, end_ns, sample_rate_hz)
+        assert int(timestamps_ns[-1]) <= end_ns < exclusive_end_ns, frame_count
+
+
+@pytest.mark.parametrize(
+    ("start_ns", "exclusive_end_ns", "sample_rate_hz"),
+    [
+        pytest.param(0, 33_333_334, 30.0, id="marker_rounds_onto_end"),
+        pytest.param(0, 1_000_000_000, 30.0, id="zero_origin-30hz"),
+        pytest.param(123, 987_654_322, 29.97, id="zero_origin-29.97hz"),
+        pytest.param(EPOCH_ODD_NS, EPOCH_ODD_NS + 5_000_000_000, 59.94, id="epoch_odd_origin-59.94hz"),
+    ],
+)
+def test_ts_grid_timestamp_count_matches_make_ts_grid(
+    start_ns: int, exclusive_end_ns: int, sample_rate_hz: float
+) -> None:
+    """ts_grid_timestamp_count must count exactly the timestamps make_ts_grid returns for the same bounds."""
+    _, _, timestamps_ns = make_ts_grid(start_ns, sample_rate_hz=sample_rate_hz, exclusive_end_ns=exclusive_end_ns)
+
+    count = ts_grid_timestamp_count(start_ns, sample_rate_hz=sample_rate_hz, exclusive_end_ns=exclusive_end_ns)
+
+    assert count == len(timestamps_ns)
 
 
 @pytest.mark.parametrize(

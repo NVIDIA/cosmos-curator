@@ -44,7 +44,13 @@ def _ts_grid_sample_interval_count(
     # nanosecond count rather than an absolute timestamp, so this stays clear of
     # the hundreds-of-nanoseconds float64 spacing at epoch scale.
     intervals_to_end = np.nextafter(span_s / sample_interval, np.inf)
-    return int(max(2, math.floor(intervals_to_end) + 2))
+    count = int(max(2, math.floor(intervals_to_end) + 2))
+    # The count holds on the unrounded grid; rounding can pull the boundary marker down
+    # onto inclusive_end_ns, so extend by one sample when it no longer lands beyond it.
+    step_ns = 1_000_000_000.0 / sample_rate_hz
+    if round(step_ns * (count - 1)) <= inclusive_end_ns - start_ns:
+        count += 1
+    return count
 
 
 def ts_grid_timestamp_count(
