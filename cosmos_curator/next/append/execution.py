@@ -104,13 +104,18 @@ class SelectionDatasource(Datasource):
 class ProcessingScope:
     """Both ends of one checkpointed plan from an attempt's selected items to staged results.
 
-    Recipes use ``read``, ``write``, and ``result_schema``; ``checkpointed_processing``
-    owns the attempt and the checkpoint writer behind them. ``run_append``
-    reports the executed plan's ``report``.
+    Recipes use ``selected_items``, ``read``, ``write``, and ``result_schema``;
+    ``checkpointed_processing`` owns the attempt and the checkpoint writer behind
+    them. ``run_append`` reports the executed plan's ``report``.
     """
 
     _attempt: AppendAttempt
     _writer: CheckpointWriter
+
+    @property
+    def selected_items(self) -> int:
+        """Return the number of work items frozen in this attempt's selection."""
+        return int(self._attempt.selection.num_rows)
 
     @property
     def result_schema(self) -> pa.Schema:

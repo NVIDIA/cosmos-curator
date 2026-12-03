@@ -190,6 +190,10 @@ class TransNetV2ExecutionConfig(ConfigSection):
         description="Host memory reservation for decoding; added to inference_memory_gib in NVDEC actors.",
     )
     gpus: float = Field(default=0.25, gt=0, le=1, allow_inf_nan=False, description="GPU share per inference actor.")
+    inference_concurrency: Concurrency = Field(
+        default="auto",
+        description="Maximum inference actors. Auto caps the pool at one actor per selected source.",
+    )
     inference_cpus: float = Field(default=1.0, gt=0, allow_inf_nan=False, description="CPU reservation per GPU actor.")
     inference_memory_gib: float = Field(
         default=2.0, gt=0, allow_inf_nan=False, description="Host memory reservation per GPU actor."

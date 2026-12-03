@@ -29,6 +29,7 @@ from av.video.reformatter import VideoReformatter
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.models.transnetv2 import predict_transitions
+from cosmos_curator.next.core.ray_autoscaling import actor_pool_ceiling
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError
 from cosmos_curator.next.media.fetch import MediaFetch
 from cosmos_curator.next.media.ffmpeg import probe_video_path
@@ -266,8 +267,8 @@ def source_media_fetch(execution: ExecutionConfig) -> MediaFetch:
     )
 
 
-def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig) -> ray.data.Dataset:
-    """Download sources, decode them on CPUs unless NVDEC shares the GPU actor, and plan scenes on GPUs."""
+def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig, *, selected_sources: int) -> ray.data.Dataset:
+    """Download, decode, and plan each selected source with a bounded inference pool."""
     split = config.split
     assert isinstance(split, TransNetV2Config)
     validate_weights()
@@ -299,8 +300,16 @@ def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig) -> ray.data.
         batch_size=1,
         batch_format="pyarrow",
         # A second source waits at each actor, so its frames arrive while the first is
-        # inferred, and a backlog can start several actors at once instead of one at a time.
-        compute=ray.data.ActorPoolStrategy(min_size=1, max_tasks_in_flight_per_actor=2),
+        # inferred; backlog and resources grow the pool within its work-sized ceiling.
+        compute=ray.data.ActorPoolStrategy(
+            min_size=1,
+            max_size=actor_pool_ceiling(
+                execution.inference_concurrency,
+                rows=selected_sources,
+                batch_size=1,
+            ),
+            max_tasks_in_flight_per_actor=2,
+        ),
         num_cpus=execution.inference_cpus,
         num_gpus=execution.gpus,
         memory=int(inference_memory_gib * 1024**3),

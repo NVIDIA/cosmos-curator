@@ -21,8 +21,10 @@ Input storage is stable, so missing or archived objects and recognized bad
 media are terminal; failures of the environment or transient conditions
 propagate.
 
-The cutting methods are peer modules that each export ``plan(sources, config)``
-and build results with ``contracts``. ``fixed_stride`` probes local files in
+The cutting methods are peer modules that build results with ``contracts``.
+TransNetV2 also receives the saved selection's source count to bound its inference pool;
+after resume, checkpoint filtering can make that count an upper bound on pending work.
+``fixed_stride`` probes local files in
 place and S3 sources remotely, falling back to a temporary download when needed;
 source bytes never enter Ray. ``transnetv2`` admits source reads through actors holding
 one ``curator_io`` slot each, then passes the bytes to frame decoding and scene

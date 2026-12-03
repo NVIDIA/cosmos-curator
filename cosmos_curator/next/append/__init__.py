@@ -11,8 +11,8 @@ Recipes use this API, imported from its defining modules:
   invocation's table, staging root, and execution settings
 - ``execution``: ``run_append``, whose ``discover`` callback runs only for a new
   selection and whose ``process`` callback receives a ``ProcessingScope``
-  that reads the selected items and writes canonical rows in its ``result_schema``,
-  and ``summary_message``
+  that exposes the selected count, reads those items, and writes canonical rows
+  in its ``result_schema``, and ``summary_message``
 - ``config``: ``AppendExecutionConfig``, the base of a recipe's ``execution`` settings
 
 Everything else is internal to ``run_append``, which runs these steps in order:

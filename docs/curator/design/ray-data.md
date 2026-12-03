@@ -229,13 +229,15 @@ Measured on Ray 2.60 with these defaults:
   the OOM killer during a model load, retries until nothing else moves. Ray Data's no-progress guard then fails the
   run. The guard waits 30 minutes by default and is off in plans with an all-to-all operator.
 
-Model pools are sized from the work. `next.core.ray_autoscaling.actor_pool_ceiling` caps a pool at one actor per batch
-of the rows the plan reads, lowered by a configured count. The cap is fixed when the plan is built and only binds on
-small runs, where it keeps a large cluster from loading models that would get no work. On a resume, the selected rows
-still include those an earlier attempt finished. vLLM recipes use `next.inference.vllm.replica_range`, which adds a
-floor: the replicas that the GPUs free at build time can hold start at once, because engines take minutes to load and
-Ray adds actors only as utilization rises. Two pools do not follow this yet: the embeddings fill sizes its pool from
-the resources the cluster shows at startup, and TransNetV2 in video-cut has no concurrency setting or ceiling.
+Model pools are sized from selected work. `next.core.ray_autoscaling.actor_pool_ceiling` sets a ceiling of one actor per
+batch (at least one actor), using counts such as `enrichment.ProcessingScope.selected_rows` or
+`append.ProcessingScope.selected_items`. With `auto`, queued work and available resources drive scaling up to that
+ceiling; a configured actor count can lower it. The ceiling is fixed at plan build so a large cluster does not load more
+model actors than a small run can use. On resume, checkpoint filtering can remove completed work from the selection, so
+the selection count remains an upper bound. vLLM recipes use `next.inference.vllm.replica_range`, which adds a floor:
+the replicas that the GPUs free at build time can hold start at once, because engines take minutes to load and Ray adds
+actors only as utilization rises. The embeddings fill remains the exception: it sizes its pool from the resources the
+cluster shows at startup.
 
 Ray never scales a pool below its minimum size until the plan's inputs run out. Above it, Ray removes an idle actor
 whenever pool utilization falls to the downscaling threshold, 0.5 by default, so replicas added for workers that joined

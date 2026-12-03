@@ -482,7 +482,7 @@ def test_transnetv2_actor_resources_and_checkpoint_scope(
     assert "resources" not in inference
     for stage in (download, inference):
         assert isinstance(stage["compute"], ActorPoolStrategy)
-        assert stage["compute"].max_size == float("inf")
+    assert (download["compute"].max_size, inference["compute"].max_size) == (float("inf"), len(SOURCE_URIS))
     assert download["compute"].max_tasks_in_flight_per_actor == 1
     assert inference["compute"].max_tasks_in_flight_per_actor == 2
     assert plan.context.autoscaling_config.actor_pool_util_upscaling_threshold == 1.0
@@ -505,7 +505,7 @@ def test_plan_shares_cpus_reserved_for_idle_steps(
     dataset.map.return_value = dataset
     dataset.map_batches.return_value = dataset
     monkeypatch.setattr(transnetv2, "validate_weights", Mock())
-    transnetv2.plan(dataset, config)
+    transnetv2.plan(dataset, config, selected_sources=1)
     assert dataset.context.op_resource_reservation_ratio == 0.0
     assert DataContext.get_current().op_resource_reservation_ratio != 0.0
 
@@ -522,17 +522,18 @@ def test_nvdec_shares_one_gpu_actor_with_inference(
             "execution.media_concurrency=2",
             "execution.transnetv2.memory_gib=3",
             "execution.transnetv2.inference_memory_gib=2",
+            "execution.transnetv2.inference_concurrency=2",
         ],
     )
     dataset = Mock()
     dataset.context = DataContext.get_current().copy()
     dataset.map.return_value = dataset
     monkeypatch.setattr(transnetv2, "validate_weights", Mock())
-    transnetv2.plan(dataset, config)
+    transnetv2.plan(dataset, config, selected_sources=3)
     assert dataset.map.call_args.kwargs["compute"].max_size == 2
     dataset.map_batches.assert_called_once()
     args, settings = dataset.map_batches.call_args
     assert args == (transnetv2.TransNetV2Planner,)
     assert settings["fn_constructor_kwargs"]["split"].decoder == "nvdec"
     assert (settings["num_cpus"], settings["num_gpus"], settings["memory"]) == (1, 0.25, 5 * 1024**3)
-    assert settings["compute"].max_size == float("inf")
+    assert settings["compute"].max_size == 2

@@ -116,6 +116,13 @@ def test_processing_scope_owns_checkpoint_and_sink(
     assert attempt.processing_complete() is not fail_write
 
 
+def test_processing_scope_exposes_frozen_selection_count(bindings: contracts.AppendBindings, items: pa.Table) -> None:
+    """Expose the selected work-item count, not the full discovered input count."""
+    attempt = select(bindings, items, max_items=2)
+    with execution.checkpointed_processing(attempt) as processing:
+        assert processing.selected_items == 2
+
+
 def test_processing_can_start_the_largest_items_first(bindings: contracts.AppendBindings, items: pa.Table) -> None:
     """A recipe's size estimate orders reads without changing selection order; unknown sizes go last."""
     sized = items.append_column("size", pa.array([None, 5, 9] + [1] * (items.num_rows - 3), pa.int64()))

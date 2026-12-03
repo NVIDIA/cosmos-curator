@@ -42,7 +42,7 @@ def cut_sources(processing: ProcessingScope, config: ResolvedVideoCutConfig) -> 
         from cosmos_curator.next.recipes.video_cut import transnetv2  # noqa: PLC0415
 
         sources = processing.read(concurrency=transnetv2.READ_CONCURRENCY, largest_first="listed_size_bytes")
-        planned = transnetv2.plan(sources, config)
+        planned = transnetv2.plan(sources, config, selected_sources=processing.selected_items)
     else:
         # Reading with the probe task's CPUs lets Ray run each source's read and probe as one task.
         sources = processing.read(num_cpus=config.execution.fixed_stride.probe_cpus)

@@ -45,7 +45,8 @@ def actor_pool_ceiling(concurrency: Concurrency, *, rows: int, batch_size: int) 
     Args:
         concurrency: The recipe's setting, a positive actor count or ``auto``.
         rows: Rows the plan will send to the pool, such as
-            ``ProcessingScope.selected_rows``.
+            ``enrichment.ProcessingScope.selected_rows`` or
+            ``append.ProcessingScope.selected_items``.
         batch_size: Rows per call of the pool's function.
 
     Returns:

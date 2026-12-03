@@ -91,7 +91,9 @@ Both cutting methods read the selected sources through the shared processing sco
 native checkpoint filtering skips completed sources before media access, each probe or download task handles one
 source, and a task retry repeats only that source. Both emit one canonical `SOURCE_SCHEMA` row per source. TransNetV2
 starts the largest listed sources first, so long sources do not trail the end of a run, and runs at most 64 of its
-one-source read tasks at once, so they leave the CPUs to decoding at startup. Each method
+one-source read tasks at once, so they leave the CPUs to decoding at startup. `ProcessingScope.selected_items` is the
+frozen append selection count. On resume, checkpoint filtering may remove completed sources, so that count remains a
+safe upper bound on pending work. Each method
 owns its execution graph and uses the shared media reader in
 [`media_reader.py`](../../../cosmos_curator/next/utils/media_reader.py):
 
@@ -146,9 +148,11 @@ PyAV decode tasks default to 1 CPU (`execution.transnetv2.cpus`) and 2 GiB of ho
 decoder thread; on GB200 nodes, three-thread tasks kept only about 2.5 of their 3 CPUs busy. A source expected to run
 longer than 20,000 frames per thread decodes on more threads, up to eight, beyond its reservation, and resizes frames
 on a helper thread so the decoder stays fed. Largest-first order starts these few sources early. Inference actors use
-1 CPU (`inference_cpus`), 0.25 GPU (`gpus`), and 2 GiB of host memory (`inference_memory_gib`). Each accepts a second
-source while it infers one, so the next source's frames arrive in the meantime. The different resource requests keep
-Ray from fusing decoding back into inference, so CPU decode concurrency can grow independently of the model pool.
+1 CPU (`inference_cpus`), 0.25 GPU (`gpus`), and 2 GiB of host memory (`inference_memory_gib`). Their pool defaults to
+`inference_concurrency: auto`: queued selected-source work and available resources drive scaling, up to one actor per
+selected source. A positive integer sets a maximum inference actor count and can lower that ceiling. Each actor accepts
+a second source while it infers one, so the next source's frames arrive in the meantime. The different resource requests
+keep Ray from fusing decoding back into inference, so CPU decode concurrency can grow independently of the model pool.
 
 The plan sets `op_resource_reservation_ratio` to zero on its Ray Data context. Ray Data otherwise reserves an even
 slice of half the cluster for every operator, and the checkpoint writer's repartition and write steps, which never
@@ -161,8 +165,8 @@ presentation order and CV-CUDA performs antialiased linear resizing to 48x27 RGB
 GPU; only the tiny resized frames return to host memory for common windowing. NVDEC requires supported NVIDIA
 decoding hardware. Unclassified decoder/CUDA failures propagate.
 
-Both backends use actor pools that can grow with available resources, including late workers; neither has a
-startup-derived maximum. The actor autoscaling threshold is 1.0 for the media plan.
+Both backends use an inference actor pool that can grow with available resources, including late workers, up to the
+selection-derived or configured ceiling. The actor autoscaling threshold is 1.0 for the media plan.
 
 NVDEC uses native demuxer timestamps, including variable cadence, and drains delayed B-frames at end of input.
 Its color conversion and resizing differ from PyAV, so decoder selection belongs to the cutting contract.
@@ -384,6 +388,7 @@ execution:
     cpus: 1
     memory_gib: 2.0
     gpus: 0.25
+    inference_concurrency: auto
     inference_cpus: 1.0
     inference_memory_gib: 2.0
     window_batch_size: 16

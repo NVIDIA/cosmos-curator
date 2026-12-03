@@ -252,6 +252,7 @@ def test_transnetv2_resolution_and_contract(config: ResolvedVideoCutConfig) -> N
         raw,
         overrides=[
             "execution.transnetv2.gpus=0.5",
+            "execution.transnetv2.inference_concurrency=2",
             "execution.transnetv2.cpus=4",
             "execution.transnetv2.memory_gib=8",
             "execution.transnetv2.inference_cpus=0.5",
@@ -263,6 +264,7 @@ def test_transnetv2_resolution_and_contract(config: ResolvedVideoCutConfig) -> N
     assert tuned.split.cutting_contract == resolved.split.cutting_contract
     assert tuned.execution.rows_per_checkpoint == 1
     assert tuned.execution.transnetv2.cpus == 4
+    assert tuned.execution.transnetv2.inference_concurrency == 2
     assert tuned.execution.transnetv2.memory_gib == 8
     assert tuned.execution.transnetv2.inference_cpus == 0.5
     assert tuned.execution.transnetv2.inference_memory_gib == 3
@@ -294,6 +296,7 @@ def test_nvdec_has_a_separate_cutting_contract() -> None:
         "split.min_duration_s=0.0000000001",
         "split.stride_s=10.0",
         "execution.transnetv2.gpus=0",
+        "execution.transnetv2.inference_concurrency=0",
         "execution.transnetv2.cpus=0",
         "execution.transnetv2.memory_gib=0",
         "execution.transnetv2.inference_cpus=0",
