@@ -258,7 +258,8 @@ keeps CPUs idle in slices that those light steps never use. Video-cut's TransNet
 cluster this way. Its plan sets the ratio to zero on the plan's context, so each operator reserves only one task's
 resources and the busy stage can use the rest; downstream operators still receive budget first. To check a plan, read
 the `alloc=` and `budget=` fields that Ray Data's topology dumps in `ray-data.log` print for each operator every five
-seconds.
+seconds. On managed Slurm, follow `<run_dir>/logs/ray-data/ray-data.log` during the run. For storage requirements,
+see [managed Slurm log retention](curator-next-slurm-ray.md#submission-and-lifecycle).
 
 ### Reading execution statistics
 

@@ -203,6 +203,15 @@ and publish the terminal state after allocation cleanup; running outside the con
 the supervisor itself was killed. A stop request similarly enters `STOPPING`, requests worker cancellation before head
 cancellation, and is finalized only after Slurm reports every recorded allocation as terminal.
 
+Before the driver starts, the head supervisor links the Ray session's Ray Data log directory to
+`<run_dir>/logs/ray-data/`. You can follow `ray-data.log` and the per-dataset logs there during the run and read them
+after the head exits. A run that never uses Ray Data can leave this directory empty. Keep it in place and writable
+throughout the run. If Ray Data cannot open a new per-dataset log, the dataset operation can fail.
+
+If the session's Ray Data log directory already exists or the supervisor otherwise cannot create the link, it warns
+and starts the driver. Head logs then stay in the Ray session and may be deleted at teardown. Worker logs stay in each
+lane's Ray session.
+
 Scale is manual and reconciles the current number of nonterminal lanes to a requested target. Scale-up creates fresh
 lane numbers; scale-down cancels the highest-numbered lanes first. The target applies to that command only. A later
 terminal lane is not automatically replaced.

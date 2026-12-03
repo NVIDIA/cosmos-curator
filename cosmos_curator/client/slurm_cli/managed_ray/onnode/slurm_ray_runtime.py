@@ -102,6 +102,8 @@ _LANE_DRAIN_TIMEOUT_SECONDS = 180
 # outlast a controller busy under a scheduling storm, far short of the walltime it would otherwise waste.
 _HEAD_PROBE_ATTEMPTS = 5
 _HEAD_PROBE_RETRY_SECONDS = 15
+# Where Ray Data logs under a Ray session's ``logs``, and the name the run's log directory keeps for it.
+_RAY_DATA_LOG_DIR_NAME = "ray-data"
 
 
 def _configure_logging() -> None:
@@ -336,18 +338,45 @@ def _prepare_ray_temp_dir(root: str | None, role: str) -> Path | None:
     return path
 
 
-def _connect_to_ray(address: str, head_process: subprocess.Popen[bytes], timeout_seconds: int) -> Any:  # noqa: ANN401
+def _ray_session_dir(ray_context: Any) -> Path | None:  # noqa: ANN401
+    """Return the session directory ``ray.init`` reported, or ``None`` when it reported none."""
+    address_info = getattr(ray_context, "address_info", None)
+    session_dir = address_info.get("session_dir") if isinstance(address_info, dict) else None
+    return Path(session_dir) if isinstance(session_dir, str) and session_dir else None
+
+
+def _redirect_ray_data_logs(session_dir: Path | None, log_dir: Path, host_log_dir: Path) -> None:
+    """Link the head's Ray Data logs into the run directory before the driver starts.
+
+    Ray Data accepts a directory symlink at ``<session>/logs/ray-data``. The target must stay in place and writable
+    so Ray Data can open new per-dataset logs.
+    """
+    if session_dir is None:
+        logger.warning("Ray reported no session directory; Ray Data logs will not be saved to %s", host_log_dir)
+        return
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / "logs" / _RAY_DATA_LOG_DIR_NAME).symlink_to(log_dir)
+    except OSError as exc:
+        logger.warning("Ray Data logs will not be saved to %s: %s", host_log_dir, exc)
+        return
+    logger.info("Ray Data logs: %s", host_log_dir)
+
+
+def _connect_to_ray(
+    address: str, head_process: subprocess.Popen[bytes], timeout_seconds: int
+) -> tuple[Any, Path | None]:
+    """Connect the supervisor to the head, returning the ``ray`` module and the head's session directory."""
     import ray  # noqa: PLC0415
 
     host, _, port = address.rpartition(":")
 
-    def connected() -> Any | None:  # noqa: ANN401
+    def connected() -> tuple[Any, Path | None] | None:
         if head_process.poll() is not None:
             msg = f"Ray head exited during startup with status {head_process.returncode}"
             raise _FatalStartupError(msg)
         socket.create_connection((host, int(port)), timeout=1).close()
-        ray.init(address=address, logging_level=logging.WARNING)
-        return ray
+        return ray, _ray_session_dir(ray.init(address=address, logging_level=logging.WARNING))
 
     return _poll_for(
         connected,
@@ -521,8 +550,15 @@ def _supervise_head(args: argparse.Namespace, manifest_path: Path, teardown: Exi
         _ray_head_command(head_node, ports, temp_dir, args.io_slots_per_node, _allocated_cpus()), start_new_session=True
     )
     teardown.callback(_stop_process, head_process)
-    ray_module = _connect_to_ray(address, head_process, args.startup_timeout_seconds)
+    ray_module, session_dir = _connect_to_ray(address, head_process, args.startup_timeout_seconds)
     teardown.callback(_stop_ray, ray_module, head_process)
+    ray_data_log_subdir = Path(_state.LOG_DIR_NAME) / _RAY_DATA_LOG_DIR_NAME
+    _redirect_ray_data_logs(
+        session_dir,
+        (manifest_path.parent / ray_data_log_subdir).absolute(),
+        # The supervisor sees the run directory at its container mount; name the path the user can open.
+        Path(manifest["runtime_paths"]["run_dir"]) / ray_data_log_subdir,
+    )
     _state.atomic_write_json(
         manifest_path.parent / _state.BOOTSTRAP_FILENAME,
         _bootstrap_record(args.run_id, head_job_id, address, ports),

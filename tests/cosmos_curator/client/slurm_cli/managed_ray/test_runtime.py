@@ -17,6 +17,7 @@
 import contextlib
 import errno
 import json
+import logging
 import os
 import signal
 import socket
@@ -33,9 +34,11 @@ import pytest
 from cosmos_curator.client.slurm_cli.managed_ray.onnode.slurm_ray_runtime import (
     _HEAD_PORT_NAMES,
     _HEAD_PROBE_ATTEMPTS,
+    _RAY_DATA_LOG_DIR_NAME,
     _WORKER_PORT_NAMES,
     _WORKER_START_ATTEMPTS,
     _allocated_cpus,
+    _connect_to_ray,
     _mount_read_error,
     _parser,
     _prepare_ray_temp_dir,
@@ -378,13 +381,13 @@ def test_compute_wait_accepts_resources_after_registration() -> None:
     assert stop_signal.wait.call_count == 2
 
 
-def _head_args(tmp_path: Path) -> Namespace:
+def _head_args(tmp_path: Path, *, temp_dir: Path | None = None) -> Namespace:
     return Namespace(
         manifest=str(tmp_path / "manifest.json"),
         run_id="cc-ray-deadbeef",
         startup_timeout_seconds=60,
         io_slots_per_node=9,
-        temp_dir=None,
+        temp_dir=None if temp_dir is None else str(temp_dir),
         command=["python", "-m", "pipeline"],
     )
 
@@ -394,6 +397,7 @@ def _mock_head_startup(
     manifest: dict[str, object],
     *,
     wait_for_compute: object | None = None,
+    session_dir: Path | None = None,
 ) -> tuple[Mock, list[dict[str, object]]]:
     """Stub out Ray startup and drive the supervisor's manifest writes through the real state machine."""
     status_writer = Mock()
@@ -405,7 +409,7 @@ def _mock_head_startup(
 
     monkeypatch.setattr(f"{RUNTIME_MODULE}.signal.signal", Mock())
     monkeypatch.setattr(f"{RUNTIME_MODULE}._wait_for_submitted_manifest", lambda *_args, **_kwargs: manifest)
-    monkeypatch.setattr(f"{RUNTIME_MODULE}._connect_to_ray", lambda *_args, **_kwargs: Mock())
+    monkeypatch.setattr(f"{RUNTIME_MODULE}._connect_to_ray", lambda *_args, **_kwargs: (Mock(), session_dir))
     monkeypatch.setattr(f"{RUNTIME_MODULE}._state.atomic_write_json", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(f"{RUNTIME_MODULE}._StatusWriter", lambda **_kwargs: status_writer)
     monkeypatch.setattr(
@@ -434,7 +438,7 @@ def test_head_supervisor_runs_driver_with_only_head_and_records_result(
     status_writer, mutations = _mock_head_startup(monkeypatch, manifest)
     ray_module = Mock()
     ray_module.nodes.return_value = [{"Alive": True, "NodeID": "head", "Resources": {"CPU": 32.0, "curator_io": 9.0}}]
-    monkeypatch.setattr(f"{RUNTIME_MODULE}._connect_to_ray", lambda *_args, **_kwargs: ray_module)
+    monkeypatch.setattr(f"{RUNTIME_MODULE}._connect_to_ray", lambda *_args, **_kwargs: (ray_module, None))
     monkeypatch.setattr(f"{RUNTIME_MODULE}._wait_for_compute", _wait_for_compute)
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "32")
     cleanup_states: list[tuple[str, object]] = []
@@ -1017,3 +1021,100 @@ def test_check_mounts_fails_with_node_name_when_manifest_is_unreadable(
     message = caplog.records[0].getMessage()
     assert "bad-node-11" in message
     assert str(missing_manifest) in message
+
+
+def _head_with_ray_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[Namespace, dict[str, object], Path]:
+    """Prepare a managed head with a temporary session directory and mocked Ray startup."""
+    run_dir = tmp_path / "run"
+    (run_dir / "logs").mkdir(parents=True)
+    monkeypatch.setenv("SLURM_JOB_ID", "100")
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "0")
+    temp_root = tmp_path / "ray-temp"
+    session_dir = temp_root / "head-100-0" / "session_2026-12-03_09-00-00_42"
+    (session_dir / "logs").mkdir(parents=True)
+    manifest = make_active_manifest(make_config())
+    manifest["state"] = "STARTING"
+    _mock_head_startup(monkeypatch, manifest, session_dir=session_dir)
+    monkeypatch.setattr(f"{RUNTIME_MODULE}.subprocess.Popen", Mock())
+    return _head_args(run_dir, temp_dir=temp_root), manifest, session_dir
+
+
+@pytest.mark.parametrize("reports_session", [True, False])
+def test_connect_to_ray_returns_the_session_dir_ray_init_reports(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, reports_session: bool
+) -> None:
+    """The head's session directory comes from ``ray.init``; a context without one yields ``None``."""
+    import ray  # noqa: PLC0415
+
+    session_dir = tmp_path / "session_2026-12-03_09-00-00_7"
+    address_info = {"session_dir": str(session_dir)} if reports_session else {}
+    head_process = Mock()
+    head_process.poll.return_value = None
+    monkeypatch.setattr(f"{RUNTIME_MODULE}.socket.create_connection", lambda *_args, **_kwargs: Mock())
+    monkeypatch.setattr(ray, "init", lambda **_kwargs: Mock(address_info=address_info))
+
+    ray_module, reported = _connect_to_ray("head-node:6379", head_process, timeout_seconds=5)
+
+    assert ray_module is ray
+    assert reported == (session_dir if reports_session else None)
+
+
+def test_head_supervisor_keeps_ray_data_logs_in_the_run_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Ray Data's logger writes a record visible during the driver run and after the session is removed."""
+    from ray.data._internal.logging import SessionFileHandler  # noqa: PLC0415
+
+    args, _manifest, session_dir = _head_with_ray_session(monkeypatch, tmp_path)
+    node = Mock()
+    node.get_session_dir_path.return_value = str(session_dir)
+    monkeypatch.setattr("ray._private.worker._global_node", node)
+    saved_log = tmp_path / "run" / "logs" / _RAY_DATA_LOG_DIR_NAME / "ray-data.log"
+    message = "alloc=(cpu=48.0)"
+
+    def driver(*_args: object) -> tuple[int, bool]:
+        with contextlib.closing(SessionFileHandler("ray-data.log")) as handler:
+            handler.emit(logging.LogRecord("ray.data", logging.INFO, __file__, 1, message, (), None))
+            assert saved_log.read_text(encoding="utf-8") == f"{message}\n"
+        return 0, False
+
+    monkeypatch.setattr(f"{RUNTIME_MODULE}._run_driver", driver)
+    with caplog.at_level("INFO"):
+        assert _run_head(args) == 0
+
+    assert not session_dir.parent.exists(), "the head's Ray temp directory should still be removed"
+    assert saved_log.read_text(encoding="utf-8") == f"{message}\n"
+    # The supervisor names the host-side run directory rather than its container mount.
+    assert "Ray Data logs: /state/cc-ray-deadbeef/logs/ray-data" in caplog.text
+
+
+@pytest.mark.parametrize("reports_session", [True, False])
+def test_failed_ray_data_log_redirect_never_masks_run_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    reports_session: bool,
+) -> None:
+    """The driver can still read early logs when Ray omits the session path or its log directory is populated."""
+    args, manifest, session_dir = _head_with_ray_session(monkeypatch, tmp_path)
+    early_log = session_dir / "logs" / _RAY_DATA_LOG_DIR_NAME / "ray-data.log"
+    early_log.parent.mkdir()
+    early_log.write_text("before driver startup\n", encoding="utf-8")
+    if not reports_session:
+        monkeypatch.setattr(f"{RUNTIME_MODULE}._connect_to_ray", lambda *_args, **_kwargs: (Mock(), None))
+
+    def driver(*_args: object) -> tuple[int, bool]:
+        assert early_log.read_text(encoding="utf-8") == "before driver startup\n"
+        return 0, False
+
+    monkeypatch.setattr(f"{RUNTIME_MODULE}._run_driver", driver)
+    with caplog.at_level("WARNING"):
+        assert _run_head(args) == 0
+
+    assert manifest["pipeline_exit_status"] == 0
+    assert manifest["error"] is None
+    assert "Ray Data logs will not be saved to /state/cc-ray-deadbeef/logs/ray-data" in caplog.text
+    assert not (tmp_path / "run" / "logs" / _RAY_DATA_LOG_DIR_NAME / "ray-data.log").exists()
