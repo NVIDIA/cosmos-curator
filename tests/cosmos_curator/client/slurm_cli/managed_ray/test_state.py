@@ -253,3 +253,41 @@ def test_cleanup_fences_a_run_without_overwriting_a_recorded_outcome(tmp_path: P
     unchanged = mutate_manifest(normal, fence, run_id=RUN_ID)
     assert unchanged["error"] is None
     assert mutate_manifest(normal, {"operation": "finalize"}, run_id=RUN_ID)["state"] == "SUCCEEDED"
+
+
+def test_record_failure_preserves_first_error_and_append_lane_surfaces_it(tmp_path: Path) -> None:
+    """A head failure recorded during submission is not overwritten by submission rollback."""
+    manifest_path = _write_manifest(tmp_path, state="SUBMITTING")
+    head_error = "Node bad-node-09: mount is not readable: /shared/data ([Errno 108] transport endpoint shutdown)"
+
+    first = mutate_manifest(
+        manifest_path,
+        {"operation": "record-failure", "error": head_error, "exit_status": 7},
+        run_id=RUN_ID,
+    )
+    assert first["state"] == "STOPPING"
+    assert first["error"] == head_error
+    assert first["pipeline_exit_status"] == 7
+
+    lane = {"lane": 0, "job_id": "101", "submitted_at": "2026-01-01T00:00:00Z"}
+    with pytest.raises(RuntimeError, match=r"Cannot add a worker lane to a run that is STOPPING: Node bad-node-09"):
+        mutate_manifest(manifest_path, {"operation": "append-lane", "lane": lane}, run_id=RUN_ID)
+
+    rollback = mutate_manifest(
+        manifest_path,
+        {"operation": "record-failure", "error": "Submission failed: Cannot add a worker lane", "exit_status": 1},
+        run_id=RUN_ID,
+    )
+    assert rollback["error"] == head_error
+    assert rollback["pipeline_exit_status"] == 7
+
+    # A later record-failure may still fill pipeline_exit_status when it was not previously set.
+    missing_status_path = _write_manifest(tmp_path / "missing-status", state="SUBMITTING")
+    mutate_manifest(missing_status_path, {"operation": "record-failure", "error": head_error}, run_id=RUN_ID)
+    filled = mutate_manifest(
+        missing_status_path,
+        {"operation": "record-failure", "error": "later", "exit_status": 1},
+        run_id=RUN_ID,
+    )
+    assert filled["error"] == head_error
+    assert filled["pipeline_exit_status"] == 1

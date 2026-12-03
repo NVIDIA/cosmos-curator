@@ -274,6 +274,29 @@ def _default_slurm_account() -> str | None:
     return os.getenv(_SLURM_ACCOUNT_ENV_VAR)
 
 
+def _split_exclude_nodes(hostlist: str) -> list[str]:
+    """Split a comma-separated Slurm node/hostlist string on commas outside '[...]'."""
+    entries: list[str] = []
+    start = 0
+    bracket_depth = 0
+    for index, character in enumerate(hostlist):
+        if character == "[":
+            bracket_depth += 1
+        elif character == "]":
+            if bracket_depth == 0:
+                msg = f"slurm.exclude_nodes contains an unmatched ']': {hostlist!r}"
+                raise ValueError(msg)
+            bracket_depth -= 1
+        elif character == "," and bracket_depth == 0:
+            entries.append(hostlist[start:index])
+            start = index + 1
+    if bracket_depth != 0:
+        msg = f"slurm.exclude_nodes contains an unclosed '[': {hostlist!r}"
+        raise ValueError(msg)
+    entries.append(hostlist[start:])
+    return entries
+
+
 class SlurmRaySlurmConfig(BaseModel):
     """Slurm settings for a managed Ray cluster."""
 
@@ -285,10 +308,38 @@ class SlurmRaySlurmConfig(BaseModel):
         validate_default=True,
         description="Slurm billing account.",
     )
+    exclude_nodes: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Comma-separated Slurm hostlist or list of hostlists to exclude from head and worker allocations "
+            "(#SBATCH --exclude)."
+        ),
+    )
     head: SlurmRayHeadConfig = Field(default_factory=SlurmRayHeadConfig)
     worker: SlurmRayWorkerConfig = Field(default_factory=SlurmRayWorkerConfig)
 
     _normalize_account = field_validator("account", mode="before")(_optional_directive)
+
+    @field_validator("exclude_nodes", mode="before", json_schema_input_type=str | list[str])
+    @classmethod
+    def _coerce_exclude_nodes(cls, value: object) -> object:
+        return [value] if isinstance(value, str) else value
+
+    @field_validator("exclude_nodes")
+    @classmethod
+    def _validate_exclude_nodes(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for hostlist in values:
+            for entry in _split_exclude_nodes(hostlist):
+                node = _optional_directive(entry)
+                if node is None:
+                    msg = "slurm.exclude_nodes entries must not be empty"
+                    raise ValueError(msg)
+                normalized.append(node)
+        if len(normalized) != len(set(normalized)):
+            msg = "slurm.exclude_nodes must not contain duplicates"
+            raise ValueError(msg)
+        return normalized
 
 
 class SlurmRayRuntimeConfig(BaseModel):

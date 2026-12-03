@@ -431,7 +431,9 @@ def _append_lane(manifest: JsonObject, mutation: Mapping[str, Any]) -> None:
     """
     state = run_state(manifest)
     if state == "STOPPING" or state in TERMINAL_RUN_STATES:
-        msg = f"Cannot add a worker lane to a run that is {state}"
+        recorded_error = manifest.get("error")
+        detail = f": {recorded_error}" if isinstance(recorded_error, str) and recorded_error else ""
+        msg = f"Cannot add a worker lane to a run that is {state}{detail}"
         raise RuntimeError(msg)
     lane = mutation.get("lane")
     if not isinstance(lane, dict):
@@ -488,12 +490,16 @@ def _begin_teardown(manifest: JsonObject, mutation: Mapping[str, Any]) -> None:
 
 
 def _record_failure(manifest: JsonObject, mutation: Mapping[str, Any]) -> None:
-    """Persist a failure outcome while cleanup remains in progress."""
+    """Persist the first failure outcome while cleanup remains in progress."""
     if run_state(manifest) in TERMINAL_RUN_STATES:
         return
     if "exit_status" in mutation:
-        manifest["pipeline_exit_status"] = _required_int(mutation, "exit_status")
-    manifest["error"] = _required_string(mutation, "error")
+        exit_status = _required_int(mutation, "exit_status")
+        if manifest.get("pipeline_exit_status") is None:
+            manifest["pipeline_exit_status"] = exit_status
+    error = _required_string(mutation, "error")
+    if manifest.get("error") is None:
+        manifest["error"] = error
     transition_run_state(manifest, "STOPPING")
 
 

@@ -17,6 +17,8 @@
 from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
+
 from cosmos_curator.client.slurm_cli.managed_ray.onnode.slurm_ray_state import NONTERMINAL_SLURM_STATES
 from cosmos_curator.client.slurm_cli.managed_ray.scheduler import (
     cancel_jobs,
@@ -67,35 +69,55 @@ def test_renewing_lane_reports_its_live_array_task_not_its_finished_tasks() -> N
     connection = Mock()
     connection.run.side_effect = [
         # Two allocations already timed out; sacct reports each task separately.
-        FakeResult(
-            stdout="639573_0|TIMEOUT|0:0|pool0-1|0\n639573_1|TIMEOUT|0:0|pool0-2|0\n639573_2|RUNNING|0:0|pool0-9|0\n"
-        ),
+        FakeResult(stdout="100_0|TIMEOUT|0:0|node-a|0\n100_1|TIMEOUT|0:0|node-b|0\n100_2|RUNNING|0:0|node-c|0\n"),
         # squeue shows the running task plus the collapsed pending tail.
-        FakeResult(stdout="639573_2|RUNNING||pool0-9\n639573_[3-41%1]|PENDING|Priority|\n"),
+        FakeResult(stdout="100_2|RUNNING||\n100_[3-41%1]|PENDING|Priority|\n"),
     ]
 
-    states = query_job_states(connection, ["639573"])
+    lane = query_job_states(connection, ["100"])["100"]
 
-    assert states["639573"]["state"] == "RUNNING"
-    assert states["639573"]["array_task_id"] == 2
-    assert states["639573"]["node_list"] == "pool0-9"
+    assert lane["state"] == "RUNNING"
+    assert lane["array_task_id"] == 2
+    assert lane["node_list"] == "node-c"
 
 
-def test_renewing_lane_stays_nonterminal_while_unused_array_tasks_are_queued() -> None:
+def test_running_array_task_does_not_inherit_earlier_task_accounting() -> None:
+    """A running successor task with no queued node list must not inherit an earlier task's accounting."""
+    connection = Mock()
+    connection.run.side_effect = [
+        FakeResult(stdout="100_0|TIMEOUT|0:0|node-a|1\n"),
+        FakeResult(stdout="100_2|RUNNING||\n"),
+    ]
+
+    lane = query_job_states(connection, ["100"])["100"]
+
+    assert lane["state"] == "RUNNING"
+    assert lane["array_task_id"] == 2
+    assert lane["node_list"] is None
+    assert lane["exit_code"] is None
+    assert lane["restart_count"] is None
+
+
+@pytest.mark.parametrize(("queued_task", "task_id"), [("1", 1), ("[1-41%1]", None)])
+def test_renewing_lane_stays_nonterminal_while_unused_array_tasks_are_queued(
+    queued_task: str, task_id: int | None
+) -> None:
     """Between allocations a lane has no running task, and must not look finished."""
     connection = Mock()
     connection.run.side_effect = [
-        FakeResult(stdout="639573_0|TIMEOUT|0:0|pool0-1|0\n"),
-        FakeResult(stdout="639573_[1-41%1]|PENDING|Priority|\n"),
+        FakeResult(stdout="100_0|TIMEOUT|0:0|node-a|0\n"),
+        FakeResult(stdout=f"100_{queued_task}|PENDING|Priority|\n"),
     ]
 
-    states = query_job_states(connection, ["639573"])
+    lane = query_job_states(connection, ["100"])["100"]
 
-    assert states["639573"]["state"] == "PENDING"
-    assert states["639573"]["state"] in NONTERMINAL_SLURM_STATES
-    assert states["639573"]["reason"] == "Priority"
-    # A collapsed range names several unordered tasks, not one chronological next allocation.
-    assert states["639573"]["array_task_id"] is None
+    assert lane["state"] == "PENDING"
+    assert lane["state"] in NONTERMINAL_SLURM_STATES
+    assert lane["reason"] == "Priority"
+    assert lane["array_task_id"] == task_id
+    assert lane["node_list"] is None
+    assert lane["exit_code"] is None
+    assert lane["restart_count"] is None
 
 
 def test_exhausted_lane_is_terminal_once_no_allocation_remains() -> None:
@@ -148,7 +170,7 @@ def test_job_state_query_overlays_live_pending_reason() -> None:
     """Status retains the scheduler explanation for a pending allocation."""
     connection = Mock()
     connection.run.side_effect = [
-        FakeResult(stdout="100|PENDING|0:0||0\n"),
+        FakeResult(stdout="100|PREEMPTED|0:0|node-a|0\n"),
         FakeResult(stdout="100|PENDING|Resources|\n"),
     ]
 

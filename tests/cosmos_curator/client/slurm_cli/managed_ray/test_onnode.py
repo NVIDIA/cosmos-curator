@@ -130,6 +130,47 @@ def test_onnode_modules_run_as_standalone_scripts(module_path: Path, tmp_path: P
     )
 
 
+def test_onnode_check_mounts_cli_runs_as_standalone_script(tmp_path: Path) -> None:
+    """The staged runtime script executes check-mounts and reports the node name on failure."""
+    _stage_run_directory(tmp_path)
+    readable = tmp_path / "data"
+    readable.mkdir()
+    missing = tmp_path / "missing"
+    manifest = dict(_FLOOR_MANIFEST)
+    manifest["runtime_paths"] = {
+        "run_dir": str(tmp_path),
+        "mounts": [{"source": str(readable), "destination": "/data", "mode": "ro"}],
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    ok_result = subprocess.run(  # noqa: S603
+        [sys.executable, str(tmp_path / RUNTIME_MODULE_FILENAME), "check-mounts", "--manifest", str(manifest_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert ok_result.returncode == 0, ok_result.stderr
+
+    manifest["runtime_paths"] = {
+        "run_dir": str(tmp_path),
+        "mounts": [{"source": str(missing), "destination": "/missing", "mode": "ro"}],
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    fail_result = subprocess.run(  # noqa: S603
+        [sys.executable, str(tmp_path / RUNTIME_MODULE_FILENAME), "check-mounts", "--manifest", str(manifest_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={**os.environ, "SLURMD_NODENAME": "bad-node-01"},
+    )
+    assert fail_result.returncode == 1
+    assert "bad-node-01" in fail_result.stderr
+    assert str(missing) in fail_result.stderr
+
+
 @pytest.mark.parametrize("module_path", SHIPPED_MODULES, ids=lambda path: path.name)
 def test_onnode_defers_annotations(module_path: Path) -> None:
     """Deferred annotations are what keep PEP 585 and PEP 604 syntax off the on-node floor."""
@@ -184,6 +225,29 @@ def test_onnode_state_operations_run_on_the_floor_interpreter(tmp_path: Path) ->
     )
 
     assert json.loads(result.stdout)["state"] == "STARTING"
+
+    # Exercises the host-side mount check under the floor interpreter too.
+    readable_dir = tmp_path / "mount-dir"
+    readable_dir.mkdir()
+    mount_manifest = dict(_FLOOR_MANIFEST)
+    mount_manifest["runtime_paths"] = {
+        "run_dir": str(tmp_path),
+        "mounts": [{"source": str(readable_dir), "destination": "/data", "mode": "ro"}],
+    }
+    (tmp_path / "mount-manifest.json").write_text(json.dumps(mount_manifest), encoding="utf-8")
+    subprocess.run(  # noqa: S603
+        [
+            interpreter,
+            str(tmp_path / RUNTIME_MODULE_FILENAME),
+            "check-mounts",
+            "--manifest",
+            str(tmp_path / "mount-manifest.json"),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
 
 
 @pytest.mark.skipif(_floor_interpreter() is None, reason=FLOOR_SKIP_REASON)

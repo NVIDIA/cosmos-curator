@@ -14,8 +14,8 @@
 # limitations under the License.
 """Container entrypoints for a managed Ray head or worker Slurm job.
 
-The ``cleanup`` and ``probe-head`` roles run outside the container on a compute node, so this module is held to
-the same Python floor as its peers. See :mod:`.` for what that floor is and why.
+The ``cleanup``, ``probe-head``, and ``check-mounts`` roles run outside the container on a compute node, so this
+module is held to the same Python floor as its peers. See :mod:`.` for what that floor is and why.
 """
 
 # Deferred annotations keep PEP 585 and PEP 604 syntax out of the runtime; see the package docstring.
@@ -29,6 +29,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -860,6 +861,75 @@ def _run_probe_head(args: argparse.Namespace) -> int:
     return 1
 
 
+def _node_name() -> str:
+    """Return the Slurm node name when available, falling back to the host name."""
+    return os.environ.get("SLURMD_NODENAME", "").strip() or socket.gethostname()
+
+
+def _mount_read_error(path: Path) -> str | None:
+    """Return an error description when a host mount source is inaccessible, or None when healthy.
+
+    Best-effort check: network filesystems such as Lustre can cache directory listings and file data
+    client-side. Directory mounts require search permission. When listing is allowed, read one entry.
+    """
+    try:
+        metadata = path.stat()
+        if stat.S_ISDIR(metadata.st_mode):
+            # Looking up "." exercises traversal and preserves errno. Path would normalize the component away.
+            os.stat(os.path.join(path, "."))  # noqa: PTH116, PTH118
+            try:
+                with os.scandir(path) as entries:
+                    next(entries, None)
+            except PermissionError:
+                pass
+        elif stat.S_ISREG(metadata.st_mode):
+            with path.open("rb") as handle:
+                handle.read(1)
+    except OSError as exc:
+        return f"{path} ({exc})"
+    return None
+
+
+def _manifest_mount_sources(manifest_path: Path) -> list[str]:
+    manifest = _state.read_json(manifest_path)
+    runtime_paths = manifest.get("runtime_paths")
+    mounts = runtime_paths.get("mounts") if isinstance(runtime_paths, dict) else None
+    if not isinstance(mounts, list):
+        msg = f"Manifest {manifest_path} does not list container mounts"
+        raise TypeError(msg)
+    sources: list[str] = []
+    for mount in mounts:
+        if not isinstance(mount, dict) or not isinstance(mount.get("source"), str) or not mount["source"]:
+            msg = f"Manifest {manifest_path} contains an invalid mount entry: {mount!r}"
+            raise TypeError(msg)
+        sources.append(mount["source"])
+    return list(dict.fromkeys(sources))
+
+
+def _run_check_mounts(args: argparse.Namespace) -> int:
+    """Fail fast with the node name when any configured host mount is inaccessible."""
+    manifest_path = Path(args.manifest)
+    node = _node_name()
+    try:
+        sources = _manifest_mount_sources(manifest_path)
+    except (OSError, TypeError, ValueError) as exc:
+        message = f"Node {node}: cannot read mount list from {manifest_path}: {exc}"
+    else:
+        failures = [error for source in sources if (error := _mount_read_error(Path(source))) is not None]
+        if not failures:
+            return 0
+        if len(failures) == 1:
+            message = f"Node {node}: mount is not readable: {failures[0]}"
+        else:
+            message = f"Node {node}: mounts are not readable: {'; '.join(failures)}"
+
+    logger.error("%s", message)
+    if args.record_failure_run_id is not None:
+        with suppress(OSError, TypeError, ValueError, RuntimeError):
+            _mutate(manifest_path, args.record_failure_run_id, {"operation": "record-failure", "error": message})
+    return 1
+
+
 def _run_cleanup(args: argparse.Namespace) -> int:
     """Cancel every recorded lane and publish the run's terminal state once Slurm has released them.
 
@@ -867,7 +937,7 @@ def _run_cleanup(args: argparse.Namespace) -> int:
     supervisor itself was killed. Leaving the run ``STOPPING`` is safe: a later ``status`` reconciles it.
     """
     manifest_path = Path(args.manifest)
-    outcome = "Head job exited before recording a terminal outcome"
+    outcome = args.error or "Head job exited before recording a terminal outcome"
 
     # Fence the run into STOPPING before taking the lane snapshot, so a scale still in flight is refused rather
     # than recording a lane behind the set about to be canceled.
@@ -924,9 +994,18 @@ def _parser() -> argparse.ArgumentParser:
     cleanup = subparsers.add_parser("cleanup")
     cleanup.add_argument("--run-id", required=True)
     cleanup.add_argument("--manifest", required=True)
+    cleanup.add_argument("--error", help="Startup error to record if the head has not already persisted an outcome.")
 
     probe_head = subparsers.add_parser("probe-head")
     probe_head.add_argument("--job-id", required=True)
+
+    check_mounts = subparsers.add_parser("check-mounts")
+    check_mounts.add_argument("--manifest", required=True)
+    check_mounts.add_argument(
+        "--record-failure-run-id",
+        help="Record a mount check failure in the run manifest under this run ID (head only).",
+    )
+
     return parser
 
 
@@ -945,6 +1024,8 @@ def main() -> None:
         status = _run_cleanup(args)
     elif args.role == "probe-head":
         status = _run_probe_head(args)
+    elif args.role == "check-mounts":
+        status = _run_check_mounts(args)
     else:
         if args.head_job_id is None or args.lane is None:
             msg = f"The worker role requires {WORKER_HEAD_JOB_ID_ENV} and {WORKER_LANE_ENV}"

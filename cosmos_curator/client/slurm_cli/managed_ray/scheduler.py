@@ -136,9 +136,11 @@ def query_job_states(connection: ConnectionProtocol, job_ids: list[str]) -> dict
     queued = _queued_job_states(connection, job_ids)
     for job_id, queued_state in (queued or {}).items():
         accounting = states.get(job_id)
-        if accounting is not None:
+        # Accounting can still describe a finished task while the queue already describes its successor.
+        if accounting is not None and accounting["array_task_id"] == queued_state["array_task_id"]:
             queued_state["exit_code"] = accounting["exit_code"]
-            queued_state["node_list"] = queued_state["node_list"] or accounting["node_list"]
+            if queued_state["state"] != "PENDING":
+                queued_state["node_list"] = queued_state["node_list"] or accounting["node_list"]
             queued_state["restart_count"] = accounting["restart_count"]
         states[job_id] = queued_state
 

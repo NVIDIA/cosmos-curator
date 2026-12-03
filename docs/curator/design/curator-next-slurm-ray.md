@@ -42,8 +42,8 @@ The first implementation owns the launcher lifecycle:
 
 It deliberately does not:
 
-- cover every Slurm selector a site might use; the config models the account, partition, QOS, walltime, and GPU count
-  the target clusters need, and anything further is added when a target requires it
+- cover every Slurm selector a site might use; the config models the account, node exclusions, partition, QOS,
+  walltime, and GPU count the target clusters need, and anything further is added when a target requires it
 - publish the generated batch scripts as a standalone contract to be submitted by hand; they depend on run state the
   submitting client creates, which is what lets lifecycle commands act on exactly the jobs that were recorded
 - validate site policy, partitions, filesystems, or network topology before submission
@@ -218,7 +218,8 @@ argument vector after `--`, keeping deployment and pipeline configuration compos
 The config covers:
 
 - initial worker-lane count and optional display name
-- independent head and worker Slurm selections, exclusivity, CPU, memory, and GPU requests
+- independent head and worker Slurm selections, exclusivity, CPU, memory, and GPU requests, plus shared node
+  exclusions (`slurm.exclude_nodes`) passed to `#SBATCH --exclude` for both roles
 - common container image, source, mounts, credentials, environment, and Pixi settings
 - optional node-local Ray storage
 
@@ -255,7 +256,12 @@ responsibility of Slurm and the allocated jobs.
 
 Mounts whose source exists only on an allocated node are created before the container starts. Sources the launcher
 itself introduces, such as a configured Ray temporary directory, are always created; user-declared node-local sources
-are opt-in, so a site can choose to have a missing path fail rather than be created with default permissions.
+are opt-in, so a site can choose to have a missing path fail rather than be created with default permissions. Before
+starting the container, both head and worker allocations run a best-effort readability check across configured host
+mount sources (network filesystems such as Lustre can cache entries and data client-side) and fail fast with the node
+name if a mount is inaccessible. On a renewing worker lane (`worker.time < head.time`), a fast-failing task frees its
+slot immediately and Slurm may reschedule subsequent array tasks onto the same bad node until that node is excluded in
+`slurm.exclude_nodes` on a new submission (live `scale` reuses the submitted `worker.sbatch`).
 
 The command group exposes config tooling plus five lifecycle operations:
 

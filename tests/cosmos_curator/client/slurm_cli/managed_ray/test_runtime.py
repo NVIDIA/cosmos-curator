@@ -15,6 +15,7 @@
 """Tests for the container and compute-node entrypoints a managed Ray run executes."""
 
 import contextlib
+import errno
 import json
 import os
 import signal
@@ -35,6 +36,7 @@ from cosmos_curator.client.slurm_cli.managed_ray.onnode.slurm_ray_runtime import
     _WORKER_PORT_NAMES,
     _WORKER_START_ATTEMPTS,
     _allocated_cpus,
+    _mount_read_error,
     _parser,
     _prepare_ray_temp_dir,
     _queued_job_states,
@@ -42,6 +44,7 @@ from cosmos_curator.client.slurm_cli.managed_ray.onnode.slurm_ray_runtime import
     _ray_worker_command,
     _reserve_head_ports,
     _reserve_worker_ports,
+    _run_check_mounts,
     _run_cleanup,
     _run_driver,
     _run_head,
@@ -123,7 +126,7 @@ def test_head_cleanup_cancels_lanes_then_publishes_terminal_state(
 
     monkeypatch.setattr(f"{RUNTIME_MODULE}.subprocess.run", fake_run)
 
-    status = _run_cleanup(Namespace(run_id="cc-ray-deadbeef", manifest=str(manifest_path)))
+    status = _run_cleanup(Namespace(run_id="cc-ray-deadbeef", manifest=str(manifest_path), error=None))
 
     assert status == 0
     assert calls[0] == ["scancel", "--quiet", "101", "102"]
@@ -144,7 +147,7 @@ def test_head_cleanup_leaves_run_stopping_when_lanes_outlive_the_drain(
     monkeypatch.setattr(f"{RUNTIME_MODULE}.subprocess.run", lambda *_a, **_k: Mock(returncode=0, stdout=""))
     monkeypatch.setattr(f"{RUNTIME_MODULE}._wait_for_lanes_to_drain", lambda *_a, **_k: False)
 
-    status = _run_cleanup(Namespace(run_id="cc-ray-deadbeef", manifest=str(manifest_path)))
+    status = _run_cleanup(Namespace(run_id="cc-ray-deadbeef", manifest=str(manifest_path), error=None))
 
     assert status == 1
     assert read_json(manifest_path)["state"] == "STOPPING"
@@ -167,7 +170,7 @@ def test_abrupt_head_cleanup_fences_scaling_before_canceling_lanes(
 
     monkeypatch.setattr(f"{RUNTIME_MODULE}.subprocess.run", fake_run)
 
-    status = _run_cleanup(Namespace(run_id="cc-ray-deadbeef", manifest=str(manifest_path)))
+    status = _run_cleanup(Namespace(run_id="cc-ray-deadbeef", manifest=str(manifest_path), error=None))
 
     assert status == 0
     assert calls[0] == ["scancel", "--quiet", "101", "102"]
@@ -866,3 +869,151 @@ def test_worker_ignores_a_bind_error_left_by_an_earlier_attempt(
 
     assert returncode == 2
     assert len(attempts) == 1, "a stale bind error must not trigger a retry"
+
+
+def _write_manifest_with_mounts(tmp_path: Path, sources: list[Path], *, state: str = "STARTING") -> Path:
+    manifest_path = tmp_path / "manifest.json"
+    manifest = make_active_manifest(make_config())
+    manifest["state"] = state
+    runtime_paths = manifest["runtime_paths"]
+    assert isinstance(runtime_paths, dict)
+    runtime_paths["mounts"] = [
+        {"source": str(source), "destination": f"/mnt/{index}", "mode": "ro"} for index, source in enumerate(sources)
+    ]
+    atomic_write_json(manifest_path, manifest)
+    return manifest_path
+
+
+def test_check_mounts_accepts_readable_directories_files_and_special_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty/non-empty dirs, empty/non-empty files, and non-blocking special entries pass."""
+    empty_dir = tmp_path / "empty-dir"
+    empty_dir.mkdir()
+    populated_dir = tmp_path / "populated-dir"
+    populated_dir.mkdir()
+    (populated_dir / "item").write_text("ok", encoding="utf-8")
+    empty_file = tmp_path / "empty.txt"
+    empty_file.write_bytes(b"")
+    data_file = tmp_path / "creds"
+    data_file.write_text("secret", encoding="utf-8")
+    fifo = tmp_path / "named-pipe"
+    os.mkfifo(fifo)
+    manifest_path = _write_manifest_with_mounts(
+        tmp_path,
+        [empty_dir, populated_dir, populated_dir, empty_file, data_file, fifo],
+    )
+    monkeypatch.setenv("SLURMD_NODENAME", "node-01")
+
+    status = _run_check_mounts(Namespace(manifest=str(manifest_path), record_failure_run_id=None))
+
+    assert status == 0
+
+
+@pytest.mark.parametrize("operation", ["stat", "scandir"])
+def test_check_mounts_reports_node_and_transport_error_for_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    operation: str,
+) -> None:
+    """A failed traversal or directory read reports the OS error, even when the mount itself still stats."""
+    broken = tmp_path / "broken-lustre"
+    broken.mkdir()
+    manifest_path = _write_manifest_with_mounts(tmp_path, [broken, broken])
+    monkeypatch.setenv("SLURMD_NODENAME", "bad-node-09")
+    probe_os = Mock(wraps=os)
+    failing_probe = getattr(probe_os, operation)
+    failing_probe.side_effect = OSError(errno.ESHUTDOWN, os.strerror(errno.ESHUTDOWN))
+    monkeypatch.setattr(f"{RUNTIME_MODULE}.os", probe_os)
+
+    with caplog.at_level("ERROR"):
+        status = _run_check_mounts(Namespace(manifest=str(manifest_path), record_failure_run_id=None))
+
+    assert status == 1
+    failing_probe.assert_called_once_with(f"{broken}/." if operation == "stat" else broken)
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert "bad-node-09" in message
+    assert str(broken) in message
+    assert f"Errno {errno.ESHUTDOWN}" in message
+    # Worker checks must not fail the run manifest.
+    manifest = read_json(manifest_path)
+    assert manifest["state"] == "STARTING"
+    assert manifest["error"] is None
+
+
+@pytest.mark.parametrize("mode", [0o111, 0o444])
+def test_directory_mount_requires_search_permission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int) -> None:
+    """A job can use a search-only mount. A listable mount without search permission reports EACCES."""
+    directory = tmp_path / "data"
+    directory.mkdir()
+    if os.geteuid() == 0:
+        # Root bypasses mode bits; supply the error an unprivileged Slurm job would receive.
+        probe_os = Mock(wraps=os)
+        denied = probe_os.scandir if mode == 0o111 else probe_os.stat
+        denied.side_effect = PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+        monkeypatch.setattr(f"{RUNTIME_MODULE}.os", probe_os)
+    directory.chmod(mode)
+    try:
+        error = _mount_read_error(directory)
+    finally:
+        directory.chmod(0o700)
+    if mode == 0o111:
+        assert error is None
+    else:
+        assert error is not None
+        assert f"Errno {errno.EACCES}" in error
+
+
+def test_check_mounts_reports_multiple_unreadable_mounts_and_records_head_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Head mount failures name every broken mount and persist the error before cleanup runs."""
+    missing = tmp_path / "missing-dir"
+    broken_file = tmp_path / "broken-file"
+    broken_file.write_text("data", encoding="utf-8")
+    manifest_path = _write_manifest_with_mounts(tmp_path, [missing, broken_file])
+    real_open = Path.open
+
+    def fake_open(self: Path, *args: object, **kwargs: object) -> object:
+        if self == broken_file:
+            raise OSError(5, "Input/output error")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.delenv("SLURMD_NODENAME", raising=False)
+    monkeypatch.setattr(f"{RUNTIME_MODULE}.socket.gethostname", lambda: "head-node-02")
+    monkeypatch.setattr(Path, "open", fake_open)
+
+    with caplog.at_level("ERROR"):
+        status = _run_check_mounts(Namespace(manifest=str(manifest_path), record_failure_run_id="cc-ray-deadbeef"))
+
+    assert status == 1
+    message = caplog.records[0].getMessage()
+    assert "head-node-02" in message
+    assert str(missing) in message
+    assert str(broken_file) in message
+    manifest = read_json(manifest_path)
+    assert manifest["state"] == "STOPPING"
+    assert manifest["error"] == message
+
+
+def test_check_mounts_fails_with_node_name_when_manifest_is_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unreadable manifest still fails fast with the node name."""
+    missing_manifest = tmp_path / "missing-manifest.json"
+    monkeypatch.setenv("SLURMD_NODENAME", "bad-node-11")
+
+    with caplog.at_level("ERROR"):
+        status = _run_check_mounts(Namespace(manifest=str(missing_manifest), record_failure_run_id="cc-ray-deadbeef"))
+
+    assert status == 1
+    message = caplog.records[0].getMessage()
+    assert "bad-node-11" in message
+    assert str(missing_manifest) in message

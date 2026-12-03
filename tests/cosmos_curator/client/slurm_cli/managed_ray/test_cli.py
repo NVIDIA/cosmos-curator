@@ -100,7 +100,7 @@ def test_submit_and_status_human_output_show_log_directory(
         "run_id": "cc-ray-deadbeef",
         "slurm_cluster_name": "test-cluster",
         "state": "ACTIVE",
-        "head": {"job_id": "100", "state": "RUNNING", "reason": None},
+        "head": {"job_id": "100", "state": "RUNNING", "node_list": "head-node-01", "reason": None},
         "driver_state": "RUNNING",
         "lane_allocations": 1,
         "lanes": [
@@ -108,6 +108,7 @@ def test_submit_and_status_human_output_show_log_directory(
                 "lane": 0,
                 "job_id": "101",
                 "state": "RUNNING",
+                "node_list": "worker-node-02",
                 "restart_count": 0,
                 "reason": None,
                 "array_task_id": None,
@@ -125,6 +126,8 @@ def test_submit_and_status_human_output_show_log_directory(
 
     assert status_result.exit_code == 0
     assert "on test-cluster" in status_result.stdout
+    assert "Head 100: RUNNING, node=head-node-01" in status_result.stdout
+    assert "Lane 0 (101): RUNNING, node=worker-node-02, restarts=0" in status_result.stdout
     assert "Logs: /state/cc-ray-deadbeef/logs" in status_result.stdout
 
 

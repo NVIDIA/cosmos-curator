@@ -86,10 +86,12 @@ def test_rendered_jobs_ask_for_what_each_role_needs(tmp_path: Path) -> None:
     assert "'value with spaces'" in head_script
     assert f"/{RUNTIME_MODULE_FILENAME} head" in head_script
     assert f"/{RUNTIME_MODULE_FILENAME} cleanup" in head_script
-    assert "trap 'finalize_run \"$?\"' EXIT" in head_script
+    assert "#SBATCH --exclude=" not in head_script
+    assert "trap finalize_allocation EXIT" in head_script
     assert "squeue" not in head_script
     assert "scancel" not in head_script
     assert "#SBATCH --partition=gpu" in worker_script
+    assert "#SBATCH --exclude=" not in worker_script
     assert "#SBATCH --gpus=8" in worker_script
     # Workers use the same allocation defaults but keep their own GPU request and lifecycle.
     assert "#SBATCH --exclusive" in worker_script
@@ -350,3 +352,47 @@ def test_head_and_worker_gpu_requests_are_independent(gpu_field: str) -> None:
     assert "NVIDIA_VISIBLE_DEVICES" not in head_script
     assert f"#SBATCH --{flag}=8" in worker_script
     assert "#SBATCH --partition=gpu-batch" in worker_script
+
+
+def test_exclude_nodes_and_mount_check_ordering_apply_to_head_and_workers(tmp_path: Path) -> None:
+    """Shared node exclusions reach both scripts, and mount checks run after host setup."""
+    config = resolve_slurm_ray_config_data(
+        {
+            "schema_version": 1,
+            "slurm": {"exclude_nodes": ["node-01", "node[02,04-06]"]},
+            "runtime": {
+                "host_setup_script": "/shared/setup.sh",
+                "prepare_node_local_mounts": True,
+                "node_local_mounts": [{"source": "/raid/scratch", "destination": "/scratch"}],
+            },
+        }
+    )
+    run_id = "cc-ray-deadbeef"
+    runtime_paths = resolve_runtime_paths(
+        config,
+        home=Path("/remote/home"),
+        run_id=run_id,
+        state_dir="~/slurm-ray",
+        host_path_exists=lambda _path: True,
+        forwarded_environment_keys=[],
+    )
+    head_script = render_head_script(
+        config, run_id=run_id, runtime_paths=runtime_paths, command=["python", "-m", "pipeline"]
+    )
+    worker_script = render_worker_script(config, run_id=run_id, runtime_paths=runtime_paths, allocations=1)
+    manifest_arg = f"--manifest /remote/home/slurm-ray/{run_id}/manifest.json"
+    assert (
+        f"/{RUNTIME_MODULE_FILENAME} check-mounts {manifest_arg} --record-failure-run-id {run_id} || exit 1"
+        in head_script
+    )
+    assert f"/{RUNTIME_MODULE_FILENAME} check-mounts {manifest_arg} || exit 1" in worker_script
+    assert worker_script.index("probe-head") < worker_script.index("check-mounts")
+
+    for name, script in [("head.sbatch", head_script), ("worker.sbatch", worker_script)]:
+        assert "#SBATCH --exclude=node-01,node[02,04-06]" in script
+        assert script.index("mkdir -p -- /raid/scratch") < script.index("active_host_setup_script=/shared/setup.sh")
+        assert script.index('source "$active_host_setup_script"') < script.index("check-mounts")
+        assert script.index("check-mounts") < script.index("srun")
+        script_path = tmp_path / name
+        script_path.write_text(script, encoding="utf-8")
+        subprocess.run(["bash", "-n", str(script_path)], check=True)  # noqa: S603,S607

@@ -255,12 +255,14 @@ def status(
 
     typer.echo(f"Run {result['run_id']} on {result['slurm_cluster_name']}: {result['state']}")
     head = result["head"]
+    head_node = f", node={head['node_list']}" if head.get("node_list") else ""
     head_reason = f", reason={head['reason']}" if head["reason"] else ""
-    typer.echo(f"Head {head['job_id']}: {head['state']}{head_reason}")
+    typer.echo(f"Head {head['job_id']}: {head['state']}{head_node}{head_reason}")
     typer.echo(f"Driver: {result['driver_state']}")
     for lane in result["lanes"]:
         restart_count = lane["restart_count"]
         restart_text = "unknown" if restart_count is None else str(restart_count)
+        node_text = f", node={lane['node_list']}" if lane.get("node_list") else ""
         reason_text = f", reason={lane['reason']}" if lane["reason"] else ""
         array_task_id = lane["array_task_id"]
         array_task_text = (
@@ -268,7 +270,7 @@ def status(
         )
         typer.echo(
             f"Lane {lane['lane']} ({lane['job_id']}): {lane['state']}"
-            f"{array_task_text}, restarts={restart_text}{reason_text}"
+            f"{node_text}{array_task_text}, restarts={restart_text}{reason_text}"
         )
     ray_address = result["ray"]["address"] or "unknown"
     typer.echo(f"Ray: {result['ray']['state']} ({ray_address})")

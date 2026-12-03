@@ -309,6 +309,10 @@ def _batch_prelude(
         *_slurm_directive("partition", allocation.partition),
         *_slurm_directive("qos", allocation.qos),
         *_slurm_directive("time", allocation.time),
+        *_slurm_directive(
+            "exclude",
+            ",".join(config.slurm.exclude_nodes) if config.slurm.exclude_nodes else None,
+        ),
         "#SBATCH --nodes=1",
         "#SBATCH --ntasks=1",
         "#SBATCH --ntasks-per-node=1",
@@ -333,26 +337,58 @@ def _runtime_setup(
 ) -> list[str]:
     """Render environment and node-local setup shared by head and workers."""
     setup_script = runtime_paths.get("host_setup_script")
+    setup_lines: list[str] = []
+    if setup_script:
+        # Sourcing in an if or || condition would disable errexit inside the hook.
+        setup_lines = [
+            f"active_host_setup_script={shlex.quote(setup_script)}",
+            'source "$active_host_setup_script"',
+            "host_setup_status=$?",
+            'if [ "$host_setup_status" -ne 0 ]; then exit "$host_setup_status"; fi',
+            "active_host_setup_script=",
+            "set +e",
+        ]
     return [
         *_render_environment_setup(config, runtime_paths),
         f"export CURATOR_RUN_ID={shlex.quote(run_id)}",
         *(f"mkdir -p -- {shlex.quote(source)}" for source in runtime_paths["prepare_directories"]),
-        *(
-            [
-                f"source {shlex.quote(setup_script)}",
-                "host_setup_status=$?",
-                'if [ "$host_setup_status" -ne 0 ]; then exit "$host_setup_status"; fi',
-            ]
-            if setup_script
-            else []
-        ),
+        *setup_lines,
     ]
 
 
-def _host_cleanup_lines(runtime_paths: SlurmRayRuntimePaths) -> list[str]:
-    script = runtime_paths.get("host_cleanup_script")
-    wrapper = run_dir(runtime_paths) / HOST_CLEANUP_FILENAME
-    return [f"bash {shlex.quote(str(wrapper))} || echo 'Host cleanup failed' >&2"] if script else []
+def _allocation_exit_trap(runtime_paths: SlurmRayRuntimePaths, *, head_run_id: str | None = None) -> list[str]:
+    """Report setup failures and run host cleanup. The head also cancels lanes and finalizes the manifest."""
+    setup_script = runtime_paths.get("host_setup_script")
+    cleanup_script = runtime_paths.get("host_cleanup_script")
+    if head_run_id is None and not setup_script and not cleanup_script:
+        return []
+
+    lines = ["active_host_setup_script="] if setup_script else []
+    lines.extend(["finalize_allocation() {", "  local status=$?", "  trap - EXIT", "  set +e"])
+    if setup_script:
+        lines.extend(
+            [
+                '  local setup_error=""',
+                '  if [ -n "${active_host_setup_script:-}" ] && [ "$status" -ne 0 ]; then',
+                '    setup_error="Node ${SLURMD_NODENAME:-$(hostname)}: host_setup_script '
+                '$active_host_setup_script failed with status $status"',
+                '    echo "$setup_error" >&2',
+                "  fi",
+            ]
+        )
+    if head_run_id is not None:
+        cleanup = _cleanup_command(head_run_id, runtime_paths)
+        if setup_script:
+            cleanup += ' --error "$setup_error"'
+        lines.append(f"  {cleanup} >&2 || echo 'Managed Ray cleanup failed' >&2")
+    if cleanup_script:
+        wrapper = run_dir(runtime_paths) / HOST_CLEANUP_FILENAME
+        lines.append(f"  bash {shlex.quote(str(wrapper))} || echo 'Host cleanup failed' >&2")
+    lines.extend(['  exit "$status"', "}", "trap finalize_allocation EXIT"])
+    # A cancel, preemption, or timeout that lands while the hook runs is not the hook's failure.
+    clear_setup = "active_host_setup_script=; " if setup_script else ""
+    lines.extend([f"trap '{clear_setup}exit 143' TERM", f"trap '{clear_setup}exit 130' INT"])
+    return lines
 
 
 def render_host_cleanup_script(runtime_paths: SlurmRayRuntimePaths) -> str:
@@ -428,17 +464,10 @@ def render_head_script(
         "",
         # Cleanup runs outside the container so that it still happens when the supervisor itself was killed. It
         # cancels every recorded lane, waits for Slurm to release them, and publishes the terminal run state.
-        "finalize_run() {",
-        "  trap - EXIT",
-        f"  {_cleanup_command(run_id, runtime_paths)} >&2 || echo 'Managed Ray cleanup failed' >&2",
-        *(f"  {line}" for line in _host_cleanup_lines(runtime_paths)),
-        '  exit "$1"',
-        "}",
-        "trap 'finalize_run \"$?\"' EXIT",
-        "trap 'exit 143' TERM",
-        "trap 'exit 130' INT",
+        *_allocation_exit_trap(runtime_paths, head_run_id=run_id),
         "",
         *_runtime_setup(config, run_id=run_id, runtime_paths=runtime_paths),
+        f"{_check_mounts_command(runtime_paths, record_failure_run_id=run_id)} || exit 1",
         "",
         _container_launch_command(
             config,
@@ -471,6 +500,18 @@ def _cleanup_command(run_id: str, runtime_paths: SlurmRayRuntimePaths) -> str:
         "--manifest",
         str(run_dir(runtime_paths) / MANIFEST_FILENAME),
     )
+
+
+def _check_mounts_command(runtime_paths: SlurmRayRuntimePaths, *, record_failure_run_id: str | None = None) -> str:
+    """Build the host-side mount readability check run before container launch.
+
+    Only the head passes ``record_failure_run_id`` so mount failures persist to the manifest; a failing worker
+    exits without failing the run.
+    """
+    arguments = ["check-mounts", "--manifest", str(run_dir(runtime_paths) / MANIFEST_FILENAME)]
+    if record_failure_run_id is not None:
+        arguments.extend(["--record-failure-run-id", record_failure_run_id])
+    return _host_runtime_command(runtime_paths, *arguments)
 
 
 def render_worker_script(
@@ -534,23 +575,10 @@ def render_worker_script(
         'case "$lane" in (*[!0-9]*|"") echo "Worker lane must be a nonnegative integer" >&2; exit 2;; esac',
         # Refuse to join a run whose head is already gone, before this allocation starts anything.
         f'{_host_runtime_command(runtime_paths, "probe-head", "--job-id")} "$head_job_id" || exit 1',
-        *(
-            [
-                "finalize_worker() {",
-                "  local status=$?",
-                "  trap - EXIT",
-                *(f"  {line}" for line in _host_cleanup_lines(runtime_paths)),
-                '  exit "$status"',
-                "}",
-                "trap finalize_worker EXIT",
-                "trap 'exit 143' TERM",
-                "trap 'exit 130' INT",
-            ]
-            if runtime_paths.get("host_cleanup_script")
-            else []
-        ),
+        *_allocation_exit_trap(runtime_paths),
         "",
         *_runtime_setup(config, run_id=run_id, runtime_paths=runtime_paths),
+        f"{_check_mounts_command(runtime_paths)} || exit 1",
         f'export {WORKER_HEAD_JOB_ID_ENV}="$head_job_id"',
         f'export {WORKER_LANE_ENV}="$lane"',
         "",

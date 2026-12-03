@@ -135,6 +135,8 @@ def test_staged_host_cleanup_runs_once_and_preserves_exit_status(
             "batch-killed": -9,
         }[failure]
     ), result.stderr
+    if failure == "setup":
+        assert f"host_setup_script {setup} failed with status 7" in result.stderr
     assert calls.read_text().splitlines() == ["from setup"]
     if role == "worker" and failure == "none":
         # A requeued allocation must get a fresh cleanup attempt, even with the same job ID.
@@ -143,6 +145,110 @@ def test_staged_host_cleanup_runs_once_and_preserves_exit_status(
         )
         assert result.returncode == 0, result.stderr
         assert calls.read_text().splitlines() == ["from setup", "from setup"]
+
+
+@pytest.mark.parametrize("role", ["head", "worker"])
+@pytest.mark.parametrize(
+    ("hook", "expected_status"),
+    [(None, 1), ("return 7\n", 7), ("set -e\n(exit 13)\necho unreachable\n", 13)],
+    ids=["missing", "return", "errexit"],
+)
+def test_staged_host_setup_failure(tmp_path: Path, role: str, hook: str | None, expected_status: int) -> None:
+    """Both wrappers report the failed hook once and keep its exit status. Only the head records a run failure."""
+    connection = LocalConnection("localhost", "user")
+    connection._context.config.run.in_stream = False
+    setup_path = tmp_path / "shared data" / "setup.sh"
+    if hook is not None:
+        setup_path.parent.mkdir()
+        setup_path.write_text(hook, encoding="utf-8")
+    config = make_config()
+    config = config.model_copy(
+        update={"runtime": config.runtime.model_copy(update={"host_setup_script": str(setup_path)})}
+    )
+    run_id = "cc-ray-setup"
+    paths = _create_run_directory(
+        connection, config, ["true"], run_id=run_id, state_dir=str(tmp_path), cluster_name="test"
+    )
+    directory = Path(paths["run_dir"])
+    squeue = tmp_path / "squeue"
+    squeue.write_text("#!/bin/sh\necho '100|RUNNING'\n", encoding="utf-8")
+    squeue.chmod(0o700)
+    args = ["bash", str(directory / f"{role}.sbatch")]
+    if role == "worker":
+        args.extend([run_id, "100", "0"])
+    result = subprocess.run(  # noqa: S603
+        args,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "SLURMD_NODENAME": "bad-node-08"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == expected_status
+    assert "unreachable" not in result.stdout
+    expected_error = f"Node bad-node-08: host_setup_script {setup_path} failed with status {expected_status}"
+    assert result.stderr.count(expected_error) == 1
+    manifest = read_json(directory / "manifest.json")
+    if role == "head":
+        assert manifest["state"] == "FAILED"
+        assert manifest["error"] == expected_error
+    else:
+        assert manifest["state"] == "SUBMITTING"
+        assert manifest["error"] is None
+
+
+@pytest.mark.parametrize("role", ["head", "worker"])
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "kill -TERM $$\n",
+        # Slurm signals the whole job, so the second hook's command dies with the wrapper's signal under errexit.
+        "set -e\nsh -c 'kill -TERM \"$PPID\"; exit 143'\necho unreachable\n",
+        # Without a TERM trap, a signal after a nonzero command still runs EXIT with status=1 and active setup marker.
+        "(exit 1)\nsh -c 'kill -TERM \"$PPID\"; exit 143'\necho unreachable\n",
+    ],
+    ids=["wrapper-only", "errexit-child", "nonzero-then-signal"],
+)
+def test_staged_signal_during_host_setup_is_not_blamed_on_the_hook(tmp_path: Path, role: str, hook: str) -> None:
+    """A cancel or preemption during setup keeps the signal status without blaming host_setup_script."""
+    connection = LocalConnection("localhost", "user")
+    connection._context.config.run.in_stream = False
+    setup_path = tmp_path / "setup.sh"
+    # The hook is sourced, so the wrapper shell is the process that receives the signal.
+    setup_path.write_text(hook, encoding="utf-8")
+    config = make_config(worker_lanes=0)
+    config = config.model_copy(
+        update={"runtime": config.runtime.model_copy(update={"host_setup_script": str(setup_path)})}
+    )
+    run_id = "cc-ray-setup"
+    paths = _create_run_directory(
+        connection, config, ["true"], run_id=run_id, state_dir=str(tmp_path), cluster_name="test"
+    )
+    directory = Path(paths["run_dir"])
+    squeue = tmp_path / "squeue"
+    squeue.write_text("#!/bin/sh\necho '100|RUNNING'\n", encoding="utf-8")
+    squeue.chmod(0o700)
+    args = ["bash", str(directory / f"{role}.sbatch")]
+    if role == "worker":
+        args.extend([run_id, "100", "0"])
+    result = subprocess.run(  # noqa: S603
+        args,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "SLURMD_NODENAME": "node-08"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 143
+    assert "unreachable" not in result.stdout
+    assert "host_setup_script" not in result.stderr
+    manifest = read_json(directory / "manifest.json")
+    if role == "head":
+        assert manifest["state"] == "FAILED"
+        assert manifest["error"] == "Head job exited before recording a terminal outcome"
+    else:
+        assert manifest["state"] == "SUBMITTING"
+        assert manifest["error"] is None
 
 
 @pytest.mark.parametrize("worker_lanes", [0, 2])
@@ -255,6 +361,56 @@ def test_submission_failure_cancels_only_recorded_jobs_and_stays_stopping(
     assert snapshots[-1]["state"] == "STOPPING"
     assert "injected sbatch failure" in str(snapshots[-1]["error"])
     assert connection.closed is True
+
+
+def test_submission_rollback_preserves_head_mount_failure_and_surfaces_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the head fails check-mounts mid-submission, rollback preserves and surfaces that error."""
+    config = make_config(worker_lanes=1)
+    connection = FakeConnection()
+    snapshots: list[dict[str, object]] = []
+    canceled: list[list[str]] = []
+    head_error = "Node bad-node-09: mount is not readable: /shared/data ([Errno 108] transport endpoint shutdown)"
+    job_ids = iter(["100", "101"])
+    state: dict[str, dict[str, object]] = {}
+
+    def upload_json(_connection: object, path: Path, value: dict[str, object], **_kwargs: object) -> None:
+        if path.name == "manifest.json":
+            state["manifest"] = json.loads(json.dumps(value))
+
+    def fake_mutate(
+        _connection: object,
+        _path: Path,
+        mutation: dict[str, object],
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        manifest = apply_test_manifest_mutation(state["manifest"], mutation)
+        snapshots.append(json.loads(json.dumps(manifest)))
+        if mutation["operation"] == "record-head":
+            # Simulate the head starting immediately and failing check-mounts before the worker registers.
+            apply_test_manifest_mutation(state["manifest"], {"operation": "record-failure", "error": head_error})
+        return manifest
+
+    monkeypatch.setattr(f"{MODULE}.connect", lambda *_args, **_kwargs: connection)
+    monkeypatch.setattr(f"{MODULE}.remote_path_exists", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(f"{MODULE}.create_remote_path", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(f"{MODULE}.upload_text", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(f"{MODULE}.upload_runtime_modules", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(f"{MODULE}.atomic_upload_json", upload_json)
+    monkeypatch.setattr(f"{MODULE}.mutate_remote_manifest", fake_mutate)
+    monkeypatch.setattr(f"{MODULE}.submit_script", lambda *_args, **_kwargs: next(job_ids))
+    monkeypatch.setattr(
+        f"{MODULE}.cancel_jobs",
+        lambda _connection, ids, **_kwargs: canceled.append(ids) or ids,
+    )
+
+    with pytest.raises(RuntimeError, match=r"Node bad-node-09: mount is not readable"):
+        submit_slurm_ray_run(config, ["python", "-m", "pipeline"], login_node="login", username="user")
+
+    assert canceled == [["101", "100"]]
+    assert state["manifest"]["state"] == "STOPPING"
+    assert state["manifest"]["error"] == head_error
 
 
 def test_submission_failure_before_any_job_is_terminal_immediately(monkeypatch: pytest.MonkeyPatch) -> None:

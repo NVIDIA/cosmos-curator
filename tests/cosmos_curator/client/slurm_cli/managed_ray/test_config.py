@@ -321,6 +321,7 @@ def test_template_schema_validate_and_render_cli(tmp_path: Path, monkeypatch: py
     template = yaml.safe_load(template_result.stdout)
     assert template["schema_version"] == 1
     assert "state_dir" not in template
+    assert template["slurm"]["exclude_nodes"] == []
     assert template["slurm"]["worker"]["gpus"] is None
     worker_defaults = template["slurm"]["worker"].copy()
     assert worker_defaults.pop("max_lane_allocations") is None
@@ -329,6 +330,9 @@ def test_template_schema_validate_and_render_cli(tmp_path: Path, monkeypatch: py
     assert schema_result.exit_code == 0
     schema = json.loads(schema_result.stdout)
     assert schema["title"] == "SlurmRayConfig"
+    exclude_nodes = schema["$defs"]["SlurmRaySlurmConfig"]["properties"]["exclude_nodes"]
+    assert {"type": "string"} in exclude_nodes["anyOf"]
+    assert {"type": "array", "items": {"type": "string"}} in exclude_nodes["anyOf"]
     assert "gpus" in schema["$defs"]["SlurmRayWorkerConfig"]["properties"]
     assert "gpus" in schema["$defs"]["SlurmRayHeadConfig"]["properties"]
     assert validate_result.exit_code == 0
@@ -354,3 +358,57 @@ def test_validate_json_reports_field_located_errors(tmp_path: Path) -> None:
     assert payload["ok"] is False
     assert payload["error"] == "invalid_config"
     assert payload["details"][0]["loc"] == ["slurm", "worker", "gpus"]
+
+
+@pytest.mark.parametrize(
+    "exclude_nodes",
+    [
+        123,
+        None,
+        "",
+        [""],
+        "node-01,,node-02",
+        ["node-01,,node-02"],
+        "node[01",
+        "node01]",
+        ["node[01"],
+        ["node 01"],
+        ["node#01"],
+        ["node-01\nnode-02"],
+        [",node-01"],
+        ["node-01,"],
+        ["node-01", "node-01"],
+        "node-01,node-01",
+        ["node-01,node-02", "node-02"],
+    ],
+)
+def test_rejects_invalid_node_exclusions(exclude_nodes: object) -> None:
+    """Strings and lists enforce the same hostlist and directive checks."""
+    with pytest.raises(ValidationError, match="exclude_nodes"):
+        resolve_slurm_ray_config_data({"schema_version": 1, "slurm": {"exclude_nodes": exclude_nodes}})
+
+
+def test_exclude_nodes_accepts_hostnames_hostlists_and_set_overrides() -> None:
+    """Shared node exclusions accept lists or comma-separated strings, including hostlists."""
+    config = resolve_slurm_ray_config_data(
+        {"schema_version": 1, "slurm": {"exclude_nodes": [" node-01 , node[02,04-06] ", "node-07"]}}
+    )
+    assert config.slurm.exclude_nodes == ["node-01", "node[02,04-06]", "node-07"]
+
+    overridden_list = resolve_slurm_ray_config_data(
+        {"schema_version": 1},
+        overrides=["slurm.exclude_nodes=[node-01,node-02]"],
+    )
+    assert overridden_list.slurm.exclude_nodes == ["node-01", "node-02"]
+
+    overridden_single = resolve_slurm_ray_config_data(
+        {"schema_version": 1},
+        overrides=["slurm.exclude_nodes=node-01"],
+    )
+    assert overridden_single.slurm.exclude_nodes == ["node-01"]
+
+    overridden_hostlist = resolve_slurm_ray_config_data(
+        {"schema_version": 1},
+        overrides=["slurm.exclude_nodes=node-01,node[02,04-06]"],
+    )
+    assert overridden_hostlist.slurm.exclude_nodes == ["node-01", "node[02,04-06]"]
