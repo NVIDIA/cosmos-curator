@@ -127,6 +127,16 @@ class _VariableListRow:
 
 
 @dataclass(frozen=True)
+class _NestedDefaultRow:
+    values: tuple[list[float], ...]
+
+
+@dataclass(frozen=True)
+class _NestedListDefaultRow:
+    values: list[list[float]]
+
+
+@dataclass(frozen=True)
 class _ValidityVectorRow:
     values: tuple[bool, bool, bool]
 
@@ -885,6 +895,44 @@ def test_protobuf_row_mapper_accepts_explicit_defaults(
     mapper = ProtobufRowMapper({"fields": fields}, target_cls=target_cls)
 
     assert mapper(_message()) == expected
+
+
+def test_protobuf_row_mapper_isolates_list_defaults() -> None:
+    """Mutating a row's list leaves other rows and the configured default intact."""
+    default = [1.0]
+    mapper = ProtobufRowMapper({"fields": {"values": {"default": default}}}, target_cls=_VariableListRow)
+    first = mapper(_message())
+    second = mapper(_message())
+
+    first.values.append(2.0)
+
+    assert second.values == [1.0]
+    assert mapper(_message()).values == [1.0]
+    assert default == [1.0]
+
+
+@pytest.mark.parametrize(
+    ("target_cls", "default", "expected"),
+    [
+        (_NestedDefaultRow, ([1.0],), ([1.0],)),
+        (_NestedListDefaultRow, [[1.0]], [[1.0]]),
+    ],
+)
+def test_protobuf_row_mapper_isolates_nested_defaults(
+    target_cls: type[_NestedDefaultRow | _NestedListDefaultRow],
+    default: tuple[list[float], ...] | list[list[float]],
+    expected: tuple[list[float], ...] | list[list[float]],
+) -> None:
+    """Both list and tuple defaults need deep copies when they contain mutable lists."""
+    mapper = ProtobufRowMapper({"fields": {"values": {"default": default}}}, target_cls=target_cls)
+    first = mapper(_message())
+    second = mapper(_message())
+
+    first.values[0].append(2.0)
+
+    assert second.values == expected
+    assert mapper(_message()).values == expected
+    assert default == expected
 
 
 def test_protobuf_row_mapper_requires_align_timestamp_when_sensor_timestamp_uses_default() -> None:

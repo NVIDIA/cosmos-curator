@@ -20,6 +20,7 @@ import math
 import re
 import types
 from collections.abc import Collection, Mapping, Sequence
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Union, cast, get_args, get_origin, get_type_hints
 
@@ -64,6 +65,7 @@ _ALIGN_TIMESTAMP_FIELD_PAIRS = (
     ("align_timestamps_ns", "sensor_timestamps_ns"),
 )
 MISSING = object()
+_IMMUTABLE_DEFAULT_TYPES = frozenset({type(None), bool, int, float, complex, str, bytes})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -77,6 +79,7 @@ class FieldMapping:
     value_type: str | None
     unit: str | None
     valid_when_equals: object
+    shallow_copy_default: bool = False
 
 
 def validate_valid_when_source(mapping: FieldMapping, source_name: str, source_type: int) -> None:
@@ -432,11 +435,19 @@ def parse_one_mapping(target_name: str, raw_mapping: object) -> FieldMapping:
         valid_when_equals=valid_when_equals,
     )
     if field_mapping.default is not MISSING:
-        field_mapping = dataclasses.replace(
-            field_mapping,
-            default=_convert_value(field_mapping.default, field_mapping),
-        )
+        return _prepare_mapping_default(field_mapping)
     return field_mapping
+
+
+def _prepare_mapping_default(mapping: FieldMapping) -> FieldMapping:
+    """Identify list defaults that only need a shallow copy."""
+    default = _convert_value(mapping.default, mapping)
+    if type(default) is list:
+        # Check a private snapshot so later edits to the input cannot invalidate the flag.
+        snapshot = default.copy()
+        if all(type(item) in _IMMUTABLE_DEFAULT_TYPES for item in snapshot):
+            return dataclasses.replace(mapping, default=snapshot, shallow_copy_default=True)
+    return dataclasses.replace(mapping, default=default)
 
 
 def _validate_key_selector_mapping(
@@ -511,8 +522,13 @@ def _resolve_mapping_value(
     *,
     mcap_logtime_ns: int | None,
 ) -> object:
-    if mapping.default is not MISSING:
-        return mapping.default
+    default = mapping.default
+    if default is not MISSING:
+        if mapping.shallow_copy_default and type(default) is list:
+            return default.copy()
+        if type(default) in _IMMUTABLE_DEFAULT_TYPES:
+            return default
+        return deepcopy(default)
     if not mapping.is_group:
         source = mapping.sources[0]
         value, is_repeated = _source_field_value(
