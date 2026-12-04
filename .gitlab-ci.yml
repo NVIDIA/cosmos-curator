@@ -503,6 +503,11 @@ stages:
     pixi shell-hook -e cluster -s bash > "${CI_PROJECT_DIR}/.pixi/cluster-shell-hook.sh"
     source "${CI_PROJECT_DIR}/.pixi/cluster-shell-hook.sh"
 
+  # Each submitting user can create job directories directly under the shared parent.
+  slurm_ci_builds_dir: &slurm_ci_builds_dir "${NEMO_CI_PATH}/.config/project-${CI_PROJECT_ID}-job-${CI_JOB_ID}"
+  cleanup_stale_slurm_ci_builds: &cleanup_stale_slurm_ci_builds
+    timeout --kill-after=5s 2m .gitlab/scripts/cleanup_stale_slurm_ci_builds.sh
+
   # Activate the prebuilt Pixi dev environment from the ci-builder image.
   setup_ci_builder_env: &setup_ci_builder_env |
     export PYTHONNOUSERSITE=1
@@ -1095,7 +1100,7 @@ gpu_tests:
   tags:
     - ${SLURM_RUNNER_TAG}
   variables:
-    CI_BUILDS_DIR: ${NEMO_CI_PATH}/.config/${CI_JOB_ID}
+    CI_BUILDS_DIR: *slurm_ci_builds_dir
     ENROOT_CONFIG_PATH: "${CI_BUILDS_DIR}/.enroot"
   script:
     # Set up Docker authentication
@@ -1131,6 +1136,8 @@ gpu_tests:
            -t "02:00:00" \
            /config/project/.gitlab/scripts/run_env_tests.sh \
       || (sleep 900 && false)
+  after_script:
+    - *cleanup_stale_slurm_ci_builds
   retry:
     max: 2
     when: always
@@ -1185,7 +1192,7 @@ slurm_end_to_end:
   tags:
     - ${SLURM_RUNNER_TAG}
   variables:
-    CI_BUILDS_DIR: ${NEMO_CI_PATH}/.config/${CI_JOB_ID}
+    CI_BUILDS_DIR: *slurm_ci_builds_dir
     CI_PIXI_BIN: "/lustre/fsw/coreai_dlalgo_ci/nemo_video_curator/pixi/bin/pixi"
     ENROOT_CONFIG_PATH: "${CI_BUILDS_DIR}/.enroot"
     SLURM_E2E_S3_PROFILE_NAME: "default"
@@ -1198,6 +1205,7 @@ slurm_end_to_end:
     - .gitlab/scripts/slurm_end_to_end.sh
   after_script:
     - rm -rf "${CI_PROJECT_DIR}/.pixi"
+    - *cleanup_stale_slurm_ci_builds
   retry:
     max: 2
     when: always
@@ -1225,15 +1233,19 @@ slurm_distributable_media_smoke:
   tags:
     - ${SLURM_RUNNER_TAG}
   variables:
-    CI_BUILDS_DIR: ${NEMO_CI_PATH}/.config/${CI_JOB_ID}
+    CI_BUILDS_DIR: *slurm_ci_builds_dir
     CI_PIXI_BIN: "/lustre/fsw/coreai_dlalgo_ci/nemo_video_curator/pixi/bin/pixi"
     ENROOT_CONFIG_PATH: "${CI_BUILDS_DIR}/.enroot"
     DISTRIBUTABLE_FFMPEG_PREFIX: "/lustre/fsw/coreai_dlalgo_ci/nemo_video_curator/ffmpeg/.pixi/envs/default"
+    PIXI_CACHE_DIR: "/lustre/fsw/coreai_dlalgo_ci/nemo_video_curator/pixi/cache"
   before_script:
     - source .gitlab/vault/vault-auth.sh
     - *setup_pixi_cluster
   script:
     - .gitlab/scripts/slurm_distributable_media_smoke.sh
+  after_script:
+    - rm -rf "${CI_PROJECT_DIR}/.pixi"
+    - *cleanup_stale_slurm_ci_builds
   retry:
     max: 2
     when: always

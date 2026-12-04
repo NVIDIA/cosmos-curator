@@ -527,10 +527,20 @@ def test_slurm_end_to_end_uses_pixi_cluster_for_submit_cli() -> None:
 
     smoke_job = _read_ci_job("slurm_distributable_media_smoke")
     smoke_commands = "\n".join(_script_lines(smoke_job["before_script"]))
+    smoke_after_script = _script_lines(smoke_job["after_script"])
+    gpu_tests_job = _read_ci_job("gpu_tests")
+
     assert smoke_job["variables"]["CI_PIXI_BIN"] == "/lustre/fsw/coreai_dlalgo_ci/nemo_video_curator/pixi/bin/pixi"
+    assert smoke_job["variables"]["PIXI_CACHE_DIR"] == slurm_job["variables"]["SLURM_E2E_PIXI_CACHE_DIR"]
     assert "CI_PIXI_BIN does not point to an executable Pixi binary" in smoke_commands
     assert "pixi.sh/install.sh" not in smoke_commands
     assert "pixi install --frozen -e cluster" in smoke_commands
+    assert 'rm -rf "${CI_PROJECT_DIR}/.pixi"' in smoke_after_script
+    for job in (slurm_job, smoke_job, gpu_tests_job):
+        assert job["variables"]["CI_BUILDS_DIR"] == "${NEMO_CI_PATH}/.config/project-${CI_PROJECT_ID}-job-${CI_JOB_ID}"
+        assert "timeout --kill-after=5s 2m .gitlab/scripts/cleanup_stale_slurm_ci_builds.sh" in _script_lines(
+            job["after_script"]
+        )
 
 
 def test_nvcf_split_benchmark_runs_as_package_module() -> None:
