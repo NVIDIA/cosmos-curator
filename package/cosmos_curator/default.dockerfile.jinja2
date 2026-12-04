@@ -266,7 +266,10 @@ RUN echo "/opt/ffmpeg/lib" > /etc/ld.so.conf.d/ffmpeg.conf && \
 
 COPY distributable/pixi.toml distributable/pixi.lock /opencv-build/
 
+# The locked OpenCV bindings use CMaker, which scikit-build removed in 1.0.
+ENV PIP_BUILD_CONSTRAINT=/opencv-build/build-constraints.txt
 RUN cd /opencv-build && \
+    echo 'scikit-build==0.19.1' > "$PIP_BUILD_CONSTRAINT" && \
     export CONDA_OVERRIDE_CUDA=13.0.3 && \
     export CUDA_PATH="/usr/local/cuda" && \
     success=false && \
@@ -463,9 +466,10 @@ COPY --chown=1000:1000 pixi.toml pixi.lock conda-pypi-map.json {{code_dir_str}}/
 
 {% if not slim %}
 {% if redistributable %}
-COPY --from=pyav-builder /pyav-wheelhouse /opt/cosmos-curator-wheelhouse
-COPY --from=opencv-builder /opencv-wheelhouse /opt/cosmos-curator-wheelhouse
-COPY --chown=1000:1000 --from=opencv-builder /opencv-build/pixi.lock {{code_dir_str}}/pixi.lock
+# Copy the wheels and their generated lockfile from one build result so their hashes agree.
+COPY --from=opencv-builder /pyav-wheelhouse /opencv-wheelhouse /opencv-build/pixi.lock /opt/cosmos-curator-wheelhouse/
+RUN mv /opt/cosmos-curator-wheelhouse/pixi.lock {{code_dir_str}}/pixi.lock && \
+    chown 1000:1000 {{code_dir_str}}/pixi.lock
 {% endif %}
 
 # If we install all the environments in a single layer, it's over 20GB and will cause slurm/NVCF to timeout pulling the

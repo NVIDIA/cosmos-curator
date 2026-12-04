@@ -294,9 +294,13 @@ def test_redistributable_dockerfile_builds_custom_media_stack_from_distributable
     assert "COPY distributable/pixi.toml distributable/pixi.lock /pyav-build/" in contents
     assert "COPY distributable/pixi.toml distributable/pixi.lock /opencv-build/" in contents
     assert "COPY --chown=1000:1000 distributable/pixi.toml /opt/cosmos-curator/pixi.toml" in contents
-    assert "COPY --chown=1000:1000 --from=opencv-builder /opencv-build/pixi.lock" in contents
-    assert "COPY --from=pyav-builder /pyav-wheelhouse /opt/cosmos-curator-wheelhouse" in contents
-    assert "COPY --from=opencv-builder /opencv-wheelhouse /opt/cosmos-curator-wheelhouse" in contents
+    assert "ENV PIP_BUILD_CONSTRAINT=/opencv-build/build-constraints.txt" in contents
+    assert "echo 'scikit-build==0.19.1' > \"$PIP_BUILD_CONSTRAINT\"" in contents
+    assert (
+        "COPY --from=opencv-builder /pyav-wheelhouse /opencv-wheelhouse /opencv-build/pixi.lock "
+        "/opt/cosmos-curator-wheelhouse/" in contents
+    )
+    assert "mv /opt/cosmos-curator-wheelhouse/pixi.lock /opt/cosmos-curator/pixi.lock" in contents
     assert "file:///opt/cosmos-curator-wheelhouse/" in contents
     assert "ERROR: full image runtime pixi.lock still references bundled PyPI wheels (av/opencv)" in contents
     assert "ERROR: redistributable runtime image contains libopenh264" in contents
