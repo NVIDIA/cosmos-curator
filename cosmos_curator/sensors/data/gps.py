@@ -135,13 +135,13 @@ def _source_brackets_contain_alignment_timestamps(
         raise ValueError(msg)
 
 
-def _scalar_validity_pairs(
+def _validity_pairs(
     instance: _HasGpsBatchFields,
     _attribute: object,
     _value: object,
 ) -> None:
-    """Require optional scalar arrays and row-level validity masks to be paired."""
-    for value_name, validity_name in _SCALAR_VALIDITY_PAIRS:
+    """Require optional measurement arrays and their validity masks to be paired."""
+    for value_name, validity_name in (("velocity_enu_m_s", "velocity_valid"), *_SCALAR_VALIDITY_PAIRS):
         value = getattr(instance, value_name)
         validity = getattr(instance, validity_name)
         if (value is None) != (validity is None):
@@ -340,7 +340,7 @@ class GpsData:
         converter=as_optional_readonly_view,
         validator=attrs.validators.and_(
             _optional_source_bracket_timestamps,
-            _scalar_validity_pairs,
+            _validity_pairs,
             _batch_lengths,
             _source_brackets_contain_alignment_timestamps,
         ),

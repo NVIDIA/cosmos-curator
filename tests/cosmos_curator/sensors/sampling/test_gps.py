@@ -15,6 +15,7 @@
 
 """Tests for pure GPS alignment operations."""
 
+import attrs
 import numpy as np
 import pytest
 
@@ -523,3 +524,28 @@ def test_interpolation_refuses_out_of_range_support_marked_valid(latitude_deg: f
         align_gps_interpolated(source, np.array([50], dtype=np.int64), policy=GpsInterpolationPolicy())
 
     assert exc_info.value.reason is AlignmentFailureReason.GPS_INVALID_SUPPORT_POSITION
+
+
+@pytest.mark.parametrize("include_velocity", [False, True])
+@pytest.mark.parametrize("empty_request", [False, True])
+def test_nearest_preserves_optional_velocity_pair(*, include_velocity: bool, empty_request: bool) -> None:
+    """Nearest sampling preserves velocity presence, values, and per-axis validity."""
+    velocity = np.arange(9, dtype=np.float64).reshape(3, 3)
+    validity = np.array([[True, False, True], [False, True, False], [True, True, False]], dtype=np.bool_)
+    source = attrs.evolve(
+        _source_gps_data(),
+        velocity_enu_m_s=velocity if include_velocity else None,
+        velocity_valid=validity if include_velocity else None,
+    )
+    indices = np.array([], dtype=np.int64) if empty_request else np.array([0, 1], dtype=np.int64)
+    result = align_gps_nearest(
+        source,
+        source.align_timestamps_ns[indices],
+        policy=NearestTimestampPolicy(),
+    )
+    if include_velocity:
+        np.testing.assert_array_equal(result.velocity_enu_m_s, velocity[indices])
+        np.testing.assert_array_equal(result.velocity_valid, validity[indices])
+    else:
+        assert result.velocity_enu_m_s is None
+        assert result.velocity_valid is None

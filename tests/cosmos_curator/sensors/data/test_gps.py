@@ -149,6 +149,10 @@ def test_gps_data_accepts_scalar_validity_presence_modes() -> None:
 def test_gps_data_keeps_well_formed_defective_values(field_name: str, value: npt.NDArray[Any]) -> None:
     """Quality defects are data integrity's to count, so a well-formed batch keeps them as recorded."""
     overrides: dict[str, npt.NDArray[Any]] = {field_name: value}
+    if field_name == "velocity_enu_m_s":
+        overrides["velocity_valid"] = np.ones(value.shape, dtype=np.bool_)
+    elif field_name == "velocity_valid":
+        overrides["velocity_enu_m_s"] = np.zeros(value.shape, dtype=np.float64)
     validity_name = _SCALAR_VALIDITY_BY_VALUE_FIELD.get(field_name)
     if validity_name is not None:
         overrides[validity_name] = np.ones(len(value), dtype=np.bool_)
@@ -294,6 +298,7 @@ def test_gps_data_creates_readonly_views_without_mutating_inputs() -> None:
         latitude_deg=latitude_deg,
         position_valid=position_valid,
         velocity_enu_m_s=velocity_enu_m_s,
+        velocity_valid=np.ones((2, 3), dtype=np.bool_),
     )
 
     assert latitude_deg.flags.writeable is True
@@ -361,10 +366,14 @@ def test_gps_data_rejects_invalid_optional_fields(
 ) -> None:
     """GpsData should reject optional fields with the wrong dtype or shape."""
     overrides: dict[str, npt.NDArray[Any]] = {field_name: value}
+    if field_name == "velocity_enu_m_s":
+        overrides["velocity_valid"] = np.ones((2, 3), dtype=np.bool_)
+    elif field_name == "velocity_valid":
+        overrides["velocity_enu_m_s"] = np.zeros((2, 3), dtype=np.float64)
     validity_name = _SCALAR_VALIDITY_BY_VALUE_FIELD.get(field_name)
     if validity_name is not None:
         overrides[validity_name] = np.ones(len(value), dtype=np.bool_)
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=rf"{field_name} must have {match}"):
         _make_gps_data(**overrides)
 
 
@@ -394,6 +403,10 @@ def test_gps_data_rejects_optional_batch_length_mismatches(
 ) -> None:
     """GpsData should require optional arrays to share the required batch length."""
     overrides: dict[str, npt.NDArray[Any]] = {field_name: value}
+    if field_name == "velocity_enu_m_s":
+        overrides["velocity_valid"] = np.ones(value.shape, dtype=np.bool_)
+    elif field_name == "velocity_valid":
+        overrides["velocity_enu_m_s"] = np.zeros(value.shape, dtype=np.float64)
     validity_name = _SCALAR_VALIDITY_BY_VALUE_FIELD.get(field_name)
     if validity_name is not None:
         overrides[validity_name] = np.ones(len(value), dtype=np.bool_)
@@ -436,3 +449,33 @@ def test_gps_data_rejects_scalar_validity_mask_batch_length_mismatches(
     """Scalar validity masks should match the GPS batch length."""
     with pytest.raises(ValueError, match="same length"):
         _make_gps_data(**overrides)
+
+
+@pytest.mark.parametrize("count", [0, 2])
+@pytest.mark.parametrize("include_velocity", [False, True])
+@pytest.mark.parametrize("include_validity", [False, True])
+def test_gps_data_requires_velocity_and_validity_together(
+    count: int, *, include_velocity: bool, include_validity: bool
+) -> None:
+    """Velocity and its per-axis mask must be paired, even for empty batches."""
+    values: dict[str, Any] = {
+        "align_timestamps_ns": np.arange(count, dtype=np.int64),
+        "sensor_timestamps_ns": np.arange(count, dtype=np.int64),
+        "latitude_deg": np.zeros(count, dtype=np.float64),
+        "longitude_deg": np.zeros(count, dtype=np.float64),
+        "altitude_m": np.zeros(count, dtype=np.float64),
+        "position_valid": np.ones((count, 3), dtype=np.bool_),
+        "velocity_enu_m_s": np.zeros((count, 3), dtype=np.float64) if include_velocity else None,
+        "velocity_valid": np.zeros((count, 3), dtype=np.bool_) if include_validity else None,
+    }
+    if include_velocity != include_validity:
+        with pytest.raises(
+            ValueError, match="velocity_enu_m_s and velocity_valid must be provided together or both be None"
+        ):
+            GpsData(**values)
+    else:
+        batch = GpsData(**values)
+        assert (batch.velocity_enu_m_s is not None) == include_velocity
+        assert (batch.velocity_valid is not None) == include_validity
+        if batch.velocity_valid is not None:
+            np.testing.assert_array_equal(batch.velocity_valid, np.zeros((count, 3), dtype=np.bool_))

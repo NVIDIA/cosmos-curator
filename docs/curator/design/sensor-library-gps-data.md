@@ -230,6 +230,11 @@ Use explicit validity arrays and normalized status fields instead of NaN
 sentinels for generic validity. Downstream code should use `position_valid`,
 `velocity_valid`, and `fix_type` when deciding whether a row or axis is usable.
 
+In the [composable `GpsData`](../../../cosmos_curator/sensors/data/gps.py),
+`velocity_enu_m_s` and `velocity_valid` must both be absent (`None`) or both
+be present, including for empty batches. Providing either field alone raises
+`ValueError`. The legacy class accepts the two fields independently.
+
 `satellites_used`, `horizontal_accuracy_m`, `vertical_accuracy_m`, `hdop`,
 `vdop`, and `pdop` each pair with a `*_valid` mask: a parser must provide both
 the value array and its validity array, or omit both.
