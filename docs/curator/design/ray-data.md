@@ -261,6 +261,23 @@ the `alloc=` and `budget=` fields that Ray Data's topology dumps in `ray-data.lo
 seconds. On managed Slurm, follow `<run_dir>/logs/ray-data/ray-data.log` during the run. For storage requirements,
 see [managed Slurm log retention](curator-next-slurm-ray.md#submission-and-lifecycle).
 
+### Performance tuning protocol
+
+Time a representative workload from recipe launch through publication.
+
+- Repeat a fresh baseline to gauge run-to-run variation. For fixed-size Slurm runs, prefer
+  `cosmos-curator slurm submit --nodes N` so all nodes are ready at launch. For managed Ray, note when workers
+  join or leave. See [fresh-run setup](curator-next-checkpoint-recovery.md#run-summaries).
+- Decide which output differences are acceptable. Diff each run's published results against the original baseline by
+  stable ID, including empty results and errors. Matching span counts hid moved boundaries in the
+  [TransNetV2 replay](curator-next-video-cut.md#transnetv2-execution).
+- Test one bottleneck hypothesis. Start with `phase_seconds`. For processing, `processing_stats` reports operator
+  concurrency and backpressure. If worker CPU profiles cover the phase, dividing their total CPU-seconds by available
+  cores gives a lower bound for the same work. See [Reading execution statistics](#reading-execution-statistics).
+- Compare the candidate with the last accepted revision on the same inputs and resources, with the same logging.
+  Repeat close comparisons before claiming a gain. Agree on scope before tuning shared code and give a second reviewer
+  the paired timings and output diff.
+
 ### Reading execution statistics
 
 Curator Next recipes report `processing_stats` in their run summary: Ray Data's statistics for the main plan the
