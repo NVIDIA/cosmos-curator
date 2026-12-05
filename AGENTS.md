@@ -137,6 +137,11 @@ See `cosmos_curator/pipelines/examples/hello_world_pipeline.py` and `docs/curato
   soon as scope grows during implementation. Before `glab mr create`, check the committed diff against the MR's target
   branch (e.g., `git diff --stat origin/nvidia/main...HEAD`). If the pieces are clearly easier to review together,
   briefly explain why in the description.
+- If CI's advisory `mr_scope_check` job warns, split the MR or explain in the description why it reviews better whole.
+  For a local check, check out the source branch, set `OPENROUTER_API_KEY`, and run
+  `python tools/mr_scope_check.py --target "<intended target branch>" --title "<planned MR title>"`.
+  For MRs targeting `nvidia/main` that exceed the size guideline, this sends the title, changed-file list, and bounded
+  diff to OpenRouter, including CI configuration changes.
 - Create using `glab mr create` targeting branch `nvidia/main`, assign to `@me`, with `--remove-source-branch --squash-before-merge`
 - Describe the problem, resulting behavior, and significant design decisions or risks. Mention affected CLIs, recipes,
   or environments when useful to the reviewer; link relevant issues.

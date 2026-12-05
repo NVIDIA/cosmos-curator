@@ -611,6 +611,32 @@ distributable_pixi_check:
     - *setup_ci_builder_env_synced
     - python tools/update_distributable_pixi.py --check
 
+# Advisory: warns when a merge request looks worth splitting and never blocks
+# it. The diff goes to an external model, so only merge requests into the
+# default branch qualify; their contents are bound for the public mirror.
+mr_scope_check:
+  stage: lint
+  image: ${CI_BUILDER_IMAGE}
+  tags:
+    - build-runner
+  variables:
+    GIT_SUBMODULE_STRATEGY: none
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH && $OPENROUTER_API_KEY'
+    - when: never
+  needs: []
+  allow_failure: true
+  script:
+    - git config --global --add safe.directory "${CI_PROJECT_DIR}"
+    # A merged-results pipeline checks out the merge commit, whose changes are
+    # relative to the target branch tip instead of the merge base.
+    - BASE_SHA="${CI_MERGE_REQUEST_TARGET_BRANCH_SHA:-${CI_MERGE_REQUEST_DIFF_BASE_SHA}}"
+    # If the fetch fails, the tool reports the missing base and skips.
+    - git fetch --depth=1 origin "${BASE_SHA}" || true
+    - >-
+      python tools/mr_scope_check.py --target="${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+      --base "${BASE_SHA}" --title="${CI_MERGE_REQUEST_TITLE}"
+
 resolve_version:
   stage: .pre
   image: ${CI_BUILDER_IMAGE}
