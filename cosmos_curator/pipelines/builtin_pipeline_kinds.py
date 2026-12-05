@@ -32,6 +32,9 @@ BUILTIN_PIPELINE_KINDS = PipelineKindRegistry(
         "embeddings": "cosmos_curator.next.recipes.embeddings.pipeline_kind:PIPELINE_KIND",
         "mcap-index": "cosmos_curator.next.recipes.mcap_index.pipeline_kind:PIPELINE_KIND",
         "mp4-index": "cosmos_curator.next.recipes.mp4_index.pipeline_kind:PIPELINE_KIND",
+        "multimodal-alpamayo-coc": (
+            "cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.pipeline_kind:PIPELINE_KIND"
+        ),
         "multimodal-caption": "cosmos_curator.next.recipes.multimodal_caption.pipeline_kind:PIPELINE_KIND",
         "multimodal-embedding": "cosmos_curator.next.recipes.multimodal_embedding.pipeline_kind:PIPELINE_KIND",
         "multimodal-split": "cosmos_curator.next.recipes.multimodal_split.pipeline_kind:PIPELINE_KIND",

@@ -70,6 +70,7 @@ class _RecordedPrepareMultimodalConfig:
 
     enabled: bool
     model_config_kwargs: dict[str, Any]
+    chat_template_content_format: str
     memory: float | None = None
 
 

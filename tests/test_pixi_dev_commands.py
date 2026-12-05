@@ -183,6 +183,7 @@ def test_dev_environment_declares_linux_cpu_test_tooling() -> None:
         "profiling",
         "dev",
         "sensors",
+        "alpamayo-coc",
     ]
     assert "runtime" not in pixi_config["environments"]["dev"]
 
@@ -243,6 +244,7 @@ def test_runtime_features_are_separated_from_core() -> None:
         "tracing",
         "profiling",
         "sensors",
+        "alpamayo-coc",
     ]
 
 

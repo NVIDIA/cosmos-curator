@@ -7,11 +7,9 @@ import argparse
 import logging
 from collections.abc import Mapping, Sequence
 from functools import partial
-from importlib.resources import files
-from typing import Any, cast
+from typing import Any
 
 import lance
-import yaml
 from loguru import logger
 
 from cosmos_curator.core.utils.storage.storage_utils import get_lance_storage_options
@@ -85,21 +83,15 @@ from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE
 from cosmos_curator.next.recipes.multimodal_split.lance_sink import validate_episode_table
 from cosmos_curator.next.recipes.video_caption.inference import ContextStage
 from cosmos_curator.next.utils.arrow_utils import s3_compatibility_env_vars
+from cosmos_curator.next.utils.ego_trajectory import pose_in_frame_mapping
 from cosmos_curator.next.utils.identity import canonical_digest
 from cosmos_curator.sensors.decoders.ego_trajectory import DecodedEgoTrajectorySample
 from cosmos_curator.sensors.decoders.protobuf_mapper import ProtobufRowMapper
 
-_EGO_MAPPING_RESOURCE = "ego_context_foxglove_pose_in_frame_mapping.yaml"
-
 
 def _load_ego_mapping() -> dict[str, Any]:
-    """Load and verify the one recipe-owned production decoder mapping."""
-    resource = files("cosmos_curator.next.recipes.multimodal_caption").joinpath(_EGO_MAPPING_RESOURCE)
-    loaded = yaml.safe_load(resource.read_text(encoding="utf-8"))
-    if not isinstance(loaded, dict):
-        msg = "EgoTrajectory decoder mapping must contain a top-level mapping"
-        raise TypeError(msg)
-    mapping = cast("dict[str, Any]", loaded)
+    """Load the shared production decoder mapping and retain caption's compatibility checks."""
+    mapping = pose_in_frame_mapping()
     fields_mapping = mapping.get("fields")
     if not isinstance(fields_mapping, Mapping):
         msg = "EgoTrajectory decoder mapping must define fields"

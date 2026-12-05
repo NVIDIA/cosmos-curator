@@ -57,7 +57,7 @@ setuptools = "<81" # prettytable 2.0 (via ngcsdk) requires pkg_resources, remove
 starlette = ">=1.3.1,<2" # CVE-2026-54283; Ray Serve imports starlette during broad GPU test collection
 tabulate = "*"
 tblib = "*"
-tenacity = "*"
+tenacity = "<9.2.0" # Keep fresh solves compatible with google-genai's tenacity<9.2.0 requirement.
 timezonefinder = "*"
 tqdm = "*"
 typer = ">=0.21.0"
@@ -432,6 +432,11 @@ di = "python -m cosmos_curator.next.recipes.data_integrity.session_cli"
 # Zarr 2 needs numcodecs <0.16. Use the prebuilt conda package on ARM, where PyPI falls back to a source build.
 numcodecs = ">=0.14,<0.16"
 
+[feature.alpamayo-coc.pypi-dependencies]
+# Base package only (no extras). When bumping, update COMPONENT_VERSION and
+# COMPONENT_SOURCE_SHA256 in the CoC recipe's contracts.py.
+coc-autolabeling = "==2.0.0" # NVIDIA Alpamayo Chain-of-Causation planning API
+
 [feature.sensors.pypi-dependencies]
 nvidia-ncore = "==19.9.0" # Native static calibration and geometry
 hydra4 = "==0.2.0" # Hesai Pandar UDP decoder; alpha upstream, pin exactly
@@ -441,8 +446,8 @@ pypcd4 = "*" # direct import in hesai_lidar_parser; declare, don't inherit
 tools = ["tools"]
 cluster = ["tools", "cluster"]
 cuml = ["core", "cuml", "tracing"]
-default = ["core", "runtime", "vllm", "media", "transformers", "faiss", "tracing", "profiling", "sensors"]
-dev = ["tools", "cluster", "core", "media", "transformers", "faiss", "tracing", "profiling", "dev", "sensors"]
+default = ["core", "runtime", "vllm", "media", "transformers", "faiss", "tracing", "profiling", "sensors", "alpamayo-coc"]
+dev = ["tools", "cluster", "core", "media", "transformers", "faiss", "tracing", "profiling", "dev", "sensors", "alpamayo-coc"]
 # The only environment that decodes video and still solves for osx-arm64, which is the
 # point of it: a tool whose reason to exist is iterating on a scan without a cluster is
 # not much use if it only installs where a cluster would run.

@@ -77,6 +77,9 @@ completed work.
   engine. Derive both from a decoded per-row ceiling with
   `VllmStageMemory.for_decoded_media`, or pass measured figures. Reservations
   guide Ray placement; they are not memory limits.
+- `prepare_multimodal_content_format` defaults to `"string"`. Set `"openai"`
+  to preserve interleaved content blocks for compatible chat templates;
+  this option requires `prepare_multimodal=True`.
 - `max_model_len=None` retains the backend's default. A set limit and
   `engine_kwargs.media_io_kwargs` reach both preparation and inference.
   `prepare_model_config_kwargs` supplies additional preparation overrides, such

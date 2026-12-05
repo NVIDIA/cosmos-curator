@@ -26,7 +26,7 @@ import math
 import time
 from collections.abc import Callable, Mapping
 from functools import wraps
-from typing import Any, Final, Self
+from typing import Any, Final, Literal, Self
 
 import attrs
 from loguru import logger
@@ -298,6 +298,8 @@ class VllmProcessorConfig:
         prepare_model_config_kwargs: Additional model overrides for preparation;
             model, media IO, and context length come from the shared config.
             Nonempty overrides require ``prepare_multimodal=True``.
+        prepare_multimodal_content_format: Ray's text conversion by default;
+            ``openai`` preserves interleaved content blocks for templates that accept them.
         exact_batches: Repartition immediately before the engine so every
             non-final input block has exactly ``batch_size`` rows.
         engine_kwargs: Additional engine arguments, validated at construction.
@@ -344,6 +346,9 @@ class VllmProcessorConfig:
     prepare_model_config_kwargs: dict[str, Any] = attrs.field(
         factory=dict, converter=_copied_prepare_model_config_kwargs
     )
+    prepare_multimodal_content_format: Literal["string", "openai"] = attrs.field(
+        default="string", validator=attrs.validators.in_(("string", "openai"))
+    )
     exact_batches: bool = attrs.field(default=False, validator=attrs.validators.instance_of(bool))
     engine_kwargs: dict[str, Any] = attrs.field(
         factory=dict,
@@ -385,6 +390,9 @@ class VllmProcessorConfig:
             msg = (
                 "prepare_model_config_kwargs requires prepare_multimodal=True; drop the overrides or enable preparation"
             )
+            raise ValueError(msg)
+        if not self.prepare_multimodal and self.prepare_multimodal_content_format != "string":
+            msg = "prepare_multimodal_content_format='openai' requires prepare_multimodal=True"
             raise ValueError(msg)
         shared_model_keys = {"model", "max_model_len", _MEDIA_IO_KWARGS}
         shadowed_model_keys = sorted(shared_model_keys & self.prepare_model_config_kwargs.keys())
@@ -619,6 +627,7 @@ def build_vllm_transform(
         prepare_multimodal_stage=(
             PrepareMultimodalStageConfig(
                 enabled=True,
+                chat_template_content_format=config.prepare_multimodal_content_format,
                 memory=stage_memory.preparation if stage_memory else None,
                 model_config_kwargs={
                     **copy.deepcopy(config.prepare_model_config_kwargs),

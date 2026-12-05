@@ -2,7 +2,7 @@
 
 **Status:** Adopted component integration contract
 
-**Target package:** `coc-autolabeling 2.0.0`
+**Adopted API baseline:** `coc-autolabeling 2.0.0`
 
 ## Summary
 
@@ -19,8 +19,8 @@ This document summarizes the component contract and the tested caller configurat
 upstream contract defines component behavior. Contract-affecting package or Curator policy changes require
 reconciliation here, including compatibility and result identity.
 
-Adoption here records the integration boundary, not completed production integration. Package/artifact qualification,
-supported recipe design, and implementation remain separate work.
+API adoption records the integration boundary. The [recipe's support limits](multimodal-av-alpamayo-coc-labeling.md#v1-limitations)
+define model/runtime qualification and source-owner responsibilities.
 
 ## Background and motivation
 
@@ -172,7 +172,7 @@ to its model's chat format, preserving their contents and order; that conversion
 prompt assumes a forward-facing camera.
 
 Bind the frames selected by `frame_ticks` in their returned order, preserving the 16-frame context at `sampled_fps`
-(2 fps). Do not introduce further temporal sampling or drop requested frames during preprocessing. Normal spatial
+(2 fps). Do not introduce further temporal sampling or drop requested frames during preprocessing. Spatial
 preprocessing or resizing remains a consumer-qualified choice, as does encoded video versus ordered image blocks.
 
 The plan's `prompt_version` and `prompt_sha256` identify the static prompt template, rendered timing text, output
@@ -217,7 +217,7 @@ encode media, enforce generation settings, parse responses, or run a repair pass
 
 Its public `OutputSchema` describes the response shape but permits empty or whitespace-only `effect_on_ego_behavior`.
 Requiring nonblank text is a consumer acceptance policy. The tested integration used schema-constrained generation and
-direct JSON parsing, followed by schema validation and the nonblank check. The supported recipe design will define
+direct JSON parsing, followed by schema validation and the nonblank check. The supported recipe design defines
 the qualified model/media bindings, decoding profiles, response normalization and acceptance policies, failure
 handling, and result-identity contract.
 
@@ -243,6 +243,8 @@ max_tokens 4096, presence_penalty 0, min_p 0, and disabled top_k; requested top_
 in the tested vLLM greedy runtime. The chat template used `enable_thinking=False`, and the model processor used
 `do_sample_frames=False` to preserve the requested frame selection. These settings describe the tested caller
 binding, not component API requirements or a reference-model parity claim.
+This binding does not define the recipe's media policy; see the
+[recipe design](multimodal-av-alpamayo-coc-labeling.md#event-planning-media-and-inference).
 
 ### Illustrative caller example (Qwen/vLLM)
 
@@ -327,26 +329,19 @@ package extras documented upstream.
 Helper boundaries, intermediate representations, and caching remain upstream implementation choices; observable
 compatibility is required rather than a particular evaluation order.
 
-Supported Curator adoption will pin the published 2.0.0 artifact as an optional dependency through Pixi.
-Package integration, artifact qualification, and any recipe kind are separate delivery work.
-Distribution availability and channel are adoption prerequisites.
+The adopted 2.0.0 API baseline is distinct from the package artifact Curator pins. See the recipe's
+[Packaging and runtime](multimodal-av-alpamayo-coc-labeling.md#packaging-and-runtime) for the pinned PyPI wheel,
+installed identity and environment requirements.
 
 ## Remaining implementation qualification
 
-The component contract is adopted. Implementation qualification and supported recipe design still need to establish:
+See the recipe's [support and qualification requirements](multimodal-av-alpamayo-coc-labeling.md#v1-limitations)
+for installed-artifact, inference and recovery limits and source-owner reference-point/clock responsibilities.
 
-- The source trajectory's physical reference point and coordinate/clock mapping, with `xy` and `velocity_xy` referring
-  to the same point and `heading` representing vehicle forward.
-- Motion preparation appropriate to the source. The tested Curator approach used nearest-pose sampling onto a 10 Hz
-  grid, velocity derived from selected source timestamps, and heading projected from the declared body-forward axis.
-  This is an exercised caller approach, not a universal library requirement or proof of exact TrajData equivalence.
-  Any equivalence claim must compare the relevant source adapter's interpolation and velocity calculation.
-- Before adoption, qualify the selected package artifact and dependency environment in Curator's runtime using
-  planning API/conformance checks. Existing functional inference evidence may be reused only where its applicability
-  to the artifact and binding is established; changes affecting inference behavior require targeted revalidation.
-  Qualification also covers result identity and operational persistence/recovery. These checks alone do not establish
-  label quality, reference parity, or engine-crash recovery. Qualification of upstream standalone workflows is
-  separate from planner-only consumption.
+Curator's nearest-pose 10 Hz sampling, selected-timestamp velocity and declared body-forward heading are an
+exercised caller approach, not a universal library requirement or proof of exact TrajData equivalence.
+Any equivalence claim must compare the source adapter's interpolation and velocity calculation. Label quality,
+reference parity and upstream standalone workflows remain separate from planner-only integration qualification.
 
 ## Appendix: considered three-stage API alternative
 

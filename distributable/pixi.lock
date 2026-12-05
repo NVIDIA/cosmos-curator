@@ -1339,6 +1339,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/61/3a/cfee3c50294f55a2f0f9575052dec2c2a48891ad4b1c2a133b05a87026cd/proto_plus-1.28.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/65/f3/107a22063bf27bdccf2024833d3445f4eea42b2e598abfbd46f6a63b6cb0/typing_inspect-0.9.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/67/bd/6bf33ed31521c565931c037e9e81bac47c1acb000e850c6e24220e2a0c00/opentelemetry_semantic_conventions-0.66b2-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/68/71/3e286df1fab42b2cb831fe17c55c877b823eb79f85ba233d273e453aeb2c/coc_autolabeling-2.0.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/69/90/f63fb5873511e014207a475e2bb4e8b2e570d655b00ac19a9a0ca0a385ee/jsonschema-4.26.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/6a/db/2b7a1b3de659bb82aef979116c74e809982b13e42c057759767552b5155f/openai-3.3.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/6d/52/1f18b14487fa599f96537b2550c7096f824216fedeeb03fdb7f0f67db847/opentelemetry_instrumentation_logging-0.66b2-py3-none-any.whl
@@ -1895,6 +1896,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/67/bd/6bf33ed31521c565931c037e9e81bac47c1acb000e850c6e24220e2a0c00/opentelemetry_semantic_conventions-0.66b2-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/67/c0/3690e8da12ae64b97ec1d69bf0802cc58661ccedf791e0b05e360083cafe/xgrammar-0.2.8-cp313-cp313-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl
       - pypi: https://files.pythonhosted.org/packages/67/cd/441fd3b9bc7a49846362fb52a0971cee6da4dca2eb8545100ec043b2a0da/pybase64-1.5.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
+      - pypi: https://files.pythonhosted.org/packages/68/71/3e286df1fab42b2cb831fe17c55c877b823eb79f85ba233d273e453aeb2c/coc_autolabeling-2.0.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/69/30/45414e35ff2eee7db3da037e5707037ccf9d2b5218ffbdb055ea4d5aa98a/nvidia_nvjitlink-13.3.33-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
       - pypi: https://files.pythonhosted.org/packages/69/34/29856875ef58ca87eaa31acf3d37466e8523025c709ef52478492060dc73/humming_kernels-0.1.19-cp310-abi3-manylinux_2_28_aarch64.whl
       - pypi: https://files.pythonhosted.org/packages/69/3b/d67eac1bcce9dee3abe23aff5e3ded3116bbebaf67b80a0811c06d3806fc/tiktoken-0.14.0-cp313-cp313-manylinux_2_28_aarch64.whl
@@ -21692,6 +21694,42 @@ packages:
   version: 2.0.0
   sha256: 7e6449d34eab04cd016befbd7d8c0d8acaaaab67cb59e076a69149f9031745f9
   requires_python: '>=3.9'
+- pypi: https://files.pythonhosted.org/packages/68/71/3e286df1fab42b2cb831fe17c55c877b823eb79f85ba233d273e453aeb2c/coc_autolabeling-2.0.0-py3-none-any.whl
+  name: coc-autolabeling
+  version: 2.0.0
+  sha256: 51a6946840da1a7f59e9f0989a362c6c95463171b0ddba3f2c1495bdda6637eb
+  requires_dist:
+  - numpy>=2.1,<3
+  - pandas>=2.2.3,<4
+  - pydantic>=2.9,<3
+  - pyarrow ; extra == 'pipeline'
+  - pyyaml ; extra == 'pipeline'
+  - omegaconf ; extra == 'pipeline'
+  - hydra-core ; extra == 'pipeline'
+  - requests ; extra == 'pipeline'
+  - openai ; extra == 'pipeline'
+  - httpx ; extra == 'pipeline'
+  - tenacity ; extra == 'pipeline'
+  - torch ; extra == 'pipeline'
+  - tqdm ; extra == 'pipeline'
+  - opencv-python ; extra == 'pipeline'
+  - pyarrow ; extra == 'streaming'
+  - pyyaml ; extra == 'streaming'
+  - requests ; extra == 'streaming'
+  - torch ; extra == 'streaming'
+  - scipy ; extra == 'streaming'
+  - pillow ; extra == 'streaming'
+  - opencv-python ; extra == 'streaming'
+  - qwen-vl-utils ; extra == 'qwen'
+  - transformers ; extra == 'qwen'
+  - vllm ; extra == 'qwen'
+  - pytest ; extra == 'dev'
+  - pyright ; extra == 'dev'
+  - ruff ; extra == 'dev'
+  - build ; extra == 'dev'
+  - setuptools>=77 ; extra == 'dev'
+  - wheel ; extra == 'dev'
+  requires_python: '>=3.11'
 - pypi: https://files.pythonhosted.org/packages/69/30/45414e35ff2eee7db3da037e5707037ccf9d2b5218ffbdb055ea4d5aa98a/nvidia_nvjitlink-13.3.33-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
   name: nvidia-nvjitlink
   version: 13.3.33

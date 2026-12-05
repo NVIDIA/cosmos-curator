@@ -24,6 +24,12 @@ The multimodal split recipe creates clips; multimodal captioning reads the publi
 | Egotrajectory | PoseInFrame protobuf in MCAP | Copies messages into MCAP clips | Requires PoseInFrame for ego context |
 | LiDAR | Undecoded packets in MCAP with a compatible decoder | Not accepted | Not accepted |
 
+The [Alpamayo CoC recipe](../../../cosmos_curator/next/recipes/multimodal_alpamayo_coc_labeling/README.md)
+requires qualified aligned record-schema 3 / media-contract 6 episodes with one declared forward-facing camera
+and PoseInFrame ego observations covering the 10 Hz motion grid on a common sensor clock. Source-window 6/10
+inputs are unsupported; see its
+[input and timing contract](../design/multimodal-av-alpamayo-coc-labeling.md#episodes-and-ego-motion).
+
 ## Shared input requirements
 
 ### Containers, encodings, and schemas
@@ -198,7 +204,7 @@ ordering, clock synchronization, or recipe compatibility.
 | --- | --- | --- |
 | [ImuSensor](../../../cosmos_curator/core/sensors/sensors/imu_sensor.py) | [Full ImuSample](../../../cosmos_curator/core/sensors/examples/imu_protobuf_mapping.yaml), [minimal ImuSample](../../../cosmos_curator/core/sensors/examples/imu_minimal_protobuf_mapping.yaml) | `NoSamplingPolicy` → `ImuData`; `read_all()` returns all decoded source measurements |
 | [GpsSensor](../../../cosmos_curator/core/sensors/sensors/gps_sensor.py) | [LocationFix](../../../cosmos_curator/core/sensors/examples/foxglove_location_fix_protobuf_mapping.yaml) | `NearestTimestampPolicy` or `GpsInterpolationPolicy` → `GpsData`; `read_all()` does not resample |
-| [EgoTrajectorySensor](../../../cosmos_curator/core/sensors/sensors/ego_trajectory_sensor.py) | [generic PoseInFrame](../../../cosmos_curator/core/sensors/examples/foxglove_pose_in_frame_egotrajectory_mapping.yaml), [captioning PoseInFrame](../../../cosmos_curator/next/recipes/multimodal_caption/ego_context_foxglove_pose_in_frame_mapping.yaml) | `NearestTimestampPolicy` → `EgoTrajectory`; the captioning consumer calls `read_all()` and rejects invalid pose rows |
+| [EgoTrajectorySensor](../../../cosmos_curator/core/sensors/sensors/ego_trajectory_sensor.py) / [read_ego_trajectory](../../../cosmos_curator/next/utils/ego_trajectory.py) | [generic PoseInFrame](../../../cosmos_curator/core/sensors/examples/foxglove_pose_in_frame_egotrajectory_mapping.yaml), [shared caption/CoC PoseInFrame](../../../cosmos_curator/next/utils/ego_context_foxglove_pose_in_frame_mapping.yaml) | The legacy sensor supports `NearestTimestampPolicy` → `EgoTrajectory`; caption and CoC use composable `read_ego_trajectory()` and reject invalid pose rows |
 
 Other protobuf schemas may work with a compatible descriptor and mapping; that reader
 extension mechanism does not automatically add support to a recipe's selected format.

@@ -413,6 +413,14 @@ def test_config_rejects_engine_side_data_parallelism(make_config: Callable[..., 
         make_config(engine_kwargs={"data_parallel_size": 2})
 
 
+def test_config_rejects_openai_format_without_media_preparation(
+    make_config: Callable[..., VllmProcessorConfig],
+) -> None:
+    """Reject a non-default format when there is no preparation stage to consume it."""
+    with pytest.raises(ValueError, match=r"prepare_multimodal_content_format.*prepare_multimodal=True"):
+        make_config(prepare_multimodal=False, prepare_multimodal_content_format="openai")
+
+
 def test_config_rejects_overrides_without_media_preparation(make_config: Callable[..., VllmProcessorConfig]) -> None:
     """Preparation overrides must not be silently discarded when their stage is disabled."""
     with pytest.raises(ValueError, match=r"prepare_model_config_kwargs.*prepare_multimodal=True"):
@@ -573,9 +581,11 @@ def test_config_engine_kwargs_payload_carries_the_typed_engine_fields(
     assert payload["pipeline_parallel_size"] == 3
 
 
+@pytest.mark.parametrize("content_format", ["string", "openai"])
 def test_repeated_builds_give_preparation_and_engine_independent_media_kwargs(
     monkeypatch: pytest.MonkeyPatch,
     make_config: Callable[..., VllmProcessorConfig],
+    content_format: str,
 ) -> None:
     """Give every build and consumer independent nested media kwargs."""
 
@@ -585,6 +595,7 @@ def test_repeated_builds_give_preparation_and_engine_independent_media_kwargs(
 
         enabled: bool
         model_config_kwargs: dict[str, Any]
+        chat_template_content_format: str
         memory: float | None = None
 
     captured_engine_configs: list[dict[str, Any]] = []
@@ -609,6 +620,7 @@ def test_repeated_builds_give_preparation_and_engine_independent_media_kwargs(
 
     config = make_config(
         prepare_multimodal=True,
+        prepare_multimodal_content_format=content_format,
         stage_memory=_MEDIA_STAGE_MEMORY,
         engine_kwargs={"media_io_kwargs": {"video": {"num_frames": 32}}},
     )
@@ -619,6 +631,7 @@ def test_repeated_builds_give_preparation_and_engine_independent_media_kwargs(
     )
 
     first_engine_config = captured_engine_configs[0]
+    assert first_engine_config["prepare_multimodal_stage"].chat_template_content_format == content_format
     first_preparation_config = first_engine_config["prepare_multimodal_stage"].model_config_kwargs
     first_engine_media_kwargs = first_engine_config["engine_kwargs"]["media_io_kwargs"]
     first_preparation_media_kwargs = first_preparation_config["media_io_kwargs"]

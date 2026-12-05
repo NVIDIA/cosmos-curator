@@ -1,0 +1,84 @@
+{
+  "messages": [
+    {
+      "role": "system",
+      "m_type": "text",
+      "content": "Interpret the selected motion-derived action using only the supplied camera and motion evidence. Explain that event without replacing its action label. The selected half-open action interval may extend beyond the sampled camera window; do not claim its entire duration is visible.\nSeparate visible observations from inferred causes. Do not invent road users, intentions, traffic rules, or causal relationships unsupported by the evidence. Do not predict future behavior or conditions beyond the supplied evidence. Use null for any analysis the evidence does not support. Keep each analysis concise, avoid repetition between fields, and do not restate the computed motion numbers as analysis.\ncritical_components_analysis: identify visible road users, objects or scene elements relevant to the selected action. ego_vehicle_motion_analysis: interpret the ego vehicle's supplied motion in relation to that action. trajectory_analysis: describe the observed path and its visible lane, road geometry or road context, rather than repeating the motion interpretation. chain_of_causation: state an evidence-supported relationship between scene conditions and the action, distinguishing inferred causes from observations.\nReturn only one JSON object with exactly these four required keys, in this order: critical_components_analysis, ego_vehicle_motion_analysis, trajectory_analysis, chain_of_causation. Each value must be a nonblank string or null. All four values may be null. Field order organizes the annotation and does not represent an internal reasoning trace.\n"
+    },
+    {
+      "role": "user",
+      "m_type": "text",
+      "content": "Selected action: turn_left\nHalf-open interval: [20, 40) ticks at 10 Hz; episode-relative [2.0, 4.0) seconds.\nAnchor: tick 20, episode-relative 2.0 seconds.\nMotion context (structured_motion_v1): forward-positive longitudinal; left-positive lateral and turns.\nTimes below are relative to the anchor.\nVelocities use instantaneous vehicle-heading frames, including at rest/reverse (m/s).\nt=-2.0s: longitudinal=1.00, lateral=2.00\nt=0.0s: longitudinal=1.00, lateral=2.00\nt=6.0s: longitudinal=1.00, lateral=2.00\nNet displacements use the fixed anchor-heading frame (m); heading changes accumulate consecutive 10 Hz turns (degrees).\nhistory past-to-anchor: longitudinal=20.00, lateral=40.00, heading_change=0.0\nfuture anchor-to-end: longitudinal=60.00, lateral=120.00, heading_change=0.0\nVideo context: 16 ordered frames at 2 Hz, from t=-2.0s through t=5.5s relative to the anchor; terminal motion at t=6.0s extends beyond the final camera sample."
+    },
+    {
+      "role": "user",
+      "m_type": "video",
+      "content": "<ordered-16-frame-video-at-2-hz>"
+    }
+  ],
+  "labeling_identity": {
+    "mode": "custom",
+    "prompt_version": "structured_v1",
+    "prompt_sha256": "fb26349bf9b5cd714da5f5f679dba703ca0f930957037a53304be3b029e83360",
+    "response_schema": {
+      "additionalProperties": false,
+      "description": "Required nullable analyses; null is accepted even when every field is absent in evidence.",
+      "properties": {
+        "critical_components_analysis": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Critical Components Analysis"
+        },
+        "ego_vehicle_motion_analysis": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ego Vehicle Motion Analysis"
+        },
+        "trajectory_analysis": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Trajectory Analysis"
+        },
+        "chain_of_causation": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Chain Of Causation"
+        }
+      },
+      "required": [
+        "critical_components_analysis",
+        "ego_vehicle_motion_analysis",
+        "trajectory_analysis",
+        "chain_of_causation"
+      ],
+      "title": "StructuredAnnotation",
+      "type": "object"
+    },
+    "acceptance": "strict_nullable_nonblank_v1",
+    "motion_rendering": "structured_motion_v1"
+  }
+}
