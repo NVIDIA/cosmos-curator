@@ -145,6 +145,10 @@ See `cosmos_curator/pipelines/examples/hello_world_pipeline.py` and `docs/curato
   supporting a design choice, or a material gap in CI coverage. Continue to run the required checks above.
 - Do NOT include "Generated with Claude Code" in descriptions
 
+**Shared failures**: Before fixing a failure your change did not cause, and again before `glab mr create`, fetch the
+target remote and check MRs. Use or coordinate on an existing fix instead of duplicating it; otherwise, open a standalone
+MR with the error text once diagnosed rather than carrying the fix on a feature branch.
+
 **Submodule updates**: Pre-commit warns before committing. Update via `cd cosmos-xenna && git checkout VERSION && cd .. && git add cosmos-xenna`
 
 ## Code Reviews
