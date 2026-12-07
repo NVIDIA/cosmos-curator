@@ -261,6 +261,15 @@
         "precision": "FP8",
         "nvcf_model_id": "qwen3_vl_30b_a3b_instruct_fp8"
     },
+    "qwen3_vl_32b": {
+        "model_id": "Qwen/Qwen3-VL-32B-Instruct",
+        "version": "0cfaf48183f594c314753d30a4c4974bc75f3ccb",
+        "filelist": null,
+        "sha256": {
+            "model-00014-of-00014.safetensors": "e45b6c9998c77ee5a6577f9f47bc76416c1d4d387169e50c4c9d3134ea51b13b"
+        },
+        "precision": "BF16"
+    },
     "qwen3_vl_235b": {
         "model_id": "Qwen/Qwen3-VL-235B-A22B-Instruct",
         "version": "326b2e35ea25798d32df16d16d0dba461959e931",
