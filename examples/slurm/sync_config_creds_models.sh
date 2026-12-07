@@ -15,7 +15,7 @@ if [ -z "${SLURM_COSMOS_CURATOR_CONFIG_DIR}" ]; then
 else
     echo "sync-ing cosmos_curator config yaml"
     ssh "${SLURM_LOGIN_HOST}" mkdir -p "${SLURM_COSMOS_CURATOR_CONFIG_DIR}"
-    rclone copyto -P ~/.config/cosmos_curator/config.yaml "${RCLONE_REMOTE}${SLURM_COSMOS_CURATOR_CONFIG_DIR}/config.yaml"
+    scp -p ~/.config/cosmos_curator/config.yaml "${SLURM_LOGIN_HOST}:${SLURM_COSMOS_CURATOR_CONFIG_DIR}/config.yaml"
 fi
 
 if [ -z "${SLURM_AWS_CREDS_DIR}" ]; then
@@ -23,7 +23,7 @@ if [ -z "${SLURM_AWS_CREDS_DIR}" ]; then
 elif [ -f ~/.aws/credentials ]; then
     echo "sync-ing aws creds"
     ssh "${SLURM_LOGIN_HOST}" mkdir -p "${SLURM_AWS_CREDS_DIR}"
-    rclone copyto -P ~/.aws/credentials "${RCLONE_REMOTE}${SLURM_AWS_CREDS_DIR}/credentials"
+    scp -p ~/.aws/credentials "${SLURM_LOGIN_HOST}:${SLURM_AWS_CREDS_DIR}/credentials"
 else
     echo "AWS credentials file ~/.aws/credentials not found, skipping AWS creds sync"
 fi
@@ -33,7 +33,7 @@ if [ -z "${SLURM_AZURE_CREDS_DIR}" ]; then
 elif [ -f ~/.azure/credentials ]; then
     echo "sync-ing azure creds"
     ssh "${SLURM_LOGIN_HOST}" mkdir -p "${SLURM_AZURE_CREDS_DIR}"
-    rclone copyto -P ~/.azure/credentials "${RCLONE_REMOTE}${SLURM_AZURE_CREDS_DIR}/credentials"
+    scp -p ~/.azure/credentials "${SLURM_LOGIN_HOST}:${SLURM_AZURE_CREDS_DIR}/credentials"
 else
     echo "Azure credentials file ~/.azure/credentials not found, skipping Azure creds sync"
 fi

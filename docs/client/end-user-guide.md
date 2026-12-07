@@ -574,23 +574,23 @@ If you have defined `my-slurm-login-01.my-cluster.com` in your `/.ssh/config` li
 
 Otherwise you can replace `my-slurm-login-01.my-cluster.com` with your real login hostname in the following commands.
 
-These `rclone` examples use the SFTP backend over SSH (`:sftp,host=...`). Your Slurm login node must have an SFTP
-subsystem enabled in SSHD; plain SSH shell access alone is not sufficient.
+The config and credential files are copied with `scp -p` to preserve their file modes. The model copy uses rclone's
+SFTP backend (`:sftp,host=...`), which requires an SFTP subsystem enabled on the Slurm login node.
 
 ```bash
 RCLONE_REMOTE=":sftp,host=my-slurm-login-01.my-cluster.com:"
 
 # Copy ~/.config/cosmos_curator/config.yaml
 ssh my-slurm-login-01.my-cluster.com mkdir -p ${SLURM_COSMOS_CURATOR_CONFIG_DIR}
-rclone copyto -P ~/.config/cosmos_curator/config.yaml ${RCLONE_REMOTE}${SLURM_COSMOS_CURATOR_CONFIG_DIR}/config.yaml
+scp -p ~/.config/cosmos_curator/config.yaml "my-slurm-login-01.my-cluster.com:${SLURM_COSMOS_CURATOR_CONFIG_DIR}/config.yaml"
 
 # (Optional) Copy ~/.aws/credentials if using S3-compatible storage
 ssh my-slurm-login-01.my-cluster.com mkdir -p ${SLURM_AWS_CREDS_DIR}
-rclone copyto -P ~/.aws/credentials ${RCLONE_REMOTE}${SLURM_AWS_CREDS_DIR}/credentials
+scp -p ~/.aws/credentials "my-slurm-login-01.my-cluster.com:${SLURM_AWS_CREDS_DIR}/credentials"
 
 # (Optional) Copy ~/.azure/credentials if using Azure Blob Storage
 ssh my-slurm-login-01.my-cluster.com mkdir -p ${SLURM_AZURE_CREDS_DIR}
-rclone copyto -P ~/.azure/credentials ${RCLONE_REMOTE}${SLURM_AZURE_CREDS_DIR}/credentials
+scp -p ~/.azure/credentials "my-slurm-login-01.my-cluster.com:${SLURM_AZURE_CREDS_DIR}/credentials"
 
 # Copy models
 ssh my-slurm-login-01.my-cluster.com mkdir -p ${SLURM_WORKSPACE}/models
