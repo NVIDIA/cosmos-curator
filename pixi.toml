@@ -318,7 +318,9 @@ rotary-embedding-torch = "*"
 channels = ["conda-forge"]
 
 [feature.media.dependencies]
-av = "==17.0.0" # PyAV; pinned because 17.0.1 deadlocks in CodecContext.__dealloc__ during multi-threaded decode when a Python log callback is installed (TODO: unpin once PyAV releases a fix).
+# Header indexing requires PyAV 17+. Version 17.0.1 can deadlock during
+# multithreaded codec cleanup with Python logging callbacks.
+av = ">=17.0.0,!=17.0.1"
 ffmpeg = { version = "==8.1.2", build = "lgpl_*" }
 libopencv = { version = "*", build = "headless_*" }
 opencv = { version = "*", build = "headless_*" }

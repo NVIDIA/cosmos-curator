@@ -224,7 +224,7 @@ def test_runtime_features_are_separated_from_core() -> None:
 
     assert media_feature["channels"] == ["conda-forge"]
     assert "platforms" not in media_feature
-    assert media_dependencies["av"] == "==17.0.0"
+    assert media_dependencies["av"] == ">=17.0.0,!=17.0.1"
     assert media_dependencies["ffmpeg"] == {"version": "==8.1.2", "build": "lgpl_*"}, (
         "FFmpeg must stay exactly pinned to the LGPL build in pixi.toml. "
         "When changing this version, keep pixi.toml [feature.media.dependencies.ffmpeg], "
@@ -366,7 +366,7 @@ def test_media_policy_matches_root_and_distributable_locks() -> None:
         "and refresh pixi.lock."
     )
     assert "opencv_python-" not in root_lock
-    assert "av-17.0.0-cp" not in root_lock
+    assert not re.search(r"/av-[^/\s]+\.whl", root_lock)
 
     assert "conda-forge/linux-64/ffmpeg-" not in distributable_lock
     assert "conda-forge/linux-aarch64/ffmpeg-" not in distributable_lock

@@ -68,7 +68,7 @@ def write_mp4(  # noqa: PLR0913 -- one stream's output and encoding settings.
     sink: BinaryIO,
     *,
     fps: Fraction,
-    encoder: str = "libopenh264",
+    encoder: str = "h264",
     bitrate_bps: int = 8_000_000,
     gop_size: int = 30,
 ) -> int:
