@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Curator Next video task annotation: describe tasks and record defects in clips.
+
+This package defines the defect questions and their answer schema.
+"""

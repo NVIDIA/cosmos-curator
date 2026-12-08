@@ -25,16 +25,10 @@ from collections.abc import Mapping
 from typing import Annotated, Any, Final, Literal
 
 import pyarrow as pa
-from pydantic import Field, StringConstraints, field_validator
+from pydantic import Field, field_validator
 
 from cosmos_curator.next.core.config import ConfigSection
-
-# Question ids and choice options become Arrow struct field names, so a filter
-# such as ``decision_scenes.weather.probabilities.rain > 0.8`` needs no quoting
-# unless a name is also an SQL keyword, such as ``order``.
-IDENTIFIER_PATTERN: Final = r"^[a-z][a-z0-9_]*$"
-Identifier = Annotated[str, StringConstraints(pattern=IDENTIFIER_PATTERN, max_length=64)]
-Text = Annotated[str, StringConstraints(min_length=1, max_length=4_096)]
+from cosmos_curator.next.core.types import Identifier, Text
 
 # The System One protocol's limits, which d3's read strategy shares; other vLLM read
 # strategies allow fewer choice options.

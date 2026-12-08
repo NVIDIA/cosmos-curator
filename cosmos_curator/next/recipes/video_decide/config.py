@@ -10,8 +10,9 @@ from typing import Annotated, Literal, Self
 from pydantic import AfterValidator, Field, StringConstraints, field_validator, model_validator
 
 from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
+from cosmos_curator.next.core.types import IDENTIFIER_PATTERN
 from cosmos_curator.next.enrichment.config import EnrichmentExecutionConfig
-from cosmos_curator.next.inference.decision_questions import IDENTIFIER_PATTERN, QuestionSet
+from cosmos_curator.next.inference.decision_questions import QuestionSet
 from cosmos_curator.next.recipes.video_caption.config import ModelVariant as CaptionVariant
 from cosmos_curator.next.utils.uris import join_location, normalize_location
 
