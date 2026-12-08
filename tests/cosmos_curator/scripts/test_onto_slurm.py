@@ -759,6 +759,7 @@ class TestMain:
         monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.hostname", lambda: test_hostname)
         monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.SlurmEnv.from_env", lambda: mock_slurm_env)
         monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.RayConfig.from_env", lambda: mock_ray_config)
+        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.ensure_ray_start_auth", lambda **_kwargs: None)
         monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.run_subprocess_async", mock_run_subprocess_async)
         monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.display_nvidia_smi", mock_display_nvidia_smi)
         monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.start_ray", mock_start_ray)
@@ -785,3 +786,43 @@ class TestMain:
                     mock_ray_config, mock_slurm_env.head_node, stop_retries_after=mock_slurm_env.stop_retries_after
                 )
                 mock_sleep.assert_not_called()
+
+    @pytest.mark.parametrize(("num_nodes", "expected_single_node"), [(1, True), (2, False)])
+    def test_main_configures_ray_auth_and_cleans_up_temp_token(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        num_nodes: int,
+        *,
+        expected_single_node: bool,
+    ) -> None:
+        """onto_slurm delegates auth setup with single_node=(num_nodes == 1) and cleans up generated tokens."""
+        token_file = tmp_path / "temp-token"
+        token_file.write_text("tok", encoding="utf-8")
+        seen_single_node: list[bool] = []
+
+        def fake_ensure_auth(*, single_node: bool) -> Path | None:
+            seen_single_node.append(single_node)
+            return token_file if single_node else None
+
+        mock_slurm_env = MagicMock(
+            num_nodes=num_nodes,
+            head_node="head-node",
+            nodename="worker-node",
+            stop_retries_after=2,
+            procid=1,
+        )
+        mock_slurm_env.is_head_node.return_value = False
+        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.hostname", lambda: "worker-node")
+        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.SlurmEnv.from_env", lambda: mock_slurm_env)
+        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.RayConfig.from_env", MagicMock)
+        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.ensure_ray_start_auth", fake_ensure_auth)
+        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.display_nvidia_smi", MagicMock())
+        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.start_ray", MagicMock())
+
+        with patch("logging.basicConfig"), patch("cosmos_curator.scripts.onto_slurm.logger"):
+            main()
+
+        assert seen_single_node == [expected_single_node]
+        if expected_single_node:
+            assert not token_file.exists()

@@ -138,9 +138,13 @@ if [ "{{enable_metrics_scraping}}" == "yes" ]; then
     --port "${XENNA_RAY_METRICS_PORT:-9002}"
 fi
 
+_SLURM_RAY_AUTH_TOKEN_HOST_FILE=""
 cleanup_on_exit() {
   local exit_status=$?
   echo "Cleaning up any mess ..."
+  if [ -n "${_SLURM_RAY_AUTH_TOKEN_HOST_FILE:-}" ]; then
+    rm -f "$_SLURM_RAY_AUTH_TOKEN_HOST_FILE"
+  fi
   if [ "{{enable_metrics_scraping}}" == "yes" ]; then
     rm -f $_SLURM_JOB_NODELIST_FILE
     rm -f "{{prometheus_service_discovery_path}}/prometheus_service_discovery_${SLURM_JOB_ID}.json"
@@ -153,6 +157,22 @@ cleanup_on_exit() {
 trap cleanup_on_exit EXIT
 trap 'exit 143' SIGTERM
 trap 'exit 130' SIGINT
+
+if [ -z "${RAY_AUTH_MODE:-}" ] && [ -z "${RAY_AUTH_TOKEN:-}" ] && [ -z "${RAY_AUTH_TOKEN_PATH:-}" ]; then
+  mkdir -p "{{job_artifact_path}}/tmp"
+  _SLURM_RAY_AUTH_TOKEN_HOST_FILE="{{job_artifact_path}}/tmp/ray_auth_token_${SLURM_JOB_ID:-$$}"
+  ( umask 077 && od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$_SLURM_RAY_AUTH_TOKEN_HOST_FILE" )
+  if [ $? -ne 0 ] || [ ! -s "$_SLURM_RAY_AUTH_TOKEN_HOST_FILE" ]; then
+    echo "Failed to generate Ray auth token at ${_SLURM_RAY_AUTH_TOKEN_HOST_FILE}." >&2
+    exit 1
+  fi
+  export RAY_AUTH_MODE="token"
+  export RAY_AUTH_TOKEN_PATH="/remote_files/tmp/ray_auth_token_${SLURM_JOB_ID:-$$}"
+fi
+if [ "{{enable_metrics_scraping}}" == "yes" ] && [ -z "${RAY_AUTH_SKIP_METRICS:-}" ]; then
+  # External Slurm Prometheus service discovery scrapes port 9002 without per-job bearer tokens.
+  export RAY_AUTH_SKIP_METRICS="1"
+fi
 
 {% if prepare_node_local_mounts and node_local_mount_sources %}
 echo "Preparing node-local mount source paths..."

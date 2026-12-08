@@ -446,6 +446,11 @@ secret configuration.
 
 [Prometheus](https://prometheus.io/)-compatible metrics are exported at port `localhost:9002/metrics`.
 
+With Ray token authentication on (the default), this endpoint returns `401` unless the request carries the cluster
+token as `Authorization: Bearer <token>`. Ray reads the token from `RAY_AUTH_TOKEN`, the file named by
+`RAY_AUTH_TOKEN_PATH`, or `~/.ray/auth_token`. To serve metrics without a token while the rest of Ray stays
+authenticated, set `RAY_AUTH_SKIP_METRICS=1` before Ray starts.
+
 A list of useful [PromQL](https://prometheus.io/docs/prometheus/latest/querying/basics/) queries for performance debugging are summarized below:
 
 ```bash
@@ -570,6 +575,8 @@ Do note that current version of the Helm chart will need some tweaks to work on 
 ### Slurm Environment
 
 On Slurm, there is an option `--prometheus-service-discovery-path` to the `cosmos-curator slurm submit` command.
+With it, the job sets `RAY_AUTH_SKIP_METRICS=1` (unless you set that variable yourself), so the cluster's Prometheus
+can scrape the nodes without the per-job Ray token.
 
 If you provide a valid path, which needs to be accessible from the compute nodes,
 a service-discovery file named `prometheus_service_discovery_{slurm_job_id}.json` will be created under that path.

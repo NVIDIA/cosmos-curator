@@ -46,6 +46,12 @@ spec:
       path: {{ .Values.metrics.path }}
       interval: {{ .Values.metrics.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.metrics.serviceMonitor.scrapeTimeout }}
+      {{- if .Values.rayAuth.enabled }}
+      authorization:
+        credentials:
+          name: ray-auth-token
+          key: token
+      {{- end }}
       {{- if .Values.metrics.serviceMonitor.relabelings }}
       relabelings:
         {{- toYaml .Values.metrics.serviceMonitor.relabelings | nindent 8 }}

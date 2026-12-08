@@ -207,3 +207,186 @@ def test_rayauth_enabled_by_default_renders_secret_and_statefulset(tmp_path: Pat
     assert "StatefulSet" in kinds, "StatefulSet must still render with rayAuth enabled"
     secrets = [d for d in docs if d.get("kind") == "Secret" and d.get("metadata", {}).get("name") == "ray-auth-token"]
     assert secrets, "Secret must be named ray-auth-token"
+    configmaps = [
+        d for d in docs if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "curator-config"
+    ]
+    assert len(configmaps) == 1
+    assert configmaps[0]["data"]["RAY_AUTH_MODE"] == "token"  # type: ignore[index]
+
+
+def test_rayauth_disabled_sets_ray_auth_mode_disabled_and_skips_metrics_auth(tmp_path: Path) -> None:
+    """rayAuth.enabled=false sets RAY_AUTH_MODE=disabled (required by Ray 2.61+) and omits metrics auth."""
+    vf = tmp_path / "v.yaml"
+    vf.write_text(
+        """
+rayAuth:
+  enabled: false
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+""".lstrip()
+    )
+    docs = _render(vf)
+    secrets = [d for d in docs if d.get("kind") == "Secret" and d.get("metadata", {}).get("name") == "ray-auth-token"]
+    assert not secrets
+    configmap = next(
+        d for d in docs if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "curator-config"
+    )
+    assert configmap["data"]["RAY_AUTH_MODE"] == "disabled"  # type: ignore[index]
+
+    otel_cm = next(
+        d for d in docs if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "otel-collector-config"
+    )
+    relay = _yaml().safe_load(otel_cm["data"]["relay"])  # type: ignore[index]
+    scrape_job = relay["receivers"]["prometheus"]["config"]["scrape_configs"][0]
+    assert "authorization" not in scrape_job
+
+    service_monitor = next(d for d in docs if d.get("kind") == "ServiceMonitor")
+    assert "authorization" not in service_monitor["spec"]["endpoints"][0]  # type: ignore[index]
+
+
+def test_rayauth_enabled_wires_bearer_auth_into_metrics_collector_and_servicemonitor(tmp_path: Path) -> None:
+    """rayAuth.enabled=true mounts ray-auth-token into the collector and authenticates Prometheus scrapes."""
+    vf = tmp_path / "v.yaml"
+    vf.write_text(
+        """
+rayAuth:
+  enabled: true
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+""".lstrip()
+    )
+    docs = _render(vf)
+    otel_cm = next(
+        d for d in docs if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "otel-collector-config"
+    )
+    relay = _yaml().safe_load(otel_cm["data"]["relay"])  # type: ignore[index]
+    scrape_job = relay["receivers"]["prometheus"]["config"]["scrape_configs"][0]
+    assert scrape_job["authorization"] == {"credentials_file": "/ray-auth/token"}
+
+    collector_deploy = next(
+        d
+        for d in docs
+        if d.get("kind") == "Deployment" and "opentelemetry-collector" in str(d.get("metadata", {}).get("name", ""))
+    )
+    pod_spec = collector_deploy["spec"]["template"]["spec"]  # type: ignore[index]
+    assert any(
+        vol.get("name") == "ray-auth-token"
+        and vol.get("secret", {}).get("secretName") == "ray-auth-token"
+        and vol.get("secret", {}).get("optional") is True
+        for vol in pod_spec["volumes"]
+    )
+    container = pod_spec["containers"][0]
+    assert any(
+        mount.get("name") == "ray-auth-token"
+        and mount.get("mountPath") == "/ray-auth"
+        and mount.get("readOnly") is True
+        for mount in container["volumeMounts"]
+    )
+
+    service_monitor = next(d for d in docs if d.get("kind") == "ServiceMonitor")
+    assert service_monitor["spec"]["endpoints"][0]["authorization"] == {  # type: ignore[index]
+        "credentials": {"name": "ray-auth-token", "key": "token"}
+    }
+
+
+@pytest.mark.parametrize(
+    ("auth_field", "auth_yaml"),
+    [
+        ("basic_auth", "basic_auth:\n          username: scrape-user\n          password: secret"),
+        (
+            "oauth2",
+            "oauth2:\n          client_id: id\n          client_secret: secret\n          token_url: https://auth.example/token",
+        ),
+    ],
+)
+def test_rayauth_skips_collector_authorization_when_scrape_job_already_defines_auth(
+    tmp_path: Path, auth_field: str, auth_yaml: str
+) -> None:
+    """Collector template must not inject authorization alongside incompatible Prometheus auth fields."""
+    vf = tmp_path / "v.yaml"
+    vf.write_text(
+        f"""
+rayAuth:
+  enabled: true
+metrics:
+  enabled: true
+  prometheus:
+    scrapeConfigs:
+      - job_name: "ray-service-metrics"
+        {auth_yaml}
+""".lstrip()
+    )
+    docs = _render(vf, ["templates/otel-collector-config.yaml"])
+    otel_cm = next(
+        d for d in docs if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "otel-collector-config"
+    )
+    relay = _yaml().safe_load(otel_cm["data"]["relay"])  # type: ignore[index]
+    scrape_job = relay["receivers"]["prometheus"]["config"]["scrape_configs"][0]
+    assert auth_field in scrape_job
+    assert "authorization" not in scrape_job
+
+
+def test_rayauth_only_injects_token_into_ray_scrape_job_not_unrelated_first_job(tmp_path: Path) -> None:
+    """An unrelated first scrape job must not receive the Ray token, while a later Ray job must."""
+    vf = tmp_path / "v.yaml"
+    vf.write_text(
+        """
+rayAuth:
+  enabled: true
+metrics:
+  enabled: true
+  prometheus:
+    scrapeConfigs:
+      - job_name: "external-exporter"
+        static_configs:
+          - targets: ["external.example:9100"]
+      - job_name: "k8s-discovered-exporter"
+        kubernetes_sd_configs:
+          - role: pod
+      - job_name: "ray-service-metrics"
+""".lstrip()
+    )
+    docs = _render(vf, ["templates/otel-collector-config.yaml"])
+    otel_cm = next(
+        d for d in docs if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "otel-collector-config"
+    )
+    relay = _yaml().safe_load(otel_cm["data"]["relay"])  # type: ignore[index]
+    scrape_jobs = {job["job_name"]: job for job in relay["receivers"]["prometheus"]["config"]["scrape_configs"]}
+
+    assert "authorization" not in scrape_jobs["external-exporter"]
+    assert scrape_jobs["external-exporter"]["static_configs"] == [{"targets": ["external.example:9100"]}]
+    assert "authorization" not in scrape_jobs["k8s-discovered-exporter"]
+    assert "static_configs" not in scrape_jobs["k8s-discovered-exporter"]
+    assert scrape_jobs["ray-service-metrics"]["authorization"] == {"credentials_file": "/ray-auth/token"}
+    assert "static_configs" in scrape_jobs["ray-service-metrics"]
+
+
+def test_rayauth_does_not_inject_token_into_non_ray_fallback_job(tmp_path: Path) -> None:
+    """Only jobs explicitly named ray-service-metrics receive automatic Ray token injection."""
+    vf = tmp_path / "v.yaml"
+    vf.write_text(
+        """
+rayAuth:
+  enabled: true
+metrics:
+  enabled: true
+  prometheus:
+    scrapeConfigs:
+      - job_name: "blackbox"
+        relabel_configs:
+          - target_label: __address__
+            replacement: external.example:9115
+""".lstrip()
+    )
+    docs = _render(vf, ["templates/otel-collector-config.yaml"])
+    otel_cm = next(
+        d for d in docs if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "otel-collector-config"
+    )
+    relay = _yaml().safe_load(otel_cm["data"]["relay"])  # type: ignore[index]
+    scrape_job = relay["receivers"]["prometheus"]["config"]["scrape_configs"][0]
+    assert scrape_job["job_name"] == "blackbox"
+    assert "authorization" not in scrape_job

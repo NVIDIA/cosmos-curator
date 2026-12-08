@@ -80,6 +80,7 @@ from prometheus_client.parser import text_string_to_metric_families
 
 from cosmos_curator.core.utils.environment import OTLP_METRICS_PUSH_INTERVAL_ENV_VAR, env_int
 from cosmos_curator.core.utils.infra.otlp_http import OtlpHttpSession
+from cosmos_curator.core.utils.infra.ray_auth import ray_auth_headers
 from cosmos_curator.core.utils.infra.run_attributes import (
     collect_run_attributes,
     otlp_run_attributes_enabled,
@@ -1151,8 +1152,11 @@ class MetricsPushBackend:
 
     def _scrape_node(self, url: str) -> str:
         """HTTP GET *url* and return the body, or empty string on failure."""
+        # Ray's Prometheus metrics exporter is HTTP-only and requires the cluster Bearer
+        # token on every node when token auth is enabled (unless RAY_AUTH_SKIP_METRICS is set).
+        headers = ray_auth_headers()
         try:
-            response = requests.get(url, timeout=self._config.scrape_timeout_seconds)
+            response = requests.get(url, timeout=self._config.scrape_timeout_seconds, headers=headers)
         except requests.RequestException as exc:
             logger.debug(f"[otel-metrics] Scrape failed for {url}: {exc}")
             return ""

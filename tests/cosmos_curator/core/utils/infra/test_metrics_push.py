@@ -27,6 +27,7 @@ import re
 import threading
 import time
 from collections.abc import Generator
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -974,3 +975,33 @@ class TestOtlpPushScope:
         (config,) = captured
         assert config.interval_seconds == expected_interval
         assert config.drop_regex == "custom_.*"
+
+
+def test_scrape_node_forwards_ray_auth_bearer_header(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ray 2.61+ guards /metrics with token auth; _scrape_node must send the Bearer token when active."""
+    token_file = tmp_path / "ray-token"
+    token_file.write_text("scrape-secret\n", encoding="utf-8")
+    monkeypatch.delenv("RAY_AUTH_MODE", raising=False)
+    monkeypatch.setenv("RAY_AUTH_TOKEN_PATH", str(token_file))
+    monkeypatch.delenv("RAY_AUTH_TOKEN", raising=False)
+
+    response = MagicMock(ok=True, text="# TYPE demo gauge\ndemo 1\n", status_code=200)
+    mock_get = MagicMock(return_value=response)
+    monkeypatch.setattr(_mp_module.requests, "get", mock_get)
+
+    backend = MetricsPushBackend(MetricsPushConfig(enabled=True, otlp_endpoint="http://localhost:4318"))
+    assert backend._scrape_node("http://127.0.0.1:9002/metrics") == response.text
+    mock_get.assert_called_once_with(
+        "http://127.0.0.1:9002/metrics",
+        timeout=backend._config.scrape_timeout_seconds,
+        headers={"Authorization": "Bearer scrape-secret"},
+    )
+
+    mock_get.reset_mock()
+    monkeypatch.setenv("RAY_AUTH_MODE", "disabled")
+    assert backend._scrape_node("http://127.0.0.1:9002/metrics") == response.text
+    mock_get.assert_called_once_with(
+        "http://127.0.0.1:9002/metrics",
+        timeout=backend._config.scrape_timeout_seconds,
+        headers={},
+    )

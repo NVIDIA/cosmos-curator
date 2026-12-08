@@ -396,3 +396,52 @@ def test_exclude_nodes_and_mount_check_ordering_apply_to_head_and_workers(tmp_pa
         script_path = tmp_path / name
         script_path.write_text(script, encoding="utf-8")
         subprocess.run(["bash", "-n", str(script_path)], check=True)  # noqa: S603,S607
+
+
+def test_managed_ray_scripts_wire_per_run_auth_token_by_default() -> None:
+    """Head and worker scripts both enable Ray token auth pointing at the mounted run-state token file."""
+    config = make_config()
+    run_id = "cc-ray-deadbeef"
+    runtime_paths = resolve_runtime_paths(
+        config,
+        home=Path("/remote/home"),
+        run_id=run_id,
+        state_dir="~/slurm-ray",
+        host_path_exists=lambda _path: True,
+        forwarded_environment_keys=[],
+    )
+    head_script = render_head_script(
+        config, run_id=run_id, runtime_paths=runtime_paths, command=["python", "-m", "pipeline"]
+    )
+    worker_script = render_worker_script(config, run_id=run_id, runtime_paths=runtime_paths, allocations=1)
+
+    for script in (head_script, worker_script):
+        assert "export RAY_AUTH_MODE=token" in script
+        assert "export RAY_AUTH_TOKEN_PATH=/run/cosmos-curator/slurm-ray/ray-auth-token" in script
+        container_env = script.split("--container-env", maxsplit=1)[1]
+        assert "RAY_AUTH_MODE" in container_env
+        assert "RAY_AUTH_TOKEN_PATH" in container_env
+
+
+@pytest.mark.parametrize("override_key", ["RAY_AUTH_MODE", "RAY_AUTH_TOKEN", "RAY_AUTH_TOKEN_PATH"])
+def test_managed_ray_scripts_respect_explicit_ray_auth_overrides(override_key: str) -> None:
+    """Caller-forwarded RAY_AUTH_* variables are not overwritten by managed Ray's default token wiring."""
+    config = make_config()
+    run_id = "cc-ray-deadbeef"
+    runtime_paths = resolve_runtime_paths(
+        config,
+        home=Path("/remote/home"),
+        run_id=run_id,
+        state_dir="~/slurm-ray",
+        host_path_exists=lambda _path: True,
+        forwarded_environment_keys=[override_key],
+    )
+    head_script = render_head_script(
+        config, run_id=run_id, runtime_paths=runtime_paths, command=["python", "-m", "pipeline"]
+    )
+    worker_script = render_worker_script(config, run_id=run_id, runtime_paths=runtime_paths, allocations=1)
+
+    for script in (head_script, worker_script):
+        assert "export RAY_AUTH_MODE=token" not in script
+        assert "export RAY_AUTH_TOKEN_PATH=/run/cosmos-curator/slurm-ray/ray-auth-token" not in script
+        assert override_key in script.split("--container-env", maxsplit=1)[1]

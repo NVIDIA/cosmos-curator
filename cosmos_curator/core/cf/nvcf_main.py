@@ -65,6 +65,7 @@ from cosmos_curator.core.utils.environment import (
     env_float,
     env_int,
 )
+from cosmos_curator.core.utils.infra.ray_auth import ray_auth_headers
 from cosmos_curator.core.utils.infra.run_attributes import ENV_OTLP_RUN_ATTRIBUTES_VALUES
 from cosmos_curator.core.utils.infra.tracing import ENV_PROFILE_TRACING
 from cosmos_curator.core.utils.misc.file_lock import file_lock
@@ -95,22 +96,8 @@ _RAY_JOB_ENTRYPOINT_FAILURE_MESSAGE = "Ray job entrypoint failed"
 
 
 def _ray_dashboard_headers() -> dict[str, str]:
-    """Build the Authorization header for Ray dashboard API calls when token auth is enabled.
-
-    Plain requests calls do not pick up RAY_AUTH_TOKEN_PATH (only Ray's own CLI/SDK
-    do). Mirrors Ray's lookup precedence: the RAY_AUTH_TOKEN_PATH file first, then
-    the RAY_AUTH_TOKEN env var. Returns an empty dict when no token is configured.
-    """
-    token = ""
-    token_path = os.getenv("RAY_AUTH_TOKEN_PATH", "")
-    if token_path:
-        try:
-            token = pathlib.Path(token_path).read_text(encoding="utf-8").strip()
-        except OSError:
-            logger.warning(f"RAY_AUTH_TOKEN_PATH is set but unreadable: {token_path}")
-    if not token:
-        token = os.getenv("RAY_AUTH_TOKEN", "")
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    """Build the Authorization header for Ray HTTP API calls when token auth is enabled."""
+    return ray_auth_headers()
 
 
 # This is evaluated at startup and used to decide if the logs/progress can be sent
@@ -1308,7 +1295,7 @@ def get_pipeline_progress() -> float:
     progress = 0.0
     tout: int = 600
     http_ok: int = 200
-    response = requests.get(f"http://localhost:{_METRICS_PORT}/metrics", timeout=tout)
+    response = requests.get(f"http://localhost:{_METRICS_PORT}/metrics", timeout=tout, headers=_ray_dashboard_headers())
     if response.status_code == http_ok:
         for item in text_string_to_metric_families(response.text):
             if item.name == "ray_pipeline_progress":

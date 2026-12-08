@@ -10,6 +10,8 @@ data:
   RAY_enable_open_telemetry: {{ .Values.rayMetrics.enableOpenTelemetry | quote }}
   {{- if .Values.rayAuth.enabled }}
   RAY_AUTH_MODE: "token"
+  {{- else }}
+  RAY_AUTH_MODE: "disabled"
   {{- end }}
   RAY_GCS_SERVER_PORT: {{ .Values.rayPorts.gcsServerPort | quote }}
   RAY_DASHBOARD_PORT: {{ .Values.rayPorts.dashboardPort | quote }}

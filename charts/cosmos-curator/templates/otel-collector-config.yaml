@@ -34,10 +34,26 @@ data:
         config:
           scrape_configs:
             {{- $jobs := deepCopy (default (list) .Values.metrics.prometheus.scrapeConfigs) }}
-            {{- if gt (len $jobs) 0 }}
-            {{- $first := index $jobs 0 }}
-            {{- if not (hasKey $first "static_configs") }}
-            {{- $_ := set $first "static_configs" (list (dict "targets" $targets)) }}
+            {{- $hasNamedRayJob := false }}
+            {{- range $jobs }}
+            {{- if eq (.job_name | default "") "ray-service-metrics" }}
+            {{- $hasNamedRayJob = true }}
+            {{- end }}
+            {{- end }}
+            {{- range $idx, $job := $jobs }}
+            {{- $isRayJob := eq ($job.job_name | default "") "ray-service-metrics" }}
+            {{- $hasExplicitDiscovery := false }}
+            {{- range $k, $_ := $job }}
+            {{- if or (eq $k "static_configs") (hasSuffix "_sd_configs" $k) }}
+            {{- $hasExplicitDiscovery = true }}
+            {{- end }}
+            {{- end }}
+            {{- $injectRayTargets := and (not $hasExplicitDiscovery) (or $isRayJob (and (not $hasNamedRayJob) (eq $idx 0))) }}
+            {{- if $injectRayTargets }}
+            {{- $_ := set $job "static_configs" (list (dict "targets" $targets)) }}
+            {{- end }}
+            {{- if and $.Values.rayAuth.enabled $isRayJob (not (hasKey $job "authorization")) (not (hasKey $job "basic_auth")) (not (hasKey $job "oauth2")) (not (hasKey $job "bearer_token")) (not (hasKey $job "bearer_token_file")) }}
+            {{- $_ := set $job "authorization" (dict "credentials_file" "/ray-auth/token") }}
             {{- end }}
             {{- end }}
             {{- toYaml $jobs | nindent 12 }}

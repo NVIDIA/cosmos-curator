@@ -75,6 +75,8 @@ _SBATCH_DYNAMIC_CONTAINER_ENV_KEYS = (
     "HEAD_NODE_PORT",
     "PRIMARY_NODE_HOSTNAME",
     "PRIMARY_NODE_PORT",
+    "RAY_AUTH_MODE",
+    "RAY_AUTH_TOKEN_PATH",
     "RAY_STOP_RETRIES_AFTER",
     "SLURM_JOB_ID",
     "SLURM_JOBID",
@@ -343,8 +345,11 @@ def _render_sbatch_script(spec: SlurmJobSpec) -> str:
     sbatch_template = template_dir / _SBATCH_TEMPLATE_PATH
 
     env_vars = _environment_entries_to_map(spec.container.environment or [])
+    metrics_env_keys = ("RAY_AUTH_SKIP_METRICS",) if spec.prometheus_service_discovery_path is not None else ()
     container_env_keys = list(
-        dict.fromkeys([*env_vars, *spec.extra_container_env_keys, *_SBATCH_DYNAMIC_CONTAINER_ENV_KEYS])
+        dict.fromkeys(
+            [*env_vars, *spec.extra_container_env_keys, *_SBATCH_DYNAMIC_CONTAINER_ENV_KEYS, *metrics_env_keys]
+        )
     )
 
     return jinja2.Template(sbatch_template.read_text()).render(

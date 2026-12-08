@@ -32,9 +32,9 @@ helm repo update
 ```
 
 ### Set Chart Version
-The latest version is `2.5.0`. Set this as an environment variable:
+The latest version is `2.5.2`. Set this as an environment variable:
 ```bash
-export CHART_VERSION=2.5.0
+export CHART_VERSION=2.5.2
 ```
 
 ## Deployment
@@ -352,6 +352,8 @@ metrics:
       prometheus: kube-prometheus
     interval: 30s
 ```
+
+When `rayAuth.enabled: true` (the default), the `ServiceMonitor` authenticates scrapes using the `ray-auth-token` Secret (`key: token`). If `metrics.serviceMonitor.namespace` is set to a namespace other than the release namespace, Prometheus Operator reads that Secret from `metrics.serviceMonitor.namespace`: pin `rayAuth.token` explicitly so the token stays stable across renders, and copy the `ray-auth-token` Secret into `metrics.serviceMonitor.namespace` with the same `token` value.
 
 
 #### Common metric filtering

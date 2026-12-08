@@ -63,6 +63,7 @@ import attrs
 import tenacity
 
 from cosmos_curator.core.utils import environment
+from cosmos_curator.core.utils.infra.ray_auth import ensure_ray_start_auth
 from cosmos_curator.core.utils.misc.json_logging import configure_stdlib_logging
 
 logger = logging.getLogger(__name__)
@@ -481,29 +482,34 @@ def main() -> None:
 
     logger.info("slurm_env: %s", slurm_env)
 
-    if slurm_env.is_head_node():
-        if slurm_env.procid == 0:
-            start_ray(ray_config, stop_retries_after=slurm_env.stop_retries_after)
-            wait_for_workers(slurm_env.num_nodes)
+    generated_token_path = ensure_ray_start_auth(single_node=slurm_env.num_nodes == 1)
+    try:
+        if slurm_env.is_head_node():
+            if slurm_env.procid == 0:
+                start_ray(ray_config, stop_retries_after=slurm_env.stop_retries_after)
+                wait_for_workers(slurm_env.num_nodes)
 
-            # Run the user supplied command with pixi
-            cmd = sys.argv[1:]
-            logger.info("Running: %s", " ".join(cmd))
-            asyncio.run(run_subprocess_async(cmd))
+                # Run the user supplied command with pixi
+                cmd = sys.argv[1:]
+                logger.info("Running: %s", " ".join(cmd))
+                asyncio.run(run_subprocess_async(cmd))
 
-            # It's not clear why this is needed. If we get to this point, ray is stopping on its own.
-            logger.info("Stopping Ray")
-            asyncio.run(run_subprocess_async(["ray", "stop"]))
-            logger.info("Sleeping for 30 seconds")
-            time.sleep(30)
+                # It's not clear why this is needed. If we get to this point, ray is stopping on its own.
+                logger.info("Stopping Ray")
+                asyncio.run(run_subprocess_async(["ray", "stop"]))
+                logger.info("Sleeping for 30 seconds")
+                time.sleep(30)
+            else:
+                # This is a sanity check to ensure that only one task is scheduled on each node.
+                # It's possible to run multiple tasks per node with slurm. This is not expected
+                # to work correctly with Ray.
+                msg = "Multiple slurm tasks per node detected. This is not supported."
+                raise RuntimeError(msg)
         else:
-            # This is a sanity check to ensure that only one task is scheduled on each node.
-            # It's possible to run multiple tasks per node with slurm. This is not expected
-            # to work correctly with Ray.
-            msg = "Multiple slurm tasks per node detected. This is not supported."
-            raise RuntimeError(msg)
-    else:
-        start_ray(ray_config, slurm_env.head_node, stop_retries_after=slurm_env.stop_retries_after)
+            start_ray(ray_config, slurm_env.head_node, stop_retries_after=slurm_env.stop_retries_after)
+    finally:
+        if generated_token_path is not None:
+            generated_token_path.unlink(missing_ok=True)
 
     logger.info("Done")
 

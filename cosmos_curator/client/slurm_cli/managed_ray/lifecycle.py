@@ -17,6 +17,7 @@
 This module owns the commands that change a run; the read-only view lives in :mod:`.status`.
 """
 
+import secrets
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ from cosmos_curator.client.slurm_cli.managed_ray.onnode.slurm_ray_state import (
     LOG_DIR_NAME,
     MANIFEST_FILENAME,
     MANIFEST_SCHEMA_VERSION,
+    RAY_AUTH_TOKEN_FILENAME,
     TERMINAL_RUN_STATES,
     WORKER_SCRIPT_FILENAME,
     JsonObject,
@@ -69,6 +71,7 @@ from cosmos_curator.client.slurm_cli.managed_ray.render import (
     render_worker_script,
     resolve_runtime_paths,
     run_dir,
+    uses_managed_ray_auth_token,
 )
 from cosmos_curator.client.slurm_cli.managed_ray.scheduler import (
     SlurmJobState,
@@ -325,6 +328,11 @@ def _create_run_directory(  # noqa: PLR0913
         connection,
         [
             (render_environment_file(forwarded_environment), directory / ENVIRONMENT_FILENAME, 0o600),
+            *(
+                [(secrets.token_hex(32), directory / RAY_AUTH_TOKEN_FILENAME, 0o600)]
+                if uses_managed_ray_auth_token(forwarded_environment)
+                else []
+            ),
             *(
                 [(render_host_cleanup_script(runtime_paths), directory / HOST_CLEANUP_FILENAME, 0o700)]
                 if runtime_paths.get("host_cleanup_script")

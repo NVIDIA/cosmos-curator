@@ -39,7 +39,7 @@ cosmos-curator nvcf config set
 
 ### Build & Upload Helm Chart
 
-Follow the instructions in this [README](../../charts/cosmos-curator/README.md).
+Set `CHART_VERSION` and publish the chart using the [Helm chart instructions](../../charts/cosmos-curator/README.md).
 
 ### Upload Container Image
 
@@ -114,7 +114,7 @@ for additional information.
 cosmos-curator nvcf function create-function \
     --name "${USER}-cosmos-curator" \
     --health-ep /api/local_raylet_healthz --health-port 52365 \
-    --helm-chart https://helm.ngc.nvidia.com/${NGC_NVCF_ORG}/charts/cosmos-curator-2.1.1.tgz \
+    --helm-chart "https://helm.ngc.nvidia.com/${NGC_NVCF_ORG}/charts/cosmos-curator-${CHART_VERSION}.tgz" \
     --data-file ~/.config/cosmos_curator/templates/function/create_curator_helm.json
 ```
 

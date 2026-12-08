@@ -16,7 +16,7 @@
 
 import os
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 from cosmos_curator.client.environment import (
@@ -42,6 +42,7 @@ from cosmos_curator.client.slurm_cli.managed_ray.onnode.slurm_ray_state import (
     ENVIRONMENT_FILENAME,
     LOG_DIR_NAME,
     MANIFEST_FILENAME,
+    RAY_AUTH_TOKEN_FILENAME,
     JsonObject,
     SlurmRayRuntimePaths,
 )
@@ -67,8 +68,15 @@ from cosmos_curator.client.slurm_cli.slurm_common import (
 _CONTAINER_RUN_STATE_DIR = "/run/cosmos-curator/slurm-ray"
 _CONTAINER_MANIFEST = f"{_CONTAINER_RUN_STATE_DIR}/{MANIFEST_FILENAME}"
 _CONTAINER_BOOTSTRAP = f"{_CONTAINER_RUN_STATE_DIR}/{BOOTSTRAP_FILENAME}"
+_CONTAINER_RAY_AUTH_TOKEN = f"{_CONTAINER_RUN_STATE_DIR}/{RAY_AUTH_TOKEN_FILENAME}"
 _CONTAINER_RUNTIME_MODULE = f"{_CONTAINER_RUN_STATE_DIR}/{RUNTIME_MODULE_FILENAME}"
+_RAY_AUTH_ENV_VARS = ("RAY_AUTH_MODE", "RAY_AUTH_TOKEN", "RAY_AUTH_TOKEN_PATH")
 HOST_CLEANUP_FILENAME = "host_cleanup.sh"
+
+
+def uses_managed_ray_auth_token(forwarded_environment_keys: Collection[str]) -> bool:
+    """Return whether managed Ray should provision a per-run auth token for this run."""
+    return not any(key in forwarded_environment_keys for key in _RAY_AUTH_ENV_VARS)
 
 
 def _configured_mount_spec(mount: SlurmRayMount, home: Path) -> MountSpec:
@@ -192,11 +200,15 @@ def run_dir(runtime_paths: SlurmRayRuntimePaths) -> Path:
     return Path(runtime_paths["run_dir"])
 
 
-def _container_environment_values(config: SlurmRayConfig) -> dict[str, str]:
-    return _base_container_environment(
+def _container_environment_values(config: SlurmRayConfig, runtime_paths: SlurmRayRuntimePaths) -> dict[str, str]:
+    values = _base_container_environment(
         conda_override_cuda=_DEFAULT_CONDA_OVERRIDE_CUDA,
         pixi_envs=config.runtime.pixi_envs,
     )
+    if uses_managed_ray_auth_token(runtime_paths["forwarded_environment_keys"]):
+        values["RAY_AUTH_MODE"] = "token"
+        values["RAY_AUTH_TOKEN_PATH"] = _CONTAINER_RAY_AUTH_TOKEN
+    return values
 
 
 def _container_environment_keys(
@@ -208,7 +220,7 @@ def _container_environment_keys(
     return list(
         dict.fromkeys(
             [
-                *_container_environment_values(config),
+                *_container_environment_values(config, runtime_paths),
                 *runtime_paths["forwarded_environment_keys"],
                 "CURATOR_RUN_ID",
                 *_SLURM_ENV_VARS_TO_FORWARD,
@@ -222,7 +234,7 @@ def _render_environment_setup(
     config: SlurmRayConfig,
     runtime_paths: SlurmRayRuntimePaths,
 ) -> list[str]:
-    values = _container_environment_values(config)
+    values = _container_environment_values(config, runtime_paths)
     lines = [
         f"unset {' '.join((*_PIXI_ACTIVATION_ENV_VARS, *_CONDA_ACTIVATION_ENV_VARS))}",
         (

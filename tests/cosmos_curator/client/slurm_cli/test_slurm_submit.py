@@ -14,6 +14,7 @@
 # limitations under the License.
 """Test the slurm module."""
 
+import os
 import pathlib
 import shutil
 import subprocess
@@ -1732,3 +1733,97 @@ def test_head_node_is_head_node(
         stop_retries_after=stop_retries_after,
     )
     assert slurm_env.is_head_node() == is_head_node
+
+
+def test_render_sbatch_script_provisions_and_cleans_up_per_job_ray_auth_token(tmp_path: pathlib.Path) -> None:
+    """Rendered sbatch.sh creates a 0600 per-job token, passes RAY_AUTH_* into srun, and cleans it up."""
+    job_dir = tmp_path / "job_artifacts"
+    job_dir.mkdir()
+    job_spec = SlurmJobSpec(
+        login_node="login_node",
+        container=ContainerSpec(
+            squashfs_path="test_path", command=[str(_START_RAY), "arg1"], mounts=[], environment=[]
+        ),
+        job_name="test_job",
+        account="test_account",
+        partition="test_partition",
+        username="test_user",
+        num_nodes=2,
+        gres=GRES,
+        exclusive=False,
+        remote_job_path=job_dir,
+        time_limit="01:00:00",
+        log_dir=tmp_path / "logs",
+    )
+
+    sbatch_script = _render_sbatch_script(job_spec)
+    container_env_line = next(line for line in sbatch_script.splitlines() if line.strip().startswith("--container-env"))
+    assert "RAY_AUTH_MODE" in container_env_line
+    assert "RAY_AUTH_TOKEN_PATH" in container_env_line
+    assert "RAY_AUTH_SKIP_METRICS" not in container_env_line
+
+    script_path = tmp_path / "sbatch.sh"
+    script_path.write_text(sbatch_script, encoding="utf-8")
+    subprocess.run(["bash", "-n", str(script_path)], check=True)  # noqa: S603,S607
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    observed = tmp_path / "observed.txt"
+    expected_host_token = job_dir / "tmp" / "ray_auth_token_4242"
+    (stub_bin / "scontrol").write_text("#!/bin/bash\nprintf 'node-0\\nnode-1\\n'\n", encoding="utf-8")
+    (stub_bin / "scontrol").chmod(0o700)
+    (stub_bin / "srun").write_text(
+        "#!/bin/bash\n"
+        f'token_host="{expected_host_token}"\n'
+        'mode=$(stat -c "%a" "$token_host")\n'
+        'token=$(cat "$token_host")\n'
+        f'printf "%s|%s|%s|%s\\n" "$RAY_AUTH_MODE" "$RAY_AUTH_TOKEN_PATH" "$mode" "${{#token}}" > "{observed}"\n',
+        encoding="utf-8",
+    )
+    (stub_bin / "srun").chmod(0o700)
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"RAY_AUTH_MODE", "RAY_AUTH_TOKEN", "RAY_AUTH_TOKEN_PATH", "RAY_AUTH_SKIP_METRICS"}
+    }
+    env.update(
+        {
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "SLURM_JOB_NODELIST": "node-[0-1]",
+            "SLURM_JOBID": "4242",
+            "SLURM_JOB_ID": "4242",
+            "SLURM_NNODES": "2",
+            "SLURM_NTASKS_PER_NODE": "1",
+        }
+    )
+    result = subprocess.run(["bash", str(script_path)], env=env, capture_output=True, text=True, check=False)  # noqa: S603,S607
+    assert result.returncode == 0, result.stderr
+    assert observed.read_text(encoding="utf-8").strip() == "token|/remote_files/tmp/ray_auth_token_4242|600|64"
+    assert not (job_dir / "tmp" / "ray_auth_token_4242").exists()
+
+
+def test_render_sbatch_script_sets_ray_auth_skip_metrics_for_prometheus_sd(tmp_path: pathlib.Path) -> None:
+    """When Prometheus service discovery is enabled, sbatch.sh forwards RAY_AUTH_SKIP_METRICS=1."""
+    job_spec = SlurmJobSpec(
+        login_node="login_node",
+        container=ContainerSpec(
+            squashfs_path="test_path", command=[str(_START_RAY), "arg1"], mounts=[], environment=[]
+        ),
+        job_name="test_job",
+        account="test_account",
+        partition="test_partition",
+        username="test_user",
+        num_nodes=1,
+        gres=GRES,
+        exclusive=False,
+        remote_job_path=tmp_path / "job_artifacts",
+        time_limit="01:00:00",
+        log_dir=tmp_path / "logs",
+        prometheus_service_discovery_path=tmp_path / "prom_sd",
+    )
+
+    sbatch_script = _render_sbatch_script(job_spec)
+    container_env_line = next(line for line in sbatch_script.splitlines() if line.strip().startswith("--container-env"))
+    assert "RAY_AUTH_SKIP_METRICS" in container_env_line
+    assert 'export RAY_AUTH_SKIP_METRICS="1"' in sbatch_script

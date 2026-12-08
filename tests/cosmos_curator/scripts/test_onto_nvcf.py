@@ -16,6 +16,7 @@
 
 import json
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -201,3 +202,43 @@ def test_configure_json_mode_installs_json_formatter(monkeypatch: pytest.MonkeyP
         assert any(isinstance(f, StructuredJsonFormatter) for f in formatters)
     finally:
         _restore_root(state)
+
+
+@pytest.mark.parametrize(
+    ("helm_arg", "expected_single_node"),
+    [("False", True), ("True", False)],
+)
+def test_onto_nvcf_main_configures_ray_auth_and_cleans_up_temp_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    helm_arg: str,
+    *,
+    expected_single_node: bool,
+) -> None:
+    """onto_nvcf provisions a token for single-node runs, disables otherwise, and unlinks any temp file."""
+    token_file = tmp_path / "temp-token"
+    token_file.write_text("tok", encoding="utf-8")
+    seen_single_node: list[bool] = []
+
+    def fake_ensure_auth(*, single_node: bool) -> Path | None:
+        seen_single_node.append(single_node)
+        return token_file if single_node else None
+
+    monkeypatch.setattr("sys.argv", ["onto_nvcf.py", "--helm", helm_arg])
+    monkeypatch.setattr(onto_nvcf, "check_required_vars", lambda: None)
+    monkeypatch.setattr(onto_nvcf, "display_nvidia_smi", lambda: None)
+    monkeypatch.setattr(onto_nvcf, "ensure_ray_start_auth", fake_ensure_auth)
+    monkeypatch.setattr(onto_nvcf, "startup", lambda _replica, _head_pod: {"ray": None})
+
+    def stop_immediately(_processes: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(onto_nvcf, "monitor_processes", stop_immediately)
+
+    with pytest.raises(SystemExit) as exc_info:
+        onto_nvcf.main()
+
+    assert exc_info.value.code == 0
+    assert seen_single_node == [expected_single_node]
+    if expected_single_node:
+        assert not token_file.exists()

@@ -378,6 +378,7 @@ cannot meet it fails immediately and by name. Later lifecycle commands assume th
 interchangeable and do not repeat the check. This is the one site property the launcher validates ahead of time,
 because it is the one it can check without guessing at site policy.
 
-The launcher targets a trusted private Slurm network. It does not configure Ray authentication or TLS, and it does not
-expose the Ray dashboard. Sites with mutually untrusted users sharing the compute network are outside the initial
-security boundary.
+The launcher targets a trusted private Slurm network. It gives each run its own Ray auth token, a `0600` file in the
+private run directory, unless the caller forwards `RAY_AUTH_MODE`, `RAY_AUTH_TOKEN`, or `RAY_AUTH_TOKEN_PATH`. It does
+not configure TLS, so the token crosses the compute network in cleartext, and it does not expose the Ray dashboard.
+Sites with mutually untrusted users sharing the compute network are outside the initial security boundary.

@@ -296,6 +296,11 @@ metrics:
   extraExternalLabels: {}
 
   prometheus:
+    # Keep the Ray job named "ray-service-metrics". The chart fills in that
+    # job's Ray targets and, when rayAuth.enabled is true, the Ray token
+    # (authorization.credentials_file). If no job has that name, the first job
+    # still receives the Ray targets but not the token, so its scrapes return
+    # 401 unless it sets its own authorization.
     scrapeConfigs:
       - job_name: "ray-service-metrics"
         scrape_interval: 30s
@@ -378,7 +383,10 @@ metrics:
   # Requires prometheus-operator CRDs installed
   serviceMonitor:
     enabled: false  # Set true to enable Prometheus Operator scraping
-    # Namespace where ServiceMonitor will be created (defaults to release namespace)
+    # Namespace where ServiceMonitor will be created (defaults to release namespace).
+    # When rayAuth.enabled is true and this differs from the release namespace, pin
+    # rayAuth.token explicitly and mirror the ray-auth-token Secret (key: token) into
+    # this namespace so Prometheus Operator can resolve authorization.credentials.
     namespace: ""
     # Additional labels for ServiceMonitor (e.g., for Prometheus selector)
     labels: {}
@@ -460,11 +468,18 @@ opentelemetry-collector:
     - name: input-secrets
       secret:
         secretName: nvcf-secrets
+    - name: ray-auth-token
+      secret:
+        secretName: ray-auth-token
+        optional: true
   extraVolumeMounts:
     - name: cert-store
       mountPath: /etc/curator-remote-write/certs
     - name: otlp-cert-store
       mountPath: /etc/curator-otlp/certs
+    - name: ray-auth-token
+      mountPath: /ray-auth
+      readOnly: true
   service:
     enabled: false
   ports:

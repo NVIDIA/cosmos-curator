@@ -1520,31 +1520,52 @@ def test_setup_pipeline_middleware() -> None:
 class TestRayDashboardHeaders:
     """Token-auth header construction for direct Ray dashboard HTTP calls."""
 
-    def test_prefers_token_path_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """RAY_AUTH_TOKEN_PATH file wins over the env var, matching Ray's precedence."""
+    def test_prefers_env_token_over_token_path_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """RAY_AUTH_TOKEN wins over RAY_AUTH_TOKEN_PATH, matching Ray's lookup precedence."""
         token_file = tmp_path / "token"
         token_file.write_text("file-token\n", encoding="utf-8")
+        monkeypatch.delenv("RAY_AUTH_MODE", raising=False)
         monkeypatch.setenv("RAY_AUTH_TOKEN_PATH", str(token_file))
         monkeypatch.setenv("RAY_AUTH_TOKEN", "env-token")
+        assert nvcf_main._ray_dashboard_headers() == {"Authorization": "Bearer env-token"}
+
+    def test_reads_token_path_file_when_env_unset(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Read RAY_AUTH_TOKEN_PATH when RAY_AUTH_TOKEN is unset."""
+        token_file = tmp_path / "token"
+        token_file.write_text("file-token\n", encoding="utf-8")
+        monkeypatch.delenv("RAY_AUTH_MODE", raising=False)
+        monkeypatch.setenv("RAY_AUTH_TOKEN_PATH", str(token_file))
+        monkeypatch.delenv("RAY_AUTH_TOKEN", raising=False)
         assert nvcf_main._ray_dashboard_headers() == {"Authorization": "Bearer file-token"}
 
-    def test_env_var_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Fall back to RAY_AUTH_TOKEN when no token path is set."""
-        monkeypatch.delenv("RAY_AUTH_TOKEN_PATH", raising=False)
-        monkeypatch.setenv("RAY_AUTH_TOKEN", "env-token")
-        assert nvcf_main._ray_dashboard_headers() == {"Authorization": "Bearer env-token"}
-
-    def test_empty_when_unconfigured(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """No header when neither token source is configured."""
+    def test_default_home_token_file_fallback(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Fall back to ~/.ray/auth_token when neither RAY_AUTH_TOKEN nor RAY_AUTH_TOKEN_PATH is set."""
+        home_token = tmp_path / ".ray" / "auth_token"
+        home_token.parent.mkdir()
+        home_token.write_text("home-token\n", encoding="utf-8")
+        monkeypatch.delenv("RAY_AUTH_MODE", raising=False)
         monkeypatch.delenv("RAY_AUTH_TOKEN_PATH", raising=False)
         monkeypatch.delenv("RAY_AUTH_TOKEN", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        assert nvcf_main._ray_dashboard_headers() == {"Authorization": "Bearer home-token"}
+
+    def test_empty_when_unconfigured(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """No header when no token source is configured."""
+        monkeypatch.delenv("RAY_AUTH_MODE", raising=False)
+        monkeypatch.delenv("RAY_AUTH_TOKEN_PATH", raising=False)
+        monkeypatch.delenv("RAY_AUTH_TOKEN", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path))
         assert nvcf_main._ray_dashboard_headers() == {}
 
-    def test_unreadable_path_falls_back_to_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Unreadable token file logs a warning and falls back to the env var."""
+    def test_unreadable_path_returns_empty_when_env_unset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unreadable token path returns empty when RAY_AUTH_TOKEN is unset, without raising."""
+        monkeypatch.delenv("RAY_AUTH_MODE", raising=False)
         monkeypatch.setenv("RAY_AUTH_TOKEN_PATH", str(tmp_path / "does-not-exist"))
-        monkeypatch.setenv("RAY_AUTH_TOKEN", "env-token")
-        assert nvcf_main._ray_dashboard_headers() == {"Authorization": "Bearer env-token"}
+        monkeypatch.delenv("RAY_AUTH_TOKEN", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        assert nvcf_main._ray_dashboard_headers() == {}
 
     def test_list_all_jobs_sends_auth_header(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """_list_all_jobs passes the Authorization header through to requests.get.
@@ -1561,3 +1582,27 @@ class TestRayDashboardHeaders:
             nvcf_main._list_all_jobs()
         mock_get.assert_called_once()
         assert mock_get.call_args.kwargs["headers"] == {"Authorization": "Bearer file-token"}
+
+    def test_disabled_auth_mode_returns_empty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """RAY_AUTH_MODE=disabled suppresses headers even if token vars remain set."""
+        token_file = tmp_path / "token"
+        token_file.write_text("file-token\n", encoding="utf-8")
+        monkeypatch.setenv("RAY_AUTH_MODE", "disabled")
+        monkeypatch.setenv("RAY_AUTH_TOKEN_PATH", str(token_file))
+        monkeypatch.setenv("RAY_AUTH_TOKEN", "env-token")
+        assert nvcf_main._ray_dashboard_headers() == {}
+
+    def test_get_pipeline_progress_sends_auth_header(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """get_pipeline_progress sends the Ray auth header when scraping port 9002 /metrics."""
+        token_file = tmp_path / "token"
+        token_file.write_text("metrics-token\n", encoding="utf-8")
+        monkeypatch.delenv("RAY_AUTH_MODE", raising=False)
+        monkeypatch.setenv("RAY_AUTH_TOKEN_PATH", str(token_file))
+        monkeypatch.delenv("RAY_AUTH_TOKEN", raising=False)
+        with patch("requests.get") as mock_get:
+            mock_get.return_value.status_code = 200
+            mock_get.return_value.text = "# TYPE ray_pipeline_progress gauge\nray_pipeline_progress 0.5\n"
+            progress = nvcf_main.get_pipeline_progress()
+        assert progress == 50.0
+        mock_get.assert_called_once()
+        assert mock_get.call_args.kwargs["headers"] == {"Authorization": "Bearer metrics-token"}

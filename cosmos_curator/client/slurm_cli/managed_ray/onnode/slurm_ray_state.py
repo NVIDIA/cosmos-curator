@@ -58,6 +58,7 @@ MANIFEST_FILENAME = "manifest.json"
 MANIFEST_LOCK_FILENAME = "manifest.lock"
 BOOTSTRAP_FILENAME = "bootstrap.json"
 RAY_STATUS_FILENAME = "ray-status.json"
+RAY_AUTH_TOKEN_FILENAME = "ray-auth-token"  # noqa: S105
 ENVIRONMENT_FILENAME = "environment.sh"
 HEAD_SCRIPT_FILENAME = "head.sbatch"
 WORKER_SCRIPT_FILENAME = "worker.sbatch"

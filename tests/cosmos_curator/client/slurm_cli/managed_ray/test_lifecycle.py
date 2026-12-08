@@ -318,6 +318,40 @@ def test_submit_records_each_returned_job_id_immediately(monkeypatch: pytest.Mon
     assert connection.closed is True
 
 
+def test_create_run_directory_provisions_0600_ray_auth_token_without_leaking_it(tmp_path: Path) -> None:
+    """Managed Ray runs generate a private 0600 token file and never embed it in scripts or manifest."""
+    connection = LocalConnection("localhost", "user")
+    connection._context.config.run.in_stream = False
+    paths = _create_run_directory(
+        connection, make_config(), ["true"], run_id="cc-ray-with-auth", state_dir=str(tmp_path), cluster_name="test"
+    )
+    directory = Path(paths["run_dir"])
+    token_path = directory / "ray-auth-token"
+    assert token_path.exists()
+    assert (token_path.stat().st_mode & 0o777) == 0o600
+    token = token_path.read_text(encoding="utf-8")
+    assert len(token) == 64
+    for filename in ("manifest.json", "environment.sh", "head.sbatch", "worker.sbatch"):
+        assert token not in (directory / filename).read_text(encoding="utf-8")
+
+
+def test_create_run_directory_skips_token_file_when_caller_overrides_ray_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit caller RAY_AUTH_MODE in runtime.environment suppresses generated token provisioning."""
+    connection = LocalConnection("localhost", "user")
+    connection._context.config.run.in_stream = False
+    monkeypatch.setenv("RAY_AUTH_MODE", "disabled")
+    config = make_config(environment=["RAY_AUTH_MODE"])
+    paths = _create_run_directory(
+        connection, config, ["true"], run_id="cc-ray-no-auth", state_dir=str(tmp_path), cluster_name="test"
+    )
+    directory = Path(paths["run_dir"])
+    assert not (directory / "ray-auth-token").exists()
+    assert "export RAY_AUTH_MODE=disabled" in (directory / "environment.sh").read_text(encoding="utf-8")
+    assert "export RAY_AUTH_MODE=token" not in (directory / "head.sbatch").read_text(encoding="utf-8")
+
+
 def test_submission_failure_cancels_only_recorded_jobs_and_stays_stopping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -33,6 +33,7 @@ from pathlib import Path
 
 import requests
 
+from cosmos_curator.core.utils.infra.ray_auth import ensure_ray_start_auth
 from cosmos_curator.core.utils.misc.json_logging import configure_stdlib_logging
 
 # Configure logging (text by default; JSON when PYTHON_LOG_FORMAT=json)
@@ -456,27 +457,32 @@ def main() -> None:
     # Display NVIDIA SMI information
     display_nvidia_smi()
 
-    # Call the startup to start headnode/worker/nvcf
+    generated_token_path = ensure_ray_start_auth(single_node=not is_helm)
     try:
-        processes = startup(replica, head_pod)
-    except Exception:
-        logger.exception("Startup Failure: ")
-        sys.exit(1)
+        # Call the startup to start headnode/worker/nvcf
+        try:
+            processes = startup(replica, head_pod)
+        except Exception:
+            logger.exception("Startup Failure: ")
+            sys.exit(1)
 
-    try:
-        monitor_processes(processes)
-    except KeyboardInterrupt:
-        logger.info("Shutting down...")
-        for process in processes.values():
-            if process is not None:
-                process.terminate()
-        sys.exit(0)
-    except Exception:
-        logger.exception("Abnormal Termination. Shutting down..")
-        for process in processes.values():
-            if process is not None:
-                process.terminate()
-        sys.exit(1)
+        try:
+            monitor_processes(processes)
+        except KeyboardInterrupt:
+            logger.info("Shutting down...")
+            for process in processes.values():
+                if process is not None:
+                    process.terminate()
+            sys.exit(0)
+        except Exception:
+            logger.exception("Abnormal Termination. Shutting down..")
+            for process in processes.values():
+                if process is not None:
+                    process.terminate()
+            sys.exit(1)
+    finally:
+        if generated_token_path is not None:
+            generated_token_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

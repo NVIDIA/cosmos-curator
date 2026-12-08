@@ -605,8 +605,6 @@ def build_vllm_transform(
         vLLMEngineProcessorConfig,
     )
 
-    from cosmos_curator.next.core.ray_llm_compat import install_prepare_multimodal_shim  # noqa: PLC0415
-
     engine_kwargs = config.engine_kwargs_payload()
     # None only for text-only configurations, which keep Ray's default footprint.
     stage_memory = config.stage_memory
@@ -684,7 +682,6 @@ def build_vllm_transform(
         preprocess=_timed_hook(preprocess, "preprocess"),
         postprocess=_timed_hook(postprocess, "postprocess"),
     )
-    install_prepare_multimodal_shim(processor)
     # ``min_size`` is a FLOOR, not a starting point: Ray Data never scales an
     # actor pool below it, so those GPUs are reserved for the whole run whether
     # or not work ever reaches them. Spelled out in GPU terms because that is the
