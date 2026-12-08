@@ -30,7 +30,7 @@ from cosmos_curator.sensors.containers.mp4.index_artifact import artifact_schema
 PYAV_CONTRACT: dict[str, object] = {
     "kind": "mp4-index",
     "format_version": 1,
-    "extraction_version": 2,
+    "extraction_version": 3,
     "indexer": "pyav",
     "container_kind": "nonfragmented",
 }

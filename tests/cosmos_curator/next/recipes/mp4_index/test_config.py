@@ -456,7 +456,7 @@ def test_artifact_contract_excludes_identity_and_placement(tmp_path: pathlib.Pat
     assert default.artifact_contract(indexer=INDEXER_PYAV) == {
         "kind": "mp4-index",
         "format_version": 1,
-        "extraction_version": 2,
+        "extraction_version": 3,
         "indexer": INDEXER_PYAV,
         "container_kind": "nonfragmented",
     }

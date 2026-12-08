@@ -40,6 +40,11 @@ def pack_box(box_type: str, content: bytes) -> bytes:
     return struct.pack(">I", 8 + len(content)) + box_type.encode("ascii") + content
 
 
+def pack_extended_box(box_type: str, content: bytes) -> bytes:
+    """Pack one box in the 64-bit size form: size field 1, then an 8-byte largesize."""
+    return struct.pack(">I", 1) + box_type.encode("ascii") + struct.pack(">Q", 16 + len(content)) + content
+
+
 def ftyp_box() -> bytes:
     """Pack a well-formed ``ftyp``: major brand ``isom``, minor version, and compatible brands, as libav requires."""
     return pack_box("ftyp", b"isom" + struct.pack(">I", 0x200) + b"isomiso2mp41")
@@ -210,25 +215,30 @@ def avcc_extradata(profile_idc: int, *, include_extension: bool = True) -> bytes
     return body
 
 
-def avc1_stsd(width: int, height: int, extradata: bytes, *, extra_children: bytes = b"", entry_count: int = 1) -> bytes:
-    """Pack a full ``stsd`` box wrapping one ``avc1`` sample entry around *extradata*'s own ``avcC``."""
-    avcc = pack_box("avcC", extradata)
+def visual_sample_entry_fields(width: int, height: int) -> bytes:
+    """Pack the 78 fixed bytes after a ``VisualSampleEntry``'s box header, before its nested boxes."""
     fixed = struct.pack(">HH", 0, 0) + struct.pack(">III", 0, 0, 0) + struct.pack(">HH", width, height)
     fixed += struct.pack(">II", 0x00480000, 0x00480000) + struct.pack(">I", 0) + struct.pack(">H", 1)
     fixed += b"\x00" * 32 + struct.pack(">H", 0x0018) + struct.pack(">h", -1)
-    entry = struct.pack(">6sH", b"\x00" * 6, 1) + fixed + avcc + extra_children  # reserved(6)+data_ref_index(2)
-    avc1 = pack_box("avc1", entry)
-    return pack_full_box("stsd", 0, struct.pack(">I", entry_count) + avc1)
+    return struct.pack(">6sH", b"\x00" * 6, 1) + fixed  # reserved(6)+data_ref_index(2)
+
+
+def stsd_box(sample_entry: bytes, *, entry_count: int = 1) -> bytes:
+    """Pack a full ``stsd`` box around *sample_entry*, a complete sample entry box."""
+    return pack_full_box("stsd", 0, struct.pack(">I", entry_count) + sample_entry)
+
+
+def avc1_stsd(width: int, height: int, extradata: bytes, *, extra_children: bytes = b"", entry_count: int = 1) -> bytes:
+    """Pack a full ``stsd`` box wrapping one ``avc1`` sample entry around *extradata*'s own ``avcC``."""
+    avcc = pack_box("avcC", extradata)
+    avc1 = pack_box("avc1", visual_sample_entry_fields(width, height) + avcc + extra_children)
+    return stsd_box(avc1, entry_count=entry_count)
 
 
 def hevc_stsd(width: int, height: int) -> bytes:
     """Pack a full ``stsd`` box wrapping one ``hev1`` sample entry with no ``hvcC`` at all."""
-    fixed = struct.pack(">HH", 0, 0) + struct.pack(">III", 0, 0, 0) + struct.pack(">HH", width, height)
-    fixed += struct.pack(">II", 0x00480000, 0x00480000) + struct.pack(">I", 0) + struct.pack(">H", 1)
-    fixed += b"\x00" * 32 + struct.pack(">H", 0x0018) + struct.pack(">h", -1)
-    entry = struct.pack(">6sH", b"\x00" * 6, 1) + fixed  # no hvcC at all -- exercises the "box not found" path
-    hev1 = pack_box("hev1", entry)
-    return pack_full_box("stsd", 0, struct.pack(">I", 1) + hev1)
+    # no hvcC at all -- exercises the "box not found" path
+    return stsd_box(pack_box("hev1", visual_sample_entry_fields(width, height)))
 
 
 def mvhd_box(*, version: int = 0, creation_time: int = 0, modification_time: int = 0) -> bytes:

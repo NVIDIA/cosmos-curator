@@ -20,6 +20,7 @@ fourcc or profile byte to a friendly name.
 """
 
 import struct
+from collections.abc import Callable
 
 import pytest
 
@@ -32,9 +33,21 @@ from cosmos_curator.sensors.containers.mp4.box_traversal import (
     UuidCallbackError,
     UuidHandler,
 )
-from cosmos_curator.sensors.containers.mp4.moov_track import AmbiguousSampleDescriptionError
+from cosmos_curator.sensors.containers.mp4.moov_track import (
+    AmbiguousSampleDescriptionError,
+    MediaHeader,
+    MovieHeader,
+    StsdBox,
+    TrackHeader,
+    trak_track_id,
+)
 from tests.cosmos_curator.sensors.containers.mp4 import _box_fixtures as bf
 from tests.cosmos_curator.sensors.containers.mp4._box_fixtures import pack_box as _box
+
+_EXTRADATA = bytes([1, 0x42, 0xC0, 0x1E, 0xFF, 0xE1, 0, 0])
+
+
+_NEXT_BOX = _box("free", bytes(64))
 
 
 def test_parse_video_track_end_to_end() -> None:
@@ -100,6 +113,21 @@ def test_parse_video_track_rejects_ctts_whose_sample_count_disagrees_with_stts()
     moov = bf.synthetic_moov(frame_count=4, keyframe_index=0, ctts_offset=10, ctts_sample_count=3)
 
     with pytest.raises(st.MalformedCompositionOffsetError):
+        st.parse_video_track(moov)
+
+
+def test_parse_video_track_rejects_ctts_completing_its_entries_from_the_next_box() -> None:
+    """A ctts storing one of its two entries must not take the second from the empty free box after it.
+
+    Read as an entry, that box's header is a sample count of 8, which together with the stored 3
+    matches stts's 11 samples, so the missing entry would otherwise pass every agreement check.
+    """
+    ctts = bf.pack_full_box("ctts", 0, struct.pack(">I", 2) + struct.pack(">Ii", 3, 512))
+    moov = bf.synthetic_moov(
+        frame_count=11, keyframe_index=0, ctts_offset=None, stbl_extra_children=ctts + _box("free", b"")
+    )
+
+    with pytest.raises(MalformedBoxHeaderError, match="declares 2 entries"):
         st.parse_video_track(moov)
 
 
@@ -300,6 +328,72 @@ def test_parse_video_track_raises_ambiguous_sample_description_for_multiple_entr
         st.parse_video_track(moov)
 
 
+def test_parse_video_track_raises_box_not_found_for_an_stsd_with_no_entries() -> None:
+    """stsd.entry_count == 0 leaves no sample description to parse, rather than reading the bytes after the count."""
+    moov = bf.synthetic_moov(frame_count=1, keyframe_index=0, ctts_offset=None, stsd_entry_count=0)
+
+    with pytest.raises(BoxNotFoundError, match="no sample-description entry"):
+        st.parse_video_track(moov)
+
+
+def _parse_stsd(stsd: bytes, following: bytes = b"") -> StsdBox:
+    """Parse the ``avc1`` entry of *stsd*, followed in the buffer by *following* sibling boxes."""
+    buf = stsd + following
+    return StsdBox.parse(buf, BoxTraversal(buf), BoxScope(8, len(stsd), ("stsd",)), "avc1")
+
+
+def test_stsd_entry_extending_past_stsd_cannot_take_extradata_from_a_sibling() -> None:
+    """An avc1 entry whose size runs past stsd must not pick up the avcC sitting after stsd as its own."""
+    fields = bf.visual_sample_entry_fields(640, 480)
+    avcc = _box("avcC", _EXTRADATA)
+    entry = struct.pack(">I", 8 + len(fields) + len(avcc)) + b"avc1" + fields
+
+    with pytest.raises(MalformedBoxHeaderError, match="past stsd's end"):
+        _parse_stsd(bf.stsd_box(entry), avcc)
+
+
+def test_stsd_entry_shorter_than_its_fixed_fields_is_refused() -> None:
+    """An avc1 entry too short for VisualSampleEntry's fixed fields must not read them from the next box."""
+    entry = _box("avc1", bf.visual_sample_entry_fields(640, 480)[:-1])
+
+    with pytest.raises(MalformedBoxHeaderError, match="fewer than VisualSampleEntry's 78-byte fixed fields"):
+        _parse_stsd(bf.stsd_box(entry), _NEXT_BOX)
+
+
+def test_stsd_btrt_shorter_than_its_fields_is_refused() -> None:
+    """A btrt holding two of its three fields must not read the third from the box after stsd."""
+    btrt = _box("btrt", struct.pack(">II", 422464, 79977840))
+    entry = _box("avc1", bf.visual_sample_entry_fields(640, 480) + btrt)
+
+    with pytest.raises(MalformedBoxHeaderError):
+        _parse_stsd(bf.stsd_box(entry), _NEXT_BOX)
+
+
+def test_parse_video_track_rejects_a_to_end_sized_sample_entry() -> None:
+    """A size-0 sample entry is refused, as libav refuses it, rather than run to stsd's end before the stts."""
+    moov = bytearray(bf.synthetic_moov(frame_count=1, keyframe_index=0, ctts_offset=None))
+    stsd_start, _stsd_end = find_box(moov, ("moov", "trak", "mdia", "minf", "stbl", "stsd"), 0, len(moov))
+    struct.pack_into(">I", moov, stsd_start + 8, 0)
+
+    with pytest.raises(MalformedBoxHeaderError, match="32-bit size form"):
+        st.parse_video_track(bytes(moov))
+
+
+def test_stsd_entry_in_the_64_bit_size_form_is_refused() -> None:
+    """A size-1 sample entry with an otherwise valid largesize is refused, as libav refuses it."""
+    entry = bf.pack_extended_box("avc1", bf.visual_sample_entry_fields(320, 240) + _box("avcC", _EXTRADATA))
+
+    with pytest.raises(MalformedBoxHeaderError, match="32-bit size form"):
+        _parse_stsd(bf.stsd_box(entry), _NEXT_BOX)
+
+
+@pytest.mark.parametrize("following", [b"", _NEXT_BOX], ids=["end of buffer", "next box"])
+def test_stsd_entry_with_a_size_1_header_and_no_largesize_is_refused(following: bytes) -> None:
+    """A size-1 entry ending after its type is malformed, without reading a largesize past stsd."""
+    with pytest.raises(MalformedBoxHeaderError, match="32-bit size form"):
+        _parse_stsd(bf.stsd_box(struct.pack(">I", 1) + b"avc1"), following)
+
+
 def test_parse_video_track_movie_and_track_header_version_0() -> None:
     """A version-0 mvhd/tkhd decodes creation/modification time and the track's own display size."""
     moov = bf.synthetic_moov(frame_count=1, keyframe_index=0, ctts_offset=None, mvhd_version=0, tkhd_version=0)
@@ -336,6 +430,74 @@ def test_track_header_preserves_unsigned_track_id(version: int) -> None:
     track = st.parse_video_track(bytes(moov))
 
     assert track.track_header.track_id == track_id
+
+
+def _mdhd_content(version: int) -> bytes:
+    """Pack a ``mdhd``'s content with timescale 12288 and duration 4096 in the *version* layout."""
+    if version == 1:
+        return bytes([1, 0, 0, 0]) + struct.pack(">QQIQ", 0, 0, 12288, 4096)
+    return bytes([0, 0, 0, 0]) + struct.pack(">IIII", 0, 0, 12288, 4096)
+
+
+_HEADER_CASES = [
+    pytest.param(
+        MovieHeader.parse,
+        lambda version: bf.mvhd_box(version=version, creation_time=1, modification_time=2)[8:],
+        MovieHeader(creation_time=1, modification_time=2),
+        id="mvhd",
+    ),
+    pytest.param(
+        TrackHeader.parse,
+        lambda version: bf.tkhd_box(version=version)[8:],
+        TrackHeader(
+            track_id=1,
+            creation_time=0,
+            modification_time=0,
+            matrix=bf.TKHD_MATRIX_IDENTITY,
+            width=640 << 16,
+            height=480 << 16,
+        ),
+        id="tkhd",
+    ),
+    pytest.param(MediaHeader.parse, _mdhd_content, MediaHeader(timescale=12288, duration=4096), id="mdhd"),
+]
+
+
+@pytest.mark.parametrize("version", [0, 1])
+@pytest.mark.parametrize(("parse", "content", "expected"), _HEADER_CASES)
+def test_header_box_parses_exactly_the_fields_it_holds(
+    parse: Callable[[bytes, int, int], object], content: Callable[[int], bytes], expected: object, version: int
+) -> None:
+    """A minimal header box holding just the fields read parses, ignoring the box after it."""
+    payload = content(version)
+
+    assert parse(payload + _NEXT_BOX, 0, len(payload)) == expected
+
+
+@pytest.mark.parametrize("version", [0, 1])
+@pytest.mark.parametrize("held", ["version/flags", "fields"])
+@pytest.mark.parametrize(("parse", "content"), [pytest.param(*case.values[:2], id=case.id) for case in _HEADER_CASES])
+def test_truncated_header_box_cannot_read_fields_from_the_next_box(
+    parse: Callable[[bytes, int, int], object], content: Callable[[int], bytes], held: str, version: int
+) -> None:
+    """A header box missing part of its version/flags, or the last byte of its fields, is refused."""
+    payload = content(version)
+    payload = payload[:3] if held == "version/flags" else payload[:-1]
+
+    with pytest.raises(MalformedBoxHeaderError):
+        parse(payload + _NEXT_BOX, 0, len(payload))
+
+
+@pytest.mark.parametrize(("version", "track_id_end"), [(0, 16), (1, 24)])
+def test_trak_track_id_reads_only_within_tkhd(version: int, track_id_end: int) -> None:
+    """A tkhd ending at its track ID is enough; one byte short must not take the ID from the next box."""
+    tkhd_content = bf.tkhd_box(version=version)[8:]
+    trak = _box("tkhd", tkhd_content[:track_id_end]) + _NEXT_BOX
+    short_trak = _box("tkhd", tkhd_content[: track_id_end - 1]) + _NEXT_BOX
+
+    assert trak_track_id(trak, 0, len(trak)) == 1
+    with pytest.raises(MalformedBoxHeaderError):
+        trak_track_id(short_trak, 0, len(short_trak))
 
 
 def test_parse_video_track_moov_extension_boxes_captures_direct_children_only() -> None:

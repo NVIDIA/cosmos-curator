@@ -27,6 +27,7 @@ from av.container import InputContainer
 from cosmos_curator.sensors.containers.mp4 import box_probe
 from cosmos_curator.sensors.containers.mp4.box_primitives import (
     BoxNotFoundError,
+    MalformedBoxHeaderError,
     find_all_boxes,
     find_box,
     find_box_bytes,
@@ -263,6 +264,69 @@ def test_trak_boxes_refuses_a_track_id_no_trak_declares() -> None:
 
     with pytest.raises(BoxProbeMismatchError, match="no trak has that track ID"):
         box_probe._trak_boxes(moov, 99)
+
+
+_ENTRY_FIELDS = bf.visual_sample_entry_fields(320, 240)
+
+
+def _trak_content(sample_entry: bytes) -> bytes:
+    stbl = bf.pack_box("stbl", bf.stsd_box(sample_entry) + bf.pack_box("free", bytes(64)))
+    return bf.pack_box("mdia", bf.pack_box("minf", stbl))
+
+
+def test_sample_entry_frame_size_reads_a_32_bit_sized_entry() -> None:
+    """Width and height sit at fixed offsets in a VisualSampleEntry."""
+    trak_content = _trak_content(bf.pack_box("mp4v", _ENTRY_FIELDS))
+
+    assert box_probe._sample_entry_frame_size(trak_content, 0, len(trak_content)) == (320, 240)
+
+
+@pytest.mark.parametrize(
+    "sample_entry",
+    [
+        pytest.param(struct.pack(">I", 0) + b"mp4v" + _ENTRY_FIELDS, id="to-end size"),
+        pytest.param(bf.pack_extended_box("mp4v", _ENTRY_FIELDS), id="64-bit size"),
+        pytest.param(struct.pack(">I", 8 + len(_ENTRY_FIELDS) + 1) + b"mp4v" + _ENTRY_FIELDS, id="past stsd"),
+        pytest.param(bf.pack_box("mp4v", _ENTRY_FIELDS[:-1]), id="short fields"),
+    ],
+)
+def test_sample_entry_frame_size_refuses_fields_outside_the_sample_entry(sample_entry: bytes) -> None:
+    """Only a 32-bit-sized entry within stsd holding its fixed fields has a size; libav refuses the others."""
+    trak_content = _trak_content(sample_entry)
+
+    with pytest.raises(MalformedBoxHeaderError):
+        box_probe._sample_entry_frame_size(trak_content, 0, len(trak_content))
+
+
+def test_sample_entry_frame_size_reports_a_moov_that_ends_mid_header_as_malformed() -> None:
+    """The lookup runs after the trak's own parse, so a truncated header still needs the unindexable error."""
+    trak_content = bf.pack_box("mdia", bf.pack_box("minf", bf.pack_box("stbl", struct.pack(">I", 1) + b"stsd")))
+
+    with pytest.raises(MalformedBoxHeaderError, match="ran out mid-parse"):
+        box_probe._sample_entry_frame_size(trak_content, 0, len(trak_content))
+
+
+@pytest.mark.parametrize(
+    "movflags", ["", "frag_keyframe+empty_moov+default_base_moof"], ids=["nonfragmented", "fragmented"]
+)
+def test_index_from_boxes_refuses_a_short_mpeg4_part2_sample_entry(movflags: str) -> None:
+    """Libav reports no ``mp4v`` frame size, and an entry too short for its fixed fields cannot supply one."""
+    data = bytearray(real_mp4.mpeg4_part2_clip(movflags))
+    struct.pack_into(">I", data, data.index(b"stsd") + 12, 8 + len(_ENTRY_FIELDS) - 1)
+
+    with pytest.raises(MalformedBoxHeaderError, match="fewer than VisualSampleEntry's"):
+        index_from_boxes(*_boxes(bytes(data)))
+
+
+def test_index_from_boxes_reads_no_sample_entry_when_libav_reports_a_frame_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sample entry only stands in for a frame size libav lacks, so a malformed one cannot fail the rest."""
+    monkeypatch.setattr(box_probe, "read_visual_sample_entry", Mock(side_effect=MalformedBoxHeaderError("unread")))
+
+    index = index_from_boxes(*_boxes(real_mp4.CLIP.read_bytes()))
+
+    assert (index.probe.width, index.probe.height) == (854, 480)
 
 
 @pytest.mark.parametrize("timescale", [0, 0x90000000], ids=["zero", "above int32"])

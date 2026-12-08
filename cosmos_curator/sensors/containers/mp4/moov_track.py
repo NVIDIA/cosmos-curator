@@ -9,7 +9,16 @@ import attrs
 import numpy as np
 import numpy.typing as npt
 
-from cosmos_curator.sensors.containers.mp4.box_primitives import BoxNotFoundError, find_box, find_video_trak
+from cosmos_curator.sensors.containers.mp4.box_primitives import (
+    ENTRY_COUNT_HEADER_BYTES,
+    FULL_BOX_VERSION_FLAGS_BYTES,
+    STANDARD_HEADER_BYTES,
+    BoxNotFoundError,
+    MalformedBoxHeaderError,
+    find_box,
+    find_video_trak,
+    require_header_within_box,
+)
 from cosmos_curator.sensors.containers.mp4.box_traversal import BoxScope, BoxTraversal
 from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
 from cosmos_curator.sensors.data._arrays import as_optional_readonly_view, as_readonly_view
@@ -21,11 +30,61 @@ else:
     AttrsAttribute = attrs.Attribute
 
 
+# Each header box's fields read here, as ``(version 0, version 1)`` layouts from the start of its
+# content. Version 1 widens the times (and ``tkhd``/``mdhd`` duration) to 64 bits.
+_MVHD_LAYOUTS = (
+    struct.Struct(">4xII"),  # version/flags, creation_time, modification_time
+    struct.Struct(">4xQQ"),
+)
+
+
+_TKHD_TRACK_ID_LAYOUTS = (
+    struct.Struct(">4xIII"),  # version/flags, creation_time, modification_time, track_ID
+    struct.Struct(">4xQQI"),
+)
+
+
+_TKHD_LAYOUTS = (
+    # The track-ID layout, then a reserved word and duration, 16 bytes of reserved, layer,
+    # alternate_group, and volume fields, the 9-value matrix, width, and height
+    struct.Struct(">4xIII8x16x9iII"),
+    struct.Struct(">4xQQI12x16x9iII"),
+)
+
+
+_MDHD_LAYOUTS = (
+    struct.Struct(">12xII"),  # version/flags, creation_time, modification_time, timescale, duration
+    struct.Struct(">20xIQ"),
+)
+
+
+_BTRT_LAYOUT = struct.Struct(">III")  # bufferSizeDB, maxBitrate, avgBitrate
+
+
+def _unpack_versioned(
+    layouts: tuple[struct.Struct, struct.Struct], buf: bytes, start: int, end: int
+) -> tuple[Any, ...]:
+    """Unpack the FullBox content [*start*, *end*) with its version-1 layout if version is 1, else version 0's.
+
+    Raises:
+        MalformedBoxHeaderError: the content is shorter than the selected layout.
+
+    """
+    require_header_within_box(FULL_BOX_VERSION_FLAGS_BYTES, start, end)
+    layout = layouts[1] if buf[start] == 1 else layouts[0]
+    require_header_within_box(layout.size, start, end)
+    return layout.unpack_from(buf, start)
+
+
 def trak_track_id(buf: bytes, trak_start: int, trak_end: int) -> int:
-    """Return the track ID in the ``tkhd`` of the ``trak`` whose content spans [*trak_start*, *trak_end*)."""
-    tkhd_start, _tkhd_end = find_box(buf, ("tkhd",), trak_start, trak_end)
-    track_id_offset = tkhd_start + (20 if buf[tkhd_start] == 1 else 12)
-    track_id: int = struct.unpack_from(">I", buf, track_id_offset)[0]
+    """Return the track ID in the ``tkhd`` of the ``trak`` whose content spans [*trak_start*, *trak_end*).
+
+    Raises:
+        MalformedBoxHeaderError: ``tkhd`` ends before its track ID.
+
+    """
+    tkhd_start, tkhd_end = find_box(buf, ("tkhd",), trak_start, trak_end)
+    track_id: int = _unpack_versioned(_TKHD_TRACK_ID_LAYOUTS, buf, tkhd_start, tkhd_end)[2]
     return track_id
 
 
@@ -41,12 +100,51 @@ def video_track_scopes(buf: bytes, moov_scope: BoxScope) -> tuple[BoxScope, BoxS
     return trak_scope, stbl_scope, stsd_scope, fourcc
 
 
-#: SampleEntry base (8B+6B+2B) + VisualSampleEntry's own fixed fields (70B) = 86B;
-#: nested config boxes (``avcC`` etc.) start right after.
-_VISUAL_SAMPLE_ENTRY_FIXED_BYTES = 86
+#: After the sample entry's box header: SampleEntry's reserved(6) + data_reference_index(2), then
+#: VisualSampleEntry's own fixed fields (70B) = 78B; nested config boxes (``avcC`` etc.) start right after.
+_VISUAL_SAMPLE_ENTRY_FIXED_BYTES = 78
 
 
-_WIDTH_OFFSET_IN_ENTRY = 32
+_WIDTH_OFFSET_AFTER_ENTRY_HEADER = 24
+
+
+def read_visual_sample_entry(buf: bytes, stsd_start: int, stsd_end: int) -> tuple[int, int, int, int]:
+    """Read the first sample entry of the ``stsd`` content [*stsd_start*, *stsd_end*).
+
+    Returns ``(width, height, children_start, entry_end)``; *children_start* is where the entry's
+    nested boxes begin.
+
+    Raises:
+        MalformedBoxHeaderError: the entry's size field is not a 32-bit size of at least its own
+            header, the entry extends past ``stsd``, or it is shorter than ``VisualSampleEntry``'s
+            fixed fields.
+
+    """
+    require_header_within_box(ENTRY_COUNT_HEADER_BYTES + STANDARD_HEADER_BYTES, stsd_start, stsd_end)
+    entry_start = stsd_start + ENTRY_COUNT_HEADER_BYTES
+    entry_size, entry_type_bytes = struct.unpack_from(">I4s", buf, entry_start)
+    entry_type = entry_type_bytes.decode("ascii", errors="replace")
+    # libav reads only a 32-bit sample-entry size, refusing the to-end (0) and 64-bit (1) forms.
+    if entry_size < STANDARD_HEADER_BYTES:
+        msg = (
+            f"stsd sample entry {entry_type!r} declares size {entry_size}; sample entries must use the "
+            "32-bit size form, as libav rejects any other"
+        )
+        raise MalformedBoxHeaderError(msg)
+    entry_end = entry_start + entry_size
+    if entry_end > stsd_end:
+        msg = f"stsd sample entry {entry_type!r} declares {entry_size} byte(s), past stsd's end {stsd_end}"
+        raise MalformedBoxHeaderError(msg)
+    fields_start = entry_start + STANDARD_HEADER_BYTES
+    children_start = fields_start + _VISUAL_SAMPLE_ENTRY_FIXED_BYTES
+    if children_start > entry_end:
+        msg = (
+            f"stsd sample entry {entry_type!r} holds {entry_end - fields_start} byte(s), fewer than "
+            f"VisualSampleEntry's {_VISUAL_SAMPLE_ENTRY_FIXED_BYTES}-byte fixed fields"
+        )
+        raise MalformedBoxHeaderError(msg)
+    width, height = struct.unpack_from(">HH", buf, fields_start + _WIDTH_OFFSET_AFTER_ENTRY_HEADER)
+    return width, height, children_start, entry_end
 
 
 _AVCC_PROFILE_BYTE = 1
@@ -71,12 +169,6 @@ _AVCC_HIGH_PROFILE_MIN = 100
 
 
 _AVCC_EXTENSION_FIELD_BYTES = 4
-
-
-_TKHD_FIXED_TAIL_BYTES = 16  # reserved(8)+layer(2)+alternate_group(2)+volume(2)+reserved(2)
-
-
-_TKHD_MATRIX_BYTES = 36  # 9 x int32(4)
 
 
 class AmbiguousSampleDescriptionError(UnindexableVideoError):
@@ -161,26 +253,29 @@ class StsdBox:
                 tuple, not ``None``, when none are present.
 
         Raises:
+            BoxNotFoundError: ``stsd.entry_count == 0``.
             AmbiguousSampleDescriptionError: ``stsd.entry_count > 1`` -- checked
                 before reading anything past ``entry_count`` itself.
+            MalformedBoxHeaderError: ``stsd``, its sample entry, or ``btrt`` is shorter than the
+                fields read from it, or the sample entry extends past ``stsd``.
 
         """
-        entry_count = struct.unpack_from(">I", buf, scope.start + 4)[0]
+        require_header_within_box(ENTRY_COUNT_HEADER_BYTES, scope.start, scope.end)
+        entry_count = struct.unpack_from(">I", buf, scope.start + FULL_BOX_VERSION_FLAGS_BYTES)[0]
+        if entry_count == 0:
+            msg = "stsd has no sample-description entry"
+            raise BoxNotFoundError(msg)
         if entry_count > 1:
             msg = f"stsd has {entry_count} sample-description entries, expected exactly one"
             raise AmbiguousSampleDescriptionError(msg)
 
-        entry_start = scope.start + 8  # FullBox header (4B) + entry_count (4B)
-        entry_size = struct.unpack_from(">I", buf, entry_start)[0]
-        entry_end = entry_start + entry_size
-
-        width, height = struct.unpack_from(">HH", buf, entry_start + _WIDTH_OFFSET_IN_ENTRY)
-        config_start = entry_start + _VISUAL_SAMPLE_ENTRY_FIXED_BYTES
-        entry_scope = BoxScope(config_start, entry_end, (*scope.path, fourcc), scope.track_id, scope.fragment_index)
+        width, height, children_start, entry_end = read_visual_sample_entry(buf, scope.start, scope.end)
+        entry_scope = BoxScope(children_start, entry_end, (*scope.path, fourcc), scope.track_id, scope.fragment_index)
 
         try:
-            btrt_start, _btrt_end = traversal.find_bounds(entry_scope, ("btrt",))
-            buffer_size_db, max_bitrate_bps, avg_bitrate_bps = struct.unpack_from(">III", buf, btrt_start)
+            btrt_start, btrt_end = traversal.find_bounds(entry_scope, ("btrt",))
+            require_header_within_box(_BTRT_LAYOUT.size, btrt_start, btrt_end)
+            buffer_size_db, max_bitrate_bps, avg_bitrate_bps = _BTRT_LAYOUT.unpack_from(buf, btrt_start)
         except BoxNotFoundError:
             buffer_size_db = max_bitrate_bps = avg_bitrate_bps = None
         stsd_extension_boxes = traversal.extension_boxes(entry_scope)
@@ -299,13 +394,14 @@ class MovieHeader:
     modification_time: int
 
     @classmethod
-    def parse(cls, buf: bytes, start: int, end: int) -> Self:  # noqa: ARG003 -- end kept for symmetry with sibling parsers
-        """Parse a ``mvhd`` box's content (version-0 or version-1 layout) -- creation/modification time only."""
-        version = buf[start]
-        if version == 1:
-            creation_time, modification_time = struct.unpack_from(">QQ", buf, start + 4)
-        else:
-            creation_time, modification_time = struct.unpack_from(">II", buf, start + 4)
+    def parse(cls, buf: bytes, start: int, end: int) -> Self:
+        """Parse a ``mvhd`` box's content (version-0 or version-1 layout) -- creation/modification time only.
+
+        Raises:
+            MalformedBoxHeaderError: the content ends before the fields read.
+
+        """
+        creation_time, modification_time = _unpack_versioned(_MVHD_LAYOUTS, buf, start, end)
         return cls(creation_time=creation_time, modification_time=modification_time)
 
 
@@ -321,7 +417,7 @@ class TrackHeader:
     height: int
 
     @classmethod
-    def parse(cls, buf: bytes, start: int, end: int) -> Self:  # noqa: ARG003 -- end kept for symmetry with sibling parsers
+    def parse(cls, buf: bytes, start: int, end: int) -> Self:
         """Parse a ``tkhd`` box's content (version-0 or version-1 layout).
 
         Fields:
@@ -330,22 +426,19 @@ class TrackHeader:
             width, height: undecoded 16.16 fixed-point display size -- can differ from
                 ``stsd``'s own coded width/height (e.g. anamorphic or explicitly scaled
                 content).
+
+        Raises:
+            MalformedBoxHeaderError: the content ends before the fields read.
+
         """
-        version = buf[start]
-        if version == 1:
-            creation_time, modification_time, track_id = struct.unpack_from(">QQI", buf, start + 4)
-            after_duration = start + 4 + 8 + 8 + 4 + 4 + 8  # +track_ID(4)+reserved(4)+duration(8)
-        else:
-            creation_time, modification_time, track_id = struct.unpack_from(">III", buf, start + 4)
-            after_duration = start + 4 + 4 + 4 + 4 + 4 + 4  # +track_ID(4)+reserved(4)+duration(4)
-        matrix_start = after_duration + _TKHD_FIXED_TAIL_BYTES
-        matrix = struct.unpack_from(">9i", buf, matrix_start)
-        width, height = struct.unpack_from(">II", buf, matrix_start + _TKHD_MATRIX_BYTES)
+        creation_time, modification_time, track_id, *matrix, width, height = _unpack_versioned(
+            _TKHD_LAYOUTS, buf, start, end
+        )
         return cls(
             track_id=track_id,
             creation_time=creation_time,
             modification_time=modification_time,
-            matrix=matrix,
+            matrix=tuple(matrix),
             width=width,
             height=height,
         )
@@ -359,15 +452,14 @@ class MediaHeader:
     duration: int
 
     @classmethod
-    def parse(cls, buf: bytes, start: int, end: int) -> Self:  # noqa: ARG003 -- end kept for symmetry with sibling parsers
-        """Parse a ``mdhd`` box's content (version-0 or version-1 layout)."""
-        version = buf[start]
-        if version == 1:
-            timescale = struct.unpack_from(">I", buf, start + 4 + 8 + 8)[0]
-            duration = struct.unpack_from(">Q", buf, start + 4 + 8 + 8 + 4)[0]
-        else:
-            timescale = struct.unpack_from(">I", buf, start + 4 + 4 + 4)[0]
-            duration = struct.unpack_from(">I", buf, start + 4 + 4 + 4 + 4)[0]
+    def parse(cls, buf: bytes, start: int, end: int) -> Self:
+        """Parse a ``mdhd`` box's content (version-0 or version-1 layout).
+
+        Raises:
+            MalformedBoxHeaderError: the content ends before the fields read.
+
+        """
+        timescale, duration = _unpack_versioned(_MDHD_LAYOUTS, buf, start, end)
         return cls(timescale=timescale, duration=duration)
 
 

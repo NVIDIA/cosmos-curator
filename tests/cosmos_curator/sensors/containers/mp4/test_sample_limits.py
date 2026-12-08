@@ -4,6 +4,7 @@
 """Reject compact sample-count bombs before per-sample work, using source bounds."""
 
 import struct
+from collections.abc import Callable
 from unittest.mock import Mock
 
 import pytest
@@ -172,6 +173,50 @@ def test_truncated_stsz_cannot_borrow_count_from_next_box() -> None:
     buf = struct.pack(">II", 0, 20) + struct.pack(">I", 12) + b"free"
     with pytest.raises(MalformedBoxHeaderError):
         moov.parse_stsz(buf, 0, 8, file_size=1000)
+
+
+_NEXT_BOX = bf.pack_box("free", bytes(64))
+
+
+_TABLE_CASES = [
+    pytest.param(moov.parse_ctts, ">Ii", [(3, 512), (8, -512)], [(3, 512), (8, -512)], id="ctts"),
+    pytest.param(moov.parse_stss, ">I", [(1,), (5,)], {1, 5}, id="stss"),
+    pytest.param(moov.parse_stco, ">I", [(100,), (200,)], [100, 200], id="stco"),
+    pytest.param(moov.parse_co64, ">Q", [(1 << 33,), (1 << 34,)], [1 << 33, 1 << 34], id="co64"),
+    pytest.param(moov.parse_stsc, ">III", [(1, 2, 1), (3, 1, 1)], [(1, 2, 1), (3, 1, 1)], id="stsc"),
+]
+
+
+def _table_payload(entry_format: str, entries: list[tuple[int, ...]], *, stored: int) -> bytes:
+    """Pack a table declaring every entry in *entries* but holding only the first *stored*."""
+    return struct.pack(">II", 0, len(entries)) + b"".join(struct.pack(entry_format, *e) for e in entries[:stored])
+
+
+@pytest.mark.parametrize("parse", [pytest.param(case.values[0], id=case.id) for case in _TABLE_CASES])
+def test_truncated_table_header_cannot_borrow_count_from_next_box(parse: Callable[[bytes, int, int], object]) -> None:
+    """A table shorter than its version/flags and entry_count must not read its count from the following box."""
+    with pytest.raises(MalformedBoxHeaderError):
+        parse(bytes(4) + _NEXT_BOX, 0, 4)
+
+
+@pytest.mark.parametrize(("parse", "entry_format", "entries", "expected"), _TABLE_CASES)
+def test_table_entries_cannot_extend_into_next_box(
+    parse: Callable[[bytes, int, int], object], entry_format: str, entries: list[tuple[int, ...]], expected: object
+) -> None:
+    """A table storing fewer entries than it declares must not complete them from the following box."""
+    del expected
+    payload = _table_payload(entry_format, entries, stored=len(entries) - 1)
+    with pytest.raises(MalformedBoxHeaderError):
+        parse(payload + _NEXT_BOX, 0, len(payload))
+
+
+@pytest.mark.parametrize(("parse", "entry_format", "entries", "expected"), _TABLE_CASES)
+def test_table_entries_exactly_filling_their_box_parse(
+    parse: Callable[[bytes, int, int], object], entry_format: str, entries: list[tuple[int, ...]], expected: object
+) -> None:
+    """Entries ending exactly at the box end are read in full, ignoring the following box."""
+    payload = _table_payload(entry_format, entries, stored=len(entries))
+    assert parse(payload + _NEXT_BOX, 0, len(payload)) == expected
 
 
 def test_fragment_runs_cannot_jointly_claim_more_than_the_source() -> None:

@@ -9,9 +9,13 @@ import numpy as np
 import numpy.typing as npt
 
 from cosmos_curator.sensors.containers.mp4.box_primitives import (
+    ENTRY_COUNT_HEADER_BYTES,
+    FULL_BOX_VERSION_FLAGS_BYTES,
     BoxNotFoundError,
     MalformedBoxHeaderError,
     read_box_header,
+    require_entries_within_box,
+    require_header_within_box,
 )
 from cosmos_curator.sensors.containers.mp4.box_traversal import BoxScope, BoxTraversal, UuidHandler
 from cosmos_curator.sensors.containers.mp4.errors import InvalidFrameByteRangeError, UnindexableVideoError
@@ -51,47 +55,41 @@ class MalformedSampleTableError(UnindexableVideoError):
 _UINT32_BYTES = 4
 
 
-_FULL_BOX_VERSION_FLAGS_BYTES = 4
-
-
-# version/flags, then entry_count. stts, ctts, stss, stsc, stco, and co64.
-_ENTRY_COUNT_HEADER_BYTES = _FULL_BOX_VERSION_FLAGS_BYTES + _UINT32_BYTES
+_UINT64_BYTES = 8
 
 
 _STTS_ENTRY_BYTES = 2 * _UINT32_BYTES  # sample_count, sample_delta
 
 
+_CTTS_ENTRY_BYTES = 2 * _UINT32_BYTES  # sample_count, sample_offset
+
+
+_STSC_ENTRY_BYTES = 3 * _UINT32_BYTES  # first_chunk, samples_per_chunk, sample_description_index
+
+
 # version/flags, sample_size, sample_count. The per-sample table follows.
-_STSZ_HEADER_BYTES = _FULL_BOX_VERSION_FLAGS_BYTES + 2 * _UINT32_BYTES
+_STSZ_HEADER_BYTES = FULL_BOX_VERSION_FLAGS_BYTES + 2 * _UINT32_BYTES
 
 
-_STSZ_SAMPLE_COUNT_OFFSET = _FULL_BOX_VERSION_FLAGS_BYTES + _UINT32_BYTES
+_STSZ_SAMPLE_COUNT_OFFSET = FULL_BOX_VERSION_FLAGS_BYTES + _UINT32_BYTES
 
 
-def _require_header_within_box(header_bytes: int, start: int, end: int) -> None:
-    """Reject a box whose payload is shorter than its fixed header, so counts are never read from the next box."""
-    if start + header_bytes > end:
-        msg = f"box payload holds {end - start} byte(s), fewer than its {header_bytes}-byte header"
-        raise MalformedBoxHeaderError(msg)
-
-
-def _require_entries_within_box(entry_count: int, entry_bytes: int, header_bytes: int, start: int, end: int) -> None:
-    """Reject a declared *entry_count* whose entries would extend past the box ending at *end*."""
-    if start + header_bytes + entry_count * entry_bytes > end:
-        msg = f"box declares {entry_count} entries but holds {end - start - header_bytes} byte(s) of them"
-        raise MalformedBoxHeaderError(msg)
+def _entry_count(buf: bytes, start: int, end: int, entry_bytes: int) -> int:
+    """Return a table's ``entry_count`` once its header and *entry_bytes*-wide entries fit within *end*."""
+    require_header_within_box(ENTRY_COUNT_HEADER_BYTES, start, end)
+    entry_count: int = struct.unpack_from(">I", buf, start + FULL_BOX_VERSION_FLAGS_BYTES)[0]
+    require_entries_within_box(entry_count, entry_bytes, ENTRY_COUNT_HEADER_BYTES, start, end)
+    return entry_count
 
 
 def parse_stts(buf: bytes, start: int, end: int) -> list[tuple[int, int]]:
     """Parse ``stts`` into ``[(sample_count, sample_delta), ...]`` run-length pairs."""
-    _require_header_within_box(_ENTRY_COUNT_HEADER_BYTES, start, end)
-    entry_count = struct.unpack_from(">I", buf, start + _FULL_BOX_VERSION_FLAGS_BYTES)[0]
-    _require_entries_within_box(entry_count, _STTS_ENTRY_BYTES, _ENTRY_COUNT_HEADER_BYTES, start, end)
-    pairs = struct.unpack_from(f">{2 * entry_count}I", buf, start + _ENTRY_COUNT_HEADER_BYTES)
+    entry_count = _entry_count(buf, start, end, _STTS_ENTRY_BYTES)
+    pairs = struct.unpack_from(f">{2 * entry_count}I", buf, start + ENTRY_COUNT_HEADER_BYTES)
     return list(zip(pairs[0::2], pairs[1::2], strict=True))
 
 
-def parse_ctts(buf: bytes, start: int, end: int) -> list[tuple[int, int]]:  # noqa: ARG001 -- end kept for symmetry with sibling parsers
+def parse_ctts(buf: bytes, start: int, end: int) -> list[tuple[int, int]]:
     """Parse ``ctts`` into ``[(sample_count, sample_offset), ...]`` run-length pairs.
 
     ``sample_offset`` is signed from version 1 on; version 0 is unsigned but
@@ -99,15 +97,15 @@ def parse_ctts(buf: bytes, start: int, end: int) -> list[tuple[int, int]]:  # no
     way -- an unsigned version-0 offset large enough to look negative as signed
     would already be a multi-gigasample file no MP4 track reaches.
     """
-    entry_count = struct.unpack_from(">I", buf, start + 4)[0]
-    pairs = struct.unpack_from(f">{2 * entry_count}i", buf, start + 8)
+    entry_count = _entry_count(buf, start, end, _CTTS_ENTRY_BYTES)
+    pairs = struct.unpack_from(f">{2 * entry_count}i", buf, start + ENTRY_COUNT_HEADER_BYTES)
     return list(zip(pairs[0::2], pairs[1::2], strict=True))
 
 
-def parse_stss(buf: bytes, start: int, end: int) -> set[int]:  # noqa: ARG001 -- end kept for symmetry with sibling parsers
+def parse_stss(buf: bytes, start: int, end: int) -> set[int]:
     """Parse ``stss`` into the 1-indexed sample numbers that are keyframes."""
-    entry_count = struct.unpack_from(">I", buf, start + 4)[0]
-    return set(struct.unpack_from(f">{entry_count}I", buf, start + 8))
+    entry_count = _entry_count(buf, start, end, _UINT32_BYTES)
+    return set(struct.unpack_from(f">{entry_count}I", buf, start + ENTRY_COUNT_HEADER_BYTES))
 
 
 def parse_stsz(buf: bytes, start: int, end: int, *, file_size: int | None = None) -> list[int]:
@@ -115,8 +113,8 @@ def parse_stsz(buf: bytes, start: int, end: int, *, file_size: int | None = None
 
     A constant-size table is only a count, so *file_size* is required to bound it before expansion.
     """
-    _require_header_within_box(_STSZ_HEADER_BYTES, start, end)
-    sample_size, sample_count = struct.unpack_from(">II", buf, start + _FULL_BOX_VERSION_FLAGS_BYTES)
+    require_header_within_box(_STSZ_HEADER_BYTES, start, end)
+    sample_size, sample_count = struct.unpack_from(">II", buf, start + FULL_BOX_VERSION_FLAGS_BYTES)
     if sample_size != 0:
         if sample_count:
             if file_size is None:
@@ -126,26 +124,26 @@ def parse_stsz(buf: bytes, start: int, end: int, *, file_size: int | None = None
                 msg = f"stsz claims {sample_count} samples of {sample_size} bytes in a {file_size}-byte file"
                 raise InvalidFrameByteRangeError(msg)
         return [sample_size] * sample_count
-    _require_entries_within_box(sample_count, _UINT32_BYTES, _STSZ_HEADER_BYTES, start, end)
+    require_entries_within_box(sample_count, _UINT32_BYTES, _STSZ_HEADER_BYTES, start, end)
     return list(struct.unpack_from(f">{sample_count}I", buf, start + _STSZ_HEADER_BYTES))
 
 
-def parse_stco(buf: bytes, start: int, end: int) -> list[int]:  # noqa: ARG001 -- end kept for symmetry with sibling parsers
+def parse_stco(buf: bytes, start: int, end: int) -> list[int]:
     """Parse ``stco`` (32-bit chunk offsets)."""
-    entry_count = struct.unpack_from(">I", buf, start + 4)[0]
-    return list(struct.unpack_from(f">{entry_count}I", buf, start + 8))
+    entry_count = _entry_count(buf, start, end, _UINT32_BYTES)
+    return list(struct.unpack_from(f">{entry_count}I", buf, start + ENTRY_COUNT_HEADER_BYTES))
 
 
-def parse_co64(buf: bytes, start: int, end: int) -> list[int]:  # noqa: ARG001 -- end kept for symmetry with sibling parsers
+def parse_co64(buf: bytes, start: int, end: int) -> list[int]:
     """Parse ``co64`` (64-bit chunk offsets, used once a file exceeds 4 GB)."""
-    entry_count = struct.unpack_from(">I", buf, start + 4)[0]
-    return list(struct.unpack_from(f">{entry_count}Q", buf, start + 8))
+    entry_count = _entry_count(buf, start, end, _UINT64_BYTES)
+    return list(struct.unpack_from(f">{entry_count}Q", buf, start + ENTRY_COUNT_HEADER_BYTES))
 
 
-def parse_stsc(buf: bytes, start: int, end: int) -> list[tuple[int, int, int]]:  # noqa: ARG001
+def parse_stsc(buf: bytes, start: int, end: int) -> list[tuple[int, int, int]]:
     """Parse ``stsc`` into ``[(first_chunk, samples_per_chunk, sample_description_index), ...]``."""
-    entry_count = struct.unpack_from(">I", buf, start + 4)[0]
-    triples = struct.unpack_from(f">{3 * entry_count}I", buf, start + 8)
+    entry_count = _entry_count(buf, start, end, _STSC_ENTRY_BYTES)
+    triples = struct.unpack_from(f">{3 * entry_count}I", buf, start + ENTRY_COUNT_HEADER_BYTES)
     return list(zip(triples[0::3], triples[1::3], triples[2::3], strict=True))
 
 
@@ -235,7 +233,7 @@ def _parse_timing_and_sizes(
     stts = parse_stts(buf, stts_start, stts_end)
     frame_count = sum(count for count, _delta in stts)
     stsz_start, stsz_end = traversal.find_bounds(stbl_scope, ("stsz",))
-    _require_header_within_box(_STSZ_HEADER_BYTES, stsz_start, stsz_end)
+    require_header_within_box(_STSZ_HEADER_BYTES, stsz_start, stsz_end)
     declared_sample_count = struct.unpack_from(">I", buf, stsz_start + _STSZ_SAMPLE_COUNT_OFFSET)[0]
     _check_sample_count(declared_sample_count, frame_count, "stsz")
     sample_sizes = parse_stsz(buf, stsz_start, stsz_end, file_size=file_size)

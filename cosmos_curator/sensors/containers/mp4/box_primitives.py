@@ -20,6 +20,15 @@ EXTENDED_SIZE_MARKER = 1
 TO_END_MARKER = 0
 
 
+#: A ``FullBox``'s version (1) + flags (3), ahead of its own fields.
+FULL_BOX_VERSION_FLAGS_BYTES = 4
+
+
+#: version/flags, then entry_count (4): the header of ``stsd``, ``stts``, ``ctts``, ``stss``, ``stsc``,
+#: ``stco``, and ``co64``.
+ENTRY_COUNT_HEADER_BYTES = FULL_BOX_VERSION_FLAGS_BYTES + 4
+
+
 #: Largest ``ftyp`` read in full. It holds a 4-byte major brand, a 4-byte minor version, and 4 bytes
 #: per compatible brand, so a real one is well under a kilobyte; a larger declared size is refused
 #: rather than allocated.
@@ -55,7 +64,7 @@ class AmbiguousVideoTrackError(UnindexableVideoError):
 
 
 class MalformedBoxHeaderError(UnindexableVideoError):
-    """A box declares a total size smaller than its own header.
+    """A box declares a size smaller than its own header, or its payload is too short for the fields read from it.
 
     Raised instead of truncating the walk -- undetected, this would silently misalign every box
     read after the malformed one and publish a wrong-but-plausible :class:`~.moov_track.VideoTrack`
@@ -77,6 +86,30 @@ def require_ftyp_size(size: int, start: int) -> None:
     if size > MAX_FTYP_BYTES:
         msg = f"ftyp at offset {start} declares {size} bytes, more than the {MAX_FTYP_BYTES}-byte limit"
         raise BoxTooLargeError(msg)
+
+
+def require_header_within_box(header_bytes: int, start: int, end: int) -> None:
+    """Reject a box whose payload is shorter than its fixed header, so fields are never read from the next box.
+
+    Raises:
+        MalformedBoxHeaderError: [*start*, *end*) holds fewer than *header_bytes* bytes.
+
+    """
+    if start + header_bytes > end:
+        msg = f"box payload holds {end - start} byte(s), fewer than its {header_bytes}-byte header"
+        raise MalformedBoxHeaderError(msg)
+
+
+def require_entries_within_box(entry_count: int, entry_bytes: int, header_bytes: int, start: int, end: int) -> None:
+    """Reject a declared *entry_count* whose entries would extend past the box ending at *end*.
+
+    Raises:
+        MalformedBoxHeaderError: the entries after the *header_bytes* header do not fit before *end*.
+
+    """
+    if start + header_bytes + entry_count * entry_bytes > end:
+        msg = f"box declares {entry_count} entries but holds {end - start - header_bytes} byte(s) of them"
+        raise MalformedBoxHeaderError(msg)
 
 
 def read_box_header(buf: bytes, offset: int, end: int) -> tuple[str, int, int]:

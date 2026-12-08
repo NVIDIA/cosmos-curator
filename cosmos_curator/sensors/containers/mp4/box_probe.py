@@ -21,7 +21,12 @@ from cosmos_curator.sensors.containers.mp4.box_primitives import (
 )
 from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
 from cosmos_curator.sensors.containers.mp4.index import Mp4Metadata
-from cosmos_curator.sensors.containers.mp4.moov_track import EmptySampleTableError, MediaHeader, trak_track_id
+from cosmos_curator.sensors.containers.mp4.moov_track import (
+    EmptySampleTableError,
+    MediaHeader,
+    read_visual_sample_entry,
+    trak_track_id,
+)
 from cosmos_curator.sensors.containers.mp4.probe import VideoProbe
 from cosmos_curator.sensors.containers.mp4.probing import (
     HeaderIndexUnavailableError,
@@ -35,11 +40,6 @@ from cosmos_curator.sensors.contracts import VideoIndexCreationMethod
 #: libav reads ``mdhd``'s unsigned timescale as a signed int and replaces one it cannot hold, 0 or
 #: 2**31 and above, with 1, leaving the ticks counted in the original.
 _LIBAV_TIMESCALE_LIMIT = 1 << 31
-
-
-#: ``stsd``'s version, flags, and entry count (8), then its first VisualSampleEntry's box header (8),
-#: reserved and data reference index (8), and pre_defined/reserved (16), before width and height.
-_STSD_FRAME_SIZE_OFFSET = 40
 
 
 class BoxProbeReadError(UnindexableVideoError):
@@ -58,25 +58,30 @@ class UnsupportedTimescaleError(UnindexableVideoError):
 class _TrakBoxes:
     timescale: int
     elst_bytes: bytes | None
-    frame_size: tuple[int, int] | None
+    trak_start: int
+    trak_end: int
 
 
-def _sample_entry_frame_size(moov_bytes: bytes, trak_start: int, trak_end: int) -> tuple[int, int] | None:
-    """Return the width and height of a ``trak``'s first ``stsd`` sample entry, or None if unreadable."""
+def _sample_entry_frame_size(moov_bytes: bytes, trak_start: int, trak_end: int) -> tuple[int, int]:
+    """Return the width and height of a ``trak``'s first ``stsd`` sample entry.
+
+    Raises:
+        BoxNotFoundError: the ``trak`` has no ``stsd``.
+        MalformedBoxHeaderError: *moov_bytes* is truncated or corrupt; see also
+            :func:`~.moov_track.read_visual_sample_entry`.
+
+    """
     try:
         stsd_start, stsd_end = find_box(moov_bytes, ("mdia", "minf", "stbl", "stsd"), trak_start, trak_end)
-    except (BoxNotFoundError, MalformedBoxHeaderError, struct.error):
-        return None
-    if stsd_end - stsd_start < _STSD_FRAME_SIZE_OFFSET + 4:
-        return None
-    width, height = struct.unpack_from(">HH", moov_bytes, stsd_start + _STSD_FRAME_SIZE_OFFSET)
+        width, height, _children_start, _entry_end = read_visual_sample_entry(moov_bytes, stsd_start, stsd_end)
+    except (struct.error, IndexError) as exc:
+        msg = f"moov buffer ({len(moov_bytes)} byte(s)) ran out mid-parse -- truncated or corrupt: {exc}"
+        raise MalformedBoxHeaderError(msg) from exc
     return width, height
 
 
 def _trak_boxes(moov_bytes: bytes, track_id: int) -> _TrakBoxes:
-    """Return the ``mdhd`` timescale and ``edts/elst`` box of the ``trak`` whose ``tkhd`` has *track_id*.
-
-    Also returns that ``trak``'s :func:`_sample_entry_frame_size`.
+    """Return the ``mdhd`` timescale, ``edts/elst`` box, and bounds of the ``trak`` whose ``tkhd`` has *track_id*.
 
     Raises:
         BoxProbeMismatchError: no ``trak``, or more than one, has *track_id*.
@@ -104,9 +109,7 @@ def _trak_boxes(moov_bytes: bytes, track_id: int) -> _TrakBoxes:
         else:
             elst_bytes = find_box_bytes(moov_bytes, "elst", edts_start, edts_end)
         return _TrakBoxes(
-            MediaHeader.parse(moov_bytes, mdhd_start, mdhd_end).timescale,
-            elst_bytes,
-            _sample_entry_frame_size(moov_bytes, trak_start, trak_end),
+            MediaHeader.parse(moov_bytes, mdhd_start, mdhd_end).timescale, elst_bytes, trak_start, trak_end
         )
     except (struct.error, IndexError) as exc:
         msg = f"moov buffer ({len(moov_bytes)} byte(s)) ran out mid-parse -- truncated or corrupt: {exc}"
@@ -159,8 +162,8 @@ def _index_video_stream(
             msg = f"libav's header index and demux of the extracted boxes disagree on {name}"
             raise BoxProbeMismatchError(msg)
     width, height = demux.width, demux.height
-    if not (width and height) and trak.frame_size is not None:
-        width, height = trak.frame_size
+    if not (width and height):
+        width, height = _sample_entry_frame_size(moov_bytes, trak.trak_start, trak.trak_end)
     probe = attrs.evolve(demux, is_keyframe=header.is_keyframe, width=width, height=height)
     metadata = Mp4Metadata.from_video_probe(
         probe,
@@ -194,7 +197,7 @@ def index_from_boxes(
     :meth:`~cosmos_curator.sensors.containers.mp4.index.Mp4Metadata.from_video_probe`'s, apart from the
     stream's ``edts/elst`` box, copied verbatim from its ``trak``: libav is opened without reading
     the edit list, so that decode times are the stored ones. When libav reports a width or height
-    of 0, both come from the first sample entry of that ``trak``'s ``stsd``, if it has one.
+    of 0, both come from the first sample entry of that ``trak``'s ``stsd``.
     ``ftyp_bytes`` is laid out ahead of ``moov`` and recorded in the metadata verbatim.
 
     ``stream_idx`` selects a stream by video-stream position. When omitted, libav's
@@ -203,7 +206,7 @@ def index_from_boxes(
     Raises:
         BoxLayoutUnsupportedError: see :func:`boxes_only_stream`.
         BoxNotFoundError: the video stream index is out of range, libav lists no video stream,
-            or its ``trak`` has no ``mdhd``.
+            or its ``trak`` has no ``mdhd``, or no ``stsd`` when libav reports no frame size.
         UnsupportedTimescaleError: the stream's ``mdhd`` timescale is 0 or 2**31 and above.
         EmptySampleTableError: libav reads no samples from the boxes.
         InvalidFrameByteRangeError: a sample's byte range lies outside the source.
@@ -211,7 +214,8 @@ def index_from_boxes(
             unavailable or disagrees with the demux on any sample's decode time or byte range.
         BoxProbeReadError: libav cannot open or demux the boxes, or a demuxed packet lacks dts,
             pts, or byte position.
-        MalformedBoxHeaderError: *moov_bytes* is truncated or corrupt.
+        MalformedBoxHeaderError: *moov_bytes* is truncated or corrupt, or libav reports no frame
+            size and the ``stsd`` sample entry cannot supply one.
 
     """
     boxes = boxes_only_stream(file_size, moov_bytes, moof_rows, ftyp_bytes=ftyp_bytes)

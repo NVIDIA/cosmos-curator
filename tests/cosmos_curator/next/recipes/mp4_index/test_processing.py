@@ -406,6 +406,23 @@ def test_process_one_video_publishes_an_mpeg4_part2_frame_size(tmp_path: pathlib
     assert (result["source_width"], result["source_height"]) == (64, 48)
 
 
+def test_process_one_video_fails_an_mpeg4_part2_sample_entry_too_short_for_its_frame_size(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Libav lacks an ``mp4v`` frame size, so a sample entry that cannot supply one fails the video."""
+    _capture_warnings(monkeypatch)
+    media_path = tmp_path / "session-a" / "unit-00" / "video-1.mp4"
+    media_path.parent.mkdir(parents=True)
+    data = bytearray(real_mp4.mpeg4_part2_clip())
+    struct.pack_into(">I", data, data.index(b"stsd") + 12, 85)
+    media_path.write_bytes(bytes(data))
+
+    result = _call(tmp_path, media_path, container_kind=CONTAINER_KIND_NONFRAGMENTED)
+
+    assert result["status"] == "failed"
+    assert result["error_type"] == "MalformedBoxHeaderError"
+
+
 @pytest.mark.parametrize("timescale", [0, 0x90000000])
 def test_process_one_video_refuses_a_timescale_libav_replaces(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], timescale: int

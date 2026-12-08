@@ -167,7 +167,8 @@ decoder needs), time base, dimensions, frame and keyframe counts, duration, fram
 rate. `encoder_tag` is the stream's `encoder` tag, and `elst_bytes` is copied verbatim from the
 indexed trak's `edts/elst`, matched by track ID. When libav reports no frame size, as for MPEG-4
 Part 2, whose size it learns only from frame data that the zero-filled layout lacks, the width and
-height come from that trak's first `stsd` sample entry. libav does not report the `avcC` fields,
+height come from that trak's first `stsd` sample entry; a sample entry too short to hold them fails
+the video with `MalformedBoxHeaderError`. libav does not report the `avcC` fields,
 `nal_length_size`, chroma format and bit depths, `btrt`, `mvhd`/`tkhd` creation and modification
 times, `track_matrix`, or the `tkhd` display size, so these are null; decoders read the same
 values from `extradata`. The required `track_id` identifies the selected MP4 track, independently
@@ -211,7 +212,7 @@ indexer can join different frame columns, so `kind` keeps one from reusing anoth
 {
     "kind": config.kind,
     "format_version": 1,
-    "extraction_version": 2,  # bumped manually when extraction semantics change
+    "extraction_version": 3,  # bumped manually when extraction semantics change
     "indexer": indexer,  # "pyav", or "box_walker" when an extension runs
     "container_kind": config.input.container_kind,
 }
@@ -241,6 +242,11 @@ error that `skip_known_failures` would make sticky. Write to a new `root` or `op
 A missing artifact is created only if still absent (`write_if_absent`), so when two runs sharing a root
 both find none, the second judges the first's artifact by the same rules instead of replacing it.
 **Known gap**: equal-size in-place replacements are not detected.
+
+After an `extraction_version` change, a run refuses an existing manifest and fails on any existing
+artifact at its placement. Rerun into a new `output.path`, with a new `index_placement.root` or
+`optional_path` if one is set. Version 3 refuses tables and sample entries whose declared contents
+extend past their box; well-formed videos index identically under versions 2 and 3.
 
 | Outcome | Where it lands |
 | --- | --- |
