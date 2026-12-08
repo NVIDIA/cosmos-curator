@@ -334,6 +334,7 @@ def test_explicit_from_header_falls_back_after_the_completeness_seek() -> None:
     )
 
     assert fallback == full
+    assert fallback.last_display_sample_duration_ticks == Fraction(1, 24) / fallback.time_base
 
 
 def test_auto_reads_the_complete_header_index_of_a_plain_fragmented_mp4() -> None:
@@ -348,6 +349,63 @@ def test_auto_reads_the_complete_header_index_of_a_plain_fragmented_mp4() -> Non
         assert stream.frames == 0
 
     assert video.resolve_auto_index_method_for_source(io.BytesIO(data)) is VideoIndexCreationMethod.FROM_HEADER
+
+
+def test_fragmented_vfr_index_reports_last_display_sample_duration() -> None:
+    """Keep the final display duration in stream ticks only when the index full-demuxes."""
+    data = _remux_mpeg4_part2(
+        fixtures.mpeg4_part2_clip(frame_count=4, gop_size=2),
+        movflags="frag_keyframe+empty_moov+default_base_moof",
+        last_packet_duration_multiplier=8,
+    )
+    buffer = io.BytesIO(data)
+
+    full, _ = video.make_index_and_metadata(buffer, index_method=VideoIndexCreationMethod.FULL_DEMUX)
+    header, _ = video.make_index_and_metadata(
+        buffer, index_method=VideoIndexCreationMethod.FROM_HEADER, allow_header_fallback=False
+    )
+
+    assert len(fixtures.moof_rows(data)) > 1
+    assert (full.display_pts_stream[-1] - full.display_pts_stream[-2]) * full.time_base == Fraction(1, 24)
+    expected_ticks = Fraction(8, 24) / full.time_base
+    assert full.last_display_sample_duration_ticks == expected_ticks
+    assert header.last_display_sample_duration_ticks is None
+    assert full == header
+    assert full.with_timestamp_offset(1).last_display_sample_duration_ticks == expected_ticks
+
+
+@pytest.mark.parametrize(
+    ("last_duration", "all_discarded", "expected_ticks"),
+    [
+        pytest.param(20, False, 20, id="reordered"),
+        pytest.param(0, False, None, id="zero-duration"),
+        pytest.param(None, False, None, id="unknown-duration"),
+        pytest.param(20, True, None, id="all-discarded"),
+    ],
+)
+def test_full_demux_uses_duration_only_at_the_highest_display_pts(
+    last_duration: int | None, expected_ticks: int | None, *, all_discarded: bool
+) -> None:
+    """Ignore discard and unindexable packets, and do not substitute an earlier duration."""
+    packets = [
+        SimpleNamespace(pts=0, pos=0, size=10, is_keyframe=True, is_discard=all_discarded, duration=7),
+        SimpleNamespace(pts=30, pos=10, size=10, is_keyframe=False, is_discard=all_discarded, duration=last_duration),
+        SimpleNamespace(pts=10, pos=20, size=10, is_keyframe=False, is_discard=all_discarded, duration=11),
+        SimpleNamespace(pts=40, pos=30, size=10, is_keyframe=False, is_discard=True, duration=99),
+        SimpleNamespace(pts=50, pos=None, size=10, is_keyframe=False, is_discard=False, duration=98),
+        SimpleNamespace(pts=None, pos=40, size=10, is_keyframe=False, is_discard=False, duration=97),
+    ]
+    with av.open(str(fixtures.CLIP)) as source:
+        container = SimpleNamespace(demux=lambda **_kwargs: iter(packets), format=source.format)
+        index, _ = video._build_index_and_metadata(
+            cast("av.container.InputContainer", container),
+            source.streams.video[0],
+            stream_idx=0,
+            index_method=VideoIndexCreationMethod.FULL_DEMUX,
+            allow_header_fallback=False,
+        )
+
+    assert index.last_display_sample_duration_ticks == expected_ticks
 
 
 def test_auto_uses_the_last_indexed_packets_long_duration() -> None:
@@ -621,7 +679,7 @@ def test_build_index_refuses_non_positive_dimensions(width: int, height: int) ->
 def test_make_index_refuses_no_valid_pts(monkeypatch: pytest.MonkeyPatch) -> None:
     """A stream whose packets carry no valid PTS raises NoValidPtsError."""
     data = fixtures.CLIP.read_bytes()
-    monkeypatch.setattr(video, "_get_video_index_full_demux", lambda _c, _idx: ([], [], [], [], []))
+    monkeypatch.setattr(video, "_get_video_index_full_demux", lambda _c, _idx: ([], [], [], [], [], None))
 
     with pytest.raises(NoValidPtsError, match="video stream 0 contains no packets with valid PTS"):
         video.make_index_and_metadata(io.BytesIO(data), index_method=VideoIndexCreationMethod.FULL_DEMUX)
@@ -633,7 +691,7 @@ def test_make_index_refuses_no_keyframes(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(
         video,
         "_get_video_index_full_demux",
-        lambda _c, _idx: ([0, 100], [100, 100], [0, 1], [False, False], [False, False]),
+        lambda _c, _idx: ([0, 100], [100, 100], [0, 1], [False, False], [False, False], None),
     )
 
     with pytest.raises(NoKeyframeError, match="video stream 0 contains no keyframes"):
@@ -652,6 +710,7 @@ def test_make_index_refuses_duplicate_pts(monkeypatch: pytest.MonkeyPatch) -> No
             [10, 0, 10, 20, 10],
             [True, False, False, False, False],
             [False, False, False, False, False],
+            None,
         ),
     )
 

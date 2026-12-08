@@ -175,25 +175,36 @@ def open_video_container(
 
 def _get_video_index_full_demux(
     container: InputContainer, stream_idx: int
-) -> tuple[list[int], list[int], list[int], list[bool], list[bool]]:
-    """Build packet lists by demuxing the stream (``VideoIndexCreationMethod.FULL_DEMUX``)."""
+) -> tuple[list[int], list[int], list[int], list[bool], list[bool], int | None]:
+    """Build packet lists and capture the last display duration in stream ticks."""
     offset: list[int] = []
     size: list[int] = []
     pts: list[int] = []
     is_keyframe: list[bool] = []
     is_discard: list[bool] = []
+    last_display_pts: int | None = None
+    last_display_duration_ticks: int | None = None
 
     for packet in container.demux(video=stream_idx):
-        if packet.pts is None or packet.pos is None:
+        packet_pts = packet.pts
+        if packet_pts is None or packet.pos is None:
             continue
 
-        pts.append(packet.pts)
+        pts.append(packet_pts)
         offset.append(packet.pos)
         size.append(packet.size)
         is_keyframe.append(packet.is_keyframe)
-        is_discard.append(packet.is_discard)
+        discard = packet.is_discard
+        is_discard.append(discard)
 
-    return offset, size, pts, is_keyframe, is_discard
+        # Demux order can differ from display order. The latest display PTS
+        # supersedes the earlier duration even when its own duration is unknown.
+        if not discard and (last_display_pts is None or packet_pts > last_display_pts):
+            last_display_pts = packet_pts
+            duration_ticks = packet.duration
+            last_display_duration_ticks = duration_ticks if duration_ticks is not None and duration_ticks > 0 else None
+
+    return offset, size, pts, is_keyframe, is_discard, last_display_duration_ticks
 
 
 # AUTO's composition-offset probe reads only a prefix so that choosing the header path stays cheap. An
@@ -494,12 +505,14 @@ def _build_index_and_metadata(  # noqa: PLR0913 -- the open stream, its resolved
 
     match index_method:
         case VideoIndexCreationMethod.FULL_DEMUX:
-            offset, size, pts, is_keyframe, is_discard = _get_video_index_full_demux(container, stream_idx)
+            offset, size, pts, is_keyframe, is_discard, last_display_duration_ticks = _get_video_index_full_demux(
+                container, stream_idx
+            )
         case VideoIndexCreationMethod.FROM_HEADER:
             try:
-                offset, size, pts, is_keyframe, is_discard = _get_video_index_from_header(
-                    video_stream,
-                    require_complete=not header_proven_complete,
+                offset, size, pts, is_keyframe, is_discard, last_display_duration_ticks = (
+                    *_get_video_index_from_header(video_stream, require_complete=not header_proven_complete),
+                    None,
                 )
             except HeaderIndexUnavailableError as e:
                 if not allow_header_fallback:
@@ -509,7 +522,9 @@ def _build_index_and_metadata(  # noqa: PLR0913 -- the open stream, its resolved
                     stream_idx,
                     e,
                 )
-                offset, size, pts, is_keyframe, is_discard = _get_video_index_full_demux(container, stream_idx)
+                offset, size, pts, is_keyframe, is_discard, last_display_duration_ticks = _get_video_index_full_demux(
+                    container, stream_idx
+                )
         case _:
             error_msg = f"unsupported index_method: {index_method!r}"
             raise ValueError(error_msg)
@@ -564,11 +579,12 @@ def _build_index_and_metadata(  # noqa: PLR0913 -- the open stream, its resolved
         kf_pts_ns=kf_pts_ns_np,
         kf_pts_stream=kf_pts_stream_np,
         time_base=time_base,
+        last_display_sample_duration_ticks=last_display_duration_ticks,
     )
 
     # Header entries carry no duration, so the final observed spacing supplies
-    # the final frame's duration for both indexing methods. A pause before the
-    # final frame therefore counts once before it and once as its duration.
+    # the final frame's duration for bitrate estimation in both methods. A pause
+    # before the final frame therefore counts once before it and once as its duration.
     duration_ns = 0
     if len(pts_ns_np) > 1:
         last_frame_spacing_ns = int(pts_ns_np[-1]) - int(pts_ns_np[-2])

@@ -148,16 +148,16 @@ class VideoIndex:
     convert between stream-native pts units and nanoseconds.  Scalar stream
     properties (codec name, resolution, etc.) live in :class:`VideoMetadata`.
 
-    All timestamps are in nanoseconds (``int64``), matching MCAP
-    ``log_time`` / ``publish_time``.
+    Nanosecond timestamps are ``int64``, matching MCAP ``log_time`` /
+    ``publish_time``. Stream-native timestamps use ``time_base`` ticks.
 
     All arrays are in ascending PTS order.  For B-frame video, this differs
     from file/decode order (DTS order), so ``offset`` is not monotonically
     increasing — it is a per-packet lookup (``offset[i]`` is the byte
     position of the packet with ``pts_ns[i]``), not a sequential scan order.
 
-    A PTS marks a frame's start. The next PTS closes that frame; the index does
-    not carry the final frame's end. ``pts_to_ns`` floors fractional
+    A PTS marks a frame's start. The next display PTS closes that frame; the
+    last display sample's duration is optional. ``pts_to_ns`` floors fractional
     nanoseconds, so an index time can be up to 1 ns below the same instant
     converted by rounding elsewhere; a comparison between the representations
     must accept equality. ``is_discard`` comes from the demuxed packet or
@@ -193,6 +193,9 @@ class VideoIndex:
         timestamp_offset_ns: fixed signed-nanosecond offset applied to the
             nanosecond timestamp arrays. Stream-native PTS arrays and
             ``time_base`` remain unchanged.
+        last_display_sample_duration_ticks: positive duration of the packet at
+            ``display_pts_stream[-1]``, in native ``time_base`` ticks. ``None``
+            when unavailable, including after a successful header-only index.
 
     """
 
@@ -231,6 +234,7 @@ class VideoIndex:
     )
     time_base: Fraction
     timestamp_offset_ns: int = attrs.field(default=0, converter=validate_timestamp_offset_ns)
+    last_display_sample_duration_ticks: int | None = None
     _display_mask: npt.NDArray[np.bool_] = attrs.field(init=False, repr=False, eq=False)
     _display_pts_ns: npt.NDArray[np.int64] = attrs.field(init=False, repr=False, eq=False)
     _display_pts_stream: npt.NDArray[np.int64] = attrs.field(init=False, repr=False, eq=False)
@@ -271,7 +275,7 @@ class VideoIndex:
         A nonzero offset may be applied only when the index's
         ``timestamp_offset_ns`` is zero. Applying zero is a no-op. The
         stream-native PTS arrays and ``time_base`` are preserved for decode
-        scheduling and seeking.
+        scheduling and seeking. The last display sample's duration is unchanged.
         """
         timestamp_offset_ns = validate_timestamp_offset_ns(timestamp_offset_ns)
         if self.timestamp_offset_ns != 0:
@@ -300,7 +304,7 @@ class VideoIndex:
         )
 
     def __eq__(self, other: object) -> bool:
-        """Check if two VideoIndex objects are equal."""
+        """Compare packet data and time axes, ignoring the optional last display duration."""
         if not isinstance(other, VideoIndex):
             return False
         if len(self) != len(other):
@@ -353,9 +357,9 @@ class VideoIndex:
         """Return the names of the scalar (non-array) attributes on this class.
 
         Complement of :meth:`packet_array_fields` over the init=True,
-        non-underscore-prefixed attrs fields. Today this is just
-        ``("time_base", "timestamp_offset_ns")``; any future non-array init
-        field auto-appears.
+        non-underscore-prefixed attrs fields. Includes optional measurements
+        even if they do not participate in equality. New non-array init
+        fields appear automatically.
         """
         cached: tuple[str, ...] | None = cls.__dict__.get("_cached_scalar_fields")
         if cached is None:

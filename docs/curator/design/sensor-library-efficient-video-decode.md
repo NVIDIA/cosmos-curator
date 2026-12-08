@@ -135,9 +135,10 @@ in a few milliseconds.
   and seeks back to the first. No full scan or frame decoding. Milliseconds, O(MB).
 
 - **`FULL_DEMUX`**: walks every packet in the file, building the index from actual
-  demuxed packet headers.  Produces identical results for well-formed MP4s but requires
-  reading and partially parsing the entire file.  `AUTO` picks it whenever the header
-  index cannot be trusted: a container outside the MOV/MP4 demuxer, signaled B-frames,
+  demuxed packet headers. Index equality compares packet data and time axes; it
+  ignores the optional last display sample duration. `FULL_DEMUX` requires reading
+  and partially parsing the entire file. `AUTO` picks it whenever the header index
+  cannot be trusted: a container outside the MOV/MP4 demuxer, signaled B-frames,
   or a composition offset in the probed prefix. A MOV/MP4 header index that ends before
   the stream is refused instead of triggering a full read. `FULL_DEMUX` is also the only
   choice for containers without a complete `stbl`, such as MPEG-TS.
@@ -194,7 +195,7 @@ list[(target_ns, actual_ns, rgb24_array)]
 ### VideoIndex
 
 `VideoIndex` is a structure-of-arrays container built from the container's index
-entries (no demux required).  The fields used by the decode path are:
+entries (no full demux required) or from demuxed packets. The fields used by the decode path are:
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -204,6 +205,12 @@ entries (no demux required).  The fields used by the decode path are:
 | `time_base` | `Fraction` | Stream time_base (e.g. `Fraction(1, 15360)`); enforces `pts_to_ns(pts_stream, time_base) == pts_ns` at construction |
 | `is_keyframe` | `ndarray[bool]` | True for I-frame packets |
 | `offset` | `ndarray[int64]` | Byte position in the file of each packet (per-packet lookup, not scan order) |
+
+In the same demux pass, `FULL_DEMUX` (including a fallback from `FROM_HEADER`) records
+`last_display_sample_duration_ticks` from the non-discard packet at `display_pts_stream[-1]`.
+This duration uses the index's native `time_base` and does not change with a timestamp offset.
+It is `None` if the header read succeeds, no packet is displayable, or the last display packet
+has no positive duration. Earlier packets do not supply a substitute.
 
 All arrays are sorted by PTS before being stored.  For non-B-frame video this is a
 no-op.  For B-frame video, the container stores packets in decode order (DTS order),
