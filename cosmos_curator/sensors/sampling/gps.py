@@ -133,11 +133,9 @@ def align_gps_nearest(
 ) -> GpsData:
     """Align GPS fixes to requested canonical timestamps using nearest selection.
 
-    Callers supply decoded source data whose ``align_timestamps_ns`` use the
-    mapper-produced alignment clock, and requested timestamps must use that same
-    clock. ``GpsSensor`` currently populates this field from
-    ``align_timestamp_ns``. This function neither reads MCAP nor knows about
-    clips or splitting.
+    Source ``sensor_timestamps_ns`` and requested timestamps use ``source.clock``.
+    A previous alignment grid does not affect selection or tolerance checks.
+    This function neither reads MCAP nor knows about clips or splitting.
 
     A source fix may serve any number of requested rows. Equal-distance ties use
     the earlier fix. The returned rows retain the selected source metadata and
@@ -157,22 +155,22 @@ def align_gps_nearest(
     require_1d("requested_timestamps_ns", requested_timestamps_ns, np.int64)
     require_strictly_increasing("requested_timestamps_ns", requested_timestamps_ns)
 
-    if len(requested_timestamps_ns) and not len(source.align_timestamps_ns):
+    if len(requested_timestamps_ns) and not len(source.sensor_timestamps_ns):
         msg = "no GPS source fix is available for the requested timestamps"
         raise AlignmentError(
             AlignmentFailureReason.GPS_NO_ELIGIBLE_FIX,
             msg,
             align_timestamps_ns=requested_timestamps_ns,
-            known_source_timestamps_ns=source.align_timestamps_ns,
+            known_source_timestamps_ns=source.sensor_timestamps_ns,
         )
 
     indices: npt.NDArray[np.int64]
     if not len(requested_timestamps_ns):
         indices = np.empty_like(requested_timestamps_ns, dtype=np.int64)
     else:
-        indices = nearest_timestamp_indices(source.align_timestamps_ns, requested_timestamps_ns)
+        indices = nearest_timestamp_indices(source.sensor_timestamps_ns, requested_timestamps_ns)
 
-    selected_timestamps_ns = source.align_timestamps_ns[indices]
+    selected_timestamps_ns = source.sensor_timestamps_ns[indices]
     deltas_ns = timestamp_distance_ns(requested_timestamps_ns, selected_timestamps_ns)
     if policy.max_delta_ns is not None and len(deltas_ns):
         worst_index = int(deltas_ns.argmax())
@@ -217,10 +215,8 @@ def align_gps_nearest(
         vdop_valid=_select(source.vdop_valid, indices),
         pdop=_select(source.pdop, indices),
         pdop_valid=_select(source.pdop_valid, indices),
-        host_timestamps_ns=_select(source.host_timestamps_ns, indices),
-        log_times_ns=_select(source.log_times_ns, indices),
-        utc_timestamps_ns=_select(source.utc_timestamps_ns, indices),
         sequence_counter=_select(source.sequence_counter, indices),
+        clock=source.clock,
     )
 
 
@@ -235,6 +231,7 @@ def _empty_interpolated_gps_data(source: GpsData) -> GpsData:
         altitude_m=np.empty(0, dtype=np.float64),
         position_valid=np.empty((0, 3), dtype=np.bool_),
         source_bracket_timestamps_ns=np.empty((0, 2), dtype=np.int64),
+        clock=source.clock,
     )
 
 
@@ -263,9 +260,9 @@ def align_gps_interpolated(
     if not len(requested_timestamps_ns):
         return _empty_interpolated_gps_data(source)
 
-    source_timestamps_ns = source.align_timestamps_ns
+    source_timestamps_ns = source.sensor_timestamps_ns
     # The bracket search needs sorted, distinct support times.
-    require_strictly_increasing("source.align_timestamps_ns", source_timestamps_ns)
+    require_strictly_increasing("source.sensor_timestamps_ns", source_timestamps_ns)
     right_indices = np.searchsorted(source_timestamps_ns, requested_timestamps_ns, side="left")
     right_in_bounds = right_indices < len(source_timestamps_ns)
     exact_matches = np.zeros(len(requested_timestamps_ns), dtype=np.bool_)
@@ -365,6 +362,7 @@ def align_gps_interpolated(
         source_bracket_timestamps_ns=np.column_stack(
             (source_timestamps_ns[lower_indices], source_timestamps_ns[upper_indices])
         ).astype(np.int64),
+        clock=source.clock,
     )
 
 

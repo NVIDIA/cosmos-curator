@@ -51,6 +51,8 @@ from cosmos_curator.next.recipes.video_caption.inference import (
     fetch_media_batch,
 )
 from cosmos_curator.next.utils.media_reader import MediaSystemicError
+from cosmos_curator.sensors.clocks import ClockMap
+from cosmos_curator.sensors.contracts import TimeAxis
 from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
 from cosmos_curator.sensors.exceptions import AlignmentError, AlignmentFailureReason
 from tests.cosmos_curator.core.sensors.test_utils import McapSample, write_protobuf_mcap
@@ -58,10 +60,21 @@ from tests.cosmos_curator.core.sensors.test_utils import McapSample, write_proto
 _SCHEMA_NAME = "foxglove.PoseInFrame"
 _TOPIC = "/ego"
 _FRAME = "world"
+
+
+@pytest.fixture(autouse=True)
+def supplied_index_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate adapter error translation; standalone index validation has separate real-artifact tests."""
+    monkeypatch.setattr(
+        ego_context_adapter,
+        "read_episode_sensor_index",
+        lambda *_args, **_kwargs: (None, TimeAxis("sensor_timestamp_ns", "test_clock")),
+    )
+
+
 _MAPPING = {
     "fields": {
         "sensor_timestamp_ns": {"from": "timestamp", "type": "protobuf_timestamp"},
-        "align_timestamp_ns": {"from": "$mcap.logtime", "type": "timestamp", "unit": "ns"},
         "position_m": {
             "group": ["pose.position.x", "pose.position.y", "pose.position.z"],
             "type": "float",
@@ -127,7 +140,7 @@ def _motion_mcap(
     messages = []
     for index, (position, orientation) in enumerate(zip(positions, quaternions, strict=True)):
         message = PoseInFrame(frame_id="ignored")
-        message.timestamp.nanos = index
+        message.timestamp.nanos = 90 + index * 50
         message.pose.position.x, message.pose.position.y, message.pose.position.z = position
         (
             message.pose.orientation.x,
@@ -155,13 +168,15 @@ def _motion_context(payload: bytes, count: int, *, combined: bool = True) -> tup
         schema_name=_SCHEMA_NAME,
         protobuf_mapping=_MAPPING,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=20),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=20
+        ),
     )
 
 
 def test_combined_halo_origin_preserves_absolute_payload_and_native_summary(tmp_path: Path) -> None:
     """Removing only the additive blocks reproduces the complete incumbent bytes."""
-    payload = _mcap(tmp_path, [(90, 900, 9.0), (140, 1_400, 14.0), (190, 1_900, 20.0)])
+    payload = _mcap(tmp_path, [(900, 90, 9.0), (1_400, 140, 14.0), (1_900, 190, 20.0)])
     context_bytes, digest = _motion_context(payload, 3)
     context = json.loads(context_bytes)
     motions = [sample.pop("relative_motion") for sample in context["samples"]]
@@ -247,7 +262,9 @@ def test_combined_invalid_heading_is_safe_adapter_item_error(
         protobuf_mapping=_MAPPING,
         topic=_TOPIC,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=20),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=20
+        ),
         prompt_template="{ego_trajectory_context}",
         build_context=build_ego_trajectory_absolute_poses_with_relative_motion,
     ).to_pylist()[0]
@@ -258,18 +275,9 @@ def test_combined_invalid_heading_is_safe_adapter_item_error(
 
 
 def test_context_bytes_pin_summary_grid_halo_and_digest(tmp_path: Path) -> None:
-    """Production mapping with divergent clocks pins alignment, provenance, and payload bytes."""
+    """Measurement times drive qualification; unrelated recorder times leave pinned bytes unchanged."""
     mapping = pipeline._load_ego_mapping()
-    payload = _mcap(tmp_path, [(90, 900, 9.0), (140, 1_400, 14.0), (200, 2_000, 20.0), (260, 2_600, 26.0)])
-    decoded = ego_context._read_ego_trajectory(
-        payload,
-        topic=_TOPIC,
-        schema_name=_SCHEMA_NAME,
-        protobuf_mapping=mapping,
-        frame=_FRAME,
-    )
-    assert decoded.align_timestamps_ns.tolist() == [90, 140, 200, 260]
-    assert decoded.sensor_timestamps_ns.tolist() == [900, 1_400, 2_000, 2_600]
+    payload = _mcap(tmp_path, [(900, 90, 9.0), (1_400, 140, 14.0), (2_000, 200, 20.0), (2_600, 260, 26.0)])
     context_bytes, digest = build_ego_trajectory_absolute_poses(
         payload,
         episode_start_ns=100,
@@ -278,7 +286,9 @@ def test_context_bytes_pin_summary_grid_halo_and_digest(tmp_path: Path) -> None:
         schema_name=_SCHEMA_NAME,
         protobuf_mapping=mapping,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=60),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=60
+        ),
     )
 
     expected = (
@@ -306,7 +316,9 @@ def test_context_bytes_pin_summary_grid_halo_and_digest(tmp_path: Path) -> None:
         schema_name=_SCHEMA_NAME,
         protobuf_mapping=mapping,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=60),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=60
+        ),
     )
     expected_summary = (
         b'{"frame":"world","representation_version":1,"summary":{"duration_ns":150,'
@@ -333,10 +345,13 @@ def test_context_bytes_pin_summary_grid_halo_and_digest(tmp_path: Path) -> None:
         build_ego_trajectory_absolute_poses_with_relative_motion,
     ],
 )
-def test_context_bytes_and_digest_preserve_log_time_order(tmp_path: Path, builder: EgoContextBuilder) -> None:
-    """Reordering the recorded messages preserves every context variant's canonical result."""
-    samples = [(90, 900, 9.0), (140, 1_400, 14.0), (190, 1_900, 20.0)]
+def test_context_uses_measurement_order_and_ignores_recorder_times(tmp_path: Path, builder: EgoContextBuilder) -> None:
+    """Recorder order cannot select poses or conceal an unordered measurement timeline."""
+    samples = [(1_900, 90, 9.0), (900, 140, 14.0), (1_400, 190, 20.0)]
     ordered = _mcap(tmp_path, samples)
+    changed_log_times = _mcap(
+        tmp_path, [(100 + index, sensor, position) for index, (_, sensor, position) in enumerate(samples)]
+    )
     shuffled = _mcap(tmp_path, [samples[2], samples[0], samples[1]])
     kwargs = {
         "episode_start_ns": 100,
@@ -345,9 +360,31 @@ def test_context_bytes_and_digest_preserve_log_time_order(tmp_path: Path, builde
         "schema_name": _SCHEMA_NAME,
         "protobuf_mapping": _MAPPING,
         "frame": _FRAME,
-        "policy": EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=60),
+        "policy": EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=60
+        ),
     }
-    assert builder(shuffled, **kwargs) == builder(ordered, **kwargs)
+    assert builder(changed_log_times, **kwargs) == builder(ordered, **kwargs)
+    with pytest.raises(ValueError, match="Failed to decode Ego trajectory"):
+        builder(shuffled, **kwargs)
+
+
+def test_context_does_not_substitute_recorder_times_for_measurement_times(tmp_path: Path) -> None:
+    """The former divergent-clock fixture requires an explicit conversion before captioning."""
+    payload = _mcap(tmp_path, [(90, 900, 9.0), (140, 1_400, 14.0), (200, 2_000, 20.0)])
+    with pytest.raises(ValueError, match="at least one recorded in-span pose"):
+        build_ego_trajectory_absolute_poses(
+            payload,
+            episode_start_ns=100,
+            exclusive_end_ns=250,
+            topic=_TOPIC,
+            schema_name=_SCHEMA_NAME,
+            protobuf_mapping=pipeline._load_ego_mapping(),
+            frame=_FRAME,
+            policy=EgoTrajectoryContextPolicy(
+                clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=60
+            ),
+        )
 
 
 @pytest.mark.parametrize("bad_schema", [False, True])
@@ -357,16 +394,22 @@ def test_empty_topic_still_validates_its_embedded_descriptor(tmp_path: Path, bad
     write_protobuf_mcap(
         path, [], topic=_TOPIC, schema_name=_SCHEMA_NAME, schema_data=b"invalid" if bad_schema else _descriptor_set()
     )
-    if bad_schema:
-        with pytest.raises(ValueError, match="invalid protobuf schema"):
-            ego_context._read_ego_trajectory(
-                path.read_bytes(), topic=_TOPIC, schema_name=_SCHEMA_NAME, protobuf_mapping=_MAPPING, frame=_FRAME
-            )
-    else:
-        decoded = ego_context._read_ego_trajectory(
-            path.read_bytes(), topic=_TOPIC, schema_name=_SCHEMA_NAME, protobuf_mapping=_MAPPING, frame=_FRAME
+    expected = "Failed to decode Ego trajectory" if bad_schema else "at least one recorded in-span pose"
+    with pytest.raises(ValueError, match=expected) as error:
+        build_ego_trajectory_absolute_poses(
+            path.read_bytes(),
+            topic=_TOPIC,
+            schema_name=_SCHEMA_NAME,
+            protobuf_mapping=_MAPPING,
+            frame=_FRAME,
+            episode_start_ns=0,
+            exclusive_end_ns=1,
+            policy=EgoTrajectoryContextPolicy(
+                clock="test_clock", representation_version=1, cadence_period_ns=1, max_delta_ns=1
+            ),
         )
-        assert decoded.align_timestamps_ns.size == 0
+    if bad_schema:
+        assert "invalid protobuf schema" in str(error.value.__cause__)
 
 
 @pytest.mark.parametrize(("topic", "schema_name"), [("/missing", _SCHEMA_NAME), (_TOPIC, "wrong.Pose")])
@@ -381,7 +424,39 @@ def test_context_rejects_missing_topic_or_unexpected_schema(tmp_path: Path, topi
             schema_name=schema_name,
             protobuf_mapping=_MAPPING,
             frame=_FRAME,
-            policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=60),
+            policy=EgoTrajectoryContextPolicy(
+                clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=60
+            ),
+        )
+
+
+@pytest.mark.parametrize("extrapolation_ns", [0, 100])
+def test_clock_mapping_cannot_hide_an_invalid_pose(tmp_path: Path, extrapolation_ns: int) -> None:
+    """Unmappable rows fail coverage; permitted extrapolation retains them for validity checks."""
+    payload = _mcap(tmp_path, [(1, 0, 0.0), (2, 100, 1.0), (3, 150, 1.0)])
+    protobuf_mapping = {
+        "fields": {
+            **_MAPPING["fields"],
+            "pose_valid": {"from": "pose.position.x", "type": "bool", "valid_when": {"equals": 1.0}},
+        }
+    }
+    mapping = ClockMap(
+        "device", "test_clock", np.array([100, 150]), np.array([1000, 1050]), max_extrapolation_ns=extrapolation_ns
+    )
+    expected = "pose_valid=true" if extrapolation_ns else "Failed to decode Ego trajectory"
+    with pytest.raises(ValueError, match=expected):
+        build_ego_trajectory_absolute_poses(
+            payload,
+            episode_start_ns=1000,
+            exclusive_end_ns=1051,
+            topic=_TOPIC,
+            schema_name=_SCHEMA_NAME,
+            protobuf_mapping=protobuf_mapping,
+            frame=_FRAME,
+            policy=EgoTrajectoryContextPolicy(
+                clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=20
+            ),
+            clock_mapping=mapping,
         )
 
 
@@ -402,10 +477,12 @@ def test_context_rejects_invalid_pose_and_maximum_delta(tmp_path: Path) -> None:
             schema_name=_SCHEMA_NAME,
             protobuf_mapping=mapping,
             frame=_FRAME,
-            policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=60),
+            policy=EgoTrajectoryContextPolicy(
+                clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=60
+            ),
         )
 
-    payload = _mcap(tmp_path, [(100, 1_000, 1.0)])
+    payload = _mcap(tmp_path, [(1_000, 100, 1.0)])
     with pytest.raises(AlignmentError, match="max_delta_ns=10 exceeded"):
         build_ego_trajectory_absolute_poses(
             payload,
@@ -415,7 +492,9 @@ def test_context_rejects_invalid_pose_and_maximum_delta(tmp_path: Path) -> None:
             schema_name=_SCHEMA_NAME,
             protobuf_mapping=_MAPPING,
             frame=_FRAME,
-            policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=10),
+            policy=EgoTrajectoryContextPolicy(
+                clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=10
+            ),
         )
     with pytest.raises(AlignmentError, match="max_delta_ns=10 exceeded"):
         build_ego_trajectory_summary(
@@ -426,7 +505,9 @@ def test_context_rejects_invalid_pose_and_maximum_delta(tmp_path: Path) -> None:
             schema_name=_SCHEMA_NAME,
             protobuf_mapping=_MAPPING,
             frame=_FRAME,
-            policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=10),
+            policy=EgoTrajectoryContextPolicy(
+                clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=10
+            ),
         )
 
 
@@ -439,7 +520,7 @@ def test_nearest_pose_delta_is_inclusive_at_twenty_milliseconds(
     build_context: EgoContextBuilder,
 ) -> None:
     """Exactly 20 ms qualifies, while one nanosecond beyond it is an alignment item error."""
-    passing_payload = _mcap(tmp_path, [(20_000_000, 1, 1.0)])
+    passing_payload = _mcap(tmp_path, [(1, 20_000_000, 1.0)])
     build_context(
         passing_payload,
         episode_start_ns=0,
@@ -449,13 +530,14 @@ def test_nearest_pose_delta_is_inclusive_at_twenty_milliseconds(
         protobuf_mapping=_MAPPING,
         frame=_FRAME,
         policy=EgoTrajectoryContextPolicy(
+            clock="test_clock",
             representation_version=1,
             cadence_period_ns=50_000_000,
             max_delta_ns=EGO_CONTEXT_MAX_NEAREST_POSE_DELTA_NS,
         ),
     )
 
-    failing_payload = _mcap(tmp_path, [(20_000_001, 1, 1.0)])
+    failing_payload = _mcap(tmp_path, [(1, 20_000_001, 1.0)])
     with pytest.raises(AlignmentError, match="max_delta_ns=20000000 exceeded"):
         build_context(
             failing_payload,
@@ -466,6 +548,7 @@ def test_nearest_pose_delta_is_inclusive_at_twenty_milliseconds(
             protobuf_mapping=_MAPPING,
             frame=_FRAME,
             policy=EgoTrajectoryContextPolicy(
+                clock="test_clock",
                 representation_version=1,
                 cadence_period_ns=50_000_000,
                 max_delta_ns=EGO_CONTEXT_MAX_NEAREST_POSE_DELTA_NS,
@@ -485,6 +568,7 @@ def test_maximum_duration_has_twenty_samples_and_pinned_size(tmp_path: Path) -> 
         protobuf_mapping=_MAPPING,
         frame=_FRAME,
         policy=EgoTrajectoryContextPolicy(
+            clock="test_clock",
             representation_version=1,
             cadence_period_ns=500_000_000,
             max_delta_ns=EGO_CONTEXT_MAX_NEAREST_POSE_DELTA_NS,
@@ -505,9 +589,21 @@ def _adapter_batch(
     return pa.Table.from_pylist(
         [
             {
+                "episode": {
+                    "timestamp_clock": "test_clock",
+                    "sensor_media": [
+                        {
+                            "sensor_key": "ego",
+                            "sensor_type": "egotrajectory",
+                            "media_location": media_location,
+                            "channel_id": 1,
+                        }
+                    ],
+                },
                 "episode_id": "episode",
                 "start_ns": start_ns,
                 "exclusive_end_ns": exclusive_end_ns,
+                "ego_sensor_key": "ego",
                 "ego_media_location": media_location,
                 "ego_media_size_bytes": media_size_bytes,
                 "ego_media_sha256": media_sha256,
@@ -518,9 +614,31 @@ def _adapter_batch(
         ],
         schema=pa.schema(
             [
+                pa.field(
+                    "episode",
+                    pa.struct(
+                        [
+                            pa.field("timestamp_clock", pa.string()),
+                            pa.field(
+                                "sensor_media",
+                                pa.list_(
+                                    pa.struct(
+                                        [
+                                            pa.field("sensor_key", pa.string()),
+                                            pa.field("sensor_type", pa.string()),
+                                            pa.field("media_location", pa.string()),
+                                            pa.field("channel_id", pa.int64()),
+                                        ]
+                                    )
+                                ),
+                            ),
+                        ]
+                    ),
+                ),
                 pa.field("episode_id", pa.string(), nullable=False),
                 pa.field("start_ns", pa.int64(), nullable=False),
                 pa.field("exclusive_end_ns", pa.int64(), nullable=False),
+                pa.field("ego_sensor_key", pa.string(), nullable=False),
                 pa.field("ego_media_location", pa.large_string(), nullable=False),
                 pa.field("ego_media_size_bytes", pa.int64(), nullable=False),
                 pa.field("ego_media_sha256", pa.string(), nullable=False),
@@ -567,7 +685,9 @@ def test_adapter_translates_deterministic_item_errors(
         protobuf_mapping=_MAPPING,
         topic=_TOPIC,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=5, max_delta_ns=5
+        ),
         prompt_template="context={ego_trajectory_context}",
         build_context=build_context,
     ).to_pylist()[0]
@@ -581,7 +701,7 @@ def test_adapter_translates_duplicate_alignment_timestamps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The caption builder's strict-order ValueError becomes one item terminal error."""
-    payload = _mcap(tmp_path, [(100, 1_000, 1.0), (100, 2_000, 2.0)])
+    payload = _mcap(tmp_path, [(1_000, 100, 1.0), (2_000, 100, 2.0)])
     batch = _adapter_batch()
     batch = batch.set_column(
         batch.schema.get_field_index("ego_media_size_bytes"),
@@ -602,7 +722,9 @@ def test_adapter_translates_duplicate_alignment_timestamps(
         protobuf_mapping=_MAPPING,
         topic=_TOPIC,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=5, max_delta_ns=5
+        ),
         prompt_template="context={ego_trajectory_context}",
         build_context=build_ego_trajectory_absolute_poses,
     ).to_pylist()[0]
@@ -636,7 +758,9 @@ def test_adapter_skips_prior_camera_failure_and_propagates_shared_storage(
         protobuf_mapping=_MAPPING,
         topic=_TOPIC,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=5, max_delta_ns=5
+        ),
         prompt_template="context={ego_trajectory_context}",
         build_context=build_ego_trajectory_absolute_poses,
     )
@@ -658,18 +782,23 @@ def test_adapter_skips_prior_camera_failure_and_propagates_shared_storage(
             protobuf_mapping=_MAPPING,
             topic=_TOPIC,
             frame=_FRAME,
-            policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+            policy=EgoTrajectoryContextPolicy(
+                clock="test_clock", representation_version=1, cadence_period_ns=5, max_delta_ns=5
+            ),
             prompt_template="context={ego_trajectory_context}",
             build_context=build_ego_trajectory_absolute_poses,
         )
 
 
-def test_adapter_success_preserves_camera_buffer_and_exact_prompt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("shared_mcap", [False, True], ids=["single-sensor", "shared-mcap"])
+def test_adapter_success_preserves_camera_buffer_and_exact_prompt(tmp_path: Path, *, shared_mcap: bool) -> None:
     """The real adapter path reads, validates, decodes, renders, and preserves camera Arrow storage."""
-    payload = _mcap(tmp_path, [(90, 900, 9.0), (140, 1_400, 14.0), (200, 2_000, 20.0), (260, 2_600, 26.0)])
+    payload = _mcap(tmp_path, [(900, 90, 9.0), (1_400, 140, 14.0), (2_000, 200, 20.0), (2_600, 260, 26.0)])
     media_path = tmp_path / "adapter-success.mcap"
     media_path.write_bytes(payload)
-    policy = EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=50, max_delta_ns=60)
+    policy = EgoTrajectoryContextPolicy(
+        clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=60
+    )
     prompt_template = "before {unrelated}\n{ego_trajectory_context}\nafter"
     batch = _adapter_batch(
         start_ns=100,
@@ -678,6 +807,16 @@ def test_adapter_success_preserves_camera_buffer_and_exact_prompt(tmp_path: Path
         media_size_bytes=len(payload),
         media_sha256=sha256(payload).hexdigest(),
     )
+    if shared_mcap:
+        rows = batch.to_pylist()
+        descriptor = rows[0]["episode"]["sensor_media"][0]
+        rows[0]["episode"]["sensor_media"] = [
+            {**descriptor, "sensor_key": "imu", "sensor_type": "imu", "channel_id": 2},
+            {**descriptor, "sensor_type": "imu", "channel_id": 3},
+            {**descriptor, "sensor_key": "other_ego", "channel_id": 4},
+            descriptor,
+        ]
+        batch = pa.Table.from_pylist(rows, schema=batch.schema)
     expected_context, expected_digest = build_ego_trajectory_absolute_poses(
         payload,
         episode_start_ns=100,
@@ -761,9 +900,18 @@ def test_adapter_success_preserves_camera_buffer_and_exact_prompt(tmp_path: Path
     assert empty.schema.field("context_digest").type == pa.string()
 
 
-def test_ego_context_composes_through_shared_engine_and_canonicalization(tmp_path: Path) -> None:
+def test_ego_context_composes_through_shared_engine_and_canonicalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Real Ego bindings carry only source evidence and digest across the shared engine."""
-    ego_payload = _mcap(tmp_path, [(90, 900, 9.0), (140, 1_400, 14.0), (200, 2_000, 20.0)])
+    monkeypatch.setattr(
+        pipeline,
+        "prepare_camera_context_batch",
+        lambda batch, *, storage_profile, attempts, ego_stage, **_kwargs: ego_stage(
+            batch, storage_profile=storage_profile, attempts=attempts
+        ),
+    )
+    ego_payload = _mcap(tmp_path, [(900, 90, 9.0), (1_400, 140, 14.0), (2_000, 200, 20.0)])
     ego_path = tmp_path / "composed-ego.mcap"
     ego_path.write_bytes(ego_payload)
     video_payload = b"synthetic mp4 bytes"
@@ -771,7 +919,7 @@ def test_ego_context_composes_through_shared_engine_and_canonicalization(tmp_pat
     video_path.write_bytes(video_payload)
 
     definition = resolve_context_definition("ego_trajectory_absolute_poses")
-    ego = resolve_ego_identity(definition, sensor_key="ego", topic=_TOPIC, frame=_FRAME)
+    ego = resolve_ego_identity(definition, sensor_key="ego", topic=_TOPIC, frame=_FRAME, clock="test_clock")
     assert ego is not None
     prompt = "context={ego_trajectory_context}; keep {unrelated}"
     model = resolve_model("cosmos3_nano")
@@ -821,6 +969,17 @@ def test_ego_context_composes_through_shared_engine_and_canonicalization(tmp_pat
     mapped = pa.Table.from_pylist(
         [
             {
+                "episode": {
+                    "timestamp_clock": "test_clock",
+                    "sensor_media": [
+                        {
+                            "sensor_key": "ego",
+                            "sensor_type": "egotrajectory",
+                            "media_location": str(ego_path),
+                            "channel_id": 1,
+                        }
+                    ],
+                },
                 "fragment_id": 0,
                 "row_offset": 0,
                 "episode_id": "episode",
@@ -892,7 +1051,9 @@ def test_adapter_translates_malformed_mcap_without_parser_payload(tmp_path: Path
         protobuf_mapping=_MAPPING,
         topic=_TOPIC,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=5, max_delta_ns=5
+        ),
         prompt_template="context={ego_trajectory_context}",
         build_context=build_ego_trajectory_absolute_poses,
     ).to_pylist()[0]
@@ -925,7 +1086,9 @@ def test_adapter_translates_empty_in_span_context(tmp_path: Path) -> None:
         protobuf_mapping=_MAPPING,
         topic=_TOPIC,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=5, max_delta_ns=5
+        ),
         prompt_template="context={ego_trajectory_context}",
         build_context=build_ego_trajectory_absolute_poses,
     ).to_pylist()[0]
@@ -947,7 +1110,9 @@ def test_adapter_labels_invalid_ego_recorded_size(recorded_size: int) -> None:
         protobuf_mapping=_MAPPING,
         topic=_TOPIC,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=5, max_delta_ns=5
+        ),
         prompt_template="context={ego_trajectory_context}",
         build_context=build_ego_trajectory_absolute_poses,
     ).to_pylist()[0]
@@ -972,7 +1137,9 @@ def test_adapter_labels_ego_integrity_failure(tmp_path: Path) -> None:
         protobuf_mapping=_MAPPING,
         topic=_TOPIC,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=5, max_delta_ns=5
+        ),
         prompt_template="context={ego_trajectory_context}",
         build_context=build_ego_trajectory_absolute_poses,
     ).to_pylist()[0]
@@ -1002,7 +1169,9 @@ def test_adapter_labels_ego_read_failures(media_location: str, expected_message:
         protobuf_mapping=_MAPPING,
         topic=_TOPIC,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=5, max_delta_ns=5
+        ),
         prompt_template="context={ego_trajectory_context}",
         build_context=build_ego_trajectory_absolute_poses,
     ).to_pylist()[0]
@@ -1038,7 +1207,9 @@ def test_adapter_sanitizes_alignment_error_source_timestamps(monkeypatch: pytest
         protobuf_mapping=_MAPPING,
         topic=_TOPIC,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=5, max_delta_ns=5
+        ),
         prompt_template="context={ego_trajectory_context}",
         build_context=fail_alignment,
     ).to_pylist()[0]
@@ -1048,7 +1219,7 @@ def test_adapter_sanitizes_alignment_error_source_timestamps(monkeypatch: pytest
     assert all(value not in row["download_error_message"] for value in ("123456789", "777777777", "987654321"))
 
 
-def test_adapter_sanitizes_decoder_source_values(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_adapter_sanitizes_decoder_source_values(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Durable decoder errors retain a stable category but omit source values."""
     private_source_value = "123456789"
 
@@ -1056,8 +1227,9 @@ def test_adapter_sanitizes_decoder_source_values(monkeypatch: pytest.MonkeyPatch
         msg = f"invalid embedded timestamp {private_source_value}"
         raise ValueError(msg)
 
-    monkeypatch.setattr(ego_context, "_read_ego_trajectory", fail_decode)
-    monkeypatch.setattr(ego_context_adapter, "read_and_validate_media", lambda *_args, **_kwargs: b"unused")
+    monkeypatch.setattr(ego_context.ProtobufDecoder, "decode", fail_decode)
+    payload = _mcap(tmp_path, [(1_000, 1, 1.0)])
+    monkeypatch.setattr(ego_context_adapter, "read_and_validate_media", lambda *_args, **_kwargs: payload)
 
     row = append_ego_context_batch(
         _adapter_batch(),
@@ -1067,7 +1239,9 @@ def test_adapter_sanitizes_decoder_source_values(monkeypatch: pytest.MonkeyPatch
         protobuf_mapping=_MAPPING,
         topic=_TOPIC,
         frame=_FRAME,
-        policy=EgoTrajectoryContextPolicy(representation_version=1, cadence_period_ns=5, max_delta_ns=5),
+        policy=EgoTrajectoryContextPolicy(
+            clock="test_clock", representation_version=1, cadence_period_ns=5, max_delta_ns=5
+        ),
         prompt_template="context={ego_trajectory_context}",
         build_context=build_ego_trajectory_absolute_poses,
     ).to_pylist()[0]

@@ -1,6 +1,6 @@
 # Multimodal AV Captioning
 
-This document describes the aligned episode contract. For current episode creation and compatibility, see
+This document describes captioning unaligned episodes using their supplied MP4 and MCAP indexes. For current episode creation and compatibility, see
 the [multimodal-split recipe](../../../cosmos_curator/next/recipes/multimodal_split/README.md).
 
 ## Summary
@@ -76,7 +76,7 @@ The three Ego representations share the same decoder, qualification, and numeric
   It has its own default prompt explaining the relative fields and the limitations below. Custom prompts remain
   available with exactly one literal `{ego_trajectory_context}` sentinel.
 
-Summary metrics use every recorded pose whose MCAP `log_time` lies in the half-open episode span, in time order.
+Summary metrics use every recorded pose whose `sensor_timestamps_ns` lies in the half-open episode span, in measurement order.
 `path_length_m` is the sum of the 3D Euclidean distances between consecutive in-span positions;
 `net_displacement_m` is the 3D Euclidean distance from the first in-span position to the last. Both are zero when the
 span contains one recorded pose. Path length is sensitive to recording rate and pose noise, so it is descriptive rather
@@ -100,8 +100,7 @@ for sources whose producer provenance establishes it; other sources need
 separate qualification. The recipe does not verify provenance or recover it
 from split media.
 
-The origin is the recorded pose selected for the first qualification request. It can be a qualified predecessor
-halo just before the episode, rather than the first recorded in-span observation. All four origin values are zero.
+The origin is the recorded pose selected for the first qualification request inside the episode. All four origin values are zero.
 Project its body-forward direction onto the horizontal ENU plane, normalize it, and use that fixed direction for
 `forward_m`. The horizontal direction 90 degrees to its left defines `left_m`; `up_m` follows ENU +Z.
 Pitch and roll do not rotate height into forward or lateral displacement. No particular ENU anchor location is required.
@@ -130,7 +129,7 @@ Removing `relative_motion` from each sample reproduces the absolute-only payload
 
 Episode duration covers the full episode. Summary motion metrics use only recorded in-span poses;
 `net_displacement_m` uses the first and last of those poses. Relative displacement uses qualified grid poses,
-possibly starting at a predecessor. The final request in a 10-second episode is at 9.5 seconds. The summary
+using the observations retained inside the episode. The final request in a 10-second episode is at 9.5 seconds. The summary
 `net_displacement_m` and the magnitude of the final relative displacement may differ because their start and end
 poses can differ. No velocity, acceleration, motion classification, video-frame alignment, or claim of improved
 caption quality is included.
@@ -141,7 +140,7 @@ This context uses the following default prompt:
 The video depicts the view from a camera mounted on a car as it is driving. Pay special attention to the motion of the cars, including the primary car whose point-of-view we observe in the video. Also note important factors that would relate to driving safety like the relative positions of pedestrians, lane markers, road signs, traffic signals, and any aggressive driving behavior of other vehicles. Also pay attention to interesting landmarks and describe them in detail.
 
 Ego trajectory context for this episode. Duration covers the full episode. Summary motion metrics use only poses recorded within it.
-Absolute position_m and orientation_xyzw are the reported source pose. Relative motion is measured from the origin: the pose of the first sample, which may be recorded just before the episode starts. All four origin values are zero. forward_m and left_m are metres along fixed horizontal axes set by the origin's attitude-derived forward heading; up_m is metres along local ENU up, without pitch or roll rotation. These values describe displacement of the reported sensor output point, not a camera, axle, or vehicle centre, and are not distance travelled. left_m is approximate and can be sensitive to small heading errors. A negative forward_m means the point is behind the origin along the initial forward axis. Reversing or position noise can cause this, so the sign alone does not establish that the vehicle reversed or indicate its current direction of motion. heading_change_deg is the offset in reported body heading from the origin, positive to the left, wrapped to [-180, 180) degrees; it is not accumulated turning and remains defined when stationary if the horizontal heading projection is valid. Reported body heading approximates vehicle heading and is not camera direction. The summary net_displacement_m uses the first and last recorded poses within the episode. Its value may differ from the magnitude of the final relative displacement because their start and end poses can differ.
+Absolute position_m and orientation_xyzw are the reported source pose. Relative motion is measured from the origin: the first selected pose within the episode. All four origin values are zero. forward_m and left_m are metres along fixed horizontal axes set by the origin's attitude-derived forward heading; up_m is metres along local ENU up, without pitch or roll rotation. These values describe displacement of the reported sensor output point, not a camera, axle, or vehicle centre, and are not distance travelled. left_m is approximate and can be sensitive to small heading errors. A negative forward_m means the point is behind the origin along the initial forward axis. Reversing or position noise can cause this, so the sign alone does not establish that the vehicle reversed or indicate its current direction of motion. heading_change_deg is the offset in reported body heading from the origin, positive to the left, wrapped to [-180, 180) degrees; it is not accumulated turning and remains defined when stationary if the horizontal heading projection is valid. Reported body heading approximates vehicle heading and is not camera direction. The summary net_displacement_m uses the first and last recorded poses within the episode. Its value may differ from the magnitude of the final relative displacement because their start and end poses can differ.
 {ego_trajectory_context}
 ```
 
@@ -168,65 +167,69 @@ The selected MP4 is checked against its exact byte size and SHA-256. Its durable
  media_location, media_size_bytes, media_sha256)
 ```
 
-All Ego modes extend that same pre-registration scan by reading the episode bounds, timestamp source, and
-`sensor_media` descriptors for every row. The scan resolves the configured `egotrajectory` descriptor and validates a
-positive episode duration within the maximum and `timestamp_source == "sensor"`; it does not fetch the referenced
-camera or Ego media bytes. The projector repeats both guards against the pinned attempt and carries the bounds into
-context construction. Bounds are not staged recovery columns because the producer's versioned `episode_id` contract
-commits to them. The projector stages the actual timestamp source together with the Ego URI, size, and SHA-256.
-Publication and recovery require both the staged and current live value to remain `sensor`. There is no clock
-conversion or fallback.
+All Ego modes also resolve exactly one `egotrajectory` descriptor and validate the episode's declared
+`timestamp_clock` and positive duration. Preflight does not fetch media. Execution carries the canonical episode
+metadata, verifies media and index checksums, and requires all indexed measurements to lie in
+`[start_ns, exclusive_end_ns)` after any explicit clock mapping. Indexes are required and are never rebuilt here.
+The materialization digest binds both the media and index bytes for recovery.
 
-`video_only` has no Ego restriction and continues to accept canonical episodes whose `timestamp_source` is
-`container_pts` after a configured camera used its explicit PTS fallback.
+Both `sensor` and `container_pts` episode timestamp sources are supported. The timestamp-source label does not
+establish synchronization: each index declares its source clock, and the episode declares the requested clock.
 
-## Ego decoder and qualification contract
+## Sensor decoding, clocks, and sampling
 
-The three Ego modes consume the complete split MCAP named by `context.ego.sensor_key`. The source is fixed to the
-`foxglove.PoseInFrame` schema and a recipe-owned protobuf mapping. The mapping decodes the embedded
-`PoseInFrame.timestamp` as `sensor_timestamp_ns` source provenance and derives `align_timestamp_ns` from MCAP
-`log_time`. MCAP log time controls span membership, predecessor selection, nearest-pose qualification, and summary
-calculation. The embedded timestamp is not an alignment coordinate and is not serialized or durably persisted in Ego
-context version 1. Both timestamp roles and the parsed mapping digest are contract identity. All Ego contexts configure
-the sensor key, topic, and frame; only the absolute poses with relative motion context additionally requires the
-pose-convention declaration.
+Camera selection composes `Mp4Container`, `CpuVideoDecoder`, `Sensor`, and `NearestTimestampSampler`. The standalone
+index supplies the original frame times, independently of the encoded MP4's playback PTS. Sampling uses the selected
+model's `video_fps`; selected frames are encoded as transient model input. The source MP4 remains unchanged.
 
-The recipe composes `McapContainer` and `ProtobufDecoder` from `cosmos_curator.sensors`. It decodes the complete
-artifact, orders observations by MCAP `log_time`, and retains the mapped alignment timestamps when building the
-trajectory batch. Predecessor halo poses remain available for nearest selection and validity checks.
+Trajectory selection composes `McapContainer`, `ProtobufDecoder`, `Sensor`, and `EgoTrajectorySampler`.
+`context.ego.protobuf_mapping` accepts the `foxglove.PoseInFrame` preset, the
+`cosmos_curator.sensors.egotrajectory.v1.EgotrajectorySample` preset, or an inline field mapping into `EgoTrajectory`.
+`schema_name` can additionally assert the expected embedded schema. Presets assert their own schema names.
 
-Captioning relies on the producer contract that Ego MCAP `log_time` and the episode clock share a session-local domain.
-`timestamp_source: sensor` identifies the recorded sensor timestamps as the source of the camera timelines rather than
-the configured `container_pts` fallback, while the 20 ms gate checks only local request-to-pose proximity. Captioning
-does not independently verify the cross-stream relationship; neither condition proves camera-to-Ego clock equivalence.
+The mapped `sensor_timestamp_ns` defines measurement time. Ordinary reads preserve supplied alignment values or
+default them to sensor time; sampling assigns its requested grid to `align_timestamps_ns`. MCAP `log_time_ns` remains
+recorder metadata and never selects poses or defines summary membership.
+
+`context.ego.clock`, when supplied, asserts the source clock declared by the MCAP index. It does not perform a
+conversion. When a source clock differs from the episode's `timestamp_clock`, select an explicit named mapping with
+`context.ego.clock_mapping` or `context.camera_clock_mapping`. Top-level `clock_mappings` supports `paired_values`
+and connected `chain` declarations using the sensor library's `ClockMap` and `ClockMapChain`. For example:
+
+```yaml
+clock_mappings:
+  gps_to_ptp:
+    kind: paired_values
+    source_clock: gps_reference
+    target_clock: ptp_shared
+    source_timestamps_ns: [10000000000, 20000000000]
+    target_timestamps_ns: [30000000000, 40000000000]
+    max_extrapolation_ns: 1000000000
+# Select this map with context.ego.clock_mapping: gps_to_ptp.
+```
+
+Correspondences are caller-supplied evidence. No mapping is inferred from recorder timestamps, numerical proximity,
+or a nearest-sample tolerance. Extrapolation is disabled unless a paired map declares `max_extrapolation_ns`,
+measured beyond its recorded endpoints in its source clock. Chains enforce each step's allowance; measurements
+that remain unsupported fail preparation rather than being silently omitted. Clock declarations, mapping
+values/chains and extrapolation limits, decoder mapping digest, and sampling policy are bound into result identity.
 
 Ego context version 1 requires:
 
-- `timestamp_source: sensor` for the episode row;
 - an episode duration of at most 10 seconds;
 - at least one recorded pose in the half-open episode span;
-- `pose_valid == true` for every decoded row, including predecessor halo rows;
+- strictly increasing measurement times and `pose_valid == true` for every decoded row;
 - requests at `episode_start + k * 500 ms` while the request remains before `exclusive_end_ns`; and
-- nearest recorded poses with an inclusive maximum absolute delta of 20 ms, without interpolation.
+- nearest recorded poses within an inclusive 20 ms, without interpolation or observations outside the episode.
 
-The request count is `ceil(duration_ns / 500_000_000)`. The recipe does not interpolate, pair camera frames with Ego
-poses, or claim frame-accurate synchronization between sampled video frames and serialized poses.
+The summary counts recorded measurements in the episode and computes their path length and net displacement.
+Sampling uses the original sensor independently of that summary. The recipe does not infer a physical coordinate
+convention from `frame`; relative-motion context still requires `pose_convention: rfu_body_local_enu_v1`.
 
-`context.ego.frame` is a caller-supplied source-coordinate label serialized into the context payload, labeling the
-absolute values. The recipe does not inspect `PoseInFrame.frame_id` or infer physical axes from that label. Summary
-and absolute-only modes do not transform coordinates; the absolute poses with relative motion mode derives relative
-motion under the explicit convention above without changing absolute values.
-
-Invalid table identity or versions, missing or duplicate selected camera or Ego descriptors, non-sensor timestamps,
-and invalid or over-limit episode spans fail during the full-table preflight without registering result fields. After
-registration, item failures classified by the camera/Ego media readers or Ego context builder—byte-integrity,
-unavailable-object, decode, pose-validity, and alignment failures—produce a terminal error only for the affected
-episode. Ego media is fetched only after the selected camera MP4 fetch and validation succeed, so a camera failure
-skips the Ego download for that episode. Unhandled shared-storage, infrastructure, or stage failures abort the phase
-instead of being converted into item results.
-
-Tables written before record schema version 2 and media contract version 3 are incompatible with this input contract
-and must be regenerated by `multimodal-split` into a fresh output root.
+Invalid table identity, unsupported versions, missing or duplicate selected descriptors, and invalid or over-limit
+spans fail preflight. Missing/corrupt media or indexes, decode errors, invalid poses, and sampling failures become an
+error for the affected episode. Shared storage/runtime failures abort the phase. Only the current splitter contract
+(record schema 6, media contract 10) is supported; earlier episode formats must be regenerated.
 
 ## Public configuration
 
@@ -413,7 +416,7 @@ A successful fragment commit remains canonical if later work fails.
 ## Extension, privacy, and unsupported behavior
 
 A future multiview design must decide whether results are separate per camera, fused across cameras, or both before a
-formal camera naming axis is added. Audio, clock conversion, new Ego representations, learned motion classifications,
+formal camera naming axis is added. Audio, deriving clock correspondences from recording-specific evidence, new Ego representations, learned motion classifications,
 split-and-caption orchestration, and automatic prompt registries are outside this version.
 
 For Ego modes, neither the published Lance result nor the durable recovery Parquet stores the per-row rendered prompt

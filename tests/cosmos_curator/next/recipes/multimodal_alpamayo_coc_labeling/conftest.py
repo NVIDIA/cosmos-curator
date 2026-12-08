@@ -24,7 +24,7 @@ from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.bindings impor
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.config import ResolvedConfig
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.contracts import field_names, result_contract
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.labeling import ANNOTATION_FIELDS, prompt_bytes
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from tests.cosmos_curator.core.sensors.test_utils import McapSample, write_protobuf_mcap
 from tests.cosmos_curator.next.enrichment.conformance import RecipeUnderTest
 from tests.cosmos_curator.next.enrichment.helpers import attempt_all

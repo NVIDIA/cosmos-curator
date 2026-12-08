@@ -40,6 +40,7 @@ def test_trajectory_rebases_valid_rows_and_tracks_body_frame() -> None:
         np.array([[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
         np.array([True, False]),
         "world",
+        clock="test_clock",
         extrinsics=_mounting(),
         body_frame="sensor",
     )
@@ -94,6 +95,7 @@ def test_ncore_signed_zero_mountings_are_equivalent() -> None:
         np.array([[0.0, 0.0, 0.0, 1.0]]),
         np.ones(1, dtype=np.bool_),
         "world",
+        clock="test_clock",
         body_frame="sensor",
         extrinsics=mounting,
     )
@@ -123,6 +125,7 @@ def test_imu_rotates_axis_values_covariances_and_validity_without_moving_origin(
         times,
         np.array([[2.0, np.nan, 4.0]]),
         np.array([[1.0, 0.0, 9.0]]),
+        clock="test_clock",
         angular_velocity_valid=np.array([[True, False, True]]),
         angular_velocity_covariance=np.array([np.diag([1.0, 2.0, 3.0])]),
         angular_velocity_bias_rad_s=np.array([[1.0, 2.0, 3.0]]),
@@ -162,6 +165,7 @@ def test_imu_rotation_preserves_covariance_symmetry_with_input_roundoff() -> Non
         times,
         np.zeros((1, 3)),
         np.zeros((1, 3)),
+        clock="test_clock",
         angular_velocity_covariance=np.array([[[2.0, 1.5 + 2e-9, 0.0], [1.5, 2.0, 0.0], [0.0, 0.0, 1.0]]]),
         axes_frame="sensor",
     )
@@ -200,7 +204,7 @@ def test_camera_mounting_can_be_used_by_ncore(dtype: np.dtype) -> None:
 
     times = np.zeros(1, dtype=np.int64)
     mounting = _mounting(dtype)
-    batch = CameraData(times, times, walk=frames(), extrinsics=mounting)
+    batch = CameraData(times, times, clock="test_clock", walk=frames(), extrinsics=mounting)
     intrinsics = IdealPinholeCameraModelParameters(
         resolution=np.array([4, 4], dtype=np.uint64),
         shutter_type=ShutterType.GLOBAL,

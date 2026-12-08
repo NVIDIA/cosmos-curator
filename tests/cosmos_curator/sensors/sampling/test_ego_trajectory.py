@@ -25,20 +25,20 @@ from cosmos_curator.sensors.sampling.policy import NearestTimestampPolicy
 
 
 def _source_trajectory() -> EgoTrajectory:
-    """Build distinct source poses with separate alignment and device clocks."""
+    """Build distinct measurement times and a previous alignment grid in one clock."""
     half_sqrt = float(np.sqrt(0.5))
     return EgoTrajectory(
-        align_timestamps_ns=np.array([100, 200, 400], dtype=np.int64),
-        sensor_timestamps_ns=np.array([1_100, 1_200, 1_400], dtype=np.int64),
+        align_timestamps_ns=np.array([150, 250, 450], dtype=np.int64),
+        sensor_timestamps_ns=np.array([100, 200, 400], dtype=np.int64),
         positions_m=np.array([[1.0, 2.0, 3.0], [0.0, 0.0, 0.0], [7.0, 8.0, 9.0]], dtype=np.float64),
         orientations_xyzw=np.array(
             [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, half_sqrt, half_sqrt]],
             dtype=np.float64,
         ),
         pose_valid=np.array([True, False, True], dtype=np.bool_),
-        host_timestamps_ns=np.array([2_100, 2_200, 2_400], dtype=np.int64),
         sequence_counter=np.array([10, 20, 40], dtype=np.uint64),
         frame="world_enu",
+        clock="test_clock",
     )
 
 
@@ -57,9 +57,9 @@ def _uniform_trajectory(align_timestamps_ns: np.ndarray) -> EgoTrajectory:
         ),
         orientations_xyzw=np.tile(np.array([[0.0, 0.0, 0.0, 1.0]], dtype=np.float64), (count, 1)),
         pose_valid=np.ones(count, dtype=np.bool_),
-        host_timestamps_ns=align_timestamps_ns + 100,
         sequence_counter=align_timestamps_ns.astype(np.uint64),
         frame="world_enu",
+        clock="test_clock",
     )
 
 
@@ -90,9 +90,9 @@ def test_nearest_on_a_clip_with_halo_poses_matches_the_unsplit_session() -> None
     np.testing.assert_array_equal(with_halo.positions_m, session.positions_m)
     np.testing.assert_array_equal(with_halo.orientations_xyzw, session.orientations_xyzw)
     np.testing.assert_array_equal(with_halo.pose_valid, session.pose_valid)
-    assert with_halo.host_timestamps_ns is not None
-    assert session.host_timestamps_ns is not None
-    np.testing.assert_array_equal(with_halo.host_timestamps_ns, session.host_timestamps_ns)
+    assert not hasattr(with_halo, "host_timestamps_ns")
+    assert not hasattr(session, "host_timestamps_ns")
+    assert not hasattr(with_halo, "host_timestamps_ns")
     assert with_halo.sequence_counter is not None
     assert session.sequence_counter is not None
     np.testing.assert_array_equal(with_halo.sequence_counter, session.sequence_counter)
@@ -110,21 +110,21 @@ def test_nearest_selects_exact_earlier_later_ties_and_reused_rows() -> None:
     )
 
     np.testing.assert_array_equal(result.align_timestamps_ns, [100, 150, 190, 205, 350])
-    np.testing.assert_array_equal(result.sensor_timestamps_ns, [1_100, 1_100, 1_200, 1_200, 1_400])
+    np.testing.assert_array_equal(result.sensor_timestamps_ns, [100, 100, 200, 200, 400])
     np.testing.assert_allclose(
         result.positions_m,
         [[1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [7.0, 8.0, 9.0]],
     )
     np.testing.assert_array_equal(result.pose_valid, [True, True, False, False, True])
-    assert result.host_timestamps_ns is not None
-    np.testing.assert_array_equal(result.host_timestamps_ns, [2_100, 2_100, 2_200, 2_200, 2_400])
+    assert not hasattr(result, "host_timestamps_ns")
+    assert not hasattr(result, "host_timestamps_ns")
     assert result.sequence_counter is not None
     np.testing.assert_array_equal(result.sequence_counter, [10, 10, 20, 20, 40])
     assert result.frame == "world_enu"
 
 
-def test_nearest_uses_mapped_alignment_time_without_mutating_device_timestamps() -> None:
-    """Selection and output alignment use the mapper clock, not the device clock."""
+def test_nearest_uses_sensor_times_without_rewriting_selected_measurements() -> None:
+    """A previous alignment grid does not change which measurement is nearest."""
     result = align_ego_trajectory_nearest(
         _source_trajectory(),
         np.array([400], dtype=np.int64),
@@ -133,7 +133,7 @@ def test_nearest_uses_mapped_alignment_time_without_mutating_device_timestamps()
 
     half_sqrt = float(np.sqrt(0.5))
     np.testing.assert_array_equal(result.align_timestamps_ns, [400])
-    np.testing.assert_array_equal(result.sensor_timestamps_ns, [1_400])
+    np.testing.assert_array_equal(result.sensor_timestamps_ns, [400])
     np.testing.assert_allclose(result.orientations_xyzw, [[0.0, 0.0, half_sqrt, half_sqrt]])
 
 
@@ -151,7 +151,7 @@ def test_nearest_rejects_an_exceeded_maximum_delta_without_partial_output() -> N
     assert error.delta_ns == 60
     assert error.max_delta_ns == 50
     np.testing.assert_array_equal(error.align_timestamps_ns, [260])
-    np.testing.assert_array_equal(error.sensor_timestamps_ns, [1_200])
+    np.testing.assert_array_equal(error.sensor_timestamps_ns, [200])
     np.testing.assert_array_equal(error.known_source_timestamps_ns, [200])
 
 
@@ -163,17 +163,17 @@ def test_nearest_none_maximum_delta_leaves_selection_unbounded() -> None:
         policy=NearestTimestampPolicy(max_delta_ns=None),
     )
 
-    np.testing.assert_array_equal(result.sensor_timestamps_ns, [1_400])
+    np.testing.assert_array_equal(result.sensor_timestamps_ns, [400])
 
 
 def test_nearest_zero_maximum_delta_requires_an_exact_match() -> None:
-    """A zero nearest tolerance permits exact source alignment timestamps only."""
+    """A zero nearest tolerance permits exact source sensor timestamps only."""
     exact = align_ego_trajectory_nearest(
         _source_trajectory(),
         np.array([100], dtype=np.int64),
         policy=NearestTimestampPolicy(max_delta_ns=0),
     )
-    np.testing.assert_array_equal(exact.sensor_timestamps_ns, [1_100])
+    np.testing.assert_array_equal(exact.sensor_timestamps_ns, [100])
 
     with pytest.raises(AlignmentError) as error_info:
         align_ego_trajectory_nearest(
@@ -197,6 +197,7 @@ def test_nearest_rejects_nonempty_request_without_clip_source_poses() -> None:
         orientations_xyzw=np.empty((0, 4), dtype=np.float64),
         pose_valid=np.empty(0, dtype=np.bool_),
         frame="world_enu",
+        clock="test_clock",
     )
 
     with pytest.raises(AlignmentError, match="no ego-trajectory source pose") as error_info:
@@ -217,8 +218,8 @@ def test_nearest_returns_a_well_shaped_empty_batch_for_an_empty_request() -> Non
     np.testing.assert_array_equal(result.sensor_timestamps_ns, [])
     assert result.positions_m.shape == (0, 3)
     assert result.orientations_xyzw.shape == (0, 4)
-    assert result.host_timestamps_ns is not None
-    assert result.host_timestamps_ns.shape == (0,)
+    assert not hasattr(result, "host_timestamps_ns")
+    assert not hasattr(result, "host_timestamps_ns")
     assert result.sequence_counter is not None
     assert result.sequence_counter.shape == (0,)
     assert result.frame == "world_enu"

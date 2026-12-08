@@ -29,9 +29,9 @@ def _run(config: ResolvedConfig) -> PipelineRunOutput:
 PIPELINE_KIND = ConfigPipelineKind(
     model=ResolvedConfig,
     template=ConfigTemplate(
-        description="Label driving events in qualified aligned 3/6 episodes with Alpamayo CoC.",
+        description="Label driving events in indexed multimodal episodes with Alpamayo CoC.",
         example={
-            "input": {"episodes_lance_uri": "s3://example-bucket/aligned/episodes.lance"},
+            "input": {"episodes_lance_uri": "s3://example-bucket/multimodal-split/episodes.lance"},
             "context": {
                 "camera_key": "front_wide",
                 "ego": {

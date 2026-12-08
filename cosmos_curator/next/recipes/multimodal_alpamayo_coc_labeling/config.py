@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strict operator configuration for aligned episode CoC labeling."""
+"""Strict operator configuration for indexed episode CoC labeling."""
 
 from typing import Any, Literal, Self
 from urllib.parse import urlsplit
@@ -13,12 +13,19 @@ from cosmos_curator.next.enrichment.config import EnrichmentExecutionConfig
 from cosmos_curator.next.recipes.multimodal_caption.config import RelativeEgoContextConfig
 from cosmos_curator.next.recipes.result_keys import is_valid_result_key
 from cosmos_curator.next.utils.uris import normalize_location
+from cosmos_curator.sensors.clock_config import (
+    ClockMappingConfig,
+    validate_clock_mappings,
+    validate_sensor_clock_mapping,
+)
 
 
 class InputConfig(ConfigSection):
-    """Canonical aligned episode table."""
+    """Canonical indexed episode table."""
 
-    episodes_lance_uri: str = Field(min_length=1, description="Local or S3 aligned 3/6 episodes.lance.")
+    episodes_lance_uri: str = Field(
+        min_length=1, description="Local or S3 unaligned episodes.lance with standalone media indexes."
+    )
 
     @field_validator("episodes_lance_uri")
     @classmethod
@@ -35,6 +42,9 @@ class ContextConfig(ConfigSection):
     """Operator declarations for the qualified camera and pose convention."""
 
     camera_key: str = Field(min_length=1, description="Exactly one forward-facing camera descriptor per episode.")
+    camera_clock_mapping: str | None = Field(
+        default=None, min_length=1, description="Named camera-index to episode clock mapping."
+    )
     ego: RelativeEgoContextConfig = Field(description="Qualified RFU body to local ENU trajectory source.")
 
     @field_validator("camera_key")
@@ -166,6 +176,9 @@ class ResolvedConfig(RecipeConfig):
     kind: Literal["multimodal-alpamayo-coc"]
     input: InputConfig
     context: ContextConfig
+    clock_mappings: dict[str, ClockMappingConfig] = Field(
+        default_factory=dict, description="Named measured clock correspondences and chains."
+    )
     selection: SelectionConfig = Field(default_factory=SelectionConfig, description="Component event selection.")
     output: OutputConfig = Field(default_factory=OutputConfig, description="Output and staging namespace.")
     model: ModelConfig = Field(default_factory=ModelConfig, description="Pinned model profile.")
@@ -180,6 +193,17 @@ class ResolvedConfig(RecipeConfig):
     @model_validator(mode="after")
     def resolve_output(self) -> Self:
         """Resolve and validate the effective key and staging location."""
+        validate_clock_mappings(self.clock_mappings, supported_kinds={"paired_values", "chain"})
+        camera_clock = validate_sensor_clock_mapping(
+            self.clock_mappings, self.context.camera_clock_mapping, sensor_id=self.context.camera_key
+        )
+        validate_sensor_clock_mapping(
+            self.clock_mappings,
+            self.context.ego.clock_mapping,
+            sensor_clock=self.context.ego.clock,
+            target_clock=camera_clock,
+            sensor_id=self.context.ego.sensor_key,
+        )
         if self.labeling.system_prompt is not None and self.output.result_key.startswith("default"):
             msg = "system_prompt requires an output.result_key that does not start with 'default'"
             raise ValueError(msg)
@@ -203,7 +227,6 @@ class ResolvedConfig(RecipeConfig):
     def runtime_dict(self) -> dict[str, Any]:
         """Derive worker configuration from one resolved operator model."""
         from cosmos_curator.models.registry import resolve_registered_model  # noqa: PLC0415
-        from cosmos_curator.next.utils.ego_trajectory import pose_in_frame_mapping  # noqa: PLC0415
 
         from .model_profiles import resolve_model_profile  # noqa: PLC0415
 
@@ -213,7 +236,9 @@ class ResolvedConfig(RecipeConfig):
             "inputs": {
                 "camera_key": self.context.camera_key,
                 "ego_sensor_key": self.context.ego.sensor_key,
-                "clock_policy": "aligned_sensor_logtime_v1",
+                "clock_policy": "indexed_measurement_time_v1",
+                "clock_mappings": {name: spec.model_dump(mode="json") for name, spec in self.clock_mappings.items()},
+                "camera_clock_mapping": self.context.camera_clock_mapping,
                 "max_pose_delta_ns": 20_000_000,
                 "max_frame_delta_ns": 17_000_000,
                 "selection": self.selection.model_dump(),
@@ -223,9 +248,11 @@ class ResolvedConfig(RecipeConfig):
                 },
                 "ego_config": {
                     "topic": self.context.ego.topic,
-                    "schema_name": "foxglove.PoseInFrame",
+                    "schema_name": self.context.ego.expected_schema_name,
+                    "clock": self.context.ego.clock,
+                    "clock_mapping": self.context.ego.clock_mapping,
                     "frame": self.context.ego.frame,
-                    "protobuf_mapping": pose_in_frame_mapping(),
+                    "protobuf_mapping": self.context.ego.resolved_mapping(),
                     "body_forward_xyz": [0.0, 1.0, 0.0],
                 },
             },

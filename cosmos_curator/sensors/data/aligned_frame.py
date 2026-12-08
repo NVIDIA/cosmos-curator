@@ -25,6 +25,9 @@ def _validate_sensor_alignment(
     value: Mapping[str, SensorData],
 ) -> None:
     """Validate that each sensor payload matches the aligned frame timeline."""
+    if len({data.clock for data in value.values()}) > 1:
+        msg = "aligned sensor batches must use one clock"
+        raise ValueError(msg)
     expected_len = len(instance.align_timestamps_ns)
     for sensor_id, data in value.items():
         if len(data.align_timestamps_ns) != expected_len:

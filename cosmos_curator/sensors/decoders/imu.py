@@ -38,7 +38,7 @@ class DecodedImuSample:
 def _imu_data_from_samples(  # noqa: PLR0913
     samples: list[DecodedImuSample],
     *,
-    host: bool,
+    clock: str,
     sequence: bool,
     temperature: bool,
     angular_velocity_bias: bool,
@@ -49,10 +49,6 @@ def _imu_data_from_samples(  # noqa: PLR0913
     seq_values = [sample.sequence_counter for sample in samples]
     if sequence and any(v is None or int(v) < 0 or int(v) > int(np.iinfo(np.uint64).max) for v in seq_values):
         msg = "sequence_counter values must be present and fit uint64"
-        raise ValueError(msg)
-    host_values = [sample.host_timestamp_ns for sample in samples]
-    if host and any(v is None for v in host_values):
-        msg = "host_timestamp_ns must be present for every IMU sample"
         raise ValueError(msg)
     temperature_array: npt.NDArray[np.float64] | None = None
     temperature_valid_array: npt.NDArray[np.bool_] | None = None
@@ -92,6 +88,7 @@ def _imu_data_from_samples(  # noqa: PLR0913
         linear_acceleration_bias_array = np.array(linear_acceleration_bias_values, dtype=np.float64)
         linear_acceleration_bias_valid_array = np.array(linear_acceleration_bias_validity, dtype=np.bool_)
     return ImuData(
+        clock=clock,
         align_timestamps_ns=align,
         sensor_timestamps_ns=np.array([sample.sensor_timestamp_ns for sample in samples], dtype=np.int64),
         angular_velocity_rad_s=np.array([sample.angular_velocity_rad_s for sample in samples], dtype=np.float64),
@@ -102,7 +99,6 @@ def _imu_data_from_samples(  # noqa: PLR0913
         linear_acceleration_bias_m_s2=linear_acceleration_bias_array,
         angular_velocity_bias_valid=angular_velocity_bias_valid_array,
         linear_acceleration_bias_valid=linear_acceleration_bias_valid_array,
-        host_timestamps_ns=np.array(host_values, dtype=np.int64) if host else None,
         sequence_counter=np.array(seq_values, dtype=np.uint64) if sequence else None,
         temperature_c=temperature_array,
         temperature_valid=temperature_valid_array,
@@ -111,7 +107,7 @@ def _imu_data_from_samples(  # noqa: PLR0913
 
 def _empty_imu_data(
     *,
-    host: bool,
+    clock: str,
     sequence: bool,
     temperature: bool,
     angular_velocity_bias: bool,
@@ -120,6 +116,7 @@ def _empty_imu_data(
     """Build an empty IMU observation batch."""
     empty_ts = np.empty(0, dtype=np.int64)
     return ImuData(
+        clock=clock,
         align_timestamps_ns=empty_ts,
         sensor_timestamps_ns=empty_ts,
         angular_velocity_rad_s=np.empty((0, _VECTOR_COLUMNS), dtype=np.float64),
@@ -136,7 +133,6 @@ def _empty_imu_data(
         linear_acceleration_bias_valid=(
             np.empty((0, _VECTOR_COLUMNS), dtype=np.bool_) if linear_acceleration_bias else None
         ),
-        host_timestamps_ns=np.empty(0, dtype=np.int64) if host else None,
         sequence_counter=np.empty(0, dtype=np.uint64) if sequence else None,
         temperature_c=np.empty(0, dtype=np.float64) if temperature else None,
         temperature_valid=np.empty(0, dtype=np.bool_) if temperature else None,

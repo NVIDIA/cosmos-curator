@@ -44,6 +44,17 @@ Containers and decoders accept `time_axes=[TimeAxis(field, clock), ...]` to decl
 `Sensor(time_axis=...)` selects one of them. Each field can be declared only once. Index metadata
 retains its field-to-clock mapping representation.
 
+Each measurement batch declares one `clock`, shared by `sensor_timestamps_ns`, `align_timestamps_ns`, and any
+interpolation brackets. Reads preserve explicitly supplied alignment timestamps; the protobuf mapper defaults missing
+alignment timestamps to sensor times. Explicitly mapped sensor and alignment fields require matching clock declarations.
+Conflicting clocks fail instead of relabeling values. Recorder arrival times remain on packets and decoded sample
+records; measurement batches do not carry a second recorder clock.
+
+Sampling selects measurements using `sensor_timestamps_ns`, including index selection, nearest-distance tolerances and
+interpolation brackets. A previous alignment grid does not affect selection. The output's `align_timestamps_ns` is the
+new requested grid. Apply an explicit clock mapping before comparing measurements against reference times on another
+clock. Ordinary interval reads continue to use their configured `TimeAxis` and preserve both returned timestamp arrays.
+
 Clock labels do not synchronize devices. Callers apply explicitly supplied clock mappings and retain source
 provenance. Missing timestamps remain missing; there is no automatic receipt-time fallback.
 
@@ -61,6 +72,79 @@ Measurement batches preserve duplicate and decreasing timestamps in source order
 trajectory batches. Their validators check array shapes, dtypes and row counts without evaluating timestamp
 quality. Data-integrity checks can report duplicates and resets; nearest selection and interpolation validate
 the ordering their searches require. Sampling grids and video indexes retain their own ordering requirements.
+
+## Clock-mapped sensor views
+
+Clock configuration is shared in `cosmos_curator.sensors.clock_config`: `ClockMappingConfig` describes explicit
+pairs, PPS/TIME evidence references, and chains; `ClockMappingStep` names a chain step and its optional inverse.
+`clock_mapping_endpoints()` resolves input/output clock names. `validate_clock_mappings()` checks every definition,
+including unused entries. `validate_sensor_clock_mapping()` checks each selected sensor against its mapping's input
+and the required destination clock when those declarations are available. Different sensor input clocks are allowed;
+their selected views must agree on the destination clock. Actual index clocks remain checked when inputs are read.
+
+Recipes declare which mapping forms they can construct. Captioning and CoC accept explicit pairs and chains;
+evidence-based recipes supply PPS/TIME readings separately. Configuration validation does not open evidence sources
+or import their decoders. It checks references and clock connections; numerical common support is checked when
+`ClockMap` and `ClockMapChain` are constructed from the actual readings. Connected declarations can therefore pass
+configuration validation but fail construction if their supported intervals do not overlap.
+
+`ClockMap` describes measured integer-nanosecond correspondences between two named clocks. It interpolates within
+the recorded interval using integer arithmetic and half-even rounding. Extrapolation is disabled by default.
+`max_extrapolation_ns` explicitly permits extending the first and last segments by a bounded duration in the
+source clock. `source_support_ns` and `target_support_ns` include that permitted extension; the recorded pairs
+remain unchanged. Configurations whose permitted endpoints overflow target `int64` timestamps are rejected.
+`ClockMapChain` applies connected maps in order, enforcing each map's bound and retaining its knots and rounding.
+Neither type infers synchronization.
+
+```python
+from cosmos_curator.sensors.clocks import ClockMap
+
+mapping = ClockMap(
+    source_clock,
+    target_clock,
+    source_readings_ns,
+    target_readings_ns,
+    max_extrapolation_ns=1_000_000_000,  # Permit up to one source-clock second beyond each recorded endpoint.
+)
+sensor = Sensor(
+    packets=packets,
+    decoder=decoder,
+    time_axis=source_time_axis,
+    clock_mapping=mapping,
+    coverage="require_full",
+)
+```
+
+The mapped sensor selects and samples on the target clock, including camera PTS selected as `sensor_timestamps_ns`.
+Source indexes, payload bytes and caller arrays remain unchanged. `source_time_axis` retains the original declaration;
+`time_axis` reports the mapped alignment clock. Lazy camera decoding retains its single-pass ownership rules.
+
+`coverage="require_full"` is the default and rejects measurements outside the permitted mapping interval, including
+any explicit extrapolation allowance. To omit those measurements, callers must explicitly select
+`coverage="supported_interval"`; exclusions are counted in `omitted_observations`.
+Queries outside the mapped view fail under either policy.
+Sequential iteration can yield earlier batches before discovering an unsupported measurement and raising.
+`inverse()` retains the same numeric extrapolation limit, interpreted in the inverse map's source clock.
+`omitted_observations` counts exclusions due to clock-map coverage, rather than interval selection. It resets for
+each `read()`, `sample()`, or `iter_batches()` traversal. Indexed views count from metadata, including cached
+positions; sequential iteration counts omissions as observations are read.
+
+## Sequential batches and packet copies
+
+`iter_batches(batch_size=N)` yields bounded measurement batches before reaching end-of-file, including a final
+partial batch. Close an interrupted iterator to release its decoder and source cursor. This bounds batch size;
+it does not change the existing unindexed `read`/`sample` materialization or an index's memory requirements.
+
+Measurement batches preserve source order, including duplicate and decreasing sensor or alignment timestamps.
+`iter_batches()` does not sort observations or split batches at non-increasing timestamps. Data integrity can inspect and
+report those sequences. Nearest selection and interpolation validate the timestamp ordering they need when called;
+clock-map correspondences, sampling grids, and video indexes retain their own ordering requirements.
+
+`PacketDecoder(time_axes=[TimeAxis("log_time_ns", recorder_clock)])` produces `PacketData` instead of measurements.
+Its `log_time_ns` array and `data: tuple[bytes, ...]` retain recorder readings and original payload references in source order,
+including duplicates and decreasing recorder readings. Optional packet validation checks protocol integrity without decoding measurements.
+The payload tuple is immutable and retains the original packet bytes without copying them.
+Packet batches do not have measurement/alignment timestamp arrays and reject clock mapping and resampling.
 
 ## Camera frames
 
@@ -263,5 +347,7 @@ artifacts and catalogs. The latter can write and reopen one MP4 and three MCAP w
 
 ## Package promotion status
 
-The legacy package still supports the GPS `log_times_ns` field and keyed protobuf field selectors.
-Workflows adopt the composable API by switching to its readers and data types together.
+Shared MP4 parsers and indexes, sensor data and validation, alignment policies and algorithms, protobuf
+field mapping, and the data-integrity kernel live in `cosmos_curator.sensors`. Remaining legacy readers
+retain their existing implementations while their workflows migrate to the composable API.
+Keyed protobuf field selectors remain supported; the legacy library keeps its existing timestamp fields.

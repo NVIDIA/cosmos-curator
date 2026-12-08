@@ -34,6 +34,7 @@ def _advance_one_sensor(
     sensor_id: str,
     generator: Iterator[SensorData],
     align_timestamps_ns: npt.NDArray[np.int64],
+    clock: str,
 ) -> SensorData:
     """Advance one sensor by a window and return its payload, or raise the window's failure.
 
@@ -61,6 +62,9 @@ def _advance_one_sensor(
             error.align_timestamps_ns = align_timestamps_ns
         raise
 
+    if data.clock != clock:
+        msg = f"sensor {sensor_id!r} returned batch clock {data.clock!r}, expected {clock!r}"
+        raise ValueError(msg)
     returned_ns = data.align_timestamps_ns
     if len(returned_ns) == 0 and len(align_timestamps_ns) > 0:
         # Unbind the payload before raising. This frame lands in the error's
@@ -168,7 +172,8 @@ class SensorGroup:
                 yield AlignedFrame(
                     align_timestamps_ns=window.timestamps_ns,
                     sensor_data={
-                        name: _advance_one_sensor(name, gen, window.timestamps_ns) for name, gen in generators.items()
+                        name: _advance_one_sensor(name, gen, window.timestamps_ns, self._sensors[name].time_axis.clock)
+                        for name, gen in generators.items()
                     },
                 )
             drained = True

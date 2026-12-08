@@ -14,13 +14,15 @@ import pyarrow as pa
 from coc_labeling import api
 from pydantic import ValidationError
 
+from cosmos_curator.next.recipes.multimodal_split.identities import MEDIA_CONTRACT_VERSION
+from cosmos_curator.next.recipes.multimodal_split.records import RECORD_SCHEMA_VERSION
 from cosmos_curator.next.recipes.result_keys import is_valid_result_key
 
 from .labeling import ANNOTATION_FIELDS, LabelingMode, accept_structured, labeling_identity, response_schema
 
 OWNER = "multimodal-alpamayo-coc"
-SUPPORTED_RECORD_SCHEMA = 3
-SUPPORTED_MEDIA_CONTRACT = 6
+SUPPORTED_RECORD_SCHEMA = RECORD_SCHEMA_VERSION
+SUPPORTED_MEDIA_CONTRACT = MEDIA_CONTRACT_VERSION
 MOTION_HZ = 10
 TICK_NS = 1_000_000_000 // MOTION_HZ
 MIN_FORWARD_PROJECTION = 1e-6
@@ -187,6 +189,8 @@ def result_contract(config: dict[str, Any]) -> dict[str, Any]:
             "record_schema_version": SUPPORTED_RECORD_SCHEMA,
             "media_contract_version": SUPPORTED_MEDIA_CONTRACT,
             "clock_policy": config["inputs"]["clock_policy"],
+            "clock_mappings": config["inputs"]["clock_mappings"],
+            "camera_clock_mapping": config["inputs"]["camera_clock_mapping"],
             "camera_key": config["inputs"]["camera_key"],
             "ego_sensor_key": config["inputs"]["ego_sensor_key"],
         },
@@ -194,9 +198,9 @@ def result_contract(config: dict[str, Any]) -> dict[str, Any]:
             **config["inputs"]["ego_config"],
             "cadence_ns": TICK_NS,
             "pose_delta_ns": config["inputs"]["max_pose_delta_ns"],
-            "selection_clock": "log_time",
-            "velocity_clock": "embedded_timestamp",
-            "velocity": "numpy.gradient selected xy relative embedded seconds",
+            "selection_clock": "mapped_sensor_timestamps_ns",
+            "velocity_clock": "mapped_sensor_timestamps_ns",
+            "velocity": "numpy.gradient selected xy relative mapped measurement seconds",
             "nearest_tie": "earlier",
             "min_horizontal_forward_norm": MIN_FORWARD_PROJECTION,
             "point": "producer_reported_no_correction",
@@ -206,7 +210,7 @@ def result_contract(config: dict[str, Any]) -> dict[str, Any]:
         "timing": asdict(api.DEFAULT_EVENT_TIMING),
         "media": {
             "frame_delta_ns": config["inputs"]["max_frame_delta_ns"],
-            "grid": "make_ts_grid_presentation_order_v1",
+            "grid": "indexed_source_measurement_times_v1",
             "nearest_tie": "earlier",
             **EVENT_VIDEO,
             "pts": "one_frame_per_sample",

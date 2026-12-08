@@ -3,9 +3,11 @@
 
 """Deterministic episode-level EgoTrajectory caption context."""
 
+import io
 import json
 import math
 from collections.abc import Mapping
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol
@@ -13,10 +15,18 @@ from typing import Any, Protocol
 import numpy as np
 from mcap.exceptions import McapError
 
-from cosmos_curator.next.utils.ego_trajectory import read_ego_trajectory as _read_ego_trajectory
+from cosmos_curator.sensors.clocks import ClockMapping
+from cosmos_curator.sensors.containers.mcap.container import McapContainer
+from cosmos_curator.sensors.containers.mcap.index import McapIndex
+from cosmos_curator.sensors.contracts import TimeAxis
 from cosmos_curator.sensors.data._validation import require_strictly_increasing
-from cosmos_curator.sensors.sampling.ego_trajectory import align_ego_trajectory_nearest
+from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
+from cosmos_curator.sensors.decoders.protobuf import ProtobufDecoder, protobuf_message_class
+from cosmos_curator.sensors.sampling.ego_trajectory import EgoTrajectorySampler
+from cosmos_curator.sensors.sampling.grid import SamplingGrid
 from cosmos_curator.sensors.sampling.policy import NearestTimestampPolicy
+from cosmos_curator.sensors.sampling.spec import SamplingSpec
+from cosmos_curator.sensors.sensor import Sensor
 
 
 @dataclass(frozen=True)
@@ -40,6 +50,7 @@ class EgoTrajectoryContextPolicy:
     representation_version: int
     cadence_period_ns: int
     max_delta_ns: int
+    clock: str | None = None
 
     def __post_init__(self) -> None:
         """Reject invalid fixed-policy values."""
@@ -51,6 +62,9 @@ class EgoTrajectoryContextPolicy:
             raise ValueError(msg)
         if self.max_delta_ns < 0:
             msg = "max_delta_ns must be non-negative"
+            raise ValueError(msg)
+        if self.clock is not None and (not self.clock.strip() or self.clock != self.clock.strip()):
+            msg = "clock must name the shared trajectory and episode clock"
             raise ValueError(msg)
 
 
@@ -64,10 +78,13 @@ class EgoContextBuilder(Protocol):
         episode_start_ns: int,
         exclusive_end_ns: int,
         topic: str,
-        schema_name: str,
+        schema_name: str | None,
         protobuf_mapping: Mapping[str, Any],
         frame: str,
         policy: EgoTrajectoryContextPolicy,
+        index: McapIndex | None = None,
+        clock_mapping: ClockMapping | None = None,
+        channel_id: int | None = None,
     ) -> tuple[bytes, str]:
         """Build canonical context bytes and their digest."""
         ...
@@ -79,10 +96,13 @@ def build_ego_trajectory_absolute_poses(  # noqa: PLR0913 -- all decoder inputs 
     episode_start_ns: int,
     exclusive_end_ns: int,
     topic: str,
-    schema_name: str,
+    schema_name: str | None,
     protobuf_mapping: Mapping[str, Any],
     frame: str,
     policy: EgoTrajectoryContextPolicy,
+    index: McapIndex | None = None,
+    clock_mapping: ClockMapping | None = None,
+    channel_id: int | None = None,
 ) -> tuple[bytes, str]:
     """Decode one split MCAP and return canonical summary-and-samples bytes plus SHA-256."""
     payload = _build_ego_trajectory_payload(
@@ -94,6 +114,9 @@ def build_ego_trajectory_absolute_poses(  # noqa: PLR0913 -- all decoder inputs 
         protobuf_mapping=protobuf_mapping,
         frame=frame,
         policy=policy,
+        index=index,
+        clock_mapping=clock_mapping,
+        channel_id=channel_id,
     )
     return _serialize_context(payload)
 
@@ -104,10 +127,13 @@ def build_ego_trajectory_summary(  # noqa: PLR0913 -- all decoder inputs are exp
     episode_start_ns: int,
     exclusive_end_ns: int,
     topic: str,
-    schema_name: str,
+    schema_name: str | None,
     protobuf_mapping: Mapping[str, Any],
     frame: str,
     policy: EgoTrajectoryContextPolicy,
+    index: McapIndex | None = None,
+    clock_mapping: ClockMapping | None = None,
+    channel_id: int | None = None,
 ) -> tuple[bytes, str]:
     """Decode and qualify one split MCAP, then serialize only its canonical summary."""
     payload = _build_ego_trajectory_payload(
@@ -119,6 +145,9 @@ def build_ego_trajectory_summary(  # noqa: PLR0913 -- all decoder inputs are exp
         protobuf_mapping=protobuf_mapping,
         frame=frame,
         policy=policy,
+        index=index,
+        clock_mapping=clock_mapping,
+        channel_id=channel_id,
     )
     del payload["samples"]
     return _serialize_context(payload)
@@ -130,10 +159,13 @@ def build_ego_trajectory_absolute_poses_with_relative_motion(  # noqa: PLR0913 -
     episode_start_ns: int,
     exclusive_end_ns: int,
     topic: str,
-    schema_name: str,
+    schema_name: str | None,
     protobuf_mapping: Mapping[str, Any],
     frame: str,
     policy: EgoTrajectoryContextPolicy,
+    index: McapIndex | None = None,
+    clock_mapping: ClockMapping | None = None,
+    channel_id: int | None = None,
 ) -> tuple[bytes, str]:
     """Add output-point displacement and heading offset to the qualified absolute poses."""
     payload = _build_ego_trajectory_payload(
@@ -145,6 +177,9 @@ def build_ego_trajectory_absolute_poses_with_relative_motion(  # noqa: PLR0913 -
         protobuf_mapping=protobuf_mapping,
         frame=frame,
         policy=policy,
+        index=index,
+        clock_mapping=clock_mapping,
+        channel_id=channel_id,
     )
     samples = payload["samples"]
     headings = [_horizontal_forward(sample["orientation_xyzw"]) for sample in samples]
@@ -181,67 +216,111 @@ def _horizontal_forward(orientation_xyzw: list[float]) -> tuple[float, float]:
     return forward_x / horizontal_norm, forward_y / horizontal_norm
 
 
-def _build_ego_trajectory_payload(  # noqa: PLR0913 -- all decoder inputs are explicit identity
+def _qualify_trajectory(trajectory: Sensor[Any, EgoTrajectory]) -> bool:
+    """Require ordered measurements and report validity across the complete artifact."""
+    all_valid = True
+    previous_ns = None
+    with closing(trajectory.iter_batches(1024)) as batches:
+        for batch in batches:
+            times = batch.sensor_timestamps_ns
+            require_strictly_increasing("source.sensor_timestamps_ns", times)
+            if previous_ns is not None and len(times) and int(times[0]) <= previous_ns:
+                msg = "source.sensor_timestamps_ns must strictly increase across batches"
+                raise ValueError(msg)
+            if len(times):
+                previous_ns = int(times[-1])
+            all_valid = all_valid and bool(np.all(batch.pose_valid))
+    return all_valid
+
+
+def _build_ego_trajectory_payload(  # noqa: PLR0913, PLR0915 -- one decode and deterministic context boundary.
     mcap_bytes: bytes,
     *,
     episode_start_ns: int,
     exclusive_end_ns: int,
     topic: str,
-    schema_name: str,
+    schema_name: str | None,
     protobuf_mapping: Mapping[str, Any],
     frame: str,
     policy: EgoTrajectoryContextPolicy,
+    index: McapIndex | None = None,
+    clock_mapping: ClockMapping | None = None,
+    channel_id: int | None = None,
 ) -> dict[str, Any]:
-    """Decode once and build the existing fully qualified absolute payload."""
+    """Qualify the source measurements and build the absolute context payload."""
     if exclusive_end_ns <= episode_start_ns:
         msg = "exclusive_end_ns must be greater than episode_start_ns"
         raise ValueError(msg)
-    try:
-        source = _read_ego_trajectory(
-            mcap_bytes,
-            topic=topic,
-            schema_name=schema_name,
-            protobuf_mapping=protobuf_mapping,
-            frame=frame,
-        )
-        # Caption sampling requires an unambiguous ordered alignment timeline.
-        require_strictly_increasing("source.align_timestamps_ns", source.align_timestamps_ns)
-    except McapError as exc:
-        msg = f"Failed to decode Ego MCAP container ({type(exc).__name__})"
-        raise ValueError(msg) from exc
-    except (TypeError, ValueError) as exc:
-        # Shared sensor and protobuf-mapper diagnostics may include source
-        # values. Keep durable item errors useful without persisting them.
-        msg = f"Failed to decode Ego trajectory ({type(exc).__name__})"
-        raise ValueError(msg) from exc
-    # V1 serializes no validity flag, and any decoded row—including the
-    # predecessor halo—may be selected. Reject non-all-valid artifacts.
-    if not bool(np.all(source.pose_valid)):
-        msg = "ego-trajectory context v1 requires pose_valid=true for every decoded row"
+    if policy.clock is None:
+        msg = "Context requires the episode clock"
         raise ValueError(msg)
-
-    in_span = (source.align_timestamps_ns >= episode_start_ns) & (source.align_timestamps_ns < exclusive_end_ns)
-    positions = source.positions_m[in_span]
-    if len(positions) == 0:
-        msg = "ego-trajectory context requires at least one recorded in-span pose"
+    if clock_mapping is not None and clock_mapping.target_clock != policy.clock:
+        msg = "Trajectory mapping target differs from the episode clock"
         raise ValueError(msg)
-
-    if len(positions) == 1:
-        path_length_m = 0.0
-        net_displacement_m = 0.0
-    else:
-        path_length_m = float(np.linalg.norm(np.diff(positions, axis=0), axis=1).sum())
-        net_displacement_m = float(np.linalg.norm(positions[-1] - positions[0]))
-
     duration_ns = exclusive_end_ns - episode_start_ns
     sample_count = (duration_ns + policy.cadence_period_ns - 1) // policy.cadence_period_ns
     relative_timestamps = np.arange(sample_count, dtype=np.int64) * policy.cadence_period_ns
     requested_timestamps = relative_timestamps + episode_start_ns
-    aligned = align_ego_trajectory_nearest(
-        source,
-        requested_timestamps,
-        policy=NearestTimestampPolicy(max_delta_ns=policy.max_delta_ns),
+    spec = SamplingSpec(
+        SamplingGrid(
+            start_ns=episode_start_ns,
+            exclusive_end_ns=exclusive_end_ns,
+            timestamps_ns=requested_timestamps,
+            stride_ns=duration_ns,
+            duration_ns=duration_ns,
+        )
     )
+    with ExitStack() as resources:
+        try:
+            stream = resources.enter_context(io.BytesIO(mcap_bytes))
+            container = resources.enter_context(McapContainer(stream, index=index))
+            channels = [
+                metadata
+                for metadata in container.streams.values()
+                if metadata.name == topic and (channel_id is None or metadata.stream_id == channel_id)
+            ]
+            if len(channels) != 1:
+                msg = f"expected exactly one MCAP channel for topic {topic!r}, found {len(channels)}"
+                raise ValueError(msg)  # noqa: TRY301 -- sanitize caller-supplied topic diagnostics below.
+            metadata = channels[0]
+            if schema_name is not None and metadata.schema_name != schema_name:
+                msg = f"expected MCAP schema {schema_name!r}, got {metadata.schema_name!r}"
+                raise ValueError(msg)  # noqa: TRY301 -- sanitize caller-supplied schema diagnostics below.
+            # Empty topics still need valid encodings and an embedded descriptor.
+            protobuf_message_class(metadata)
+            source_clock = policy.clock if clock_mapping is None else clock_mapping.source_clock
+            axis = TimeAxis("sensor_timestamp_ns", source_clock)
+            trajectory = Sensor(
+                packets=container.packets(channel_id=metadata.stream_id),
+                decoder=ProtobufDecoder(protobuf_mapping, data_type=EgoTrajectory, time_axes=(axis,), frame=frame),
+                time_axis=axis,
+                sampler=EgoTrajectorySampler(),
+                clock_mapping=clock_mapping,
+            )
+            all_valid = _qualify_trajectory(trajectory)
+            with closing(trajectory.read(episode_start_ns, exclusive_end_ns)) as batches:
+                in_span = next(batches, None)
+        except McapError as exc:
+            msg = f"Failed to decode Ego MCAP container ({type(exc).__name__})"
+            raise ValueError(msg) from exc
+        except (TypeError, ValueError) as exc:
+            # Decoder errors can include source values; keep durable errors bounded.
+            msg = f"Failed to decode Ego trajectory ({type(exc).__name__})"
+            raise ValueError(msg) from exc
+        if not all_valid:
+            msg = "ego-trajectory context v1 requires pose_valid=true for every decoded row"
+            raise ValueError(msg)
+        if in_span is None:
+            msg = "ego-trajectory context requires at least one recorded in-span pose"
+            raise ValueError(msg)
+        positions = in_span.positions_m
+        with closing(
+            trajectory.sample(spec, policy=NearestTimestampPolicy(max_delta_ns=policy.max_delta_ns))
+        ) as batches:
+            (aligned,) = batches
+
+    path_length_m = float(np.linalg.norm(np.diff(positions, axis=0), axis=1).sum())
+    net_displacement_m = float(np.linalg.norm(positions[-1] - positions[0]))
 
     return {
         "frame": frame,

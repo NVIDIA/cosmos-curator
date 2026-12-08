@@ -10,10 +10,13 @@ import lance
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.records import (
+    EPISODE_SCHEMA,
+    MEDIA_CONTRACT_VERSION,
+    RECORD_SCHEMA_VERSION,
+)
 from cosmos_curator.next.utils.identity import canonical_digest
 from cosmos_curator.sensors.contracts import TimestampSource
-from cosmos_curator.sensors.sampling.grid import make_ts_grid
 
 
 def camera(
@@ -25,15 +28,23 @@ def camera(
     media_sha256: str | None = None,
 ) -> dict[str, object]:
     """Build one canonical camera descriptor."""
-    return {
+    descriptor = {
         "camera_key": key,
         "source_media_location": f"/source/{key}.mp4",
         "media_location": location or f"/output/{key}.mp4",
         "media_size_bytes": size,
         "media_sha256": marker * 64 if media_sha256 is None else media_sha256,
-        "mp4_index_uri": f"/output/{key}.mp4.index.lance",
+        "source_index_uri": f"/source/{key}.mp4.index.arrow",
+        "timestamp_field": "eof_ns",
+        "index_uri": f"/output/{key}.mp4.index.arrow",
         "index_sha256": "a" * 64,
     }
+
+    if location is not None and Path(location).is_file():
+        from .index_fixtures import camera_index  # noqa: PLC0415
+
+        descriptor.update(camera_index(Path(location)))
+    return descriptor
 
 
 def sensor(
@@ -44,14 +55,26 @@ def sensor(
     media_sha256: str = "e" * 64,
 ) -> dict[str, object]:
     """Build one canonical EgoTrajectory descriptor."""
-    return {
+    descriptor = {
         "sensor_key": key,
         "sensor_type": "egotrajectory",
+        "source_channel_id": 1,
+        "channel_id": 1,
+        "source_index_uri": "/source/ego.mcap.index.arrow",
+        "timestamp_field": "sensor_timestamp_ns",
+        "index_uri": location + ".index.arrow",
+        "index_sha256": "a" * 64,
         "source_media_location": "/source/ego.mcap",
         "media_location": location,
         "media_size_bytes": size,
         "media_sha256": media_sha256,
     }
+
+    if Path(location).is_file():
+        from .index_fixtures import sensor_index  # noqa: PLC0415
+
+        descriptor.update(sensor_index(Path(location)))
+    return descriptor
 
 
 def episode(
@@ -65,12 +88,6 @@ def episode(
     timestamp_source: TimestampSource = TimestampSource.SENSOR,
 ) -> dict[str, object]:
     """Build one canonical two-camera episode."""
-    sampling_fps = 30
-    _, _, timestamps_ns = make_ts_grid(
-        start_ns,
-        exclusive_end_ns=exclusive_end_ns,
-        sample_rate_hz=sampling_fps,
-    )
     facts = {
         "episode_id": episode_id or f"episode-{index}",
         "split_clip_id": f"split-{index}",
@@ -79,14 +96,13 @@ def episode(
         "source_session_location": f"/input/session-{index}",
         "start_ns": start_ns,
         "exclusive_end_ns": exclusive_end_ns,
-        "sampling_fps": sampling_fps,
-        "row_count": len(timestamps_ns),
+        "timestamp_clock": "test_clock",
         "timestamp_source": timestamp_source,
         "split_contract_digest": "split-contract",
     }
     if camera_media is None:
         camera_media = [camera("front_left", "1"), camera("front_wide", "2")]
-    return aligned_episode(facts, camera_media, sensor_media)
+    return indexed_episode(facts, camera_media, sensor_media)
 
 
 @pytest.fixture
@@ -129,10 +145,27 @@ def episode_dataset_factory(
     return create
 
 
+def indexed_episode(
+    facts: dict[str, object], camera_media: list[dict[str, object]], sensor_media: list[dict[str, object]] | None = None
+) -> dict[str, object]:
+    """Construct the current unaligned indexed episode format."""
+    camera_media = sorted(camera_media, key=lambda camera: camera["camera_key"])
+    sensors = sorted(sensor_media or [], key=lambda sensor: sensor["sensor_key"])
+    facts = {**facts, "timestamp_source": TimestampSource(facts["timestamp_source"]).value}
+    return {
+        **facts,
+        "record_schema_version": RECORD_SCHEMA_VERSION,
+        "media_contract_version": MEDIA_CONTRACT_VERSION,
+        "camera_media": camera_media,
+        "sensor_media": sensors,
+        "materialization_digest": canonical_digest({"facts": facts, "cameras": camera_media, "sensors": sensors}),
+    }
+
+
 def aligned_episode(
     facts: dict[str, object], camera_media: list[dict[str, object]], sensor_media: list[dict[str, object]] | None = None
 ) -> dict[str, object]:
-    """Construct the aligned v3/media v6 input still supported by downstream recipes."""
+    """Build the aligned contract still consumed by the embedding recipe tests."""
     camera_media = sorted(camera_media, key=lambda camera: camera["camera_key"])
     sensors = sorted(sensor_media or [], key=lambda sensor: sensor["sensor_key"])
     facts = {**facts, "timestamp_source": TimestampSource(facts["timestamp_source"]).value}

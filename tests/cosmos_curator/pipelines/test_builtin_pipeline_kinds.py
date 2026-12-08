@@ -61,6 +61,7 @@ _CONFIG_OPERATION_PACKAGES = frozenset(
         "annotated_types",
         "attr",
         "attrs",
+        "google",  # google.protobuf is a declared client dependency used by mapping validation.
         "loguru",
         "numpy",
         "pyarrow",

@@ -28,9 +28,9 @@ from cosmos_curator.sensors.data._validation import (
     float64_array,
     float64_batch,
     int64_array,
+    nonempty_str,
     optional_bool_array,
     optional_float64_array,
-    optional_int64_array,
     optional_uint8_array,
     optional_uint32_array,
     optional_uint64_array,
@@ -96,9 +96,6 @@ class _HasGpsBatchFields(Protocol):
     vdop_valid: npt.NDArray[np.bool_] | None
     pdop: npt.NDArray[np.float64] | None
     pdop_valid: npt.NDArray[np.bool_] | None
-    host_timestamps_ns: npt.NDArray[np.int64] | None
-    log_times_ns: npt.NDArray[np.int64] | None
-    utc_timestamps_ns: npt.NDArray[np.int64] | None
     sequence_counter: npt.NDArray[np.uint64] | None
     source_bracket_timestamps_ns: npt.NDArray[np.int64] | None
 
@@ -181,9 +178,6 @@ def _batch_lengths(
         "vdop_valid",
         "pdop",
         "pdop_valid",
-        "host_timestamps_ns",
-        "log_times_ns",
-        "utc_timestamps_ns",
         "sequence_counter",
         "source_bracket_timestamps_ns",
     )
@@ -207,6 +201,8 @@ class GpsData:
     """
 
     __hash__ = None  # type: ignore[assignment]
+
+    clock: str = attrs.field(kw_only=True, validator=nonempty_str)
 
     align_timestamps_ns: npt.NDArray[np.int64] = attrs.field(
         converter=as_readonly_view,
@@ -312,21 +308,6 @@ class GpsData:
         default=None,
         converter=as_optional_readonly_view,
         validator=optional_bool_array,
-    )
-    host_timestamps_ns: npt.NDArray[np.int64] | None = attrs.field(
-        default=None,
-        converter=as_optional_readonly_view,
-        validator=optional_int64_array,
-    )
-    log_times_ns: npt.NDArray[np.int64] | None = attrs.field(
-        default=None,
-        converter=as_optional_readonly_view,
-        validator=optional_int64_array,
-    )
-    utc_timestamps_ns: npt.NDArray[np.int64] | None = attrs.field(
-        default=None,
-        converter=as_optional_readonly_view,
-        validator=optional_int64_array,
     )
     sequence_counter: npt.NDArray[np.uint64] | None = attrs.field(
         default=None,

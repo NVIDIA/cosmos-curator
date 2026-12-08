@@ -25,6 +25,7 @@ from cosmos_curator.sensors.sampling.spec import SamplingSpec
 class _FakeSensorData:
     align_timestamps_ns: npt.NDArray[np.int64]
     sensor_timestamps_ns: npt.NDArray[np.int64]
+    clock: str = "shared"
 
 
 class _FakeSensor:
@@ -173,6 +174,17 @@ def _nearest_policies(*sensor_ids: str) -> dict[str, NearestTimestampPolicy]:
 
 _TS = np.array([0, 1_000, 2_000, 3_000, 4_000], dtype=np.int64)
 _STRIDE = 1_000
+
+
+@pytest.mark.parametrize("timestamps_ns", [[], [0]], ids=["empty", "nonempty"])
+def test_group_rejects_a_batch_that_disagrees_with_its_sensor_clock(timestamps_ns: list[int]) -> None:
+    """A sensor declaration cannot conceal an incorrectly labeled payload."""
+    payload = attrs.evolve(_rows(timestamps_ns), clock="another_recorder")
+    sensor = _ScriptedSensor([payload])
+    spec = SamplingSpec(_make_grid(np.array([0], dtype=np.int64), _STRIDE, _STRIDE))
+    with pytest.raises(ValueError, match="returned batch clock"):
+        list(SensorGroup({"camera": sensor}).sample(spec, policies=_nearest_policies("camera")))
+    assert sensor.released
 
 
 def test_single_sensor_yields_one_frame_per_window() -> None:

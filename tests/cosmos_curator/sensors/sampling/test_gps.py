@@ -34,16 +34,15 @@ from cosmos_curator.sensors.sampling.policy import GpsInterpolationPolicy, Neare
 def _source_gps_data() -> GpsData:
     """Build source fixes with distinguishable timestamps, positions, and metadata."""
     return GpsData(
-        align_timestamps_ns=np.array([100, 200, 400], dtype=np.int64),
-        sensor_timestamps_ns=np.array([1_100, 1_200, 1_400], dtype=np.int64),
+        align_timestamps_ns=np.array([150, 250, 450], dtype=np.int64),
+        sensor_timestamps_ns=np.array([100, 200, 400], dtype=np.int64),
         latitude_deg=np.array([10.0, 20.0, 40.0], dtype=np.float64),
         longitude_deg=np.array([-10.0, -20.0, -40.0], dtype=np.float64),
         altitude_m=np.array([1.0, 2.0, 4.0], dtype=np.float64),
         position_valid=np.array([[True, True, True], [False, False, False], [True, True, True]], dtype=np.bool_),
         hdop=np.array([0.1, 0.2, 0.4], dtype=np.float64),
         hdop_valid=np.array([True, True, True], dtype=np.bool_),
-        host_timestamps_ns=np.array([2_100, 2_200, 2_400], dtype=np.int64),
-        log_times_ns=np.array([3_100, 3_200, 3_400], dtype=np.int64),
+        clock="test_clock",
     )
 
 
@@ -57,6 +56,7 @@ def _uniform_gps_data(align_timestamps_ns: np.ndarray) -> GpsData:
         longitude_deg=align_timestamps_ns.astype(np.float64) / 1_000.0,
         altitude_m=np.zeros(count, dtype=np.float64),
         position_valid=np.ones((count, 3), dtype=np.bool_),
+        clock="test_clock",
     )
 
 
@@ -106,14 +106,14 @@ def test_nearest_selects_exact_earlier_later_and_reused_source_rows() -> None:
     )
 
     np.testing.assert_array_equal(result.align_timestamps_ns, [100, 150, 190, 205, 350])
-    np.testing.assert_array_equal(result.sensor_timestamps_ns, [1_100, 1_100, 1_200, 1_200, 1_400])
+    np.testing.assert_array_equal(result.sensor_timestamps_ns, [100, 100, 200, 200, 400])
     np.testing.assert_allclose(result.latitude_deg, [10.0, 10.0, 20.0, 20.0, 40.0])
     assert result.hdop is not None
     np.testing.assert_allclose(result.hdop, [0.1, 0.1, 0.2, 0.2, 0.4])
-    assert result.host_timestamps_ns is not None
-    np.testing.assert_array_equal(result.host_timestamps_ns, [2_100, 2_100, 2_200, 2_200, 2_400])
-    assert result.log_times_ns is not None
-    np.testing.assert_array_equal(result.log_times_ns, [3_100, 3_100, 3_200, 3_200, 3_400])
+    assert not hasattr(result, "host_timestamps_ns")
+    assert not hasattr(result, "host_timestamps_ns")
+    assert not hasattr(result, "log_times_ns")
+    assert not hasattr(result, "log_times_ns")
     assert result.source_bracket_timestamps_ns is None
 
 
@@ -169,18 +169,18 @@ def test_nearest_rejects_a_selection_outside_maximum_delta() -> None:
     assert error.delta_ns == 60
     assert error.max_delta_ns == 50
     np.testing.assert_array_equal(error.align_timestamps_ns, [260])
-    np.testing.assert_array_equal(error.sensor_timestamps_ns, [1_200])
+    np.testing.assert_array_equal(error.sensor_timestamps_ns, [200])
     np.testing.assert_array_equal(error.known_source_timestamps_ns, [200])
 
 
 def test_nearest_zero_maximum_delta_requires_an_exact_match() -> None:
-    """A zero nearest tolerance permits only exact source alignment timestamps."""
+    """A zero nearest tolerance permits only exact source sensor timestamps."""
     exact = align_gps_nearest(
         _source_gps_data(),
         np.array([100], dtype=np.int64),
         policy=NearestTimestampPolicy(max_delta_ns=0),
     )
-    np.testing.assert_array_equal(exact.sensor_timestamps_ns, [1_100])
+    np.testing.assert_array_equal(exact.sensor_timestamps_ns, [100])
 
     with pytest.raises(AlignmentError) as error_info:
         align_gps_nearest(
@@ -202,6 +202,7 @@ def test_nearest_rejects_nonempty_request_without_source_fixes() -> None:
         longitude_deg=np.array([], dtype=np.float64),
         altitude_m=np.array([], dtype=np.float64),
         position_valid=np.empty((0, 3), dtype=np.bool_),
+        clock="test_clock",
     )
 
     with pytest.raises(AlignmentError, match="no GPS source fix") as error_info:
@@ -218,20 +219,21 @@ def test_nearest_none_maximum_delta_leaves_selection_unbounded() -> None:
         policy=NearestTimestampPolicy(max_delta_ns=None),
     )
 
-    np.testing.assert_array_equal(result.sensor_timestamps_ns, [1_400])
+    np.testing.assert_array_equal(result.sensor_timestamps_ns, [400])
 
 
 def test_interpolation_derives_ecef_position_and_bracket_provenance() -> None:
     """ECEF interpolation differs from direct WGS-84 coordinate interpolation."""
     source = GpsData(
-        align_timestamps_ns=np.array([100, 200], dtype=np.int64),
-        sensor_timestamps_ns=np.array([1_100, 1_200], dtype=np.int64),
+        align_timestamps_ns=np.array([150, 250], dtype=np.int64),
+        sensor_timestamps_ns=np.array([100, 200], dtype=np.int64),
         latitude_deg=np.array([0.0, 0.0], dtype=np.float64),
         longitude_deg=np.array([0.0, 90.0], dtype=np.float64),
         altitude_m=np.array([0.0, 0.0], dtype=np.float64),
         position_valid=np.ones((2, 3), dtype=np.bool_),
         hdop=np.array([0.1, 0.2], dtype=np.float64),
         hdop_valid=np.array([True, True], dtype=np.bool_),
+        clock="test_clock",
     )
 
     result = align_gps_interpolated(
@@ -254,12 +256,13 @@ def test_interpolation_derives_ecef_position_and_bracket_provenance() -> None:
 def test_interpolation_handles_wgs84_poles_without_a_projection_library() -> None:
     """WGS-84 pole positions round-trip through ECEF interpolation exactly."""
     source = GpsData(
-        align_timestamps_ns=np.array([100, 200], dtype=np.int64),
-        sensor_timestamps_ns=np.array([1_100, 1_200], dtype=np.int64),
+        align_timestamps_ns=np.array([150, 250], dtype=np.int64),
+        sensor_timestamps_ns=np.array([100, 200], dtype=np.int64),
         latitude_deg=np.array([90.0, 90.0], dtype=np.float64),
         longitude_deg=np.array([0.0, 0.0], dtype=np.float64),
         altitude_m=np.array([0.0, 0.0], dtype=np.float64),
         position_valid=np.ones((2, 3), dtype=np.bool_),
+        clock="test_clock",
     )
 
     result = align_gps_interpolated(source, np.array([150], dtype=np.int64), policy=GpsInterpolationPolicy())
@@ -299,8 +302,8 @@ def test_interpolation_exact_valid_fix_uses_degenerate_bracket() -> None:
     np.testing.assert_allclose(result.longitude_deg, [-10.0])
     np.testing.assert_allclose(result.altitude_m, [1.0])
     np.testing.assert_array_equal(result.source_bracket_timestamps_ns, [[100, 100]])
-    assert result.host_timestamps_ns is None
-    assert result.log_times_ns is None
+    assert not hasattr(result, "host_timestamps_ns")
+    assert not hasattr(result, "log_times_ns")
 
 
 def test_interpolation_uses_clip_halo_fixes_at_both_boundaries() -> None:
@@ -320,6 +323,7 @@ def test_interpolation_uses_clip_halo_fixes_at_both_boundaries() -> None:
         longitude_deg=np.array([0.0, 1.0, 2.0], dtype=np.float64),
         altitude_m=np.zeros(3, dtype=np.float64),
         position_valid=np.ones((3, 3), dtype=np.bool_),
+        clock="test_clock",
     )
 
     result = align_gps_interpolated(
@@ -358,6 +362,7 @@ def test_interpolation_rejects_a_clip_boundary_that_would_need_extrapolation(
         longitude_deg=np.linspace(0.0, 10.0, len(source_timestamps_ns)),
         altitude_m=np.linspace(0.0, 10.0, len(source_timestamps_ns)),
         position_valid=np.ones((len(source_timestamps_ns), 3), dtype=np.bool_),
+        clock="test_clock",
     )
 
     with pytest.raises(AlignmentError, match="would require extrapolation") as error_info:
@@ -423,12 +428,13 @@ def test_interpolation_rejects_missing_or_invalid_support() -> None:
 def test_interpolation_rejects_nonfinite_support() -> None:
     """Interpolation rejects nonfinite source positions marked invalid by ``GpsData``."""
     source = GpsData(
-        align_timestamps_ns=np.array([100, 200], dtype=np.int64),
-        sensor_timestamps_ns=np.array([1_100, 1_200], dtype=np.int64),
+        align_timestamps_ns=np.array([150, 250], dtype=np.int64),
+        sensor_timestamps_ns=np.array([100, 200], dtype=np.int64),
         latitude_deg=np.array([0.0, np.nan], dtype=np.float64),
         longitude_deg=np.array([0.0, 90.0], dtype=np.float64),
         altitude_m=np.array([0.0, 0.0], dtype=np.float64),
         position_valid=np.array([[True, True, True], [False, True, True]], dtype=np.bool_),
+        clock="test_clock",
     )
 
     with pytest.raises(AlignmentError) as error_info:
@@ -459,12 +465,13 @@ def test_interpolation_checks_gap_before_invalid_support() -> None:
 def test_interpolation_none_maximum_gap_leaves_valid_brackets_unbounded() -> None:
     """None disables only the interpolation support-gap limit."""
     source = GpsData(
-        align_timestamps_ns=np.array([100, 1_000], dtype=np.int64),
-        sensor_timestamps_ns=np.array([1_100, 2_000], dtype=np.int64),
+        align_timestamps_ns=np.array([150, 1050], dtype=np.int64),
+        sensor_timestamps_ns=np.array([100, 1000], dtype=np.int64),
         latitude_deg=np.array([0.0, 0.0], dtype=np.float64),
         longitude_deg=np.array([0.0, 90.0], dtype=np.float64),
         altitude_m=np.array([0.0, 0.0], dtype=np.float64),
         position_valid=np.ones((2, 3), dtype=np.bool_),
+        clock="test_clock",
     )
 
     result = align_gps_interpolated(
@@ -500,9 +507,10 @@ def test_interpolation_refuses_support_that_is_not_strictly_increasing(source_ti
         longitude_deg=np.array([-122.0, -122.1, -122.2], dtype=np.float64),
         altitude_m=np.array([10.0, 11.0, 12.0], dtype=np.float64),
         position_valid=np.ones((3, 3), dtype=np.bool_),
+        clock="test_clock",
     )
 
-    with pytest.raises(ValueError, match=r"source\.align_timestamps_ns must be strictly sorted"):
+    with pytest.raises(ValueError, match=r"source\.sensor_timestamps_ns must be strictly sorted"):
         align_gps_interpolated(source, np.array([150], dtype=np.int64), policy=GpsInterpolationPolicy())
 
 
@@ -518,6 +526,7 @@ def test_interpolation_refuses_out_of_range_support_marked_valid(latitude_deg: f
         longitude_deg=np.array([longitude_deg, longitude_deg], dtype=np.float64),
         altitude_m=np.array([0.0, 0.0], dtype=np.float64),
         position_valid=np.ones((2, 3), dtype=np.bool_),
+        clock="test_clock",
     )
 
     with pytest.raises(AlignmentError) as exc_info:

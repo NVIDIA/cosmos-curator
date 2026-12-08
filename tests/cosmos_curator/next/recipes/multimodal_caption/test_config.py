@@ -10,6 +10,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.config import ResolvedConfig as ResolvedCocConfig
 from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.pipeline_kind import PIPELINE_KIND
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
@@ -99,7 +100,7 @@ def test_video_only_forbids_ego_config(tmp_path: Path) -> None:
     unresolved_config["context"] = {
         "variant": "video_only",
         "camera_key": "front_wide",
-        "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world"},
+        "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock": "test_clock"},
     }
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         ResolvedMultimodalCaptionConfig.resolve_data(unresolved_config)
@@ -107,7 +108,7 @@ def test_video_only_forbids_ego_config(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("variant", ["ego_trajectory_summary", "ego_trajectory_absolute_poses"])
 def test_ego_variants_require_exact_source_config(variant: str, tmp_path: Path) -> None:
-    """Both Ego contexts expose only sensor key, topic, and frame."""
+    """Both Ego contexts require source selection and its declared episode clock."""
     unresolved_config = _unresolved_config(str(tmp_path / "episodes.lance"))
     unresolved_config["context"] = {"variant": variant, "camera_key": "front_wide"}
     with pytest.raises(ValidationError, match="Field required"):
@@ -116,11 +117,11 @@ def test_ego_variants_require_exact_source_config(variant: str, tmp_path: Path) 
     unresolved_config["context"] = {
         "variant": variant,
         "camera_key": "front_wide",
-        "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world"},
+        "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock": "test_clock"},
     }
-    assert ResolvedMultimodalCaptionConfig.resolve_data(unresolved_config).context.ego is not None  # type: ignore[union-attr]
+    assert ResolvedMultimodalCaptionConfig.resolve_data(unresolved_config).context.ego.clock == "test_clock"  # type: ignore[union-attr]
 
-    for forbidden in ("schema_name", "protobuf_mapping", "cadence_period_ns", "max_delta_ns", "pose_convention"):
+    for forbidden in ("cadence_period_ns", "max_delta_ns", "pose_convention"):
         invalid = dict(unresolved_config)
         invalid["context"] = dict(unresolved_config["context"])  # type: ignore[arg-type]
         invalid["context"]["ego"] = dict(unresolved_config["context"]["ego"], **{forbidden: "override"})  # type: ignore[index]
@@ -128,11 +129,98 @@ def test_ego_variants_require_exact_source_config(variant: str, tmp_path: Path) 
             ResolvedMultimodalCaptionConfig.resolve_data(invalid)
 
 
+@pytest.mark.parametrize("clock", ["", " ", " ptp_shared"])
+def test_ego_context_rejects_invalid_clock_assertions(clock: object, tmp_path: Path) -> None:
+    """When supplied, the clock assertion must be a precise label; otherwise the index declares it."""
+    unresolved = _unresolved_config(str(tmp_path / "episodes.lance"))
+    ego = {"sensor_key": "ego", "topic": "/ego", "frame": "world"}
+    if clock is not _OMITTED:
+        ego["clock"] = clock
+    unresolved["context"] = {"variant": "ego_trajectory_summary", "camera_key": "front_wide", "ego": ego}
+    with pytest.raises(ValidationError, match="clock"):
+        ResolvedMultimodalCaptionConfig.resolve_data(unresolved)
+
+
+def test_clock_mapping_references_are_validated_before_execution(tmp_path: Path) -> None:
+    """Unknown mappings fail configuration; a connected named chain is reloadable."""
+    value = _unresolved_config(str(tmp_path / "episodes.lance"))
+    value["context"] = {"variant": "video_only", "camera_key": "front", "camera_clock_mapping": "camera_to_episode"}
+    with pytest.raises(ValidationError, match="Unknown or cyclic"):
+        ResolvedMultimodalCaptionConfig.resolve_data(value)
+    value["clock_mappings"] = {
+        "measured": {
+            "kind": "paired_values",
+            "source_clock": "camera",
+            "target_clock": "ptp_shared",
+            "source_timestamps_ns": [0, 10],
+            "target_timestamps_ns": [100, 110],
+        },
+        "camera_to_episode": {"kind": "chain", "steps": [{"mapping": "measured"}]},
+    }
+    config = ResolvedMultimodalCaptionConfig.resolve_data(value)
+    assert ResolvedMultimodalCaptionConfig.resolve_data(config.model_dump()) == config
+
+
+@pytest.mark.parametrize(
+    "preset", ["foxglove.PoseInFrame", "cosmos_curator.sensors.egotrajectory.v1.EgotrajectorySample"]
+)
+def test_trajectory_mapping_presets_are_measurement_based(preset: str) -> None:
+    """Both public schemas decode into EgoTrajectory without interpreting the MCAP recorder clock."""
+    from cosmos_curator.next.recipes.multimodal_caption.config import EgoContextConfig  # noqa: PLC0415
+
+    config = EgoContextConfig(sensor_key="ego", topic="/ego", frame="world", protobuf_mapping=preset)
+    mapping = config.resolved_mapping()
+    assert "sensor_timestamp_ns" in mapping["fields"]
+    assert "align_timestamp_ns" not in mapping["fields"]
+
+
+@pytest.mark.parametrize("kind", ["multimodal-caption", "multimodal-alpamayo-coc"])
+@pytest.mark.parametrize(
+    ("position_mapping", "error"),
+    [
+        pytest.param({"group": ["position.x", "position.y", "position.z"], "type": "float"}, None, id="valid"),
+        pytest.param(None, "fields.position_m must be a mapping", id="null"),
+        pytest.param(7, "fields.position_m must be a mapping", id="scalar"),
+        pytest.param({}, "must specify exactly one", id="missing-source"),
+    ],
+)
+def test_inline_trajectory_mappings_are_validated_before_execution(
+    kind: str, position_mapping: object, error: str | None, tmp_path: Path
+) -> None:
+    """Both recipes validate mapping structure without opening media or requiring a protobuf descriptor."""
+    mapping = {
+        "fields": {
+            "sensor_timestamp_ns": {"from": "timestamp_ns", "type": "timestamp", "unit": "ns"},
+            "position_m": position_mapping,
+            "orientation_xyzw": {"group": ["rotation.x", "rotation.y", "rotation.z", "rotation.w"], "type": "float"},
+            "pose_valid": {"default": True},
+        }
+    }
+    value = _unresolved_config(str(tmp_path / "episodes.lance"))
+    value["kind"] = kind
+    ego = {"sensor_key": "ego", "topic": "/ego", "frame": "world", "protobuf_mapping": mapping}
+    context = {"camera_key": "front_wide", "ego": ego}
+    if kind == "multimodal-caption":
+        context["variant"] = "ego_trajectory_summary"
+        model = ResolvedMultimodalCaptionConfig
+    else:
+        ego["pose_convention"] = "rfu_body_local_enu_v1"
+        value.pop("inference")
+        model = ResolvedCocConfig
+    value["context"] = context
+    if error is not None:
+        with pytest.raises(ValidationError, match=error):
+            model.resolve_data(value)
+    else:
+        config = model.resolve_data(value)
+        assert config.context.ego.resolved_mapping() == mapping
+
+
 @pytest.mark.parametrize("convention", [None, "unknown", "rfu_body_local_enu_v1"])
 def test_combined_context_requires_supported_pose_convention(convention: str | None, tmp_path: Path) -> None:
     """Only the combined context requires an explicit qualified source convention."""
     unresolved = _unresolved_config(str(tmp_path / "episodes.lance"))
-    ego = {"sensor_key": "ego", "topic": "/ego", "frame": "world"}
+    ego = {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock": "test_clock"}
     if convention is not None:
         ego["pose_convention"] = convention
     unresolved["context"] = {
@@ -204,7 +292,7 @@ def test_custom_prompt_bytes_are_preserved(tmp_path: Path) -> None:
     assert config.inference.prompt.template == template  # type: ignore[union-attr]
 
 
-_EGO_SOURCE = {"sensor_key": "ego", "topic": "/ego", "frame": "world"}
+_EGO_SOURCE = {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock": "test_clock"}
 
 
 @pytest.mark.parametrize(
@@ -382,3 +470,55 @@ def test_multicamera_examples_resolve() -> None:
     ResolvedMultimodalSplitConfig.resolve(examples / "multimodal-multicamera-split.yaml")
     for selection in ("front", "side", "rear-ego"):
         ResolvedMultimodalCaptionConfig.resolve(examples / f"multimodal-multicamera-{selection}-caption.yaml")
+
+
+@pytest.mark.parametrize("sensor_clock", [None, "gps", "recorder"])
+def test_trajectory_mapping_must_accept_its_declared_clock(tmp_path: Path, sensor_clock: str | None) -> None:
+    """Clock contradictions fail configuration before any episode or index is opened."""
+    value = _unresolved_config(str(tmp_path / "episodes.lance"))
+    value["context"] = {
+        "variant": "ego_trajectory_summary",
+        "camera_key": "front",
+        "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock": sensor_clock, "clock_mapping": "pose"},
+    }
+    value["clock_mappings"] = {
+        "pose": {
+            "kind": "paired_values",
+            "source_clock": "gps",
+            "target_clock": "ptp",
+            "source_timestamps_ns": [0, 100],
+            "target_timestamps_ns": [10, 110],
+        }
+    }
+    if sensor_clock == "recorder":
+        with pytest.raises(ValidationError, match="source clock"):
+            ResolvedMultimodalCaptionConfig.resolve_data(value)
+    else:
+        ResolvedMultimodalCaptionConfig.resolve_data(value)
+
+
+@pytest.mark.parametrize("target", ["ptp", "utc"])
+def test_selected_camera_and_trajectory_mappings_share_destination(tmp_path: Path, target: str) -> None:
+    """Different original clocks are valid when their selected views share a destination."""
+    value = _unresolved_config(str(tmp_path / "episodes.lance"))
+    value["context"] = {
+        "variant": "ego_trajectory_summary",
+        "camera_key": "front",
+        "camera_clock_mapping": "camera",
+        "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock_mapping": "pose"},
+    }
+    value["clock_mappings"] = {
+        name: {
+            "kind": "paired_values",
+            "source_clock": source,
+            "target_clock": destination,
+            "source_timestamps_ns": [0, 100],
+            "target_timestamps_ns": [10, 110],
+        }
+        for name, source, destination in (("camera", "camera_pts", "ptp"), ("pose", "gps", target))
+    }
+    if target == "utc":
+        with pytest.raises(ValidationError, match="target clock"):
+            ResolvedMultimodalCaptionConfig.resolve_data(value)
+    else:
+        ResolvedMultimodalCaptionConfig.resolve_data(value)

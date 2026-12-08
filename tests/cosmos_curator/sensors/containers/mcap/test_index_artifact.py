@@ -126,7 +126,8 @@ def test_round_trip_reads_original_measurements(compression: CompressionType | N
             for modality in channels:
                 (actual,) = _sensor(container, channels, modality).read(_EPOCH + 15, _EPOCH + 35)
                 np.testing.assert_array_equal(actual.sensor_timestamps_ns, _EPOCH + np.array([20, 30]))
-                np.testing.assert_array_equal(actual.host_timestamps_ns, _EPOCH + np.array([501, 502]))
+                assert actual.clock == "session"
+                assert not hasattr(actual, "host_timestamps_ns")
                 for field in attrs.fields(type(actual)):
                     name = field.name
                     np.testing.assert_equal(getattr(actual, name), getattr(expected[modality], name))

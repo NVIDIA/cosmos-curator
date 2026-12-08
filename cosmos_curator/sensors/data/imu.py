@@ -14,9 +14,9 @@ from cosmos_curator.sensors.data._validation import (
     bool_batch,
     float64_batch,
     int64_array,
+    nonempty_str,
     optional_bool_array,
     optional_float64_array,
-    optional_int64_array,
     optional_uint64_array,
     require_finite_or_marked_invalid,
     symmetric_psd_covariance_batch,
@@ -65,7 +65,6 @@ class _HasImuBatchFields(Protocol):
     linear_acceleration_bias_m_s2: npt.NDArray[np.float64] | None
     angular_velocity_bias_valid: npt.NDArray[np.bool_] | None
     linear_acceleration_bias_valid: npt.NDArray[np.bool_] | None
-    host_timestamps_ns: npt.NDArray[np.int64] | None
     sequence_counter: npt.NDArray[np.uint64] | None
     temperature_c: npt.NDArray[np.float64] | None
     temperature_valid: npt.NDArray[np.bool_] | None
@@ -176,7 +175,6 @@ def _batch_lengths(
         "linear_acceleration_bias_m_s2",
         "angular_velocity_bias_valid",
         "linear_acceleration_bias_valid",
-        "host_timestamps_ns",
         "sequence_counter",
         "temperature_c",
         "temperature_valid",
@@ -202,6 +200,8 @@ class ImuData:
     """
 
     __hash__ = None  # type: ignore[assignment]
+
+    clock: str = attrs.field(kw_only=True, validator=nonempty_str)
 
     align_timestamps_ns: npt.NDArray[np.int64] = attrs.field(
         converter=as_readonly_view,
@@ -278,11 +278,6 @@ class ImuData:
         validator=_optional_linear_acceleration_bias_valid,
     )
 
-    host_timestamps_ns: npt.NDArray[np.int64] | None = attrs.field(
-        default=None,
-        converter=as_optional_readonly_view,
-        validator=optional_int64_array,
-    )
     sequence_counter: npt.NDArray[np.uint64] | None = attrs.field(
         default=None,
         converter=as_optional_readonly_view,

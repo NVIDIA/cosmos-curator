@@ -9,6 +9,7 @@ import numpy as np
 import numpy.typing as npt
 
 from cosmos_curator.sensors.calibration.pose import NCoreEdge, same_static_mounting, validate_static_edge
+from cosmos_curator.sensors.data._validation import nonempty_str
 
 # One aligned row: the reference timestamp being served, the selected timestamp
 # of the source frame chosen for it, and that frame's pixels.
@@ -26,8 +27,11 @@ class CameraData:
     Attributes:
         align_timestamps_ns: the reference timestamps this window asked for.
         sensor_timestamps_ns: the source observation serving each reference.
+        clock: declared clock shared by both timestamp arrays.
 
     """
+
+    clock: str = attrs.field(kw_only=True, validator=nonempty_str)
 
     align_timestamps_ns: npt.NDArray[np.int64] = attrs.field()
     sensor_timestamps_ns: npt.NDArray[np.int64] = attrs.field()
@@ -41,6 +45,12 @@ class CameraData:
         repr=False,
         eq=attrs.cmp_using(eq=same_static_mounting, require_same_type=False),
     )
+
+    def __attrs_post_init__(self) -> None:
+        """Require one measurement time for each alignment row."""
+        if self.sensor_timestamps_ns.shape != self.align_timestamps_ns.shape:
+            msg = "sensor_timestamps_ns must match alignment rows"
+            raise ValueError(msg)
 
     def frames(self) -> Generator[CameraFrame]:
         """Decode this window, yielding ``(align_timestamp_ns, source_timestamp_ns, frame)`` per reference.

@@ -187,7 +187,7 @@ class Decoder[SampleT, BatchT](Protocol):
         ...
 
     def batch(self, observations: Sequence[Observation[SampleT]], *, time_axis: TimeAxis) -> BatchT:
-        """Build a typed batch using the selected alignment axis."""
+        """Build a typed batch in the declared clock, retaining supplied timestamp fields."""
         ...
 
 

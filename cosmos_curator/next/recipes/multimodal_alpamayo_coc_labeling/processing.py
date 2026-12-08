@@ -146,9 +146,12 @@ def prepare_episode(  # noqa: C901, PLR0912, PLR0915 -- complete episode prepara
             raise RuntimeError(msg)
         retained = []
         camera_exclusions = 0
+        camera_index, camera_payload = None, None
+        if plan.events:
+            camera_index, camera_payload = cp.read_camera_media(row, inputs)
         for event in plan.events:
             try:
-                mapping = cp.frame_positions(row, event.frame_ticks, inputs)
+                mapping = cp.frame_positions(row, event.frame_ticks, inputs, camera_index=camera_index)
             except cp.CameraCoverageError:
                 camera_exclusions += 1
             else:
@@ -160,7 +163,14 @@ def prepare_episode(  # noqa: C901, PLR0912, PLR0915 -- complete episode prepara
         if retained:
             positions = np.unique(np.concatenate([mapping["positions"] for _, mapping in retained]))
             profile = config["model_profile"]
-            frames = cp.decode_positions(row, positions, inputs, frame_policy=profile["video_frame_policy"])
+            frames = cp.decode_positions(
+                row,
+                positions,
+                inputs,
+                frame_policy=profile["video_frame_policy"],
+                camera_index=camera_index,
+                payload=camera_payload,
+            )
             for number, (event, mapping) in enumerate(retained):
                 payload = {
                     "event_id": event_id(row, event, inputs),

@@ -21,7 +21,6 @@ from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     EGO_CONTEXT_MAX_NEAREST_POSE_DELTA_NS,
     EGO_PROMPT_SENTINEL,
     EGO_PROMPT_TEMPLATE,
-    EGO_REQUIRED_TIMESTAMP_SOURCE,
     FIELD_SET_METADATA,
     SUMMARY_SERIALIZATION,
     CaptionContextDefinition,
@@ -52,7 +51,6 @@ from cosmos_curator.next.recipes.video_caption.contracts import (
     normalized_caption_contract as normalized_clip_caption_contract,
 )
 from cosmos_curator.next.recipes.video_caption.inference import caption_llm_preprocess
-from cosmos_curator.sensors.contracts import TimestampSource
 
 _MODELS = ("qwen3_8_27b_fp8", "qwen3_8_27b", "cosmos3_nano", "cosmos3_super")
 _CONTEXTS = (
@@ -70,6 +68,7 @@ def _resolved_context(variant: str) -> tuple[CaptionContextDefinition, EgoContex
         sensor_key=None if variant == "video_only" else "ego",
         topic=None if variant == "video_only" else "/ego",
         frame=None if variant == "video_only" else "world",
+        clock=None if variant == "video_only" else "test_clock",
         pose_convention=POSE_CONVENTION if variant == "ego_trajectory_absolute_poses_with_relative_motion" else None,
     )
     return definition, ego, resolve_prompt_template(definition, mode="default", custom_template=None)
@@ -97,6 +96,12 @@ def test_independent_model_and_context_selections_compose() -> None:
             assert [field["name"] for field in contract["fields"]] == list(names)
             assert contract["context_variant"] == variant
             assert contract["model"]["id"] == model.model_id
+            assert contract["video"]["encoding"] == {
+                "codec": "h264",
+                "bit_rate": 8_000_000,
+                "pixel_format": "yuv420p",
+                "gop_size": 30,
+            }
             assert len(digest) == 64
             field_names.update(names)
             digests.add(digest)
@@ -228,7 +233,7 @@ def test_relative_policy_and_source_declaration_are_contract_identity() -> None:
     absolute = resolve_context_definition("ego_trajectory_absolute_poses")
     with pytest.raises(ValueError, match="forbids pose_convention"):
         resolve_ego_identity(absolute, sensor_key="ego", topic="/ego", frame="world", pose_convention=POSE_CONVENTION)
-    absolute_ego = resolve_ego_identity(absolute, sensor_key="ego", topic="/ego", frame="world")
+    absolute_ego = resolve_ego_identity(absolute, sensor_key="ego", topic="/ego", frame="world", clock="test_clock")
     combined_metadata = logical_result_fields(definition.variant, "default", model.key, ego=ego).field(1).type
     absolute_metadata = logical_result_fields(absolute.variant, "default", model.key, ego=absolute_ego).field(1).type
     assert combined_metadata == absolute_metadata
@@ -237,7 +242,7 @@ def test_relative_policy_and_source_declaration_are_contract_identity() -> None:
         "caption_ego_trajectory_absolute_poses_with_relative_motion_default_qwen3_8_27b_fp8_v1",
         "caption_ego_trajectory_absolute_poses_with_relative_motion_default_qwen3_8_27b_fp8_v1_metadata",
     )
-    assert sha256(prompt.encode()).hexdigest() == "8b949ac9be78b2660a6c41d7c528530827c25bce40a3f4e213f71b48dbe39fda"
+    assert sha256(prompt.encode()).hexdigest() == "6bf39b3853a2e2c6b971589fe027f9a268e502300aac1b39596569b6558e01d1"
     custom = "literal {other}: {ego_trajectory_context}"
     assert resolve_prompt_template(definition, mode="custom", custom_template=custom) == custom
 
@@ -321,13 +326,17 @@ def test_normalized_ego_contract_binds_sensor_alignment_and_representation() -> 
     assert ego is not None
     contract = normalized_caption_contract(model, "front_wide", summary, ego, prompt, "default")
     context = contract["ego_context"]
-    assert context["required_timestamp_source"] == EGO_REQUIRED_TIMESTAMP_SOURCE == TimestampSource.SENSOR.value
-    assert context["alignment_domain"] == "episode_sensor"
+    assert context["alignment_domain"] == "episode_timestamp_clock"
+    assert context["clock"] == "test_clock"
+    assert summary_digest != caption_contract_digest(
+        model, "front_wide", summary, replace(ego, clock="different_clock"), prompt, "default"
+    )
     assert context["timestamp_roles"] == {
-        "sensor_timestamp_ns": "embedded_PoseInFrame_timestamp_decoded_source_provenance_not_serialized",
-        "align_timestamp_ns": "MCAP_log_time_ns_used_for_span_predecessor_nearest_and_summary",
+        "sensor_timestamp_ns": "mapped_sensor_timestamp_ns_used_for_span_nearest_and_summary",
+        "align_timestamp_ns": "requested_episode_reference_grid",
+        "log_time_ns": "recorder_timestamp_not_used_for_pose_selection",
     }
-    assert context["pose_validity"] == "all_decoded_rows_including_predecessor_halo_must_be_true"
+    assert context["pose_validity"] == "all_decoded_rows_must_be_true"
     assert context["prompt_rendering"] == {
         "sentinel": EGO_PROMPT_SENTINEL,
         "replacement": "literal_replace_once",
@@ -512,8 +521,8 @@ def test_terminal_row_repeats_identity_and_sensor_binding() -> None:
     _, metadata_name = result_field_names(definition.variant, "default", model.key)
     assert row[metadata_name]["prompt"] == prompt
     assert row[metadata_name]["model_precision"] == model.precision
-    row["timestamp_source"] = "container_pts"
-    with pytest.raises(ValueError, match="requires timestamp_source 'sensor'"):
+    row["ego_media_sha256"] = "f" * 64
+    with pytest.raises(ValueError, match="ego_media_sha256"):
         validate_terminal_row(
             row,
             model=model,
@@ -524,22 +533,22 @@ def test_terminal_row_repeats_identity_and_sensor_binding() -> None:
             result_key="default",
             digest=digest,
         )
-    with pytest.raises(ValueError, match="requires timestamp_source 'sensor'"):
-        build_terminal_result_row(
-            source | {"timestamp_source": "container_pts"},
-            model=model,
-            definition=definition,
-            ego=ego,
-            prompt_template=prompt,
-            result_key="default",
-            digest=digest,
-            caption="caption",
-            status="success",
-            prompt_token_count=10,
-            generated_token_count=20,
-            error_type=None,
-            error_message=None,
-        )
+    converted = build_terminal_result_row(
+        source | {"timestamp_source": "container_pts"},
+        model=model,
+        definition=definition,
+        ego=ego,
+        prompt_template=prompt,
+        result_key="default",
+        digest=digest,
+        caption="caption",
+        status="success",
+        prompt_token_count=10,
+        generated_token_count=20,
+        error_type=None,
+        error_message=None,
+    )
+    assert converted["timestamp_source"] == "container_pts"
 
 
 def test_ego_terminal_error_allows_null_context_digest_and_validates_non_null_digest() -> None:
@@ -603,3 +612,25 @@ def test_ego_terminal_error_allows_null_context_digest_and_validates_non_null_di
             result_key="default",
             digest=digest,
         )
+
+
+def test_clock_mapping_evidence_changes_caption_identity() -> None:
+    """The same media and prompt cannot reuse results under different measured clock relationships."""
+    model, definition, ego, prompt, baseline = _identity("ego_trajectory_summary")
+    clocks = {
+        "camera_mapping": None,
+        "ego_mapping": "to_episode",
+        "mappings": {
+            "to_episode": {
+                "kind": "paired_values",
+                "source_clock": "gps_reference",
+                "target_clock": "ptp_shared",
+                "source_timestamps_ns": [0, 10],
+                "target_timestamps_ns": [100, 110],
+            }
+        },
+    }
+    mapped = caption_contract_digest(model, "front_wide", definition, ego, prompt, "default", clock_config=clocks)
+    clocks["mappings"]["to_episode"]["target_timestamps_ns"] = [101, 111]
+    changed = caption_contract_digest(model, "front_wide", definition, ego, prompt, "default", clock_config=clocks)
+    assert len({baseline, mapped, changed}) == 3

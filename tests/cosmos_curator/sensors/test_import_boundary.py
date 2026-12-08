@@ -106,3 +106,13 @@ def test_uncalibrated_sensor_imports_without_ncore() -> None:
         [sys.executable, "-c", script], cwd=_ROOT, capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_clock_primitives_have_no_measurement_batch_imports() -> None:
+    """Clock arithmetic stays independent of sensor-specific batch adapters."""
+    imports = [
+        node.module
+        for node in ast.walk(ast.parse((_SENSORS / "clocks.py").read_text()))
+        if isinstance(node, ast.ImportFrom)
+    ]
+    assert not any(module and module.startswith(_PREFIX + ".data") for module in imports)

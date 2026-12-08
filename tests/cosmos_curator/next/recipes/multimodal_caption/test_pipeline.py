@@ -25,7 +25,7 @@ from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     result_field_names,
     result_fields,
 )
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from cosmos_curator.next.recipes.video_caption.inference import caption_llm_preprocess
 from cosmos_curator.next.utils.identity import canonical_digest
 from cosmos_curator.sensors.contracts import TimestampSource
@@ -40,7 +40,7 @@ def _config(
 ) -> object:
     context: dict[str, object] = {"variant": variant, "camera_key": "front_wide"}
     if variant != "video_only":
-        context["ego"] = {"sensor_key": "ego", "topic": "/ego", "frame": "world"}
+        context["ego"] = {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock": "test_clock"}
         if variant == "ego_trajectory_absolute_poses_with_relative_motion":
             context["ego"]["pose_convention"] = "rfu_body_local_enu_v1"  # type: ignore[index]
     return ResolvedMultimodalCaptionConfig.resolve_data(
@@ -75,18 +75,14 @@ def test_video_only_does_not_load_ego_mapping(tmp_path: Path, monkeypatch: pytes
         pipeline.run_config(_config(tmp_path, "video_only"))  # type: ignore[arg-type]
 
 
-def test_recipe_owned_mapping_shape_and_digest_are_pinned() -> None:
-    """Production loads the exact parsed mapping with explicit alignment target."""
+def test_sensorlib_mapping_shape_and_digest_are_pinned() -> None:
+    """Production maps embedded measurement times and lets sampling assign alignment."""
     mapping = pipeline._load_ego_mapping()
     assert mapping["fields"]["sensor_timestamp_ns"] == {  # type: ignore[index]
         "from": "timestamp",
         "type": "protobuf_timestamp",
     }
-    assert mapping["fields"]["align_timestamp_ns"] == {  # type: ignore[index]
-        "from": "$mcap.logtime",
-        "type": "timestamp",
-        "unit": "ns",
-    }
+    assert "align_timestamp_ns" not in mapping["fields"]
     assert mapping["fields"]["pose_valid"] == {"default": True}  # type: ignore[index]
     assert canonical_digest(mapping) == EGO_DECODER_MAPPING_DIGEST
 
@@ -109,8 +105,9 @@ def test_resolved_prompt_is_bound_into_ego_adapter(variant: str, tmp_path: Path)
         mapping=pipeline._load_ego_mapping(),
     )
     assert isinstance(context_stage, partial)
-    assert context_stage.keywords["prompt_template"] == custom
-    assert context_stage.keywords["prompt_template"] != definition.default_prompt_template
+    assert context_stage.keywords["ego_stage"].keywords["policy"].clock == "test_clock"
+    assert context_stage.keywords["ego_stage"].keywords["prompt_template"] == custom
+    assert context_stage.keywords["ego_stage"].keywords["prompt_template"] != definition.default_prompt_template
     assert carried == ("context_digest",)
 
 
@@ -146,6 +143,7 @@ def test_ego_sensor_preflight_failure_leaves_result_fields_absent(
         sensor_media=[sensor_factory()],
         timestamp_source=TimestampSource.CONTAINER_PTS,
     )
+    row["timestamp_clock"] = ""
     uri, _ = episode_dataset_factory(rows=[row])
     config = ResolvedMultimodalCaptionConfig.resolve_data(
         {
@@ -155,13 +153,13 @@ def test_ego_sensor_preflight_failure_leaves_result_fields_absent(
             "context": {
                 "variant": "ego_trajectory_summary",
                 "camera_key": "front_wide",
-                "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world"},
+                "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock": "test_clock"},
             },
             "inference": {"prompt": {"mode": "default"}},
             "output": {"result_key": "default"},
         }
     )
-    with pytest.raises(ValueError, match="Ego caption contexts require 'sensor'"):
+    with pytest.raises(ValueError, match="must declare timestamp_clock"):
         pipeline.run_config(config)
     expected = result_field_names("ego_trajectory_summary", "default", "qwen3_8_27b_fp8")
     assert set(expected).isdisjoint(lance.dataset(uri).schema.names)
@@ -184,7 +182,7 @@ def test_ego_invalid_span_preflight_leaves_result_fields_absent(
             "context": {
                 "variant": "ego_trajectory_summary",
                 "camera_key": "front_wide",
-                "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world"},
+                "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock": "test_clock"},
             },
             "inference": {"prompt": {"mode": "default"}},
             "output": {"result_key": "default"},
@@ -213,7 +211,7 @@ def test_video_only_default_and_custom_prompts_bind_exactly(tmp_path: Path) -> N
             prompt_template=prompt,
             mapping=None,
         )
-        assert context_stage is None
+        assert isinstance(context_stage, partial)
         assert carried == ()
         assert input_bindings.staged_binding_columns
         model = resolve_model("qwen3_8_27b_fp8")
@@ -355,7 +353,7 @@ def test_combined_ego_preflight_precedes_registration(monkeypatch: pytest.Monkey
                 "context": {
                     "variant": "ego_trajectory_summary",
                     "camera_key": "front_wide",
-                    "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world"},
+                    "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock": "test_clock"},
                 },
                 "inference": {"prompt": {"mode": "default"}},
                 "output": {"result_key": "default"},
@@ -441,5 +439,5 @@ def test_run_composes_transaction_identity_and_context_builder(
     assert "prompt_mode" not in properties
     context_stage = captured["context_stage"]
     assert isinstance(context_stage, partial)
-    builder = context_stage.keywords["build_context"]
+    builder = context_stage.keywords["ego_stage"].keywords["build_context"]
     assert builder.__name__ == f"build_{variant}"

@@ -7,11 +7,11 @@ import copy
 import hashlib
 import io
 import json
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import av
 import lance
@@ -25,14 +25,23 @@ from mcap.exceptions import DecoderNotFoundError, McapError, UnsupportedCompress
 from mcap.opcode import Opcode
 from mcap.reader import FOOTER_SIZE, MAGIC_SIZE, make_reader
 from mcap.writer import CompressionType, Writer
+from numpy.typing import NDArray
 
 from cosmos_curator.models import registry
 from cosmos_curator.next.core import recovery_bindings
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling import contracts, pipeline, preparation, processing
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.bindings import resolve_bindings, resolve_runtime
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.config import ResolvedConfig
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from cosmos_curator.next.utils.identity import canonical_digest
+from cosmos_curator.sensors.containers.mcap.index_artifact import (
+    McapIndexArtifact,
+    read_index_artifact,
+    write_index_artifact,
+)
+from cosmos_curator.sensors.containers.mp4.index import Mp4Index
+from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.data.camera import CameraData, CameraFrame
 from tests.cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.conftest import synthetic_rows
 
 
@@ -87,6 +96,18 @@ def test_invalid_media_is_terminal(prepared: tuple[dict, dict], tmp_path: Path, 
         _replace_media(descriptor, damaged, tmp_path / "corrupt-zstd.mcap")
     else:
         _replace_media(row["camera_media"][0], _audio_only_mp4(), tmp_path / "audio.mp4")
+    if corruption != "no_video_stream":
+        artifact = read_index_artifact(Path(descriptor["index_uri"]).read_bytes())
+        table = artifact.table.set_column(
+            0, artifact.table.schema.field("source_id"), pa.array([descriptor["media_location"]])
+        )
+        table = table.set_column(
+            1, table.schema.field("source_size_bytes"), pa.array([descriptor["media_size_bytes"]], type=pa.int64())
+        )
+        sink = io.BytesIO()
+        write_index_artifact(McapIndexArtifact(table), sink)
+        Path(descriptor["index_uri"]).write_bytes(sink.getvalue())
+        descriptor["index_sha256"] = hashlib.sha256(sink.getvalue()).hexdigest()
     units = processing.prepare_episode(
         row, config=runtime, contract=contracts.result_contract(runtime), count_tokens=lambda *_args: 100
     )
@@ -116,25 +137,30 @@ def test_malformed_lz4_is_terminal(
 ) -> None:
     """Malformed LZ4 frames inside intact MCAP records are episode errors."""
     compress = lz4.frame.compress
-
-    def damaged_frame(data: bytes) -> bytes:
-        frame = bytearray(compress(data, store_size=False))
-        if damage == "header":
-            frame[6] ^= 0xFF
-        elif damage == "body":
-            # Without the content-size field, the first block follows a 7-byte header and 4-byte block length.
-            frame[11:15] = b"\xff" * 4
-        else:
-            return bytes(frame[:-1])
-        return bytes(frame)
-
-    monkeypatch.setattr(lz4.frame, "compress", damaged_frame)
+    monkeypatch.setattr(lz4.frame, "compress", lambda data: compress(data, store_size=False))
     monkeypatch.setattr(
         "tests.cosmos_curator.core.sensors.test_utils.Writer",
         lambda output, **kwargs: Writer(output, **{**kwargs, "compression": CompressionType.LZ4}),
     )
     row = synthetic_rows(tmp_path, count=1)[0]
     row.update(fragment_id=0, row_offset=0)
+    descriptor = row["sensor_media"][0]
+    path = Path(descriptor["media_location"])
+    payload = path.read_bytes()
+    summary = make_reader(io.BytesIO(payload)).get_summary()
+    assert summary is not None
+    offset = payload.index(bytes.fromhex("04224d18"))
+    size = summary.chunk_indexes[0].compressed_size
+    frame = bytearray(payload[offset : offset + size])
+    if damage == "header":
+        frame[6] ^= 0xFF
+    elif damage == "body":
+        # Without the content-size field, the first block follows a 7-byte header and 4-byte block length.
+        frame[11:15] = b"\xff" * 4
+    else:
+        # Declare a final block with missing data while preserving the indexed byte offsets.
+        frame[-4:] = (1).to_bytes(4, "little")
+    _replace_media(descriptor, payload[:offset] + frame + payload[offset + size :], path)
     runtime = resolve_runtime(config)
     units = processing.prepare_episode(
         row, config=runtime, contract=contracts.result_contract(runtime), count_tokens=lambda *_args: 100
@@ -147,26 +173,64 @@ def test_malformed_lz4_is_terminal(
     assert diagnostic in marker["metadata"]["error_message"]
 
 
+@pytest.mark.parametrize("missing_frame", [True, False], ids=["missing-frame", "unexpected-value-error"])
+def test_video_decode_failure_boundary(
+    prepared: tuple[dict, dict], monkeypatch: pytest.MonkeyPatch, *, missing_frame: bool
+) -> None:
+    """Missing indexed frames fail one episode; unrelated decoder errors abort the attempt."""
+    runtime, row = prepared
+    if missing_frame:
+        monkeypatch.setattr(preparation.CpuVideoDecoder, "_decode", lambda *_args: (frame for frame in ()))
+    else:
+        failure = ValueError("unexpected decoder failure")
+        monkeypatch.setattr(preparation.CpuVideoDecoder, "_decode", Mock(side_effect=failure))
+    counter = Mock(return_value=100)
+    if not missing_frame:
+        with pytest.raises(ValueError, match="unexpected decoder failure") as caught:
+            processing.prepare_episode(
+                row, config=runtime, contract=contracts.result_contract(runtime), count_tokens=counter
+            )
+        assert caught.value is failure
+    else:
+        units = processing.prepare_episode(
+            row, config=runtime, contract=contracts.result_contract(runtime), count_tokens=counter
+        )
+        assert len(units) == 1
+        marker = json.loads(units[0]["payload_json"])
+        assert marker["expected"] is None
+        assert marker["metadata"]["status"] == "error"
+        assert marker["metadata"]["error_type"] == "EpisodePreparationError"
+        assert "MissingVideoFrameError" in marker["metadata"]["error_message"]
+    counter.assert_not_called()
+
+
 def test_mixed_prepared_dimensions_fail_episode_before_admission(
     prepared: tuple[dict, dict], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A changing decoded size is an episode error before counting, encoding or further retention."""
     runtime, row = prepared
-    regular = av.VideoFrame.from_ndarray(np.zeros((48, 64, 3), dtype=np.uint8), format="rgb24")
-    changed = av.VideoFrame.from_ndarray(np.zeros((50, 64, 3), dtype=np.uint8), format="rgb24")
 
-    def decoded_frames() -> Iterator[av.VideoFrame]:
-        # The first two retained source positions are 30 and 45.
-        yield from [regular] * 45
-        yield changed
-        msg = "decoding continued after inconsistent retained dimensions"
-        raise AssertionError(msg)
+    def decoded_batch(
+        _decoder: object,
+        _packets: object,
+        *,
+        index: Mp4Index,
+        positions: NDArray[np.int64],
+        time_axis: TimeAxis,
+        reference_timestamps_ns: NDArray[np.int64] | None = None,
+    ) -> CameraData:
+        source = index.timestamps_ns(time_axis)[positions]
+        references = source if reference_timestamps_ns is None else reference_timestamps_ns
 
-    container = MagicMock(spec=av.container.InputContainer)
-    container.__enter__.return_value = container
-    container.streams = SimpleNamespace(video=[object()])
-    container.decode.return_value = decoded_frames()
-    monkeypatch.setattr(preparation.av, "open", Mock(return_value=container))
+        def frames() -> Generator[CameraFrame]:
+            yield int(references[0]), int(source[0]), np.zeros((48, 64, 3), dtype=np.uint8)
+            yield int(references[1]), int(source[1]), np.zeros((50, 64, 3), dtype=np.uint8)
+            msg = "decoding continued after inconsistent retained dimensions"
+            raise AssertionError(msg)
+
+        return CameraData(references, source, clock=time_axis.clock, walk=frames())
+
+    monkeypatch.setattr(preparation.CpuVideoDecoder, "decode_indexed", decoded_batch)
     encoder = Mock()
     counter = Mock(return_value=32768)
     monkeypatch.setattr(preparation, "encode_event_video", encoder)
@@ -233,7 +297,7 @@ def test_mcap_runtime_failures_abort(
 ) -> None:
     """Missing runtime support and unexpected reader failures retain attempt state."""
     runtime, row = prepared
-    monkeypatch.setattr(preparation, "read_ego_trajectory", Mock(side_effect=failure))
+    monkeypatch.setattr(preparation.ProtobufDecoder, "batch", Mock(side_effect=failure))
     with pytest.raises(type(failure), match=str(failure)):
         processing.prepare_episode(
             row, config=runtime, contract=contracts.result_contract(runtime), count_tokens=lambda *_args: 100

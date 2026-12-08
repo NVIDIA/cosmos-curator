@@ -31,10 +31,9 @@ def align_ego_trajectory_nearest(
     """Select one nearest source pose per requested timestamp from one clip.
 
     ``source`` is the complete decoded trajectory for one already-split clip.
-    Its mapper-produced ``align_timestamps_ns`` and ``requested_timestamps_ns``
-    must use the same alignment clock. This function does not inspect MCAP
-    metadata directly; a mapper may derive ``align_timestamps_ns`` from MCAP
-    ``log_time``.
+    ``sensor_timestamps_ns`` and ``requested_timestamps_ns`` must use
+    ``source.clock``. A previous alignment grid does not affect selection or
+    tolerance checks. This function does not inspect MCAP metadata.
 
     Source rows may be reused. Exact midpoint ties choose the earlier source
     row. A selected pose is copied unchanged: position, orientation, validity,
@@ -52,23 +51,23 @@ def align_ego_trajectory_nearest(
     require_1d("requested_timestamps_ns", requested_timestamps_ns, np.int64)
     require_strictly_increasing("requested_timestamps_ns", requested_timestamps_ns)
 
-    if len(requested_timestamps_ns) and not len(source.align_timestamps_ns):
+    if len(requested_timestamps_ns) and not len(source.sensor_timestamps_ns):
         msg = "no ego-trajectory source pose is available for the requested timestamps"
         raise AlignmentError(
             AlignmentFailureReason.EGO_TRAJECTORY_NO_ELIGIBLE_POSE,
             msg,
             align_timestamps_ns=requested_timestamps_ns[[0]],
-            known_source_timestamps_ns=source.align_timestamps_ns,
+            known_source_timestamps_ns=source.sensor_timestamps_ns,
             max_delta_ns=policy.max_delta_ns,
         )
 
     if len(requested_timestamps_ns):
-        indices = nearest_timestamp_indices(source.align_timestamps_ns, requested_timestamps_ns)
+        indices = nearest_timestamp_indices(source.sensor_timestamps_ns, requested_timestamps_ns)
     else:
         indices = np.empty(0, dtype=np.int64)
 
-    selected_align_timestamps_ns = source.align_timestamps_ns[indices]
-    deltas_ns = timestamp_distance_ns(requested_timestamps_ns, selected_align_timestamps_ns)
+    selected_sensor_timestamps_ns = source.sensor_timestamps_ns[indices]
+    deltas_ns = timestamp_distance_ns(requested_timestamps_ns, selected_sensor_timestamps_ns)
     if policy.max_delta_ns is not None and len(deltas_ns):
         worst_index = int(deltas_ns.argmax())
         worst_delta_ns = int(deltas_ns[worst_index])
@@ -76,14 +75,14 @@ def align_ego_trajectory_nearest(
             msg = (
                 f"max_delta_ns={policy.max_delta_ns} exceeded: max delta was {worst_delta_ns} ns "
                 f"for requested={int(requested_timestamps_ns[worst_index])}, "
-                f"source={int(selected_align_timestamps_ns[worst_index])}"
+                f"source={int(selected_sensor_timestamps_ns[worst_index])}"
             )
             raise AlignmentError(
                 AlignmentFailureReason.EGO_TRAJECTORY_MAX_DELTA_EXCEEDED,
                 msg,
                 align_timestamps_ns=requested_timestamps_ns[[worst_index]],
                 sensor_timestamps_ns=source.sensor_timestamps_ns[indices[[worst_index]]],
-                known_source_timestamps_ns=selected_align_timestamps_ns[[worst_index]],
+                known_source_timestamps_ns=selected_sensor_timestamps_ns[[worst_index]],
                 delta_ns=worst_delta_ns,
                 max_delta_ns=policy.max_delta_ns,
             )
@@ -95,10 +94,10 @@ def align_ego_trajectory_nearest(
         positions_m=source.positions_m[indices],
         orientations_xyzw=source.orientations_xyzw[indices],
         pose_valid=source.pose_valid[indices],
-        host_timestamps_ns=_select_optional(source.host_timestamps_ns, indices),
         sequence_counter=_select_optional(source.sequence_counter, indices),
         frame=source.frame,
         body_frame=source.body_frame,
+        clock=source.clock,
     )
 
 

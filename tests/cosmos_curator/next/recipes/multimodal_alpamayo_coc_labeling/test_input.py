@@ -4,18 +4,32 @@
 """Synthetic 3/6 motion, grid phase and clip-boundary qualification."""
 
 import copy
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
-from unittest.mock import Mock
+from typing import Any
 
 import attrs
 import numpy as np
+import pyarrow as pa
 import pytest
+from foxglove_schemas_protobuf.PoseInFrame_pb2 import PoseInFrame
+from google.protobuf import descriptor_pb2
+from google.protobuf.descriptor import FileDescriptor
 from ncore.impl.common.transformations import PoseGraphInterpolator
 
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling import contracts, preparation
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.bindings import resolve_runtime
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.config import ResolvedConfig
+from cosmos_curator.next.recipes.multimodal_split.output_index import require_episode_index
+from cosmos_curator.sensors.containers.mcap.index import McapIndex
+from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
+from tests.cosmos_curator.core.sensors.test_utils import McapSample, write_protobuf_mcap
 from tests.cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.conftest import synthetic_rows
+from tests.cosmos_curator.next.recipes.multimodal_caption.conftest import episode, sensor
+from tests.cosmos_curator.next.recipes.multimodal_caption.index_fixtures import sensor_index
+from tests.cosmos_curator.sensors.helpers import protobuf_descriptor_set_from_proto, protobuf_message_class
 
 
 def test_dense_motion_axes_and_embedded_time(config: ResolvedConfig, tmp_path: Path) -> None:
@@ -33,30 +47,27 @@ def test_dense_motion_axes_and_embedded_time(config: ResolvedConfig, tmp_path: P
     assert not preparation.check_plan(plan, motion["num_ticks"], runtime["inputs"])["errors"]
 
 
-@pytest.mark.parametrize("field", ["align_timestamps_ns", "sensor_timestamps_ns"])
 @pytest.mark.parametrize("offset", [0, -1])
 def test_nonincreasing_motion_is_invalid_episode(
-    config: ResolvedConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, offset: int
+    config: ResolvedConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: int
 ) -> None:
-    """Decoded duplicate/reset timestamps retain the recipe's terminal invalid-input boundary."""
+    """The motion algorithm requires ordered measurement times even when the reader preserves source order."""
     row = synthetic_rows(tmp_path, count=1)[0]
     inputs = resolve_runtime(config)["inputs"]
-    ego = next(media for media in row["sensor_media"] if media["sensor_type"] == "egotrajectory")
-    trajectory = preparation.read_ego_trajectory(
-        Path(ego["media_location"]).read_bytes(),
-        **{key: inputs["ego_config"][key] for key in ("topic", "schema_name", "protobuf_mapping", "frame")},
-    )
-    timestamps = getattr(trajectory, field).copy()
-    timestamps[1] = timestamps[0] + offset
-    monkeypatch.setattr(
-        preparation, "read_ego_trajectory", Mock(return_value=attrs.evolve(trajectory, **{field: timestamps}))
-    )
-    if field == "sensor_timestamps_ns" and offset == 0:
-        # Unselected repeated sensor times were supported before the sensor-reader update.
-        assert preparation.prepare_motion(row, inputs)["num_ticks"] == 190
-    else:
-        with pytest.raises(preparation.EpisodePreparationError, match=f"non-monotonic ego timeline:.*{field}"):
-            preparation.prepare_motion(row, inputs)
+    read_index = preparation.read_episode_sensor_index
+
+    def nonincreasing(*args: Any, **kwargs: Any) -> tuple[McapIndex, TimeAxis]:  # noqa: ANN401 -- wrap transport signature.
+        index, axis = read_index(*args, **kwargs)
+        channel = row["sensor_media"][0]["channel_id"]
+        stream = index.stream_indexes[channel]
+        times = stream.timestamps_ns(axis).copy()
+        times[1] = times[0] + offset
+        changed = replace(stream, timelines={**stream.timelines, axis.field: times})
+        return replace(index, stream_indexes={**index.stream_indexes, channel: changed}), axis
+
+    monkeypatch.setattr(preparation, "read_episode_sensor_index", nonincreasing)
+    with pytest.raises(preparation.EpisodePreparationError, match=r"sensor_timestamps_ns.*strictly sorted"):
+        preparation.prepare_motion(row, inputs)
 
 
 def test_calibration_metadata_does_not_rebase_motion(
@@ -66,28 +77,29 @@ def test_calibration_metadata_does_not_rebase_motion(
     row = synthetic_rows(tmp_path, count=1)[0]
     inputs = resolve_runtime(config)["inputs"]
     baseline = preparation.prepare_motion(row, inputs)
-    ego = next(media for media in row["sensor_media"] if media["sensor_type"] == "egotrajectory")
-    trajectory = preparation.read_ego_trajectory(
-        Path(ego["media_location"]).read_bytes(),
-        **{key: inputs["ego_config"][key] for key in ("topic", "schema_name", "protobuf_mapping", "frame")},
-    )
-    assert trajectory.frame == "world_enu"
-    assert trajectory.body_frame is None
-    assert trajectory.extrinsics is None
     transform = np.eye(4)
     transform[0, 3] = 100
     mounting = PoseGraphInterpolator.Edge("producer_rfu", "rig", transform, timestamps_us=None)
-    annotated = attrs.evolve(trajectory, body_frame="producer_rfu", extrinsics=mounting)
-    monkeypatch.setattr(preparation, "read_ego_trajectory", Mock(return_value=annotated))
-    real_align = preparation.align_ego_trajectory_nearest
-    align = Mock(wraps=real_align)
-    monkeypatch.setattr(preparation, "align_ego_trajectory_nearest", align)
+    decoder_batch = preparation.ProtobufDecoder.batch
+    sample = preparation.EgoTrajectorySampler.sample
+    selected_batches = []
+
+    def annotated_batch(decoder: Any, *args: Any, **kwargs: Any) -> EgoTrajectory:  # noqa: ANN401 -- decoder spy.
+        batch = decoder_batch(decoder, *args, **kwargs)
+        return attrs.evolve(batch, body_frame="producer_rfu", extrinsics=mounting)
+
+    def record_sample(sampler: Any, *args: Any, **kwargs: Any) -> EgoTrajectory:  # noqa: ANN401 -- sampler spy.
+        batch = sample(sampler, *args, **kwargs)
+        selected_batches.append(batch)
+        return batch
+
+    monkeypatch.setattr(preparation.ProtobufDecoder, "batch", annotated_batch)
+    monkeypatch.setattr(preparation.EgoTrajectorySampler, "sample", record_sample)
     observed = preparation.prepare_motion(row, inputs)
     # Inspect the real alignment result as well as the recipe's unchanged motion outputs.
     for key in ("xy", "heading", "velocity_xy", "ticks_ns"):
         np.testing.assert_array_equal(observed[key], baseline[key])
-    source, requested = align.call_args.args
-    selected = real_align(source, requested, **align.call_args.kwargs)
+    (selected,) = selected_batches
     assert selected.frame == "world_enu"
     assert selected.body_frame == "producer_rfu"
     assert selected.extrinsics is mounting
@@ -96,13 +108,10 @@ def test_calibration_metadata_does_not_rebase_motion(
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"record_schema_version": 6, "media_contract_version": 10}, "unsupported"),
-        ({"timestamp_source": "container_pts"}, "common clock"),
+        ({"record_schema_version": 3, "media_contract_version": 6}, "unsupported"),
+        ({"timestamp_clock": ""}, "timestamp_clock"),
         ({"exclusive_end_ns": 0}, "exclusive_end_ns"),
         ({"exclusive_end_ns": 100_000_000, "row_count": 3}, "two motion ticks"),
-        ({"sampling_fps": 0}, "sampling_fps"),
-        ({"row_count": 569}, "row_count"),
-        ({"sampling_fps": 15, "row_count": 285}, "every 10 Hz phase"),
     ],
 )
 def test_readiness_rejects_unqualified_metadata(
@@ -121,8 +130,15 @@ def test_camera_phase_ties_and_boundary_exclusions(config: ResolvedConfig, tmp_p
     mapping = preparation.frame_positions(row, (0, 5, 10), inputs)
     assert mapping["positions"].tolist() == [0, 15, 30]
     assert mapping["source_ns"].tolist() == [0, 500_000_000, 1_000_000_000]
-    tied = preparation.frame_positions({**row, "sampling_fps": 75, "row_count": 1425}, (1,), inputs)
-    assert tied["positions"].tolist() == [7]
+
+    index = require_episode_index(row, "front")
+    provenance = index.provenance.set_column(
+        index.provenance.schema.get_field_index("source_timestamps_ns"),
+        index.provenance.schema.field("source_timestamps_ns"),
+        pa.array([[0, 90_000_000, 110_000_000]], type=index.provenance.schema.field("source_timestamps_ns").type),
+    )
+    tied = preparation.frame_positions(row, (1,), inputs, camera_index=replace(index, provenance=provenance))
+    assert tied["positions"].tolist() == [1]
     with pytest.raises(preparation.CameraCoverageError, match="tolerance"):
         preparation.frame_positions(row, (190,), inputs)
     assert preparation.resolved_upper_bound({"min_start_tick": 200, "max_start_tick": None}, 190) == 200
@@ -134,3 +150,82 @@ def test_worker_component_mismatch(config: ResolvedConfig) -> None:
     component["source_sha256"] = "f" * 64
     with pytest.raises(RuntimeError, match="component identity"):
         contracts.verify_component(component)
+
+
+@pytest.mark.parametrize(
+    "schema_name", ["foxglove.PoseInFrame", "cosmos_curator.sensors.egotrajectory.v1.EgotrajectorySample"]
+)
+def test_indexed_measurements_and_explicit_mapping_drive_motion(
+    config: ResolvedConfig, tmp_path: Path, schema_name: str
+) -> None:
+    """Both public schemas select by mapped sensor times while decreasing recorder times have no effect."""
+    descriptor_set = descriptor_pb2.FileDescriptorSet()
+    if schema_name == "foxglove.PoseInFrame":
+        added = set()
+
+        def add(descriptor: FileDescriptor) -> None:
+            if descriptor.name not in added:
+                for dependency in descriptor.dependencies:
+                    add(dependency)
+                descriptor.CopyToProto(descriptor_set.file.add())
+                added.add(descriptor.name)
+
+        add(PoseInFrame.DESCRIPTOR.file)
+        message_class = PoseInFrame
+    else:
+        descriptor_set = protobuf_descriptor_set_from_proto(
+            Path(__file__).parents[5] / "cosmos_curator/sensors/schemas/egotrajectory.proto"
+        )
+        message_class = protobuf_message_class(descriptor_set, schema_name)
+    source_origin = 10_000_000_000
+    samples = []
+    for tick in range(200):
+        message = message_class()
+        sensor_ns = source_origin + tick * 10_000_000
+        if schema_name == "foxglove.PoseInFrame":
+            message.timestamp.seconds, message.timestamp.nanos = divmod(sensor_ns, 1_000_000_000)
+            message.pose.position.y, message.pose.orientation.w = tick * 0.05, 1.0
+        else:
+            message.sensor_timestamp_ns = sensor_ns
+            message.position_m.extend([0, tick * 0.05, 0])
+            message.orientation_xyzw.extend([0, 0, 0, 1])
+            message.pose_valid = True
+        samples.append(McapSample(log_time_ns=1_000_000_000 - tick, data=message.SerializeToString()))
+    path = tmp_path / "native.mcap"
+    write_protobuf_mcap(
+        path,
+        samples,
+        topic="/ego",
+        schema_name=schema_name,
+        schema_data=descriptor_set.SerializeToString(),
+        library="indexed clock regression",
+    )
+    descriptor = {
+        **sensor(),
+        "media_location": str(path),
+        "media_size_bytes": path.stat().st_size,
+        "media_sha256": sha256(path.read_bytes()).hexdigest(),
+        **sensor_index(path, mapping=schema_name, clock="gps_reference"),
+    }
+    row = episode(0, sensor_media=[descriptor], exclusive_end_ns=2_000_000_000)
+    declared = config.model_dump()
+    declared["context"]["ego"]["protobuf_mapping"] = schema_name
+    inputs = resolve_runtime(ResolvedConfig.resolve_data(declared))["inputs"]
+    with pytest.raises(preparation.EpisodePreparationError, match="explicit clock mapping"):
+        preparation.prepare_motion(row, inputs)
+    declared["context"]["ego"]["clock_mapping"] = "to_episode"
+    declared["clock_mappings"] = {
+        "to_episode": {
+            "kind": "paired_values",
+            "source_clock": "gps_reference",
+            "target_clock": "test_clock",
+            "source_timestamps_ns": [source_origin, source_origin + 2_000_000_000],
+            "target_timestamps_ns": [0, 2_000_000_000],
+        }
+    }
+    inputs = resolve_runtime(ResolvedConfig.resolve_data(declared))["inputs"]
+    motion = preparation.prepare_motion(row, inputs)
+    assert motion["num_ticks"] == 20
+    np.testing.assert_allclose(motion["xy"][:, 1], np.arange(20) * 0.5)
+    np.testing.assert_allclose(motion["velocity_xy"][:, 1], 5.0)
+    assert motion["max_pose_gap_ns"] == 0

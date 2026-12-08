@@ -34,6 +34,7 @@ def _make_imu_data(**overrides: object) -> ImuData:
         "linear_acceleration_m_s2": np.array([[1.0, 2.0, 9.8], [1.1, 2.1, 9.7]], dtype=np.float64),
     }
     values.update(overrides)
+    values.setdefault("clock", "test_clock")
     return ImuData(**values)
 
 
@@ -172,7 +173,6 @@ def test_imu_data_arrays_are_readonly() -> None:
         linear_acceleration_bias_m_s2=np.zeros((2, 3), dtype=np.float64),
         angular_velocity_bias_valid=np.ones((2, 3), dtype=np.bool_),
         linear_acceleration_bias_valid=np.ones((2, 3), dtype=np.bool_),
-        host_timestamps_ns=np.array([95, 215], dtype=np.int64),
         sequence_counter=np.array([7, 8], dtype=np.uint64),
         temperature_c=np.array([33.0, 33.5], dtype=np.float64),
         temperature_valid=np.array([True, False], dtype=np.bool_),
@@ -194,7 +194,6 @@ def test_imu_data_arrays_are_readonly() -> None:
         imu_data.linear_acceleration_bias_m_s2,
         imu_data.angular_velocity_bias_valid,
         imu_data.linear_acceleration_bias_valid,
-        imu_data.host_timestamps_ns,
         imu_data.sequence_counter,
         imu_data.temperature_c,
         imu_data.temperature_valid,
@@ -320,7 +319,6 @@ def test_imu_data_preserves_relative_covariance_symmetry_tolerance() -> None:
         ("orientation_valid", np.ones(1, dtype=np.bool_)),
         ("angular_velocity_bias_rad_s", np.ones((1, 3), dtype=np.float64)),
         ("linear_acceleration_bias_m_s2", np.ones((1, 3), dtype=np.float64)),
-        ("host_timestamps_ns", np.ones(1, dtype=np.int64)),
         ("sequence_counter", np.ones(1, dtype=np.uint64)),
         ("temperature_c", np.ones(1, dtype=np.float64)),
     ],

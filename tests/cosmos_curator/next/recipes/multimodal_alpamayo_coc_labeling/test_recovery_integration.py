@@ -19,7 +19,7 @@ from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling import pipelin
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.bindings import resolve_bindings, resolve_runtime
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.config import ResolvedConfig
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.contracts import field_names, result_contract
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from tests.cosmos_curator.next.enrichment.fresh_cluster import assert_fresh_cluster_resume
 from tests.cosmos_curator.next.fresh_driver import run_in_fresh_driver, start_local_cluster
 from tests.cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.conftest import (

@@ -21,6 +21,7 @@ from cosmos_curator.sensors.contracts import Observation, StreamMetadata, TimeAx
 from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
 from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.data.imu import ImuData
+from cosmos_curator.sensors.decoders.packets import PacketDecoder
 from cosmos_curator.sensors.decoders.protobuf import ProtobufDecoder
 from cosmos_curator.sensors.sampling.policy import GpsInterpolationPolicy, NearestTimestampPolicy
 from cosmos_curator.sensors.sensor import Sensor
@@ -53,6 +54,37 @@ def _build(source: io.BytesIO, channels: dict[str, int]) -> McapIndex:
             ),
         },
     )
+
+
+@pytest.mark.parametrize("packet_batches", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 3])
+@pytest.mark.parametrize("chunk_size", [512, 1024 * 1024])
+def test_incremental_batches_load_each_chunk_once(batch_size: int, chunk_size: int, *, packet_batches: bool) -> None:
+    """Sequential output batches share their indexed reader and decompressed chunk."""
+    source, channels = _recording(indexed=True, times=tuple(range(10)), chunk_size=chunk_size)
+    with source:
+        index = _build(source, channels)
+        with McapContainer(source, index=index) as container:
+            packets = container.packets(channel_id=channels["imu"])
+            if packet_batches:
+                axis = TimeAxis("log_time_ns", "recorder")
+                sensor = Sensor(packets=packets, decoder=PacketDecoder(time_axes=[axis]), time_axis=axis)
+            else:
+                sensor = _sensor(container, channels, "imu")
+            with (
+                patch.object(type(packets), "scan", side_effect=AssertionError("unexpected scan")),
+                patch.object(container, "_read_indexed_chunk", wraps=container._read_indexed_chunk) as load_chunk,
+            ):
+                batches = list(sensor.iter_batches(batch_size))
+            assert [len(batch.data) if packet_batches else len(batch.sensor_timestamps_ns) for batch in batches] == [
+                min(batch_size, 10 - start) for start in range(0, 10, batch_size)
+            ]
+            times = np.concatenate(
+                [batch.log_time_ns if packet_batches else batch.sensor_timestamps_ns for batch in batches]
+            )
+            np.testing.assert_array_equal(times, _EPOCH + np.arange(10) + (1000 if packet_batches else 0))
+            locations = index.stream_indexes[channels["imu"]].locations
+            assert load_chunk.call_count == len({location.record_offset for location in locations})
 
 
 def test_stream_index_snapshots_caller_locations() -> None:
@@ -108,7 +140,8 @@ def test_indexed_bounds_reads_and_brackets(
             (batch,) = sensor.read(_EPOCH + 20, _EPOCH + 31)
         assert batch.extrinsics is mounting
         np.testing.assert_array_equal(batch.sensor_timestamps_ns, _EPOCH + np.array([20, 30]))
-        np.testing.assert_array_equal(batch.host_timestamps_ns, _EPOCH + np.array([501, 502]))
+        assert batch.clock == "session"
+        assert not hasattr(batch, "host_timestamps_ns")
         locations = index.stream_indexes[channels[modality]].locations[1:3]
         allowed = []
         for location in locations:
@@ -160,7 +193,7 @@ def test_index_retains_measurement_order_and_rejects_unsorted_sampling() -> None
             )
             (batch,) = sensor.read(_EPOCH + 15, _EPOCH + 35)
             np.testing.assert_array_equal(batch.sensor_timestamps_ns, _EPOCH + np.array([30, 20]))
-            with pytest.raises(ValueError, match=r"source\.align_timestamps_ns"):
+            with pytest.raises(ValueError, match=r"source\.sensor_timestamps_ns"):
                 list(sensor.sample(one_window_spec(_EPOCH + 15, _EPOCH + 16), policy=GpsInterpolationPolicy()))
 
 

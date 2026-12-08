@@ -4,7 +4,7 @@
 
 import struct
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from types import MappingProxyType
 from typing import Any, Self
@@ -576,10 +576,15 @@ _TIMESTAMP_FIELDS = frozenset({"dts_ns", "pts_ns", "edited_pts_ns", "eof_ns", "s
 
 @dataclass(frozen=True)
 class Mp4Index:
-    """Complete video index, decoder configuration, and declared timestamp clocks."""
+    """Complete video index, decoder setup, and declared timestamp clocks.
+
+    Additional timelines use decode-order frame IDs, like the frame index columns.
+    Timestamp queries return all timelines in presentation order.
+    """
 
     video: IndexedVideo
     time_axes: Mapping[str, str]
+    timelines: Mapping[str, npt.NDArray[np.int64]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Require consistent frame metadata and complete declared timestamp fields."""
@@ -591,8 +596,23 @@ class Mp4Index:
             msg = "video metadata and index time bases disagree"
             raise ValueError(msg)
         object.__setattr__(self, "time_axes", MappingProxyType(dict(self.time_axes)))
-        for field, clock in self.time_axes.items():
-            self.timestamps_ns(TimeAxis(field, clock))
+        timelines = {}
+        for name, values in self.timelines.items():
+            if name in _TIMESTAMP_FIELDS or name not in self.time_axes:
+                msg = "Additional timelines must declare a distinct timestamp field"
+                raise ValueError(msg)
+            if values.dtype != np.int64 or values.shape != (len(index),):
+                msg = "Additional timelines require one int64 timestamp per decode-order frame"
+                raise ValueError(msg)
+            if isinstance(values, np.ma.MaskedArray) and np.any(values.mask):
+                msg = f"index has no complete {name} timeline"
+                raise ValueError(msg)
+            snapshot = values.copy()
+            snapshot.flags.writeable = False
+            timelines[name] = snapshot
+        object.__setattr__(self, "timelines", MappingProxyType(timelines))
+        for name, clock in self.time_axes.items():
+            self.timestamps_ns(TimeAxis(name, clock))
 
     @property
     def decoder_config(self) -> VideoCodecSetup:
@@ -607,9 +627,15 @@ class Mp4Index:
 
     def timestamps_ns(self, time_axis: TimeAxis) -> npt.NDArray[np.int64]:
         """Return a complete declared timeline in presentation order."""
-        if time_axis.field not in _TIMESTAMP_FIELDS or self.time_axes.get(time_axis.field) != time_axis.clock:
+        if self.time_axes.get(time_axis.field) != time_axis.clock or (
+            time_axis.field not in _TIMESTAMP_FIELDS and time_axis.field not in self.timelines
+        ):
             msg = f"index does not declare time axis {time_axis}"
             raise ValueError(msg)
+        if time_axis.field in self.timelines:
+            timeline = self.timelines[time_axis.field][self.observation_ids]
+            timeline.flags.writeable = False
+            return timeline
         values: TimestampArray | None = getattr(self.video.frame_index, time_axis.field)
         if values is None or (isinstance(values, np.ma.MaskedArray) and np.any(values.mask)):
             msg = f"index has no complete {time_axis.field} timeline"

@@ -24,7 +24,7 @@ The `multimodal-alpamayo-coc` Curator Next recipe turns qualified episode motion
 video into traceable, event-associated annotations stored on the original Lance episode rows.
 
 V1 supports one explicitly selected forward-facing camera and ego longitudinal/lateral actions.
-Inputs must be qualified, immutable aligned 3/6 snapshots.
+Inputs use the current unaligned indexed episode contract (record schema 6, media contract 10).
 Labeling and event execution are independent of the selected model profile. Qwen FP8 is the illustrative
 configuration and default; the same pipeline also supports Qwen BF16 and Cosmos3-Nano BF16 profiles.
 Additional open models require an explicit adapter profile and their own qualification.
@@ -35,7 +35,7 @@ CoC plans zero or more motion-derived event requests per episode and publishes t
 A separate recipe keeps event selection, labeling and result contracts distinct from
 [`multimodal-caption`](multimodal-av-captioning.md), which produces one caption per episode.
 
-The design reuses caption's aligned-input checks and ego reader, sensor sampling and media access,
+The design reuses caption's episode checks and decoder configuration, composable sensor sampling and media access,
 shared vLLM stages, and enrichment publication/recovery. Event planning, media windows, prompts and
 acceptance remain CoC-owned.
 
@@ -87,37 +87,30 @@ combines episode and event error occurrences (for example, `AllEventsFailed` and
 
 ### Episodes and ego motion
 
-Read pinned [aligned episode snapshots](multimodal-av-episode-publication.md#episode-clock-and-grid)
-in `episodes.lance`, with `aligned_records.RECORD_SCHEMA_VERSION=3` and `MEDIA_CONTRACT_VERSION=6`.
-This is the supported input format, not proof of source qualification; source-owner responsibilities are
-described under [V1 limitations](#v1-limitations).
-Obtain a qualified 3/6 snapshot from the source owner. `multimodal-split` emits source-window 6/10 inputs,
-which fail readiness and require a separate matching, clock and clip-boundary contract.
+Read pinned `episodes.lance` snapshots from `multimodal-split`, with record schema 6 and media contract 10.
+Episodes retain observations in `[start_ns, exclusive_end_ns)` without prior temporal alignment. Older formats are
+unsupported. Every selected camera and trajectory requires its standalone index; this consumer never rebuilds one.
 
-The operator selects a forward-facing view with `context.camera_key` and confirms its orientation from rig
-configuration or trusted metadata. Readiness checks metadata: versions, the `timestamp_source=sensor` marker,
-configured descriptors, and grid/rate/phase consistency. It requires exactly one selected camera and
-`egotrajectory` descriptor per work row. It does not establish the physical reference point or a common
-camera/ego clock; those require source-owner qualification, including the 20/17 ms bounds. Readiness scans the
-full pinned snapshot before fragment selection; even with `max_fragments: 1`, a malformed work row elsewhere can fail the run.
-A failed readiness check can leave empty nullable output columns.
+The operator selects one forward-facing camera and declares `rfu_body_local_enu_v1` for the trajectory. Readiness
+checks versions, descriptor selection, episode clock and bounds, and at least two motion ticks across the full pinned
+snapshot. Physical axes and the producer-reported point still require source qualification.
 
-1. **Read and verify the poses.** Reuse composable `cosmos_curator.sensors` interfaces for Sensor Library
-   `EgoTrajectory` and the `foxglove.PoseInFrame` decoder.
-   Verify the MCAP hash and declared size against its descriptor. Use only poses present in the verified clip.
-   Check `pose_valid` on every decoded row, including any retained predecessor before `start_ns`.
-   Require strictly increasing full-clip `align_timestamps_ns` and nondecreasing full-clip
-   `sensor_timestamps_ns`. Repeated embedded sensor times may remain in unselected rows; clock resets are unsupported.
-2. **Sample the episode grid.** Sample the half-open interval `[start_ns, exclusive_end_ns)` at 10 Hz.
-   For each tick choose the nearest recorded pose by MCAP envelope `log_time`, within an inclusive 20 ms,
-   breaking ties toward the earlier pose. A predecessor, when present and within tolerance, can supply tick zero.
-   Require full-grid coverage using in-clip observations and any retained predecessor, without clock conversion,
-   fallback or interpolation.
+1. **Read and verify poses.** Verify the MCAP and its index against their descriptors. Compose `McapContainer`,
+   `ProtobufDecoder`, `Sensor`, and `EgoTrajectorySampler`. The shared configuration supports both Foxglove and Curator
+   trajectory presets and inline protobuf field mappings. Require strictly increasing sensor timestamps and valid
+   poses throughout the episode.
+2. **Sample in the episode clock.** The MCAP index declares the measurement clock; the episode declares
+   `timestamp_clock`. Select a named `ClockMap` or `ClockMapChain` when they differ, using the same `clock_mappings`,
+   `context.ego.clock_mapping`, and `context.camera_clock_mapping` configuration as captioning. Sample the half-open
+   episode interval at 10 Hz using mapped `sensor_timestamps_ns`, within an inclusive 20 ms, with earlier ties.
+   Pose values are not extrapolated or interpolated, and no predecessor outside the episode is selected. Clock
+   conversion permits extrapolation only within an explicitly configured `max_extrapolation_ns` on each map;
+   unsupported measurements fail preparation. MCAP recorder timestamps are unused.
 3. **Derive motion at the reported point.** The `rfu_body_local_enu_v1` convention uses right/forward/up body
    axes with +Y forward, local east/north/up world coordinates, and the producer-reported physical point. The
    `EgoTrajectory.frame` label identifies the world frame. Compute heading from the horizontal projection of
    the pose attitude's +Y axis, counterclockwise from world +X. Use those same poses to compute XY velocity
-   using their embedded sensor timestamps. Interior derivatives are central and endpoints are one-sided.
+   using their selected sensor timestamps expressed in the episode clock. Interior derivatives are central and endpoints are one-sided.
    Reject non-increasing selected times. Pass finite `xy`, `heading` and `velocity_xy` arrays on the grid as
    specified by the [component timing contract](alpamayo-coc-integration-api.md#inputs-and-timing).
    Bind the horizontal-forward degeneracy threshold in the motion policy and result contract.
@@ -138,23 +131,14 @@ Use one logical `prepare_coc_events()` plan per episode. Use the selected spans,
 anchor 2 s of history and 6 s of future context. The final speed sample at +6 s makes 81 ticks the minimum for a
 complete window.
 
-Match frames on the qualified aligned producer's presentation-order grid. Every 10 Hz anchor phase must have a
-nearest-frame distance within the inclusive provisional 17 ms bound. For each event frame tick, match
-`start_ns + tick * tick_period_ns` to the nearest point on the clip's presentation-time grid within that bound, breaking ties
-toward the earlier frame. Check every requested frame at the clip boundaries. The tolerance bounds grid distance only.
-The original source observations can have different timestamps or repeat across aligned frames. A coverage miss
-excludes the event.
-For validated aligned 3/6 inputs under `DEFAULT_EVENT_TIMING`, complete motion windows and the grid checks
-imply camera coverage, so `excluded_camera_count` is zero.
+Match each requested event frame time to the original frame times in the supplied MP4 index, mapped explicitly
+into the episode clock where needed. Break ties toward the earlier frame and require an inclusive 17 ms tolerance.
+A coverage miss excludes that event; playback PTS and a guessed uniform grid do not determine selection.
 
-V1 derives the presentation grid from episode metadata and checks per-event coverage before opening media.
-If events remain, verify the MP4's hash and declared size, then decode sequentially to check the complete frame
-count. Apply the profile's `video_frame_policy` during decode, shrinking only above-cap frames, and retain each
-requested position once per episode under `execution.max_decoded_bytes`. Count each event's effective input,
-then encode admitted events' MP4s while preserving ordered frame associations. The external index is qualification
-evidence for the producer's grid-to-playback mapping; this consumer does not read it.
-The 3/6 descriptors do not certify constant decoded geometry. Require uniform prepared dimensions across
-retained frames; a mismatch during decode is an episode-level `EpisodePreparationError` before counting or encoding.
+Verify camera bytes and their supplied index once per episode. Reuse the index across events and sample the union
+of requested positions through the composable camera sensor. Apply `video_frame_policy`, retain each selected frame
+once, and enforce `execution.max_decoded_bytes` and uniform prepared dimensions. Count and encode event requests only
+after preparation succeeds. No replacement index or aligned source movie is persisted.
 
 The default payload is 16 frames at 2 fps, with the event anchor at video time 2 s. Preserve the selected mode's
 ordered messages and grouped ordered user content when filling the video slot and adapting the chat template.
@@ -348,8 +332,8 @@ outcomes follow the preceding result rules.
 
 | Failure boundary | Conditions |
 | --- | --- |
-| Readiness: fail the run through `EnrichmentSpec.validate_input` | Unsupported record/media versions; missing/ambiguous selected descriptors; `timestamp_source != "sensor"`; incompatible grid/rate/anchor phase; malformed bounds, fewer than two motion ticks, or inconsistent `sampling_fps`/`row_count`. Checks use metadata without opening media. They do not qualify the physical reference point, common camera/ego clock or 20/17 ms bounds; those remain source-owner responsibilities. |
-| Episode preparation: terminal `status="error"`, `events=null` | Confirmed missing/corrupt consumed artifacts, malformed MCAP/MP4 content including corrupt Zstandard chunks or LZ4 frames, frame-count or grid-to-artifact mismatch, unsupported prepared frame dimensions (odd below-cap, zero-floored or inconsistent across retained frames), `pose_valid=False`, missing motion-grid boundary/tolerance coverage, non-increasing full-clip alignment timestamps, decreasing full-clip embedded sensor timestamps, non-increasing selected embedded timestamps, or degenerate horizontal forward projection. |
+| Readiness: fail the run through `EnrichmentSpec.validate_input` | Unsupported record/media versions; missing/ambiguous selected descriptors; missing episode clock; malformed bounds or fewer than two motion ticks. Checks use metadata without opening media. They do not qualify the physical reference point, common camera/ego clock or 20/17 ms bounds; those remain source-owner responsibilities. |
+| Episode preparation: terminal `status="error"`, `events=null` | Confirmed missing/corrupt consumed artifacts, malformed MCAP/MP4 content including corrupt Zstandard chunks or LZ4 frames, frame-count or grid-to-artifact mismatch, unsupported prepared frame dimensions (odd below-cap, zero-floored or inconsistent across retained frames), `pose_valid=False`, missing motion-grid boundary/tolerance coverage, non-increasing indexed or selected sensor timestamps, or degenerate horizontal forward projection. |
 | Attempt failure: raise and retain compatible recovery state | Exhausted media transport retries, systemic media failures, tunable execution-limit violations, missing runtime dependencies, unexpected decoder/encoder failures, and unrecovered engine, credential or storage failures. Exceeding an immutable descriptor size is an artifact error, not a tunable-limit violation. |
 
 ### Checkpoint, replay and publication
@@ -398,8 +382,8 @@ driver validation does not establish worker availability.
 
 ## V1 limitations
 
-- **Input scope.** Aligned 3/6 episodes, one forward-facing camera, and ego longitudinal/lateral actions.
-  Source-window 6/10 inputs, multi-camera labeling and lane/map actions are unsupported. The source owner must
+- **Input scope.** Unaligned indexed episodes, one forward-facing camera, and ego longitudinal/lateral actions.
+  Multi-camera labeling and lane/map actions are unsupported. The source owner must
   establish the physical reference point, axes and camera/ego clock alignment required by the input contract.
 - **Label quality.** Acceptance checks response structure and required content; it does not assess semantic
   correctness. Responses are retained without repair prompts.

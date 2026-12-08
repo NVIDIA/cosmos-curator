@@ -34,7 +34,7 @@ from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.labeling impor
     resolve_prompt,
 )
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.model_profiles import resolve_model_profile
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from cosmos_curator.next.utils.media_reader import MediaSystemicError, MediaTransportError
 from tests.cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.conftest import (
     VALID,
@@ -138,6 +138,9 @@ def test_event_video_contains_expected_source_window(config: ResolvedConfig, tmp
     payload = preparation.encode_event_video(frames, 30)
     source.write_bytes(payload)
     camera.update(media_size_bytes=len(payload), media_sha256=hashlib.sha256(payload).hexdigest())
+    from tests.cosmos_curator.next.recipes.multimodal_caption.index_fixtures import camera_index  # noqa: PLC0415
+
+    camera.update(camera_index(source))
     units = processing.prepare_episode(
         row, config=runtime, contract=result_contract(runtime), count_tokens=lambda *_args: 100
     )

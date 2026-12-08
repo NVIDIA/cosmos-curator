@@ -10,24 +10,24 @@ import pyarrow as pa
 from lance.fragment import LanceFragment
 
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
-    EGO_REQUIRED_TIMESTAMP_SOURCE,
     validate_terminal_binding,
 )
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import (
-    EPISODE_SCHEMA,
-    MEDIA_CONTRACT_VERSION,
-    RECORD_SCHEMA_VERSION,
-)
+from cosmos_curator.next.recipes.multimodal_split.identities import MEDIA_CONTRACT_VERSION
 from cosmos_curator.next.recipes.multimodal_split.lance_sink import validate_episode_table
-from cosmos_curator.next.recipes.multimodal_split.records import resolve_camera_media
+from cosmos_curator.next.recipes.multimodal_split.records import (
+    EPISODE_SCHEMA,
+    RECORD_SCHEMA_VERSION,
+    resolve_camera_media,
+)
 
 _ROW_ADDRESS_FRAGMENT_SHIFT = 32
 _ROW_ADDRESS_OFFSET_MASK = (1 << _ROW_ADDRESS_FRAGMENT_SHIFT) - 1
 
-EPISODE_SOURCE_COLUMNS = ("episode_id", "materialization_digest", "camera_media")
+EPISODE_SOURCE_COLUMNS = tuple(EPISODE_SCHEMA.names)
 EPISODE_SOURCE_SCHEMA = pa.schema([EPISODE_SCHEMA.field(name) for name in EPISODE_SOURCE_COLUMNS])
 EPISODE_MAPPED_INPUT_SCHEMA = pa.schema(
     [
+        pa.field("episode", pa.struct(EPISODE_SCHEMA), nullable=False),
         pa.field("fragment_id", pa.int64(), nullable=False),
         pa.field("row_offset", pa.int64(), nullable=False),
         pa.field("episode_id", pa.string(), nullable=False),
@@ -46,18 +46,11 @@ EPISODE_STAGED_BINDING_COLUMNS = (
     "media_size_bytes",
     "media_sha256",
 )
-EGO_EPISODE_SOURCE_COLUMNS = (
-    "episode_id",
-    "materialization_digest",
-    "camera_media",
-    "timestamp_source",
-    "start_ns",
-    "exclusive_end_ns",
-    "sensor_media",
-)
+EGO_EPISODE_SOURCE_COLUMNS = EPISODE_SOURCE_COLUMNS
 EGO_EPISODE_SOURCE_SCHEMA = pa.schema([EPISODE_SCHEMA.field(name) for name in EGO_EPISODE_SOURCE_COLUMNS])
 EGO_EPISODE_MAPPED_INPUT_SCHEMA = pa.schema(
     [
+        pa.field("episode", pa.struct(EPISODE_SCHEMA), nullable=False),
         pa.field("fragment_id", pa.int64(), nullable=False),
         pa.field("row_offset", pa.int64(), nullable=False),
         pa.field("episode_id", pa.string(), nullable=False),
@@ -129,7 +122,7 @@ def _validate_episode_identity(dataset: lance.LanceDataset, *, uri: str) -> None
         msg = (
             f"Canonical episode contract versions in {uri} must be "
             f"record_schema_version={RECORD_SCHEMA_VERSION} and media_contract_version={MEDIA_CONTRACT_VERSION}; "
-            "source-preserving windows require indexed-time support before captioning or embedding"
+            "only unaligned episodes with standalone indexes are supported"
         )
         raise ValueError(msg)
 
@@ -149,9 +142,10 @@ def validate_episode_input(
     validate_episode_table(dataset, uri=uri, schema=EPISODE_SCHEMA)
 
     representative_s3_uri: str | None = None
-    scanner = dataset.scanner(columns=["episode_id", "camera_media"])
+    scanner = dataset.scanner(columns=["episode_id", "timestamp_clock", "camera_media"])
     for batch in scanner.to_batches():
         for row in batch.to_pylist():
+            _validate_episode_clock(row)
             selected = resolve_camera_media(row, camera_key)
             location = str(selected["media_location"])
             if representative_s3_uri is None and location.lower().startswith("s3://"):
@@ -172,6 +166,7 @@ def project_episode_camera(batch: pa.Table, *, camera_key: str) -> pa.Table:
         row_address = int(row["_rowaddr"])
         rows.append(
             {
+                "episode": row,
                 "fragment_id": row_address >> _ROW_ADDRESS_FRAGMENT_SHIFT,
                 "row_offset": row_address & _ROW_ADDRESS_OFFSET_MASK,
                 "episode_id": row["episode_id"],
@@ -199,12 +194,20 @@ def validate_ego_episode_input(
     representative_camera_s3_uri: str | None = None
     representative_ego_s3_uri: str | None = None
     scanner = dataset.scanner(
-        columns=["episode_id", "timestamp_source", "start_ns", "exclusive_end_ns", "camera_media", "sensor_media"]
+        columns=[
+            "episode_id",
+            "timestamp_clock",
+            "timestamp_source",
+            "start_ns",
+            "exclusive_end_ns",
+            "camera_media",
+            "sensor_media",
+        ]
     )
     for batch in scanner.to_batches():
         for row in batch.to_pylist():
             # Preflight validates every row before result fields are registered.
-            _validate_timestamp_source(row)
+            _validate_episode_clock(row)
             _validate_episode_duration(row, max_episode_duration_ns=max_episode_duration_ns)
             camera = resolve_camera_media(row, camera_key)
             ego = _resolve_ego_sensor(row, sensor_key)
@@ -234,13 +237,14 @@ def project_episode_camera_and_ego(
     for row in batch.select(["_rowaddr", *EGO_EPISODE_SOURCE_COLUMNS]).to_pylist():
         # Projection repeats the guards against the pinned Lance snapshot used by
         # execution, which can differ from the earlier pre-registration scan.
-        _validate_timestamp_source(row)
+        _validate_episode_clock(row)
         _validate_episode_duration(row, max_episode_duration_ns=max_episode_duration_ns)
         camera = resolve_camera_media(row, camera_key)
         ego = _resolve_ego_sensor(row, ego_sensor_key)
         row_address = int(row["_rowaddr"])
         rows.append(
             {
+                "episode": row,
                 "fragment_id": row_address >> _ROW_ADDRESS_FRAGMENT_SHIFT,
                 "row_offset": row_address & _ROW_ADDRESS_OFFSET_MASK,
                 "episode_id": row["episode_id"],
@@ -271,20 +275,19 @@ def validate_complete_fragment(
 ) -> None:
     """Validate terminal metadata against current selected-camera bindings."""
     columns = [*EPISODE_SOURCE_COLUMNS, metadata_field_name]
-    if ego_sensor_key is not None:
-        columns.extend(["timestamp_source", "sensor_media"])
     for raw_batch in fragment.scanner(columns=columns).to_batches():
         for row in raw_batch.to_pylist():
             metadata = row[metadata_field_name]
             if not isinstance(metadata, dict):
                 msg = "terminal caption metadata must be a mapping"
                 raise TypeError(msg)
+            _validate_episode_clock(row)
             selected = resolve_camera_media(row, camera_key)
             ego_binding: dict[str, object] = {}
             if ego_sensor_key is not None:
                 # Completed-fragment validation compares publication against the
                 # current live row, independently of preflight and projection.
-                _validate_timestamp_source(row)
+                _validate_episode_clock(row)
                 ego = _resolve_ego_sensor(row, ego_sensor_key)
                 ego_binding = {
                     "timestamp_source": row["timestamp_source"],
@@ -331,11 +334,8 @@ def _validate_episode_duration(record: dict[str, object], *, max_episode_duratio
         raise ValueError(msg)
 
 
-def _validate_timestamp_source(record: dict[str, object]) -> None:
-    timestamp_source = record.get("timestamp_source")
-    if timestamp_source != EGO_REQUIRED_TIMESTAMP_SOURCE:
-        msg = (
-            f"Episode {record.get('episode_id')!r} has timestamp_source {timestamp_source!r}; "
-            f"Ego caption contexts require {EGO_REQUIRED_TIMESTAMP_SOURCE!r}"
-        )
+def _validate_episode_clock(record: dict[str, object]) -> None:
+    clock = record.get("timestamp_clock")
+    if not isinstance(clock, str) or not clock.strip():
+        msg = f"Episode {record.get('episode_id')!r} must declare timestamp_clock"
         raise ValueError(msg)

@@ -30,13 +30,59 @@ def test_empty_batches_keep_optional_fields(name: str, data_type: type) -> None:
     assert isinstance(batch, data_type)
     assert batch.sensor_timestamps_ns.shape == (0,)
     assert batch.align_timestamps_ns.shape == (0,)
-    assert batch.host_timestamps_ns.shape == (0,)
+    assert batch.clock == _AXIS.clock
+    assert not hasattr(batch, "host_timestamps_ns")
     if name == "imu":
         assert batch.angular_velocity_rad_s.shape == (0, 3)
         assert batch.angular_velocity_valid.shape == (0, 3)
     elif name == "egotrajectory":
         assert batch.positions_m.shape == (0, 3)
         assert batch.orientations_xyzw.shape == (0, 4)
+
+
+@pytest.mark.parametrize(("name", "data_type"), [("gps", GpsData), ("imu", ImuData), ("egotrajectory", EgoTrajectory)])
+def test_measurement_batches_reject_recorder_alignment(name: str, data_type: type) -> None:
+    """Selecting a recorder clock cannot relabel device-reported measurement times."""
+    decoder = ProtobufDecoder(
+        _SENSORS / f"examples/{name}_protobuf_mapping.yaml", data_type=data_type, time_axes=_TIME_AXES
+    )
+    source, channels = _recording(indexed=False)
+    with (
+        source,
+        McapContainer(source) as container,
+        closing(container.packets(channel_id=channels[name]).scan()) as packets,
+    ):
+        observations = list(decoder.decode(packets))
+    batch = decoder.batch(observations, time_axis=_AXIS)
+    assert batch.clock == _AXIS.clock
+    np.testing.assert_array_equal(batch.align_timestamps_ns, batch.sensor_timestamps_ns)
+    assert observations[0].value.host_timestamp_ns is not None
+    assert not hasattr(batch, "host_timestamps_ns")
+    with pytest.raises(ValueError, match="share one clock"):
+        decoder.batch(observations, time_axis=TimeAxis("log_time_ns", "recorder"))
+
+
+def test_log_time_selection_does_not_replace_measurement_fields() -> None:
+    """Selecting log_time in the same clock leaves decoded measurement fields unchanged."""
+    axes = [_AXIS, TimeAxis("log_time_ns", _AXIS.clock)]
+    decoder = ProtobufDecoder(_SENSORS / "examples/gps_protobuf_mapping.yaml", data_type=GpsData, time_axes=axes)
+    source, channels = _recording(indexed=False)
+    with (
+        source,
+        McapContainer(source) as container,
+        closing(container.packets(channel_id=channels["gps"]).scan()) as packets,
+    ):
+        observations = list(decoder.decode(packets))
+    batch = decoder.batch(observations, time_axis=axes[1])
+    np.testing.assert_array_equal(batch.sensor_timestamps_ns, [row.value.sensor_timestamp_ns for row in observations])
+    np.testing.assert_array_equal(batch.align_timestamps_ns, batch.sensor_timestamps_ns)
+    observations = [
+        replace(row, timestamps_ns={**row.timestamps_ns, "log_time_ns": row.value.sensor_timestamp_ns})
+        for row in observations
+    ]
+    batch = decoder.batch(observations, time_axis=axes[1])
+    np.testing.assert_array_equal(batch.align_timestamps_ns, batch.sensor_timestamps_ns)
+    assert batch.clock == _AXIS.clock
 
 
 @pytest.mark.parametrize("source_field", ["does_not_exist", "latitude_valid"])

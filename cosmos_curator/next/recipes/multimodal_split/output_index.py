@@ -24,6 +24,7 @@ from cosmos_curator.next.recipes.multimodal_split.identities import MEDIA_CONTRA
 from cosmos_curator.next.recipes.multimodal_split.records import resolve_camera_media
 from cosmos_curator.next.utils.storage import open_reader, read_media_if_present, write_if_absent
 from cosmos_curator.next.utils.uris import normalize_location
+from cosmos_curator.sensors.clocks import ClockMapping
 from cosmos_curator.sensors.containers.mp4.container import Mp4Container
 from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex, Mp4Index
 from cosmos_curator.sensors.containers.mp4.index_artifact import (
@@ -36,6 +37,9 @@ from cosmos_curator.sensors.contracts import TimeAxis
 from cosmos_curator.sensors.data._validation import require_nondecreasing
 from cosmos_curator.sensors.data.camera import CameraData
 from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecoder
+from cosmos_curator.sensors.sampling.nearest import NearestTimestampSampler
+from cosmos_curator.sensors.sampling.policy import NearestTimestampPolicy
+from cosmos_curator.sensors.sampling.spec import SamplingSpec
 from cosmos_curator.sensors.sensor import Sensor
 
 PROVENANCE_SCHEMA = pa.schema(
@@ -101,7 +105,7 @@ def _read_index(data: bytes, *, uri: str) -> CameraIndex:
     if row["timestamp_field"] in {"eof_ns", "sof_ns", "moe_ns"}:
         indexed = Mp4Index(artifact.indexed_video(), {row["timestamp_field"]: row["timestamp_clock"]})
         if not np.array_equal(indexed.timestamps_ns(TimeAxis(row["timestamp_field"], row["timestamp_clock"])), times):
-            msg = "Camera index acquisition times differ from its provenance"
+            msg = "Camera index sensor times differ from its provenance"
             raise ValueError(msg)
     return CameraIndex(uri, artifact, provenance, hashlib.sha256(data).hexdigest())
 
@@ -249,7 +253,14 @@ def publish_prepared_output_index(
     return index_descriptor(index)
 
 
-def require_episode_index(episode: dict[str, Any], camera_key: str, *, storage_profile: str = "default") -> CameraIndex:
+def require_episode_index(  # noqa: C901 -- validate the index, media binding, and mapped source interval.
+    episode: dict[str, Any],
+    camera_key: str,
+    *,
+    storage_profile: str = "default",
+    clock_mapping: ClockMapping | None = None,
+    media_payload: bytes | None = None,
+) -> CameraIndex:
     """Load and validate the canonical camera's exact index and source time axis."""
     camera = resolve_camera_media(episode, camera_key)
     index = find_output_index(camera["media_location"], uri=camera["index_uri"], storage_profile=storage_profile)
@@ -264,32 +275,59 @@ def require_episode_index(episode: dict[str, Any], camera_key: str, *, storage_p
     if episode.get("media_contract_version") != MEDIA_CONTRACT_VERSION:
         msg = "Episode media contract predates self-contained camera indexes"
         raise ValueError(msg)
-    if row["timestamp_clock"] != episode["timestamp_clock"] or row["timestamp_field"] != camera["timestamp_field"]:
+    clock = row["timestamp_clock"]
+    if clock_mapping is not None:
+        if clock_mapping.source_clock != clock:
+            msg = "Camera mapping source clock differs from its index"
+            raise ValueError(msg)
+        clock = clock_mapping.target_clock
+    if clock != episode["timestamp_clock"] or row["timestamp_field"] != camera["timestamp_field"]:
         msg = "Camera index time axis differs from its episode"
         raise ValueError(msg)
     times = np.asarray(row["source_timestamps_ns"], dtype=np.int64)
+    if clock_mapping is not None:
+        times = clock_mapping.map(times)
     if np.any(times < episode["start_ns"]) or np.any(times >= episode["exclusive_end_ns"]):
         msg = "Camera index contains observations outside its episode interval"
         raise ValueError(msg)
     if row["split_contract_digest"] != episode["split_contract_digest"]:
         msg = "Camera index split contract differs from its episode"
         raise ValueError(msg)
-    validate_output_index(index, storage_profile=storage_profile)
+    if media_payload is None:
+        validate_output_index(index, storage_profile=storage_profile)
+    elif (
+        len(media_payload) != camera["media_size_bytes"]
+        or hashlib.sha256(media_payload).hexdigest() != camera["media_sha256"]
+    ):
+        msg = "Camera media differs from its canonical descriptor"
+        raise ValueError(msg)
     return index
 
 
+def recorded_camera_index(index: CameraIndex) -> tuple[Mp4Index, TimeAxis]:
+    """Expose original frame times as an additional timeline without changing playback PTS."""
+    video = index.artifact.indexed_video()
+    axis = TimeAxis("source_timestamps_ns", index.provenance["timestamp_clock"][0].as_py())
+    times = np.asarray(index.provenance["source_timestamps_ns"][0].as_py(), dtype=np.int64)
+    decode_times = np.empty_like(times)
+    decode_times[video.frame_index.pts_sort_order] = times
+    return Mp4Index(video, {axis.field: axis.clock}, {axis.field: decode_times}), axis
+
+
 @contextmanager
-def open_episode_camera(
-    episode: dict[str, Any], camera_key: str, *, storage_profile: str = "default"
+def open_episode_camera(  # noqa: PLR0913 -- episode identity, storage, and explicit sampling policy.
+    episode: dict[str, Any],
+    camera_key: str,
+    *,
+    storage_profile: str = "default",
+    clock_mapping: ClockMapping | None = None,
+    sampling: SamplingSpec | None = None,
+    policy: NearestTimestampPolicy | None = None,
 ) -> Iterator[CameraData]:
     """Read source-labeled frames directly from the camera's standalone Arrow index."""
     camera = resolve_camera_media(episode, camera_key)
-    index = require_episode_index(episode, camera_key, storage_profile=storage_profile)
-    labels = np.asarray(index.provenance["source_timestamps_ns"][0].as_py(), dtype=np.int64)
-    indexed = index.artifact.indexed_video()
-    axis = TimeAxis("pts_ns", "output_media_clock")
-    output_index = Mp4Index(indexed, {axis.field: axis.clock})
-    times = output_index.timestamps_ns(axis)
+    index = require_episode_index(episode, camera_key, storage_profile=storage_profile, clock_mapping=clock_mapping)
+    output_index, axis = recorded_camera_index(index)
     with (
         open_reader(camera["media_location"], storage_profile=storage_profile) as stream,
         Mp4Container(
@@ -298,17 +336,17 @@ def open_episode_camera(
         ) as container,
     ):
         sensor: Sensor[object, CameraData] = Sensor(
-            packets=container.packets(track_id=indexed.metadata.track_id),
+            packets=container.packets(track_id=output_index.video.metadata.track_id),
             decoder=CpuVideoDecoder(),
             time_axis=axis,
+            clock_mapping=clock_mapping,
+            sampler=NearestTimestampSampler(),
         )
-        (batch,) = sensor.read(int(times.min()), int(times.max()) + 1)
-        with closing(batch.frames()) as frames:
-            yield CameraData(
-                labels,
-                labels,
-                walk=(
-                    (int(labels[position]), int(labels[position]), pixels)
-                    for position, (_, _, pixels) in enumerate(frames)
-                ),
-            )
+        batches = (
+            sensor.read(episode["start_ns"], episode["exclusive_end_ns"])
+            if sampling is None
+            else sensor.sample(sampling, policy=policy or NearestTimestampPolicy())
+        )
+        with closing(batches):
+            (batch,) = batches
+            yield batch

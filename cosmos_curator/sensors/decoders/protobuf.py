@@ -3,7 +3,6 @@
 """Decode embedded-schema protobuf messages using explicit field mappings."""
 
 from collections.abc import Generator, Iterator, Mapping, Sequence
-from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
@@ -128,23 +127,32 @@ class ProtobufDecoder[DataT: GpsData | ImuData | EgoTrajectory]:
 
     def batch(self, observations: Sequence[Observation[_DecodedSample]], *, time_axis: TimeAxis) -> DataT:
         """Assemble mapped observations with existing validity and field-presence rules."""
-        samples = [
-            replace(observation.value, align_timestamp_ns=observation.timestamps_ns[time_axis.field])
-            for observation in observations
-        ]
+        if self._time_axes.get(time_axis.field) != time_axis.clock:
+            msg = "protobuf batch axis disagrees with decoder clock declarations"
+            raise ValueError(msg)
+        sensor_clock = self._time_axes.get("sensor_timestamp_ns")
+        alignment_clock = (
+            self._time_axes.get("align_timestamp_ns") if "align_timestamp_ns" in self._fields else sensor_clock
+        )
+        if sensor_clock is None or alignment_clock is None:
+            msg = "Measurement timestamp fields require explicit clock declarations"
+            raise ValueError(msg)
+        if sensor_clock != alignment_clock or sensor_clock != time_axis.clock:
+            msg = "Measurement timestamp fields must share one clock; convert clocks explicitly"
+            raise ValueError(msg)
+        samples = [row.value for row in observations]
         if self._data_type is GpsData:
             return cast(
                 "DataT",
-                _gps_data_from_samples(cast("list[DecodedGpsSample]", samples), self._fields)
+                _gps_data_from_samples(cast("list[DecodedGpsSample]", samples), self._fields, time_axis.clock)
                 if samples
                 else _empty_gps_data(
-                    include_host_timestamps="host_timestamp_ns" in self._fields,
+                    clock=time_axis.clock,
                     mapped_optional_scalar_names=self._fields,
                 ),
             )
         if self._data_type is ImuData:
             options = {
-                "host": "host_timestamp_ns" in self._fields,
                 "sequence": "sequence_counter" in self._fields,
                 "temperature": "temperature_c" in self._fields,
                 "angular_velocity_bias": "angular_velocity_bias_rad_s" in self._fields,
@@ -152,22 +160,22 @@ class ProtobufDecoder[DataT: GpsData | ImuData | EgoTrajectory]:
             }
             return cast(
                 "DataT",
-                _imu_data_from_samples(cast("list[DecodedImuSample]", samples), **options)
+                _imu_data_from_samples(cast("list[DecodedImuSample]", samples), clock=time_axis.clock, **options)
                 if samples
-                else _empty_imu_data(**options),
+                else _empty_imu_data(clock=time_axis.clock, **options),
             )
         return cast(
             "DataT",
             _ego_trajectory_from_samples(
                 cast("list[DecodedEgoTrajectorySample]", samples),
                 frame=self._frame,
-                host="host_timestamp_ns" in self._fields,
+                clock=time_axis.clock,
                 sequence="sequence_counter" in self._fields,
             )
             if samples
             else _empty_ego_trajectory(
                 frame=self._frame,
-                host="host_timestamp_ns" in self._fields,
+                clock=time_axis.clock,
                 sequence="sequence_counter" in self._fields,
             ),
         )

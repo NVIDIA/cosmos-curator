@@ -22,7 +22,8 @@ from cosmos_curator.next.recipes.multimodal_caption.ego_context import (
     build_ego_trajectory_absolute_poses_with_relative_motion,
     build_ego_trajectory_summary,
 )
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import MEDIA_CONTRACT_VERSION, RECORD_SCHEMA_VERSION
+from cosmos_curator.next.recipes.multimodal_split.identities import MEDIA_CONTRACT_VERSION
+from cosmos_curator.next.recipes.multimodal_split.records import RECORD_SCHEMA_VERSION
 from cosmos_curator.next.recipes.result_keys import is_valid_result_key
 from cosmos_curator.next.recipes.video_caption.contracts import (
     DEFAULT_PROMPT,
@@ -32,7 +33,6 @@ from cosmos_curator.next.recipes.video_caption.contracts import (
     resolved_sampling_params,
 )
 from cosmos_curator.next.utils.identity import canonical_digest
-from cosmos_curator.sensors.contracts import TimestampSource
 
 CAPTION_SCHEMA_VERSION: Final = 1
 RESULT_VERSION: Final = 1
@@ -58,7 +58,7 @@ ABSOLUTE_POSES_WITH_RELATIVE_MOTION_PROMPT_TEMPLATE: Final = (
     "\n\nEgo trajectory context for this episode. Duration covers the full episode. Summary motion metrics use only "
     "poses recorded within it.\n"
     "Absolute position_m and orientation_xyzw are the reported source pose. Relative motion is measured from the "
-    "origin: the pose of the first sample, which may be recorded just before the episode starts. All four origin "
+    "origin: the first selected pose within the episode. All four origin "
     "values are zero. forward_m and left_m are metres along fixed horizontal axes set by the origin's "
     "attitude-derived forward heading; up_m is metres along local ENU up, without pitch or roll rotation. "
     "These values describe displacement of the reported sensor output point, not a camera, axle, or vehicle centre, "
@@ -73,9 +73,8 @@ ABSOLUTE_POSES_WITH_RELATIVE_MOTION_PROMPT_TEMPLATE: Final = (
     f"their start and end poses can differ.\n{EGO_PROMPT_SENTINEL}"
 )
 EGO_SCHEMA_NAME: Final = "foxglove.PoseInFrame"
-EGO_DECODER_MAPPING_DIGEST: Final = "2d1b47c77fe8781997601044974049727d5882999461a3fa6b183cc3cc554cbc"
-EGO_ALIGNMENT_DOMAIN: Final = "episode_sensor"
-EGO_REQUIRED_TIMESTAMP_SOURCE: Final = TimestampSource.SENSOR.value
+EGO_DECODER_MAPPING_DIGEST: Final = "b43c5245a8c011aa36796ce64d9838709ace1ae85260db26ca2b15dc68885270"
+EGO_ALIGNMENT_DOMAIN: Final = "episode_timestamp_clock"
 EGO_CONTEXT_REPRESENTATION_VERSION: Final = 1
 EGO_CONTEXT_CADENCE_PERIOD_NS: Final = 500_000_000
 EGO_CONTEXT_MAX_NEAREST_POSE_DELTA_NS: Final = 20_000_000
@@ -111,7 +110,7 @@ ABSOLUTE_POSES_WITH_RELATIVE_MOTION_SERIALIZATION: Final[dict[str, Any]] = deepc
 ABSOLUTE_POSES_WITH_RELATIVE_MOTION_SERIALIZATION["samples"]["fields"].append("relative_motion")
 ABSOLUTE_POSES_WITH_RELATIVE_MOTION_SERIALIZATION["relative_motion"] = {
     "fields": ["forward_m", "left_m", "up_m", "heading_change_deg"],
-    "origin": "first_qualification_request_selected_pose_including_predecessor",
+    "origin": "first_qualification_request_selected_pose_inside_episode",
     "displacement": "reported_output_point_in_fixed_initial_horizontal_forward_left_and_ENU_up_axes",
     "heading": "horizontal_body_forward_heading_offset_from_origin_left_positive_degrees",
     "heading_wrap": "[-180,180)_after_rounding_not_accumulated",
@@ -140,15 +139,15 @@ class CaptionContextDefinition:
 
 @dataclass(frozen=True)
 class EgoContextIdentity:
-    """Configured Ego source plus the fixed v1 decoder and qualification policy."""
+    """Configured Ego source, decoder mapping, and context qualification policy."""
 
     sensor_key: str
     topic: str
     frame: str
-    schema_name: str = EGO_SCHEMA_NAME
+    clock: str | None = None
+    schema_name: str | None = EGO_SCHEMA_NAME
     decoder_mapping_digest: str = EGO_DECODER_MAPPING_DIGEST
     alignment_domain: str = EGO_ALIGNMENT_DOMAIN
-    required_timestamp_source: str = EGO_REQUIRED_TIMESTAMP_SOURCE
     max_episode_duration_ns: int = EGO_CONTEXT_MAX_EPISODE_DURATION_NS
     representation_version: int = EGO_CONTEXT_REPRESENTATION_VERSION
     cadence_period_ns: int = EGO_CONTEXT_CADENCE_PERIOD_NS
@@ -284,13 +283,16 @@ def resolve_context_definition(variant: str) -> CaptionContextDefinition:
     return definition
 
 
-def resolve_ego_identity(
+def resolve_ego_identity(  # noqa: PLR0913 -- explicit source identity and optional coordinate convention.
     definition: CaptionContextDefinition,
     *,
     sensor_key: str | None,
     topic: str | None,
     frame: str | None,
+    clock: str | None = None,
     pose_convention: str | None = None,
+    schema_name: str | None = EGO_SCHEMA_NAME,
+    decoder_mapping_digest: str = EGO_DECODER_MAPPING_DIGEST,
 ) -> EgoContextIdentity | None:
     """Resolve configured Ego identity exactly for Ego-capable contexts."""
     values = (sensor_key, topic, frame)
@@ -310,7 +312,13 @@ def resolve_ego_identity(
         msg = f"{definition.variant} requires non-empty sensor key, topic, and frame"
         raise ValueError(msg)
     return EgoContextIdentity(
-        sensor_key=str(sensor_key), topic=str(topic), frame=str(frame), pose_convention=pose_convention
+        sensor_key=str(sensor_key),
+        topic=str(topic),
+        frame=str(frame),
+        clock=clock,
+        schema_name=schema_name,
+        decoder_mapping_digest=decoder_mapping_digest,
+        pose_convention=pose_convention,
     )
 
 
@@ -468,6 +476,8 @@ def normalized_caption_contract(  # noqa: PLR0913 -- each value is independent c
     ego: EgoContextIdentity | None,
     prompt_template: str,
     result_key: str,
+    *,
+    clock_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return every result-defining value for one selected caption result."""
     fields = logical_result_fields(definition.variant, result_key, model.key, ego=ego)
@@ -482,6 +492,8 @@ def normalized_caption_contract(  # noqa: PLR0913 -- each value is independent c
         "fps": inference.video_fps,
         "do_sample_frames": do_sample_frames,
         "longest_edge_override": None,
+        "selection": "indexed_source_times_nearest_on_episode_grid",
+        "encoding": {"codec": "h264", "bit_rate": 8_000_000, "pixel_format": "yuv420p", "gop_size": 30},
         "audio": "ignored",
     }
     # ``do_sample_frames`` already captures a one-key mapping. Preserve Qwen's
@@ -516,6 +528,7 @@ def normalized_caption_contract(  # noqa: PLR0913 -- each value is independent c
             }
         )
     contract: dict[str, Any] = {
+        "clocks": dict(clock_config or {"mappings": {}, "camera_mapping": None, "ego_mapping": None}),
         "caption_schema_version": CAPTION_SCHEMA_VERSION,
         "result_key": result_key,
         "context_variant": definition.variant,
@@ -575,24 +588,25 @@ def normalized_caption_contract(  # noqa: PLR0913 -- each value is independent c
             "sensor_key": ego.sensor_key,
             "topic": ego.topic,
             "frame": ego.frame,
+            "clock": ego.clock,
             "schema_name": ego.schema_name,
             "decoder_mapping_digest": ego.decoder_mapping_digest,
             "alignment_domain": ego.alignment_domain,
-            "required_timestamp_source": ego.required_timestamp_source,
             "timestamp_roles": {
-                "sensor_timestamp_ns": "embedded_PoseInFrame_timestamp_decoded_source_provenance_not_serialized",
-                "align_timestamp_ns": "MCAP_log_time_ns_used_for_span_predecessor_nearest_and_summary",
+                "sensor_timestamp_ns": "mapped_sensor_timestamp_ns_used_for_span_nearest_and_summary",
+                "align_timestamp_ns": "requested_episode_reference_grid",
+                "log_time_ns": "recorder_timestamp_not_used_for_pose_selection",
             },
             "max_episode_duration_ns": ego.max_episode_duration_ns,
             "representation_version": ego.representation_version,
-            "pose_validity": "all_decoded_rows_including_predecessor_halo_must_be_true",
+            "pose_validity": "all_decoded_rows_must_be_true",
             "prompt_rendering": {
                 "sentinel": EGO_PROMPT_SENTINEL,
                 "replacement": "literal_replace_once",
                 "unrelated_braces": "preserved",
             },
             "summary": {
-                "membership": "mapper_alignment_timestamp_in_episode_half_open_span",
+                "membership": "sensor_timestamp_ns_in_episode_half_open_span",
                 "fields": ["duration_ns", "recorded_pose_count", "path_length_m", "net_displacement_m"],
             },
             "qualification": {
@@ -617,10 +631,14 @@ def caption_contract_digest(  # noqa: PLR0913 -- mirrors the complete normalized
     ego: EgoContextIdentity | None,
     prompt_template: str,
     result_key: str,
+    *,
+    clock_config: Mapping[str, Any] | None = None,
 ) -> str:
     """Hash the normalized result contract canonically."""
     return canonical_digest(
-        normalized_caption_contract(model, camera_key, definition, ego, prompt_template, result_key)
+        normalized_caption_contract(
+            model, camera_key, definition, ego, prompt_template, result_key, clock_config=clock_config
+        )
     )
 
 
@@ -676,9 +694,6 @@ def build_terminal_result_row(  # noqa: PLR0913 -- each argument maps to a persi
         # Terminal construction validates the persisted source evidence independently
         # of the preflight and projection snapshots.
         timestamp_source = row.get("timestamp_source")
-        if timestamp_source != EGO_REQUIRED_TIMESTAMP_SOURCE:
-            msg = f"Ego caption source binding requires timestamp_source {EGO_REQUIRED_TIMESTAMP_SOURCE!r}"
-            raise ValueError(msg)
         staged.update(
             {
                 "timestamp_source": timestamp_source,
@@ -824,9 +839,6 @@ def validate_terminal_row(  # noqa: PLR0913 -- validates all direct contract ide
     if not isinstance(metadata, dict):
         msg = "terminal caption metadata must be a mapping"
         raise TypeError(msg)
-    if ego is not None and row.get("timestamp_source") != EGO_REQUIRED_TIMESTAMP_SOURCE:
-        msg = f"Ego caption source binding requires timestamp_source {EGO_REQUIRED_TIMESTAMP_SOURCE!r}"
-        raise ValueError(msg)
     validate_terminal_binding(
         metadata,
         episode_id=row.get("episode_id"),
@@ -862,9 +874,6 @@ def validate_terminal_binding(  # noqa: PLR0913 -- validates the complete persis
     # Recovery re-derives the live binding and compares it with the staged terminal
     # evidence; this is intentionally independent of terminal construction.
     if timestamp_source is not None:
-        if timestamp_source != EGO_REQUIRED_TIMESTAMP_SOURCE:
-            msg = f"Ego caption source binding requires timestamp_source {EGO_REQUIRED_TIMESTAMP_SOURCE!r}"
-            raise ValueError(msg)
         expected.update(
             {
                 "ego_sensor_key": ego_sensor_key,

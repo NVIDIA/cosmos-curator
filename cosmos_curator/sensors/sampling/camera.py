@@ -27,6 +27,7 @@ def read_camera_windows(
     if any(start >= end for start, end in windows) or any(left[1] != right[0] for left, right in pairwise(windows)):
         msg = "camera windows must be nonempty, ordered, and consecutive"
         raise ValueError(msg)
+    camera._require_query_support(np.array([windows[0][0], windows[-1][1] - 1], dtype=np.int64))
     positions = window_positions(camera._timestamps(), windows[0][0], windows[-1][1])
     batch = camera._indexed_batch(positions)
     timestamps = batch.sensor_timestamps_ns
@@ -53,7 +54,11 @@ def read_camera_windows(
             remaining = int(right - left)
             with closing(frames(remaining)) as window_frames:
                 yield CameraData(
-                    timestamps[left:right], timestamps[left:right], walk=window_frames, extrinsics=batch.extrinsics
+                    timestamps[left:right],
+                    batch.sensor_timestamps_ns[left:right],
+                    walk=window_frames,
+                    clock=batch.clock,
+                    extrinsics=batch.extrinsics,
                 )
                 if remaining:
                     msg = "consume each camera window before requesting the next"

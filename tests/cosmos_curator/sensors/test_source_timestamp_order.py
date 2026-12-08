@@ -39,7 +39,7 @@ def test_source_reads_preserve_duplicate_and_decreasing_times(
         (batch,) = sensor.read(_EPOCH + start, _EPOCH + end)
         np.testing.assert_array_equal(batch.sensor_timestamps_ns, _EPOCH + expected)
         np.testing.assert_array_equal(batch.align_timestamps_ns, _EPOCH + expected)
-        np.testing.assert_array_equal(batch.host_timestamps_ns, _EPOCH + 500 + np.array(selected))
+        np.testing.assert_array_equal(batch.sequence_counter, np.array(selected, dtype=np.uint64))
         values = batch.angular_velocity_rad_s if modality == "imu" else batch.positions_m
         np.testing.assert_array_equal(values[:, 0], expected)
 

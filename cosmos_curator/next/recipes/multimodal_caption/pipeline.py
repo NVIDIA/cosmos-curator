@@ -7,9 +7,11 @@ import argparse
 import logging
 from collections.abc import Mapping, Sequence
 from functools import partial
-from typing import Any
+from importlib.resources import files
+from typing import Any, cast
 
 import lance
+import yaml
 from loguru import logger
 
 from cosmos_curator.core.utils.storage.storage_utils import get_lance_storage_options
@@ -42,14 +44,14 @@ from cosmos_curator.next.legacy.caption_fragment_recovery.workspace import (
     resolve_workspace,
     workspace_manifest_exists,
 )
-from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
+from cosmos_curator.next.recipes.multimodal_caption.camera_context import prepare_camera_context_batch
+from cosmos_curator.next.recipes.multimodal_caption.config import EgoContextConfig, ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     EGO_DECODER_MAPPING_DIGEST,
     CaptionContextDefinition,
     CaptionInputProfile,
     EgoContextIdentity,
     build_terminal_result_row,
-    caption_contract_digest,
     caption_inference_bindings,
     normalized_caption_contract,
     resolve_context_definition,
@@ -79,19 +81,30 @@ from cosmos_curator.next.recipes.multimodal_caption.episode_input import (
     validate_ego_episode_input,
     validate_episode_input,
 )
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
 from cosmos_curator.next.recipes.multimodal_split.lance_sink import validate_episode_table
+from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from cosmos_curator.next.recipes.video_caption.inference import ContextStage
 from cosmos_curator.next.utils.arrow_utils import s3_compatibility_env_vars
-from cosmos_curator.next.utils.ego_trajectory import pose_in_frame_mapping
 from cosmos_curator.next.utils.identity import canonical_digest
+from cosmos_curator.sensors.clock_config import build_clock_mappings
 from cosmos_curator.sensors.decoders.ego_trajectory import DecodedEgoTrajectorySample
 from cosmos_curator.sensors.decoders.protobuf_mapper import ProtobufRowMapper
 
+_EGO_MAPPING_RESOURCE = "foxglove_pose_in_frame_egotrajectory_mapping.yaml"
 
-def _load_ego_mapping() -> dict[str, Any]:
-    """Load the shared production decoder mapping and retain caption's compatibility checks."""
-    mapping = pose_in_frame_mapping()
+
+def _load_ego_mapping(config: EgoContextConfig | None = None) -> dict[str, Any]:
+    """Load the sensorlib mapping and bind its exact fields to caption result identity."""
+    if config is not None:
+        mapping = config.resolved_mapping()
+        ProtobufRowMapper(mapping, target_cls=DecodedEgoTrajectorySample)
+        return mapping
+    resource = files("cosmos_curator.sensors").joinpath("examples", _EGO_MAPPING_RESOURCE)
+    loaded = yaml.safe_load(resource.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        msg = "EgoTrajectory decoder mapping must contain a top-level mapping"
+        raise TypeError(msg)
+    mapping = cast("dict[str, Any]", loaded)
     fields_mapping = mapping.get("fields")
     if not isinstance(fields_mapping, Mapping):
         msg = "EgoTrajectory decoder mapping must define fields"
@@ -99,20 +112,13 @@ def _load_ego_mapping() -> dict[str, Any]:
     if fields_mapping.get("sensor_timestamp_ns") != {"from": "timestamp", "type": "protobuf_timestamp"}:
         msg = "EgoTrajectory sensor_timestamp_ns must map the embedded protobuf timestamp"
         raise ValueError(msg)
-    if fields_mapping.get("align_timestamp_ns") != {
-        "from": "$mcap.logtime",
-        "type": "timestamp",
-        "unit": "ns",
-    }:
-        msg = "EgoTrajectory align_timestamp_ns must map MCAP log_time as an ns timestamp"
+    if "align_timestamp_ns" in fields_mapping:
+        msg = "EgoTrajectory alignment must be assigned by sampling, not mapped from the MCAP envelope"
         raise ValueError(msg)
     if fields_mapping.get("pose_valid") != {"default": True}:
         msg = "EgoTrajectory pose_valid must be exactly default: true"
         raise ValueError(msg)
-    mapper = ProtobufRowMapper(mapping, target_cls=DecodedEgoTrajectorySample)
-    if "align_timestamp_ns" not in mapper.mapped_target_names:
-        msg = "EgoTrajectory decoder mapping must explicitly map align_timestamp_ns"
-        raise ValueError(msg)
+    ProtobufRowMapper(mapping, target_cls=DecodedEgoTrajectorySample)
     digest = canonical_digest(mapping)
     if digest != EGO_DECODER_MAPPING_DIGEST:
         msg = f"EgoTrajectory decoder mapping digest mismatch: {digest}"
@@ -131,7 +137,12 @@ def _resolve_selected_context(
         sensor_key=None if ego_config is None else ego_config.sensor_key,
         topic=None if ego_config is None else ego_config.topic,
         frame=None if ego_config is None else ego_config.frame,
+        clock=None if ego_config is None else ego_config.clock,
         pose_convention=getattr(ego_config, "pose_convention", None),
+        schema_name=None if ego_config is None else ego_config.expected_schema_name,
+        decoder_mapping_digest=EGO_DECODER_MAPPING_DIGEST
+        if ego_config is None
+        else canonical_digest(_load_ego_mapping(ego_config)),
     )
     prompt = config.inference.prompt
     prompt_template = resolve_prompt_template(
@@ -142,15 +153,28 @@ def _resolve_selected_context(
     return definition, ego, prompt_template
 
 
-def _resolve_input_runtime(
+def _resolve_input_runtime(  # noqa: PLR0913 -- resolved context, camera, and clock configuration.
     definition: CaptionContextDefinition,
     ego: EgoContextIdentity | None,
     *,
     camera_key: str,
     prompt_template: str,
     mapping: dict[str, Any] | None,
+    config: ResolvedMultimodalCaptionConfig | None = None,
+    video_fps: float = 2.0,
 ) -> tuple[CaptionInputBindings, ContextStage | None, tuple[str, ...]]:
     """Build physical input bindings from the selected context capability."""
+    mappings = {} if config is None else build_clock_mappings(config.clock_mappings)
+    selected_ego = None if config is None else getattr(config.context, "ego", None)
+    ego_mapping_name = None if selected_ego is None else selected_ego.clock_mapping
+    camera_mapping = (
+        None
+        if config is None or config.context.camera_clock_mapping is None
+        else mappings[config.context.camera_clock_mapping]
+    )
+    camera_stage = partial(
+        prepare_camera_context_batch, camera_key=camera_key, video_fps=video_fps, clock_mapping=camera_mapping
+    )
     if definition.input_profile is CaptionInputProfile.CAMERA:
         return (
             CaptionInputBindings(
@@ -164,7 +188,7 @@ def _resolve_input_runtime(
                 media_sha256_column="media_sha256",
                 staged_binding_columns=EPISODE_STAGED_BINDING_COLUMNS,
             ),
-            None,
+            camera_stage,
             (),
         )
     build_context = definition.ego_builder
@@ -172,6 +196,7 @@ def _resolve_input_runtime(
         msg = "Ego context resolution did not produce its source, builder, and mapping"
         raise RuntimeError(msg)
     policy = EgoTrajectoryContextPolicy(
+        clock=ego.clock,
         representation_version=ego.representation_version,
         cadence_period_ns=ego.cadence_period_ns,
         max_delta_ns=ego.max_delta_ns,
@@ -194,14 +219,19 @@ def _resolve_input_runtime(
             staged_binding_columns=EGO_EPISODE_STAGED_BINDING_COLUMNS,
         ),
         partial(
-            append_ego_context_batch,
-            schema_name=ego.schema_name,
-            protobuf_mapping=mapping,
-            topic=ego.topic,
-            frame=ego.frame,
-            policy=policy,
-            prompt_template=prompt_template,
-            build_context=build_context,
+            camera_stage,
+            ego_stage=partial(
+                append_ego_context_batch,
+                schema_name=ego.schema_name,
+                protobuf_mapping=mapping,
+                topic=ego.topic,
+                frame=ego.frame,
+                policy=policy,
+                prompt_template=prompt_template,
+                build_context=build_context,
+                clock_mapping=None if ego_mapping_name is None else mappings[ego_mapping_name],
+                source_clock=ego.clock,
+            ),
         ),
         ("context_digest",),
     )
@@ -336,19 +366,32 @@ def run_config(config: ResolvedMultimodalCaptionConfig) -> dict[str, object]:  #
     storage_profile = config.execution.storage_profile
     storage_options = get_lance_storage_options(uri, profile_name=storage_profile)
     definition, ego, prompt_template = _resolve_selected_context(config)
-    mapping = _load_ego_mapping() if definition.input_profile is CaptionInputProfile.EGO_TRAJECTORY else None
+    mapping = (
+        _load_ego_mapping(getattr(config.context, "ego", None))
+        if definition.input_profile is CaptionInputProfile.EGO_TRAJECTORY
+        else None
+    )
     model = resolve_model(config.model.variant)
     camera_key = config.context.camera_key
     result_key = config.effective_result_key
     caption_field, metadata_field = result_field_names(definition.variant, result_key, model.key)
-    contract = normalized_caption_contract(model, camera_key, definition, ego, prompt_template, result_key)
-    digest = caption_contract_digest(model, camera_key, definition, ego, prompt_template, result_key)
+    clocks = {
+        "mappings": {name: spec.model_dump(mode="json") for name, spec in config.clock_mappings.items()},
+        "camera_mapping": config.context.camera_clock_mapping,
+        "ego_mapping": getattr(getattr(config.context, "ego", None), "clock_mapping", None),
+    }
+    contract = normalized_caption_contract(
+        model, camera_key, definition, ego, prompt_template, result_key, clock_config=clocks
+    )
+    digest = canonical_digest(contract)
     input_bindings, context_stage, carried_result_columns = _resolve_input_runtime(
         definition,
         ego,
         camera_key=camera_key,
         prompt_template=prompt_template,
         mapping=mapping,
+        config=config,
+        video_fps=caption_inference_bindings(model.key).video_fps,
     )
     bindings = CaptionRunBindings(
         input=input_bindings,

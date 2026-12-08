@@ -50,7 +50,14 @@ class Mp4PacketProducer:
                 if frame_index.composition_offset_ticks is None
                 else int(frame_index.composition_offset_ticks[frame_id])
             )
-            timestamps = {field: int(getattr(frame_index, field)[frame_id]) for field in self.index.time_axes}
+            timestamps = {
+                field: int(
+                    (self.index.timelines[field] if field in self.index.timelines else getattr(frame_index, field))[
+                        frame_id
+                    ]
+                )
+                for field in self.index.time_axes
+            }
             yield Packet(
                 data=self._container._read(offset, size),
                 metadata=stream,

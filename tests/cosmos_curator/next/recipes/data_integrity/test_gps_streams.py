@@ -273,6 +273,7 @@ def _timestamps_only_batch(timestamps_ns: list[int]) -> GpsData:
     n = len(timestamps_ns)
     timeline = np.array(timestamps_ns, dtype=np.int64)
     return GpsData(
+        clock="gps_receiver",
         align_timestamps_ns=timeline,
         sensor_timestamps_ns=timeline,
         latitude_deg=np.zeros(n),

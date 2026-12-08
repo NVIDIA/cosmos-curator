@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -86,10 +87,12 @@ def _recording(
             elif modality == "imu":
                 message.angular_velocity_x_rad_s = timestamp
                 message.linear_acceleration_z_m_s2 = 9.81
+                message.sequence_counter = sequence
             else:
                 message.position_m.extend((timestamp, 0, 0))
                 message.orientation_xyzw.extend((0, 0, 0, 1))
                 message.pose_valid = True
+                message.sequence_counter = sequence
             writer.add_message(
                 channels[modality],
                 _EPOCH + (log_times[sequence] if log_times is not None else 1000 + sequence),
@@ -148,7 +151,7 @@ def test_read_selects_payload_time_and_preserves_fields(
         (batch,) = sensor.read(_EPOCH + 20, _EPOCH + 40)
         np.testing.assert_array_equal(batch.sensor_timestamps_ns, [_EPOCH + 20, _EPOCH + 30])
         np.testing.assert_array_equal(batch.align_timestamps_ns, batch.sensor_timestamps_ns)
-        np.testing.assert_array_equal(batch.host_timestamps_ns, [_EPOCH + 501, _EPOCH + 502])
+        assert not hasattr(batch, "host_timestamps_ns")
         assert (sensor.start_ns, sensor.end_ns) == (_EPOCH + 10, _EPOCH + 40)
         if modality == "gps":
             np.testing.assert_array_equal(batch.altitude_m, [20, 30])
@@ -241,7 +244,7 @@ def test_source_reads_retain_backward_jumps_and_interpolation_rejects_them() -> 
         np.testing.assert_array_equal(timestamps, [_EPOCH + 30, _EPOCH + 10, _EPOCH + 20])
         (batch,) = sensor.read(_EPOCH, _EPOCH + 100)
         np.testing.assert_array_equal(batch.sensor_timestamps_ns, timestamps)
-        with pytest.raises(ValueError, match=r"source\.align_timestamps_ns"):
+        with pytest.raises(ValueError, match=r"source\.sensor_timestamps_ns"):
             list(sensor.sample(one_window_spec(_EPOCH + 15, _EPOCH + 16), policy=GpsInterpolationPolicy()))
 
 
@@ -317,3 +320,120 @@ def test_decoder_setup_failure_closes_open_packet_source() -> None:
     with pytest.raises(ValueError, match="decoder setup failed"):
         list(sensor.read(10, 20))
     packet_iterator.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 2, 3, 8])
+def test_iter_batches_preserves_measurements_and_tail(batch_size: int, *, indexed: bool) -> None:
+    """Sequential batch sizes preserve source rows and all decoded point fields."""
+    source, channels = _recording(indexed=indexed)
+    with source, McapContainer(source) as container:
+        sensor = _sensor(container, channels, "gps")
+        batches = list(sensor.iter_batches(batch_size=batch_size))
+        assert [len(batch.align_timestamps_ns) for batch in batches] == [
+            min(batch_size, 4 - start) for start in range(0, 4, batch_size)
+        ]
+        np.testing.assert_array_equal(
+            np.concatenate([batch.sensor_timestamps_ns for batch in batches]), _EPOCH + np.array([10, 20, 30, 40])
+        )
+        np.testing.assert_array_equal(np.concatenate([batch.altitude_m for batch in batches]), [10, 20, 30, 40])
+        assert all(row.clock == _AXIS.clock for row in batches)
+
+
+@pytest.mark.parametrize("fail_batch", [False, True])
+@pytest.mark.parametrize("indexed", [False, True])
+def test_iter_batches_yields_before_eof_and_closes_active_iterators(*, fail_batch: bool, indexed: bool) -> None:
+    """A streaming consumer needs neither EOF nor garbage collection for cleanup."""
+    events: list[str] = []
+    consumed: list[int] = []
+
+    def packets() -> Iterator[int]:
+        try:
+            for value in range(10):
+                consumed.append(value)
+                yield value
+        finally:
+            events.append("packets")
+
+    def decode(source: Iterator[int]) -> Iterator[Observation[int]]:
+        try:
+            for value in source:
+                yield Observation(value, {"sensor_timestamp_ns": value})
+        finally:
+            events.append("decoder")
+
+    producer = Mock()
+    producer.scan = Mock(side_effect=packets)
+    if indexed:
+        producer.index = SimpleNamespace(time_axes=_CLOCKS, timestamps_ns=lambda _: np.arange(10, dtype=np.int64))
+        producer.read = Mock(side_effect=lambda _: packets())
+    decoder = Mock()
+    decoder.time_axes = _CLOCKS
+    decoder.decode.side_effect = decode
+    decoder.batch.side_effect = lambda observations, **_: np.array([item.value for item in observations])
+    if fail_batch:
+        decoder.batch.side_effect = ValueError("cannot build batch")
+    sensor = Sensor(packets=producer, decoder=decoder, time_axis=_AXIS)
+    with closing(sensor.iter_batches(batch_size=2)) as batches:
+        if fail_batch:
+            with pytest.raises(ValueError, match="cannot build batch"):
+                next(batches)
+        else:
+            np.testing.assert_array_equal(next(batches), [0, 1])
+            assert events == []
+        assert consumed == [0, 1]
+    assert consumed == [0, 1]
+    assert events == ["decoder", "packets"]
+    if indexed:
+        producer.scan.assert_not_called()
+        producer.read.assert_called_once()
+
+
+def test_iter_batches_supports_indexed_decoders_incrementally() -> None:
+    """Lazy decoders select bounded index positions instead of scanning source media."""
+    reads: list[list[int]] = []
+
+    class Producer:
+        index = SimpleNamespace(time_axes=_CLOCKS, timestamps_ns=lambda _: np.arange(5, dtype=np.int64))
+
+        def scan(self) -> Iterator[object]:
+            msg = "unexpected scan"
+            raise AssertionError(msg)
+
+        def read(self, positions: np.ndarray) -> Iterator[object]:
+            reads.append(positions.tolist())
+            return iter(())
+
+    class Decoder:
+        time_axes = _CLOCKS
+
+        def decode_indexed(self, _packets: object, **kwargs: object) -> object:
+            return kwargs["positions"]
+
+    sensor = Sensor(packets=Producer(), decoder=Decoder(), time_axis=_AXIS)
+    with closing(sensor.iter_batches(batch_size=2)) as batches:
+        np.testing.assert_array_equal(next(batches), [0, 1])
+        assert reads == [[0, 1]]
+        assert [batch.tolist() for batch in batches] == [[2, 3], [4]]
+    assert reads == [[0, 1], [2, 3], [4]]
+
+
+@pytest.mark.parametrize("value", [True, 1.5, 0, -1])
+def test_iter_batches_validates_size_before_io(value: object) -> None:
+    """Invalid buffering settings cannot start a source scan."""
+    producer, decoder = Mock(), Mock()
+    decoder.time_axes = _CLOCKS
+    sensor = Sensor(packets=producer, decoder=decoder, time_axis=_AXIS)
+    with pytest.raises((TypeError, ValueError), match="batch_size"):
+        list(sensor.iter_batches(batch_size=value))  # type: ignore[arg-type]
+    producer.scan.assert_not_called()
+
+
+def test_iter_batches_keeps_backward_timestamp_jumps() -> None:
+    """Batch boundaries must not conceal source ordering defects."""
+    source, channels = _recording(indexed=False, times=(30, 10, 20))
+    with source, McapContainer(source) as container:
+        batches = list(_sensor(container, channels, "gps").iter_batches(batch_size=2))
+        np.testing.assert_array_equal(
+            np.concatenate([batch.sensor_timestamps_ns for batch in batches]), _EPOCH + np.array([30, 10, 20])
+        )

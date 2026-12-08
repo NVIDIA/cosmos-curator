@@ -83,23 +83,10 @@ def _optional_scalar_arrays(
     return np.array(values, dtype=dtype), validity
 
 
-def _optional_int64_array(
-    samples: list[DecodedGpsSample],
-    value_name: str,
-) -> npt.NDArray[np.int64] | None:
-    """Return an optional int64 array only when every row carries the field."""
-    source_values = [getattr(sample, value_name) for sample in samples]
-    if all(value is None for value in source_values):
-        return None
-    if any(value is None for value in source_values):
-        msg = f"{value_name} must be present for every GPS sample or omitted for every GPS sample"
-        raise ValueError(msg)
-    return np.array([int(value) for value in source_values], dtype=np.int64)
-
-
 def _gps_data_from_samples(
     samples: list[DecodedGpsSample],
     mapped_optional_scalar_names: Collection[str],
+    clock: str,
 ) -> GpsData:
     """Build a ``GpsData`` batch from decoded GPS samples, keeping their values and order as decoded."""
     align_timestamps_ns = np.array([sample.align_timestamp_ns for sample in samples], dtype=np.int64)
@@ -148,6 +135,7 @@ def _gps_data_from_samples(
     )
 
     return GpsData(
+        clock=clock,
         align_timestamps_ns=align_timestamps_ns,
         sensor_timestamps_ns=sensor_timestamps_ns,
         latitude_deg=np.array([sample.latitude_deg for sample in samples], dtype=np.float64),
@@ -166,22 +154,21 @@ def _gps_data_from_samples(
         vdop_valid=vdop_valid,
         pdop=pdop,
         pdop_valid=pdop_valid,
-        host_timestamps_ns=_optional_int64_array(samples, "host_timestamp_ns"),
     )
 
 
 def _empty_gps_data(
     *,
-    include_host_timestamps: bool,
     mapped_optional_scalar_names: Collection[str],
+    clock: str,
 ) -> GpsData:
     """Build an empty GPS observation batch."""
     empty_ts = np.empty(0, dtype=np.int64)
-    host_timestamps_ns = np.empty(0, dtype=np.int64) if include_host_timestamps else None
     empty_float = np.empty(0, dtype=np.float64)
     empty_bool = np.empty(0, dtype=np.bool_)
     empty_uint32 = np.empty(0, dtype=np.uint32)
     return GpsData(
+        clock=clock,
         align_timestamps_ns=empty_ts,
         sensor_timestamps_ns=empty_ts,
         latitude_deg=np.empty(0, dtype=np.float64),
@@ -200,5 +187,4 @@ def _empty_gps_data(
         vdop_valid=empty_bool if "vdop" in mapped_optional_scalar_names else None,
         pdop=empty_float if "pdop" in mapped_optional_scalar_names else None,
         pdop_valid=empty_bool if "pdop" in mapped_optional_scalar_names else None,
-        host_timestamps_ns=host_timestamps_ns,
     )

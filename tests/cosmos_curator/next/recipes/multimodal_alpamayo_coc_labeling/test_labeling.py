@@ -20,7 +20,7 @@ from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling import contrac
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.bindings import resolve_bindings, resolve_runtime
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.config import ResolvedConfig
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.model_profiles import resolve_model_profile
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from cosmos_curator.next.utils.identity import canonical_digest
 from tests.cosmos_curator.next.enrichment.helpers import attempt_all, publish_attempt
 from tests.cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.conftest import synthetic_rows, terminal_rows

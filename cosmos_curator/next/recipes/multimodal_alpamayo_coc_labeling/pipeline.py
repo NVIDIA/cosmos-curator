@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Supported aligned-episode CoC recipe using shared enrichment publication."""
+"""Indexed multimodal CoC recipe using shared enrichment publication."""
 
 from collections import Counter
 from functools import partial

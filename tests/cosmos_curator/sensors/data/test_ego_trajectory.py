@@ -36,6 +36,7 @@ def _make_ego_trajectory(**overrides: object) -> EgoTrajectory:
         "frame": "world",
     }
     values.update(overrides)
+    values.setdefault("clock", "test_clock")
     return EgoTrajectory(**values)
 
 
@@ -61,7 +62,6 @@ def test_aligned_frame_rejects_mismatched_ego_trajectory_reference_timeline() ->
 def test_ego_trajectory_arrays_are_readonly() -> None:
     """EgoTrajectory should expose read-only NumPy arrays for every field."""
     ego = _make_ego_trajectory(
-        host_timestamps_ns=np.array([95, 215], dtype=np.int64),
         sequence_counter=np.array([1, 2], dtype=np.uint64),
     )
 
@@ -71,7 +71,6 @@ def test_ego_trajectory_arrays_are_readonly() -> None:
         ego.positions_m,
         ego.orientations_xyzw,
         ego.pose_valid,
-        ego.host_timestamps_ns,
         ego.sequence_counter,
     ):
         assert array is not None
@@ -114,7 +113,6 @@ def test_ego_trajectory_rejects_invalid_required_fields(
         ("positions_m", np.zeros((3, 3), dtype=np.float64)),
         ("orientations_xyzw", np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64), (3, 1))),
         ("pose_valid", np.array([True, True, False], dtype=np.bool_)),
-        ("host_timestamps_ns", np.array([1, 2, 3], dtype=np.int64)),
         ("sequence_counter", np.array([1, 2, 3], dtype=np.uint64)),
     ],
 )

@@ -22,7 +22,7 @@ from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.bindings impor
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.config import ResolvedConfig
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.contracts import field_names
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.model_profiles import MAX_MODEL_LEN
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from tests.cosmos_curator.next.fresh_driver import run_in_fresh_driver, start_local_cluster
 from tests.cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.conftest import (
     VALID,

@@ -15,7 +15,6 @@ from cosmos_curator.sensors.data._validation import (
     float64_batch,
     int64_array,
     nonempty_str,
-    optional_int64_array,
     optional_uint64_array,
     unit_quaternion_batch,
 )
@@ -44,7 +43,6 @@ class _HasEgoBatchFields(Protocol):
     positions_m: npt.NDArray[np.float64]
     orientations_xyzw: npt.NDArray[np.float64]
     pose_valid: npt.NDArray[np.bool_]
-    host_timestamps_ns: npt.NDArray[np.int64] | None
     sequence_counter: npt.NDArray[np.uint64] | None
     frame: str
 
@@ -63,8 +61,6 @@ def _ego_batch_lengths(
         "orientations_xyzw": len(instance.orientations_xyzw),
         "pose_valid": len(instance.pose_valid),
     }
-    if instance.host_timestamps_ns is not None:
-        lengths["host_timestamps_ns"] = len(instance.host_timestamps_ns)
     if instance.sequence_counter is not None:
         lengths["sequence_counter"] = len(instance.sequence_counter)
     if any(length != expected_len for length in lengths.values()):
@@ -94,20 +90,26 @@ def _invalid_poses_are_identity(
 
 @attrs.define(hash=False, frozen=True)
 class EgoTrajectory:
-    """Body trajectory rows stored as position plus XYZW quaternion.
+    """Cartesian pose rows stored as position plus XYZW quaternion.
 
-    Each row describes ``T_worldENU_from_body`` in a clip-local ENU
-    ``frame``. When known, ``body_frame`` names the moving body. Rebasing can
-    change the body origin and axes within the same world frame.
+    Each row describes ``T_frame_from_body_frame``.
     ``as_homogeneous_matrices`` provides the equivalent row-major
     ``(N, 4, 4)`` transforms for matrix-based consumers.
 
-    Quaternion signs can vary across rows because ``q`` and ``-q`` represent the
-    same rotation. Consumers that interpolate, differentiate, or otherwise operate
+    ``frame`` names the parent coordinate frame and ``body_frame`` identifies
+    the represented body: each pose is ``T_frame_from_body_frame``. Frame names
+    alone do not transform coordinates. Sensor and alignment timestamps share
+    ``clock``; explicit clock mapping converts both arrays together.
+
+    Quaternion signs are preserved from the source and are not guaranteed to
+    be hemisphere-aligned across rows: ``q`` and ``-q`` represent the same
+    rotation. Consumers that interpolate, differentiate, or otherwise operate
     directly in quaternion space must align consecutive valid rows themselves.
     """
 
     __hash__ = None  # type: ignore[assignment]
+
+    clock: str = attrs.field(kw_only=True, validator=nonempty_str)
 
     align_timestamps_ns: npt.NDArray[np.int64] = attrs.field(
         converter=as_readonly_view,
@@ -130,11 +132,6 @@ class EgoTrajectory:
         validator=_POSE_VALID_VALIDATOR,
     )
     frame: str = attrs.field(validator=nonempty_str)
-    host_timestamps_ns: npt.NDArray[np.int64] | None = attrs.field(
-        default=None,
-        converter=as_optional_readonly_view,
-        validator=optional_int64_array,
-    )
     sequence_counter: npt.NDArray[np.uint64] | None = attrs.field(
         default=None,
         converter=as_optional_readonly_view,
@@ -144,7 +141,6 @@ class EgoTrajectory:
             _invalid_poses_are_identity,
         ),
     )
-
     # The world coordinate system is named by frame, independently of the body.
     body_frame: str | None = attrs.field(default=None, validator=attrs.validators.optional(nonempty_str))
 
@@ -157,7 +153,7 @@ class EgoTrajectory:
     )
 
     def as_homogeneous_matrices(self) -> npt.NDArray[np.float64]:
-        """Return row-major ``T_worldENU_from_body`` matrices."""
+        """Return row-major ``T_frame_from_body_frame`` matrices."""
         x, y, z, w = self.orientations_xyzw.T
         xx, yy, zz = x * x, y * y, z * z
         xy, xz, yz = x * y, x * z, y * z

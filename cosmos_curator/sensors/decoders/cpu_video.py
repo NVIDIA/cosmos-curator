@@ -68,6 +68,10 @@ class _FrameIdentity(int):
     """A packet-specific opaque identity that avoids CPython's shared small integers."""
 
 
+class MissingVideoFrameError(ValueError):
+    """Video decoding ended before producing a requested indexed frame."""
+
+
 class CpuVideoDecoder:
     """Decode selected indexed frames lazily, retaining codec buffers and one RGB frame."""
 
@@ -103,6 +107,7 @@ class CpuVideoDecoder:
             msg = "reference timestamps must match requested frame positions"
             raise ValueError(msg)
         return CameraData(
+            clock=time_axis.clock,
             align_timestamps_ns=references,
             sensor_timestamps_ns=source_ns,
             walk=self._frames(packets, configuration, index.observation_ids[positions], references, source_ns),
@@ -149,7 +154,7 @@ class CpuVideoDecoder:
                 if target == len(identities):
                     return
             msg = f"video ended before requested frame identity {int(identities[target])}"
-            raise ValueError(msg)
+            raise MissingVideoFrameError(msg)
 
     @staticmethod
     def _decode(packets: Iterator[Packet], context: av.VideoCodecContext) -> Generator[av.VideoFrame]:

@@ -4,6 +4,7 @@
 """Thin caption adapter for deterministic episode-level EgoTrajectory context."""
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 import pyarrow as pa
@@ -13,13 +14,18 @@ from cosmos_curator.next.recipes.multimodal_caption.ego_context import (
     EgoContextBuilder,
     EgoTrajectoryContextPolicy,
 )
+from cosmos_curator.next.recipes.multimodal_split.index_input import read_episode_sensor_index
 from cosmos_curator.next.recipes.video_caption.inference import (
     ItemMediaError,
     read_and_validate_media,
 )
+from cosmos_curator.next.utils.media_reader import MediaObjectError, MediaObjectReader
+from cosmos_curator.sensors.clocks import ClockMapping
 from cosmos_curator.sensors.exceptions import AlignmentError
 
 _EGO_CONTEXT_INPUT_COLUMNS = (
+    "episode",
+    "ego_sensor_key",
     "start_ns",
     "exclusive_end_ns",
     "ego_media_location",
@@ -46,19 +52,22 @@ def append_ego_context_batch(  # noqa: PLR0913 -- the adapter receives one fully
     *,
     storage_profile: str,
     attempts: int,
-    schema_name: str,
+    schema_name: str | None,
     protobuf_mapping: Mapping[str, Any],
     topic: str,
     frame: str,
     policy: EgoTrajectoryContextPolicy,
     prompt_template: str,
     build_context: EgoContextBuilder,
+    clock_mapping: ClockMapping | None = None,
+    source_clock: str | None = None,
 ) -> pa.Table:
     """Fetch, verify, and render Ego context after the camera fetch stage."""
     error_types = batch.column("download_error_type").to_pylist()
     error_messages = batch.column("download_error_message").to_pylist()
     rendered_prompts: list[str | None] = [None] * batch.num_rows
     context_digests: list[str | None] = [None] * batch.num_rows
+    reader = MediaObjectReader(storage_profile=storage_profile, max_attempts=attempts)
     for index, row in enumerate(batch.select(_EGO_CONTEXT_INPUT_COLUMNS).to_pylist()):
         if row.get("download_error_type") is not None:
             continue
@@ -83,6 +92,18 @@ def append_ego_context_batch(  # noqa: PLR0913 -- the adapter receives one fully
             continue
 
         try:
+            episode = row["episode"]
+            (descriptor,) = [
+                item
+                for item in episode["sensor_media"]
+                if item["sensor_key"] == row["ego_sensor_key"] and item["sensor_type"] == "egotrajectory"
+            ]
+            sensor_index, axis = read_episode_sensor_index(
+                episode, descriptor, reader=reader, max_bytes=1024**3, clock_mapping=clock_mapping
+            )
+            if source_clock is not None and source_clock != axis.clock:
+                msg = "Configured trajectory clock differs from its measurement index"
+                raise ValueError(msg)  # noqa: TRY301 -- one item failure boundary.
             context_bytes, context_digest = build_context(
                 payload,
                 episode_start_ns=episode_start_ns,
@@ -91,13 +112,16 @@ def append_ego_context_batch(  # noqa: PLR0913 -- the adapter receives one fully
                 schema_name=schema_name,
                 protobuf_mapping=protobuf_mapping,
                 frame=frame,
-                policy=policy,
+                policy=replace(policy, clock=episode["timestamp_clock"]),
+                index=sensor_index,
+                channel_id=descriptor["channel_id"],
+                clock_mapping=clock_mapping,
             )
         except AlignmentError as exc:
             error_types[index] = type(exc).__name__
             error_messages[index] = _durable_alignment_error(exc)
             continue
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, KeyError, MediaObjectError) as exc:
             error_types[index] = type(exc).__name__
             error_messages[index] = str(exc)
             continue

@@ -28,6 +28,8 @@ from cosmos_curator.next.utils.lance_fragment_recovery import sql_string_literal
 from cosmos_curator.next.utils.lance_utils import open_dataset
 from cosmos_curator.next.utils.media_reader import MediaObjectReader
 from cosmos_curator.next.utils.uris import normalize_location
+from cosmos_curator.sensors.clocks import ClockMapping
+from cosmos_curator.sensors.containers.mcap.index import McapIndex
 from cosmos_curator.sensors.containers.mcap.index_artifact import McapIndexArtifact, read_index_artifact
 from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4FrameIndex, Mp4Index, Mp4Metadata
 from cosmos_curator.sensors.contracts import TimeAxis
@@ -56,6 +58,43 @@ def read_mcap_artifact(uri: str, *, reader: MediaObjectReader) -> McapIndexArtif
     """Load a measurement index through the shared media transport."""
     with reader.local_path(uri) as local:
         return read_index_artifact(local.read_bytes())
+
+
+def read_episode_sensor_index(
+    episode: dict[str, Any],
+    descriptor: dict[str, Any],
+    *,
+    reader: MediaObjectReader,
+    max_bytes: int,
+    clock_mapping: ClockMapping | None = None,
+) -> tuple[McapIndex, TimeAxis]:
+    """Validate the exact supplied sensor index and its measurement clock before decoding."""
+    payload = reader.read(descriptor["index_uri"], max_bytes=max_bytes, expected_sha256=descriptor["index_sha256"])
+    artifact = read_index_artifact(payload)
+    if (
+        artifact.source_id != normalize_location(descriptor["media_location"])
+        or artifact.source_size_bytes != descriptor["media_size_bytes"]
+    ):
+        msg = "Sensor index identifies different media"
+        raise ValueError(msg)
+    index = artifact.mcap_index()
+    stream = index.stream_indexes[descriptor["channel_id"]]
+    axis = TimeAxis("sensor_timestamp_ns", stream.time_axes["sensor_timestamp_ns"])
+    clock = axis.clock
+    times = stream.timestamps_ns(axis)
+    if clock_mapping is not None:
+        if clock_mapping.source_clock != clock:
+            msg = "Sensor mapping source clock differs from its measurement index"
+            raise ValueError(msg)
+        clock = clock_mapping.target_clock
+        times = clock_mapping.map(times)
+    if clock != episode["timestamp_clock"]:
+        msg = "Sensor measurement clock differs from the episode clock; supply an explicit clock mapping"
+        raise ValueError(msg)
+    if np.any(times < episode["start_ns"]) or np.any(times >= episode["exclusive_end_ns"]):
+        msg = "Sensor index contains measurements outside its episode interval"
+        raise ValueError(msg)
+    return index, axis
 
 
 def indexed_mcap_channel(artifact: McapIndexArtifact, sensor: MultimodalSplitSensorConfig) -> int:

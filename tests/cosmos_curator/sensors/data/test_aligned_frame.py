@@ -20,6 +20,7 @@ class _FakeSensorData:
 
     align_timestamps_ns: npt.NDArray[np.int64]
     sensor_timestamps_ns: npt.NDArray[np.int64]
+    clock: str = "test_clock"
 
 
 def _make_camera_data() -> CameraData:
@@ -29,6 +30,7 @@ def _make_camera_data() -> CameraData:
         align_timestamps_ns=timestamps,
         sensor_timestamps_ns=timestamps.copy(),
         walk=((1, 1, np.zeros((1, 1, 3), dtype=np.uint8)) for _ in timestamps),
+        clock="test_clock",
     )
 
 
@@ -127,6 +129,14 @@ def test_aligned_frame_timestamps_are_readonly() -> None:
 
     with pytest.raises(ValueError, match="assignment destination is read-only"):
         frame.align_timestamps_ns[0] = 2
+
+
+def test_equal_timestamps_in_different_clocks_cannot_form_an_aligned_frame() -> None:
+    """Numerically equal arrays do not establish a shared clock."""
+    left = _make_camera_data()
+    right = attrs.evolve(left, clock="another_recorder")
+    with pytest.raises(ValueError, match="one clock"):
+        AlignedFrame(left.align_timestamps_ns, {"left": left, "right": right})
 
 
 def test_aligned_frame_does_not_mutate_caller_owned_timestamps() -> None:

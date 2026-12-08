@@ -22,7 +22,7 @@ from cosmos_curator.sensors.containers.mp4.indexing import index_video
 from cosmos_curator.sensors.contracts import Packet, TimeAxis
 from cosmos_curator.sensors.data.camera import CameraData
 from cosmos_curator.sensors.data.gps import GpsData
-from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecodeConfig, CpuVideoDecoder
+from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecodeConfig, CpuVideoDecoder, MissingVideoFrameError
 from cosmos_curator.sensors.decoders.protobuf import ProtobufDecoder
 from cosmos_curator.sensors.exceptions import AlignmentError
 from cosmos_curator.sensors.group import SensorGroup
@@ -235,6 +235,22 @@ def test_invalid_index_range_fails_before_reading(video: tuple[bytes, Mp4Index])
         with pytest.raises(ValueError, match="packet range"), closing(batch.frames()) as frames:
             next(frames)
         assert not source.reads
+
+
+def test_missing_indexed_frame_has_specific_error(
+    video: tuple[bytes, Mp4Index], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A decoder that ends without the indexed frame reports a distinguishable failure."""
+    data, index = video
+    monkeypatch.setattr(CpuVideoDecoder, "_decode", lambda *_args: (frame for frame in ()))
+    timestamp = int(index.timestamps_ns(_AXIS)[15])
+    with _CountingSource(data) as source, Mp4Container(source, index=index) as container:
+        (batch,) = _camera(container, index).read(timestamp, timestamp + 1)
+        with (
+            pytest.raises(MissingVideoFrameError, match="video ended before requested frame identity"),
+            closing(batch.frames()) as frames,
+        ):
+            next(frames)
 
 
 def test_declared_axis_must_be_present(video: tuple[bytes, Mp4Index]) -> None:

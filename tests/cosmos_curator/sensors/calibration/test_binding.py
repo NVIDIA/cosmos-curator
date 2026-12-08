@@ -25,7 +25,12 @@ from tests.cosmos_curator.sensors.helpers import identity_mounting
 def batch(kind: str, size: int, mounting: object = None) -> CameraData | GpsData | ImuData | EgoTrajectory:
     """Construct a batch without binding calibration to the measurement values."""
     times = np.arange(size, dtype=np.int64) * 10
-    settings = {"align_timestamps_ns": times, "sensor_timestamps_ns": times, "extrinsics": mounting}
+    settings = {
+        "align_timestamps_ns": times,
+        "sensor_timestamps_ns": times,
+        "extrinsics": mounting,
+        "clock": "test_clock",
+    }
     if kind == "camera":
 
         def frames() -> Generator[CameraFrame]:

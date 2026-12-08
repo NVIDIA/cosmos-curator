@@ -18,7 +18,6 @@ from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_caption import episode_input
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     EGO_CONTEXT_MAX_EPISODE_DURATION_NS,
-    EGO_REQUIRED_TIMESTAMP_SOURCE,
     build_terminal_result_row,
     caption_contract_digest,
     resolve_context_definition,
@@ -43,11 +42,12 @@ from cosmos_curator.next.recipes.multimodal_caption.episode_input import (
     validate_ego_episode_input,
     validate_episode_input,
 )
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import (
+from cosmos_curator.next.recipes.multimodal_split.identities import make_episode_id
+from cosmos_curator.next.recipes.multimodal_split.records import (
+    EPISODE_SCHEMA,
     MEDIA_CONTRACT_VERSION,
     RECORD_SCHEMA_VERSION,
 )
-from cosmos_curator.next.recipes.multimodal_split.identities import make_episode_id
 from cosmos_curator.next.recipes.video_caption.inference import fetch_media_batch
 from cosmos_curator.sensors.contracts import TimestampSource
 
@@ -314,7 +314,7 @@ def test_combined_ego_input_validation_resolves_camera_and_ego_once(
         )
 
 
-def test_ego_preflight_rejects_container_pts(
+def test_ego_preflight_rejects_missing_episode_clock(
     episode_dataset_factory: Callable[..., tuple[str, lance.LanceDataset]],
     episode_factory: Callable[..., dict[str, object]],
     sensor_factory: Callable[..., dict[str, object]],
@@ -325,8 +325,9 @@ def test_ego_preflight_rejects_container_pts(
         sensor_media=[sensor_factory()],
         timestamp_source=TimestampSource.CONTAINER_PTS,
     )
+    row["timestamp_clock"] = ""
     uri, dataset = episode_dataset_factory(rows=[row])
-    with pytest.raises(ValueError, match="Ego caption contexts require 'sensor'"):
+    with pytest.raises(ValueError, match="must declare timestamp_clock"):
         validate_ego_episode_input(
             dataset,
             uri=uri,
@@ -336,7 +337,7 @@ def test_ego_preflight_rejects_container_pts(
         )
 
 
-def test_ego_projector_repeats_sensor_source_enforcement(
+def test_ego_projector_repeats_episode_clock_enforcement(
     episode_factory: Callable[..., dict[str, object]],
     sensor_factory: Callable[..., dict[str, object]],
 ) -> None:
@@ -346,10 +347,11 @@ def test_ego_projector_repeats_sensor_source_enforcement(
         sensor_media=[sensor_factory()],
         timestamp_source=TimestampSource.CONTAINER_PTS,
     )
+    row["timestamp_clock"] = ""
     source = pa.Table.from_pylist([row], schema=EGO_EPISODE_SOURCE_SCHEMA).append_column(
         "_rowaddr", pa.array([0], type=pa.uint64())
     )
-    with pytest.raises(ValueError, match="Ego caption contexts require 'sensor'"):
+    with pytest.raises(ValueError, match="must declare timestamp_clock"):
         project_episode_camera_and_ego(
             source,
             camera_key="front_wide",
@@ -378,15 +380,8 @@ def test_ego_projector_has_exact_source_mapped_and_staged_boundaries(
         max_episode_duration_ns=EGO_CONTEXT_MAX_EPISODE_DURATION_NS,
     )
 
-    assert EGO_EPISODE_SOURCE_COLUMNS == (
-        "episode_id",
-        "materialization_digest",
-        "camera_media",
-        "timestamp_source",
-        "start_ns",
-        "exclusive_end_ns",
-        "sensor_media",
-    )
+    assert tuple(EPISODE_SCHEMA.names) == EGO_EPISODE_SOURCE_COLUMNS
+    assert projected.to_pylist()[0]["episode"] == episode
     assert projected.schema == EGO_EPISODE_MAPPED_INPUT_SCHEMA
     assert (
         *EPISODE_STAGED_BINDING_COLUMNS,
@@ -400,7 +395,7 @@ def test_ego_projector_has_exact_source_mapped_and_staged_boundaries(
     assert "start_ns" not in EGO_EPISODE_STAGED_BINDING_COLUMNS
     assert "exclusive_end_ns" not in EGO_EPISODE_STAGED_BINDING_COLUMNS
     assert projected.to_pylist()[0]["ego_sensor_type"] == "egotrajectory"
-    assert projected.to_pylist()[0]["timestamp_source"] == EGO_REQUIRED_TIMESTAMP_SOURCE
+    assert projected.to_pylist()[0]["timestamp_source"] == "sensor"
 
 
 def test_ego_projector_accepts_ten_seconds_and_rejects_invalid_spans(
@@ -459,6 +454,7 @@ def test_ego_terminal_binding_revalidates_sensor_identity(
         sensor_key="ego",
         topic="/ego",
         frame="world",
+        clock="test_clock",
     )
     assert ego is not None
     prompt = resolve_prompt_template(definition, mode="default", custom_template=None)
@@ -528,13 +524,13 @@ def test_ego_terminal_binding_revalidates_sensor_identity(
             ego_sensor_key="ego",
         )
 
-    episode["timestamp_source"] = "container_pts"
+    episode["timestamp_clock"] = ""
     non_sensor = pa.Table.from_pylist(
         [{**episode, metadata_name: staged[metadata_name]}],
         schema=pa.schema([*EGO_EPISODE_SOURCE_SCHEMA, metadata_field]),
     )
     fragment = SimpleNamespace(scanner=lambda **_kwargs: SimpleNamespace(to_batches=non_sensor.to_batches))
-    with pytest.raises(ValueError, match="Ego caption contexts require 'sensor'"):
+    with pytest.raises(ValueError, match="must declare timestamp_clock"):
         validate_complete_fragment(  # type: ignore[arg-type]
             fragment,
             camera_key="front_wide",
@@ -550,5 +546,5 @@ def test_source_window_contract_requires_indexed_time_support(
     """Reject source windows before inference can mistake playback time for episode time."""
     row = {**episode_factory(0), "record_schema_version": 6, "media_contract_version": 9}
     uri, dataset = episode_dataset_factory(rows=[row])
-    with pytest.raises(ValueError, match="source-preserving windows require indexed-time support"):
+    with pytest.raises(ValueError, match="only unaligned episodes with standalone indexes"):
         validate_episode_input(dataset, uri=uri, camera_key="front_wide")

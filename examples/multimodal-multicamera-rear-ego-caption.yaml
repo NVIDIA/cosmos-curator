@@ -8,6 +8,7 @@ context:
   ego:
     sensor_key: ego_pose
     topic: /egotrajectory
+    clock: ptp_shared
     frame: clip_local_enu
 model:
   variant: qwen3_8_27b_fp8

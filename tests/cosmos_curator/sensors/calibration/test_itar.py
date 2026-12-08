@@ -164,6 +164,7 @@ def test_float32_itar_mounting_preserves_imu_axis_validity(tmp_path: Path, angle
         timestamps,
         np.array([[2.0, np.nan, 4.0]]),
         np.zeros((1, 3)),
+        clock="test_clock",
         angular_velocity_valid=np.array([[True, False, True]]),
         axes_frame="imu",
         extrinsics=mounting,

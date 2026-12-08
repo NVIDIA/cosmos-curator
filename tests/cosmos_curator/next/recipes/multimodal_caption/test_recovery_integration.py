@@ -25,8 +25,9 @@ from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     resolve_prompt_template,
     result_field_names,
 )
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from cosmos_curator.next.recipes.video_caption import inference
+from tests.cosmos_curator.next.recipes.multimodal_caption.index_fixtures import write_camera
 from tests.cosmos_curator.next.recipes.multimodal_caption.test_ego_context import _mcap
 
 
@@ -79,8 +80,8 @@ def test_combined_and_absolute_publication_and_completed_reuse(
     """Actual context construction publishes independent fields and reuses each completed result."""
     del curator_io_cluster
     camera_path = tmp_path / "camera.mp4"
-    camera_path.write_bytes(b"synthetic video bytes; inference is mocked")
-    ego_bytes = _mcap(tmp_path, [(0, 0, 0.0), (500_000_000, 1, 2.0)])
+    write_camera(camera_path)
+    ego_bytes = _mcap(tmp_path, [(0, 0, 0.0), (500_000_000, 500_000_000, 2.0)])
     ego_path = tmp_path / "ego.mcap"
     ego_path.write_bytes(ego_bytes)
     row = episode_factory(
@@ -155,12 +156,10 @@ def test_phase_a_restart_and_distinct_camera_results_coexist(  # noqa: PLR0915
     expected: list[tuple[str, str, str]] = []
     expected_left: list[tuple[str, str]] = []
     for index in range(2):
-        left_payload = f"left-{index}".encode()
-        wide_payload = f"wide-{index}".encode()
         left_path = tmp_path / f"left-{index}.mp4"
         wide_path = tmp_path / f"wide-{index}.mp4"
-        left_path.write_bytes(left_payload)
-        wide_path.write_bytes(wide_payload)
+        left_payload = write_camera(left_path, value=20 + index)
+        wide_payload = write_camera(wide_path, value=100 + index)
         wide_sha = sha256(wide_payload).hexdigest()
         cameras = [
             camera_factory(

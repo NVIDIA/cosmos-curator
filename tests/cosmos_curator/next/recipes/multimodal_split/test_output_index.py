@@ -19,9 +19,12 @@ from pyarrow import ipc
 from cosmos_curator.core.utils.storage.s3_client import S3Client
 from cosmos_curator.next.recipes.multimodal_split import output_index
 from cosmos_curator.next.utils import storage
+from cosmos_curator.sensors.clocks import ClockMap
 from cosmos_curator.sensors.containers.mp4.index_artifact import read_index_artifact
 from cosmos_curator.sensors.containers.mp4.indexing import index_video
 from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.sampling.grid import SamplingGrid
+from cosmos_curator.sensors.sampling.spec import SamplingSpec
 
 from .conftest import DEVICE_ORIGIN_NS
 
@@ -70,6 +73,48 @@ def test_index_is_self_contained_and_readable_by_sensor_library(candidate: tuple
     assert restored.provenance.equals(index.provenance)
     assert output_index.index_descriptor(restored) == descriptor
     output_index.validate_output_index(restored, storage_profile="default")
+
+
+def test_sample_recorded_camera_times_in_another_clock(candidate: tuple[Path, dict[str, Any]]) -> None:
+    """Sampling follows the supplied original timeline, independently of rewritten MP4 PTS."""
+    local, fields = candidate
+    labels = fields["source_timestamps_ns"].copy()
+    labels[1:] += np.arange(1, len(labels), dtype=np.int64) ** 2 * 1_000_000
+    fields["time_axis"] = TimeAxis("pts_ns", "source_pts")
+    fields["source_timestamps_ns"] = labels
+    index, payload = output_index.prepare_output_index(local, **fields)
+    descriptor = output_index.publish_prepared_output_index(
+        index, media=local, index_artifact=payload, storage_profile="default"
+    )
+    offset = 2_000_000_000
+    mapping = ClockMap("source_pts", "episode", labels[[0, -1]], labels[[0, -1]] + offset)
+    requested = labels[[2, 11, 27]] + offset + 1
+    episode = {
+        "camera_media": [
+            {**descriptor, "camera_key": "front", "media_location": fields["destination"], "timestamp_field": "pts_ns"}
+        ],
+        "media_contract_version": output_index.MEDIA_CONTRACT_VERSION,
+        "timestamp_clock": "episode",
+        "start_ns": int(labels[0]) + offset,
+        "exclusive_end_ns": int(labels[-1]) + offset + 1,
+        "split_contract_digest": fields["split_contract_digest"],
+    }
+    sampling = SamplingSpec(
+        SamplingGrid(
+            start_ns=int(requested[0]),
+            exclusive_end_ns=episode["exclusive_end_ns"],
+            timestamps_ns=requested,
+            stride_ns=episode["exclusive_end_ns"] - int(requested[0]),
+            duration_ns=episode["exclusive_end_ns"] - int(requested[0]),
+        )
+    )
+    with pytest.raises(ValueError, match="time axis differs"):
+        output_index.require_episode_index(episode, "front")
+    with output_index.open_episode_camera(episode, "front", clock_mapping=mapping, sampling=sampling) as batch:
+        np.testing.assert_array_equal(batch.sensor_timestamps_ns, labels[[2, 11, 27]] + offset)
+        np.testing.assert_array_equal(batch.align_timestamps_ns, requested)
+        assert batch.clock == "episode"
+        assert len(list(batch.frames())) == 3
 
 
 @pytest.mark.parametrize("outside", ["before", "after"])

@@ -335,3 +335,48 @@ def test_missing_optional_component(config: ResolvedConfig, monkeypatch: pytest.
     monkeypatch.setattr(pipeline_kind.importlib, "import_module", missing)
     with pytest.raises(ValueError, match="pinned alpamayo-coc feature"):
         pipeline_kind._run(config)
+
+
+@pytest.mark.parametrize("sensor_clock", [None, "gps", "recorder"])
+def test_configured_trajectory_clock_matches_selected_mapping(config: ResolvedConfig, sensor_clock: str | None) -> None:
+    """An explicit input clock assertion must match the selected mapping, including chains."""
+    value = config.model_dump(mode="json")
+    value["context"]["ego"].update(clock=sensor_clock, clock_mapping="pose_chain")
+    value["clock_mappings"] = {
+        "pose": {
+            "kind": "paired_values",
+            "source_clock": "gps",
+            "target_clock": "ptp",
+            "source_timestamps_ns": [0, 100],
+            "target_timestamps_ns": [10, 110],
+        },
+        "pose_chain": {"kind": "chain", "steps": [{"mapping": "pose"}]},
+    }
+    if sensor_clock == "recorder":
+        with pytest.raises(ValidationError, match="source clock"):
+            ResolvedConfig.resolve_data(value)
+    else:
+        ResolvedConfig.resolve_data(value)
+
+
+@pytest.mark.parametrize("target", ["ptp", "utc"])
+def test_configured_sensor_views_require_one_destination(config: ResolvedConfig, target: str) -> None:
+    """Input clocks may differ but selected camera and pose mappings must agree on output clock."""
+    value = config.model_dump(mode="json")
+    value["context"]["camera_clock_mapping"] = "camera"
+    value["context"]["ego"].update(clock="gps", clock_mapping="pose")
+    value["clock_mappings"] = {
+        name: {
+            "kind": "paired_values",
+            "source_clock": source,
+            "target_clock": destination,
+            "source_timestamps_ns": [0, 100],
+            "target_timestamps_ns": [10, 110],
+        }
+        for name, source, destination in (("camera", "camera_pts", "ptp"), ("pose", "gps", target))
+    }
+    if target == "utc":
+        with pytest.raises(ValidationError, match="target clock"):
+            ResolvedConfig.resolve_data(value)
+    else:
+        ResolvedConfig.resolve_data(value)

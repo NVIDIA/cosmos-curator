@@ -9,7 +9,7 @@ from typing import Any
 import pyarrow as pa
 
 from cosmos_curator.next.enrichment.contracts import EnrichmentBindings, EnrichmentSpec, owned_fields
-from cosmos_curator.next.recipes.multimodal_split.aligned_records import EPISODE_SCHEMA
+from cosmos_curator.next.recipes.multimodal_split.records import EPISODE_SCHEMA
 from cosmos_curator.next.utils.identity import canonical_digest
 
 from .config import ResolvedConfig

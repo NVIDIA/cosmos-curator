@@ -5,15 +5,29 @@
 
 import copy
 from collections.abc import Mapping
+from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Final, Literal
 from urllib.parse import unquote, urlsplit
 
+import yaml
 from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
 from cosmos_curator.next.recipes.result_keys import RESULT_KEY_PATTERN, is_valid_result_key
 from cosmos_curator.next.utils.uris import normalize_s3_uri
+from cosmos_curator.sensors.clock_config import (
+    ClockMappingConfig,
+    validate_clock_mappings,
+    validate_sensor_clock_mapping,
+)
+from cosmos_curator.sensors.decoders.ego_trajectory import DecodedEgoTrajectorySample
+from cosmos_curator.sensors.decoders.protobuf_mapper import ProtobufRowMapper
+
+_POSE_MAPPINGS = {
+    "foxglove.PoseInFrame": "foxglove_pose_in_frame_egotrajectory_mapping.yaml",
+    "cosmos_curator.sensors.egotrajectory.v1.EgotrajectorySample": "egotrajectory_protobuf_mapping.yaml",
+}
 
 SchemaVersion = Literal[1]
 MultimodalCaptionKind = Literal["multimodal-caption"]
@@ -72,7 +86,7 @@ class MultimodalCaptionInputConfig(ConfigSection):
 
 
 class EgoContextConfig(ConfigSection):
-    """Runtime source selection for the fixed EgoTrajectory context contract."""
+    """Source selection and protobuf decoding into EgoTrajectory context."""
 
     sensor_key: str = Field(
         min_length=1,
@@ -81,7 +95,7 @@ class EgoContextConfig(ConfigSection):
             "supplies the poses."
         ),
     )
-    topic: str = Field(min_length=1, description="MCAP topic carrying the foxglove.PoseInFrame messages.")
+    topic: str = Field(min_length=1, description="MCAP topic carrying the configured trajectory messages.")
     frame: str = Field(
         min_length=1,
         description=(
@@ -89,10 +103,67 @@ class EgoContextConfig(ConfigSection):
             "against the messages or infer axes from it."
         ),
     )
+    clock: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Optional assertion of the measurement clock declared by the MCAP index. "
+            "The episode's timestamp_clock supplies the requested clock."
+        ),
+    )
+    schema_name: str | None = Field(
+        default=None, min_length=1, description="Optional expected embedded protobuf schema."
+    )
+    protobuf_mapping: str | dict[str, object] = Field(
+        default="foxglove.PoseInFrame",
+        description="Public trajectory mapping preset name or an inline protobuf field mapping.",
+    )
+    clock_mapping: str | None = Field(
+        default=None, min_length=1, description="Named mapping from measurements to the episode clock."
+    )
 
-    @field_validator("sensor_key", "topic", "frame")
+    @field_validator("protobuf_mapping")
     @classmethod
-    def _forbid_surrounding_whitespace(cls, value: str) -> str:
+    def _mapping(cls, value: str | dict[str, object]) -> str | dict[str, object]:
+        if isinstance(value, str):
+            if value not in _POSE_MAPPINGS:
+                msg = "Unknown trajectory mapping preset; supply an inline field mapping for another schema"
+                raise ValueError(msg)
+        else:
+            fields_mapping = value.get("fields")
+            if (
+                not isinstance(fields_mapping, dict)
+                or not {"sensor_timestamp_ns", "position_m", "orientation_xyzw", "pose_valid"} <= fields_mapping.keys()
+                or "align_timestamp_ns" in fields_mapping
+            ):
+                msg = "Trajectory mappings require measurement, pose and validity fields; sampling assigns alignment"
+                raise ValueError(msg)
+            ProtobufRowMapper(value, target_cls=DecodedEgoTrajectorySample)
+        return value
+
+    def resolved_mapping(self) -> dict[str, object]:
+        """Resolve public schema presets before binding worker inputs and result identity."""
+        if isinstance(self.protobuf_mapping, dict):
+            return copy.deepcopy(self.protobuf_mapping)
+        resource = files("cosmos_curator.sensors").joinpath("examples", _POSE_MAPPINGS[self.protobuf_mapping])
+        mapping = yaml.safe_load(resource.read_text(encoding="utf-8"))
+        if not isinstance(mapping, dict):
+            msg = "Trajectory mapping resource must contain a mapping"
+            raise TypeError(msg)
+        return mapping
+
+    @property
+    def expected_schema_name(self) -> str | None:
+        """Preset names identify their schema; inline mappings may accept any embedded descriptor."""
+        if self.schema_name is not None:
+            return self.schema_name
+        return self.protobuf_mapping if isinstance(self.protobuf_mapping, str) else None
+
+    @field_validator("sensor_key", "topic", "frame", "clock")
+    @classmethod
+    def _forbid_surrounding_whitespace(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
         if value != value.strip():
             msg = "Ego context values cannot have surrounding whitespace"
             raise ValueError(msg)
@@ -108,6 +179,9 @@ class _CaptionContextBase(ConfigSection):
             "Camera to caption, matching exactly one camera_media entry in every episode. Required; there is no "
             "default camera."
         ),
+    )
+    camera_clock_mapping: str | None = Field(
+        default=None, min_length=1, description="Named camera-index to episode clock mapping."
     )
 
     @field_validator("camera_key")
@@ -303,10 +377,13 @@ class ResolvedMultimodalCaptionConfig(RecipeConfig):
             "ego_trajectory_summary, ego_trajectory_absolute_poses, and "
             "ego_trajectory_absolute_poses_with_relative_motion add EgoTrajectory context from an ego section "
             "(sensor_key, topic, frame), and the last also requires ego.pose_convention: rfu_body_local_enu_v1. "
-            "Ego variants require episodes with timestamp_source sensor and a duration of at most 10 seconds. "
+            "Ego variants require indexed episodes declaring timestamp_clock and a duration of at most 10 seconds. "
             "Each variant writes its own result fields; see docs/curator/design/multimodal-av-captioning.md for "
             "each context's payload."
         )
+    )
+    clock_mappings: dict[str, ClockMappingConfig] = Field(
+        default_factory=dict, description="Named measured clock correspondences and chains."
     )
     model: MultimodalCaptionModelConfig = Field(
         default_factory=MultimodalCaptionModelConfig,
@@ -365,6 +442,22 @@ class ResolvedMultimodalCaptionConfig(RecipeConfig):
                     f"sentinel(s) for context variant {self.context.variant}, found {found}"
                 )
                 raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_clock_mappings(self) -> "ResolvedMultimodalCaptionConfig":
+        validate_clock_mappings(self.clock_mappings, supported_kinds={"paired_values", "chain"})
+        camera_clock = validate_sensor_clock_mapping(
+            self.clock_mappings, self.context.camera_clock_mapping, sensor_id=self.context.camera_key
+        )
+        if not isinstance(self.context, VideoOnlyContextConfig):
+            validate_sensor_clock_mapping(
+                self.clock_mappings,
+                self.context.ego.clock_mapping,
+                sensor_clock=self.context.ego.clock,
+                target_clock=camera_clock,
+                sensor_id=self.context.ego.sensor_key,
+            )
         return self
 
     @property
