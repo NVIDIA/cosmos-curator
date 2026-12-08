@@ -293,7 +293,7 @@ def test_empty_discovery_only_runs_without_a_saved_selection(
     summary = pipeline.run_config(config)
     assert (summary["input_items"], summary["remaining_items"]) == ((None, None) if saved else (0, 0))
     assert summary["cleanup_complete"] is True
-    assert (summary["selected_items"], summary["appended_rows"]) == ((4, 8) if saved else (0, 0))
+    assert (summary["selected_items"], summary["appended_rows"]) == ((5, 9) if saved else (0, 0))
     if saved:
         assert attempt.workspace is not None
         assert not Path(attempt.workspace.root).exists()

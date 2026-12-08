@@ -3,6 +3,8 @@
 
 """GPU decoding preserves variable cadence, a nonzero origin, and delayed frames."""
 
+import shutil
+import subprocess
 from fractions import Fraction
 from pathlib import Path
 
@@ -11,7 +13,7 @@ import numpy as np
 import pytest
 
 from cosmos_curator.next.recipes.video_cut import transnetv2_nvdec
-from cosmos_curator.next.recipes.video_cut.transnetv2 import decode_frames
+from cosmos_curator.next.recipes.video_cut.transnetv2 import decode_source_frames
 from cosmos_curator.next.recipes.video_cut.transnetv2_nvdec import decode_frames_nvdec
 
 _OFFSETS = [0, 1, 3, 6, 7, 15, 16, 19, 24, 25, 28, 32]
@@ -39,12 +41,47 @@ def _write_clip(path: Path, codec: str, b_frames: int) -> Path:
 def test_nvdec_preserves_native_timestamps_and_drains_delayed_frames(tmp_path: Path, codec: str, b_frames: int) -> None:
     """All frames survive GPU decode, including frames buffered by B-frame reordering."""
     path = _write_clip(tmp_path / "variable.mp4", codec, b_frames)
-    _, cpu_times = decode_frames(path, threads=1)
+    cpu_times = decode_source_frames(path, threads=1, collector=None).timestamps_ns
     frames, gpu_times = decode_frames_nvdec(path)
     assert frames.shape == (len(_OFFSETS), 27, 48, 3)
     assert frames.dtype == np.uint8
     np.testing.assert_array_equal(gpu_times, np.asarray(_OFFSETS) * 40_000_000)
     np.testing.assert_array_equal(gpu_times, cpu_times)
+
+
+@pytest.mark.env("default")
+def test_nvdec_matches_pyav_on_copy_trimmed_source(tmp_path: Path) -> None:
+    """GPU and PyAV display the same frames when stream-copy trimming leaves discard packets."""
+    source = _write_clip(tmp_path / "source.mp4", "mpeg4", 2)
+    trimmed = tmp_path / "trimmed.mp4"
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    subprocess.run(  # noqa: S603 -- executable and arguments are fixed or test-owned paths
+        [
+            ffmpeg,
+            "-y",
+            "-ss",
+            "0.12",
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+            str(trimmed),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    with av.open(str(trimmed)) as container:
+        stream = container.streams.video[0]
+        packets = [packet for packet in container.demux(stream) if packet.dts is not None]
+    assert any(packet.is_discard for packet in packets)
+
+    pyav_times = decode_source_frames(trimmed, threads=1, collector=None).timestamps_ns
+    _frames, nvdec_times = decode_frames_nvdec(trimmed)
+
+    np.testing.assert_array_equal(nvdec_times, pyav_times)
 
 
 @pytest.mark.env("default")

@@ -1,0 +1,502 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Frame selection and CPU evaluation inside one host decode pass."""
+
+from collections.abc import Sequence
+from fractions import Fraction
+from pathlib import Path
+from unittest.mock import Mock
+
+import attrs
+import av
+import numpy as np
+import numpy.typing as npt
+import pytest
+
+from cosmos_curator.next.filters.base import FrameSample
+from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
+from cosmos_curator.next.filters.collector import FilterFrameCollector
+from cosmos_curator.next.filters.config import FilterBlockConfig
+from cosmos_curator.next.filters.contracts import FilterResult
+from cosmos_curator.next.media.failures import InvalidMediaError, UnsupportedMediaError
+from cosmos_curator.next.media.ffmpeg import probe_video_path
+from cosmos_curator.pipelines.video.utils.decoder_utils import sample_closest
+from cosmos_curator.sensors.containers.video import make_index_and_metadata
+from cosmos_curator.sensors.data.video import VideoIndex
+from cosmos_curator.sensors.sampling.grid import make_ts_grid
+from tests.cosmos_curator.next.gpu_filter_fakes import FakeGpuFilterConfig, stub_gpu_filter
+
+
+@attrs.define
+class _RecordingFilter:
+    config: BlockinessFilterConfig
+    passed: bool | None = None
+    evaluations: int = 0
+    pts_ns: tuple[int, ...] = ()
+    values: tuple[float, ...] = ()
+    weights: tuple[int, ...] = ()
+
+    def preflight(self) -> None:
+        pass
+
+    def prepare(self, frame_rgb: npt.NDArray[np.uint8]) -> int:
+        return int(frame_rgb[0, 0, 0])
+
+    def load(self, *, batch_size: int) -> None:
+        pass
+
+    def evaluate(self, prepared: Sequence[int], sample: FrameSample) -> FilterResult:
+        self.evaluations += 1
+        values = np.asarray(prepared, dtype=np.float64)
+        self.pts_ns = tuple(int(value) for value in sample.pts_ns)
+        self.values = tuple(values.tolist())
+        self.weights = tuple(int(value) for value in sample.weights)
+        return FilterResult(
+            name=self.config.name,
+            kind=self.config.kind,
+            passed=self.passed,
+            score=float(np.average(values, weights=sample.weights)),
+        )
+
+
+def _index(timestamps_ns: npt.NDArray[np.int64], *, discard: Sequence[bool] | None = None) -> VideoIndex:
+    count = len(timestamps_ns)
+    is_keyframe = np.zeros(count, dtype=np.bool_)
+    is_keyframe[0] = True
+    return VideoIndex(
+        offset=np.arange(count, dtype=np.int64),
+        size=np.ones(count, dtype=np.int64),
+        pts_ns=timestamps_ns,
+        pts_stream=np.arange(count, dtype=np.int64),
+        is_keyframe=is_keyframe,
+        is_discard=np.asarray(discard if discard is not None else [False] * count, dtype=np.bool_),
+        kf_pts_ns=timestamps_ns[:1],
+        kf_pts_stream=np.array([0], dtype=np.int64),
+        time_base=Fraction(1, 1),
+    )
+
+
+def _plugin(
+    *,
+    name: str = "recording",
+    sample_fps: float = 2.0,
+    min_samples: int | None = None,
+    passed: bool | None = None,
+) -> _RecordingFilter:
+    return _RecordingFilter(
+        BlockinessFilterConfig(
+            kind="blockiness",
+            name=name,
+            sample_fps=sample_fps,
+            min_samples=min_samples,
+            max_score=0.3 if passed is not None else None,
+        ),
+        passed=passed,
+    )
+
+
+def _collect(plugin: _RecordingFilter, timestamps_ns: npt.NDArray[np.int64], duration_ns: int) -> _RecordingFilter:
+    collector = FilterFrameCollector([plugin], _index(timestamps_ns), duration_ns)
+    for frame_position in range(len(timestamps_ns)):
+        if collector.wants(frame_position):
+            frame = np.full((2, 2, 3), frame_position, dtype=np.uint8)
+            collector.offer(frame_position, frame)
+    collector.finish()
+    collector.cpu_results(FilterBlockConfig(filters=(plugin.config,)))
+    return plugin
+
+
+@pytest.mark.parametrize("source_fps", [24, 25, 30, 60])
+def test_uniform_timeline_sampling_matches_the_legacy_result(source_fps: int) -> None:
+    """The shared grid and nearest lookup select the accepted reference frames."""
+    source_seconds = np.arange(source_fps, dtype=np.float32) / source_fps
+    timestamps_ns = np.rint(source_seconds * 1_000_000_000).astype(np.int64)
+    expected, _, _ = sample_closest(source_seconds, 2.0, endpoint=True, dedup=False)
+    result = _collect(_plugin(), timestamps_ns, 1_000_000_000)
+    assert np.repeat(result.values, result.weights) == pytest.approx(expected)
+
+
+def test_variable_timeline_sampling_matches_the_legacy_result() -> None:
+    """Nearest-frame selection stays unchanged when frame intervals vary."""
+    source_seconds = np.array([0.0, 0.04, 0.12, 0.24, 0.52, 0.76, 1.0], dtype=np.float32)
+    timestamps_ns = np.rint(source_seconds * 1_000_000_000).astype(np.int64)
+    expected, _, _ = sample_closest(source_seconds, 4.0, endpoint=True, dedup=False)
+    result = _collect(_plugin(sample_fps=4.0), timestamps_ns, 1_120_000_000)
+    assert np.repeat(result.values, result.weights) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("timestamps_ns", "duration_ns", "sample_fps", "expected_values", "expected_weights"),
+    [
+        (np.array([0], dtype=np.int64), 0, 1.0, (0.0,), (1,)),
+        (np.array([0, 490_000_000], dtype=np.int64), 980_000_000, 1.0, (0.0,), (1,)),
+        (np.array([0, 510_000_000], dtype=np.int64), 1_020_000_000, 1.0, (0.0, 1.0), (1, 1)),
+        (np.array([0, 1_000_000_000], dtype=np.int64), 2_000_000_000, 2.0, (0.0, 1.0), (2, 2)),
+    ],
+    ids=["single-frame", "short-tail", "long-tail", "supersampling-repeat"],
+)
+def test_sampling_endpoint_and_repeat_semantics(
+    timestamps_ns: npt.NDArray[np.int64],
+    duration_ns: int,
+    sample_fps: float,
+    expected_values: tuple[float, ...],
+    expected_weights: tuple[int, ...],
+) -> None:
+    """Cover the probed duration and collapse repeated nearest frames into weights."""
+    result = _collect(_plugin(sample_fps=sample_fps), timestamps_ns, duration_ns)
+    assert result.values == expected_values
+    assert result.weights == expected_weights
+
+
+@pytest.mark.parametrize(
+    ("timestamps_ns", "duration_ns", "min_samples", "expected_pts_ns"),
+    [
+        (np.array([0, 1], dtype=np.int64), 1, 1, (0, 1)),
+        (np.array([0, 1, 2], dtype=np.int64), 2, 2, (0, 1, 2)),
+    ],
+    ids=["two-frames", "three-frames"],
+)
+def test_last_frame_stays_in_the_grid_when_the_half_step_rounds_to_zero(
+    timestamps_ns: npt.NDArray[np.int64],
+    duration_ns: int,
+    min_samples: int,
+    expected_pts_ns: tuple[int, ...],
+) -> None:
+    """Keep the last frame selectable when a minimum-sample floor raises the effective rate to one gigahertz."""
+    result = _collect(_plugin(min_samples=min_samples), timestamps_ns, duration_ns)
+    assert result.pts_ns == expected_pts_ns
+    assert result.weights == (1,) * len(expected_pts_ns)
+
+
+def test_held_last_frame_is_weighted_over_probed_extent() -> None:
+    """A held last frame receives its nearest-frame share of the source duration."""
+    timestamps_ns = np.arange(13, dtype=np.int64) * 500_000_000
+    result = _collect(_plugin(sample_fps=2.0), timestamps_ns, 10_000_000_000)
+    assert result.pts_ns[-1] == 6_000_000_000
+    assert result.weights[-1] == 8
+    assert sum(result.weights) == 20
+
+
+def test_held_tail_weight_matches_grid_when_boundary_marker_rounds_inward() -> None:
+    """Count a grid point whose rounded boundary marker remains inside the source."""
+    timestamps_ns = np.rint(np.arange(437) * 1_000_000_000 / 24).astype(np.int64)
+    duration_ns = 23_480_919_815
+    collector = FilterFrameCollector([_plugin(sample_fps=3.0)], _index(timestamps_ns), duration_ns)
+    _, _, full_grid_ns = make_ts_grid(0, sample_rate_hz=3.0, exclusive_end_ns=duration_ns)
+    assert int(collector._samples[0].weights.sum()) == len(full_grid_ns)
+
+
+def test_discard_flagged_packet_is_not_a_sampling_target() -> None:
+    """Only display packets from the sensor index can be selected."""
+    index = _index(np.array([0, 500_000_000, 1_000_000_000], dtype=np.int64), discard=[False, True, False])
+    collector = FilterFrameCollector([_plugin()], index, 1_000_000_000)
+    assert not collector.wants(1)
+
+
+def test_missing_sampled_frame_is_an_invalid_media_error() -> None:
+    """A decoder/index mismatch names the missing stream timestamp."""
+    collector = FilterFrameCollector(
+        [_plugin(sample_fps=1.0)],
+        _index(np.array([0, 1_000_000_000], dtype=np.int64)),
+        1_000_000_000,
+    )
+    collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+    with pytest.raises(InvalidMediaError, match=r"Missing pts_stream: \[1\]"):
+        collector.finish()
+
+
+def test_b_frame_index_targets_match_real_pyav_decode() -> None:
+    """The sensor index and PyAV decoder agree on sampled raw stream PTS."""
+    path = Path("tests/cosmos_curator/pipelines/video/data/test_clip_10s_bframes.mp4")
+    with path.open("rb") as stream:
+        index, _ = make_index_and_metadata(stream)
+    collector = FilterFrameCollector([_plugin(sample_fps=2.0)], index, probe_video_path(path).duration_ns)
+    with av.open(str(path)) as container:
+        for frame in container.decode(container.streams.video[0]):
+            if frame.pts is not None and collector.wants(frame.pts):
+                collector.offer(frame.pts, frame.to_ndarray(format="rgb24"))
+    collector.finish()
+
+
+def test_min_samples_yields_at_least_requested_distinct_frames() -> None:
+    """A source without a held tail supplies the requested number of distinct frames."""
+    plugin = _plugin(sample_fps=2.0, min_samples=20)
+    timestamps_ns = np.rint(np.arange(30, dtype=np.float64) * 1_000_000_000 / 30).astype(np.int64)
+    result = _collect(plugin, timestamps_ns, 1_000_000_000)
+    assert len(result.values) >= 20
+
+
+def test_held_tail_min_samples_stays_distinct_and_bounded() -> None:
+    """A held tail raises weights without exceeding the distinct-frame bound."""
+    plugin = _plugin(sample_fps=2.0, min_samples=20)
+    timestamps_ns = np.rint(np.arange(30, dtype=np.float64) * 1_000_000_000 / 30).astype(np.int64)
+    duration_ns = 2_967_000_000
+    result = _collect(plugin, timestamps_ns, duration_ns)
+    bound = plugin.config.distinct_frame_ceiling(duration_ns)
+    assert len(result.values) == bound == 21
+    assert len(result.pts_ns) == len(result.values) == len(result.weights)
+    assert result.weights[-1] == 40
+    assert sum(result.weights) == 60
+
+
+@pytest.mark.parametrize(
+    ("timestamps_ns", "duration_ns", "sample_fps", "min_samples", "expect_tight"),
+    [
+        (np.array([0], dtype=np.int64), 1_000_000_000, 2.0, None, False),
+        (
+            np.rint(np.arange(30, dtype=np.float64) * 1_000_000_000 / 30).astype(np.int64),
+            1_000_000_000,
+            2.0,
+            None,
+            False,
+        ),
+        (np.array([0, 500_000_000, 1_000_000_000], dtype=np.int64), 1_000_000_000, 2.0, None, True),
+        (
+            np.rint(np.arange(30, dtype=np.float64) * 1_000_000_000 / 30).astype(np.int64),
+            2_967_000_000,
+            2.0,
+            20,
+            True,
+        ),
+        (
+            np.array([0, 40_000_000, 120_000_000, 240_000_000, 520_000_000, 760_000_000, 1_000_000_000]),
+            1_120_000_000,
+            4.0,
+            None,
+            False,
+        ),
+        (
+            np.rint(np.arange(30, dtype=np.float64) * 1_000_000_000 / 30).astype(np.int64),
+            1_000_000_000,
+            2.0,
+            20,
+            False,
+        ),
+        (np.array([0, 500_000_000], dtype=np.int64), 999_999_999, 2.0, None, False),
+        (np.array([0, 500_000_000], dtype=np.int64), 1_000_000_000, 2.0, None, False),
+        (np.array([0, 500_000_000], dtype=np.int64), 1_000_000_001, 2.0, None, False),
+    ],
+    ids=[
+        "single-frame",
+        "uniform-cadence",
+        "last-frame-at-duration",
+        "held-tail",
+        "variable-frame-rate",
+        "minimum-samples-binding",
+        "n-over-fps-minus-one-nanosecond",
+        "n-over-fps",
+        "n-over-fps-plus-one-nanosecond",
+    ],
+)
+def test_planned_distinct_frames_do_not_exceed_shared_ceiling(
+    timestamps_ns: npt.NDArray[np.int64],
+    duration_ns: int,
+    sample_fps: float,
+    min_samples: int | None,
+    *,
+    expect_tight: bool,
+) -> None:
+    """Bound collector planning across the shared ceiling's documented input domain."""
+    plugin = _plugin(sample_fps=sample_fps, min_samples=min_samples)
+    result = _collect(plugin, timestamps_ns, duration_ns)
+    ceiling = plugin.config.distinct_frame_ceiling(duration_ns)
+    assert len(result.pts_ns) <= ceiling
+    if expect_tight:
+        assert len(result.pts_ns) == ceiling
+
+
+@pytest.mark.parametrize(
+    ("timestamps_ns", "duration_ns", "min_samples"),
+    [
+        (np.array([0, 1], dtype=np.int64), 10_000_000_000, 4),
+        (np.array([0, 1, 2], dtype=np.int64), 10_000_000_000, 4),
+        (np.array([0], dtype=np.int64), 1_000, 2_000),
+    ],
+    ids=["two-frames-one-nanosecond-apart", "three-frames-one-nanosecond-apart", "single-frame"],
+)
+def test_minimum_samples_floor_that_needs_subnanosecond_steps_is_unsupported(
+    timestamps_ns: npt.NDArray[np.int64],
+    duration_ns: int,
+    min_samples: int,
+) -> None:
+    """Classify a min_samples floor whose grid cannot resolve distinct nanoseconds as unsupported media."""
+    with pytest.raises(
+        UnsupportedMediaError,
+        match="Filter sampling grid cannot be represented as distinct signed int64 nanosecond timestamps",
+    ):
+        FilterFrameCollector([_plugin(min_samples=min_samples)], _index(timestamps_ns), duration_ns)
+
+
+def test_display_timestamp_near_int64_limit_is_unsupported() -> None:
+    """Classify a sampling grid outside signed int64 nanoseconds as unsupported media."""
+    timestamp_ns = np.iinfo(np.int64).max - 10
+    with pytest.raises(
+        UnsupportedMediaError,
+        match="Filter sampling grid cannot be represented as distinct signed int64 nanosecond timestamps",
+    ):
+        FilterFrameCollector(
+            [_plugin()],
+            _index(np.array([timestamp_ns], dtype=np.int64)),
+            1_000_000_000,
+        )
+
+
+@pytest.mark.parametrize(
+    ("timestamps_ns", "duration_ns", "min_samples", "expected_pts_ns", "expected_weights"),
+    [
+        (np.array([0, 1], dtype=np.int64), 10_000_000_000, None, (0, 1), (1, 19)),
+        (np.array([0, 2], dtype=np.int64), 10_000_000_000, 4, (0, 2), (2, 9_999_999_998)),
+        (np.array([0, 30, 60], dtype=np.int64), 10_000_000_000, 64, (0, 30, 60), (12, 21, 7_111_111_078)),
+        (np.array([0], dtype=np.int64), 1_000, 1_500, (0,), (1_500,)),
+        (
+            np.rint(np.arange(30, dtype=np.float64) * 1_000_000_000 / 30).astype(np.int64),
+            1_000_000_000,
+            4,
+            (0, 233_333_333, 500_000_000, 733_333_333, 966_666_667),
+            (1, 1, 1, 1, 1),
+        ),
+    ],
+    ids=["base-rate", "two-nanosecond-span", "thirty-nanosecond-spacing", "resolvable-floor", "thirty-fps"],
+)
+def test_resolvable_sampling_cases_keep_their_selected_frames_and_weights(
+    timestamps_ns: npt.NDArray[np.int64],
+    duration_ns: int,
+    min_samples: int | None,
+    expected_pts_ns: tuple[int, ...],
+    expected_weights: tuple[int, ...],
+) -> None:
+    """Pin accepted sampling outputs around the subnanosecond refusal boundary."""
+    result = _collect(_plugin(min_samples=min_samples), timestamps_ns, duration_ns)
+    assert (result.pts_ns, result.weights) == (expected_pts_ns, expected_weights)
+
+
+def test_collector_refuses_an_empty_display_timeline() -> None:
+    """Refuse an all-discard index with the shared invalid-media message."""
+    index = _index(np.array([0], dtype=np.int64), discard=[True])
+    with pytest.raises(InvalidMediaError, match="Source has no displayable frames in its packet index"):
+        FilterFrameCollector([_plugin()], index, 1_000)
+
+
+def test_collector_refuses_a_display_span_past_the_probed_duration() -> None:
+    """Refuse an out-of-domain timeline before planning any filter samples."""
+    with pytest.raises(InvalidMediaError, match="Source frames span 2 ns, past the probed duration of 1 ns"):
+        FilterFrameCollector([_plugin()], _index(np.array([0, 2], dtype=np.int64)), 1)
+
+
+def test_held_tail_min_samples_avoids_materializing_probed_duration_grid() -> None:
+    """A raised rate over a two-frame held tail keeps full-duration weights without a huge grid."""
+    plugin = _plugin(sample_fps=0.2, min_samples=4)
+    timestamps_ns = np.array([0, 1_000], dtype=np.int64)
+    result = _collect(plugin, timestamps_ns, 60_000_000_000)
+    assert result.pts_ns == (0, 1_000)
+    assert result.weights == (2, 119_999_998)
+    assert sum(result.weights) == 120_000_000
+
+
+def test_held_tail_grid_weights_stay_int64_past_int32_max() -> None:
+    """Tail counts above int32 max stay exact in int64 sample weights."""
+    plugin = _plugin(sample_fps=0.2, min_samples=4)
+    timestamps_ns = np.array([0, 1_000], dtype=np.int64)
+    duration_ns = 1_200 * 1_000_000_000
+    collector = FilterFrameCollector([plugin], _index(timestamps_ns), duration_ns)
+    sample = collector._samples[0]
+    assert sample.weights.dtype == np.int64
+    assert tuple(int(value) for value in sample.weights) == (2, 2_399_999_998)
+    result = _collect(plugin, timestamps_ns, duration_ns)
+    assert result.weights == (2, 2_399_999_998)
+
+
+def test_min_samples_uses_every_frame_when_source_has_fewer_frames() -> None:
+    """A timeline shorter than the minimum contributes every distinct frame."""
+    timestamps_ns = np.rint(np.arange(10, dtype=np.float64) * 1_000_000_000 / 30).astype(np.int64)
+    result = _collect(_plugin(sample_fps=2.0, min_samples=20), timestamps_ns, 333_333_333)
+    assert result.values == tuple(float(value) for value in range(10))
+    assert len(result.pts_ns) == len(result.values) == len(result.weights) == 10
+
+
+def test_zero_sampling_span_keeps_base_rate() -> None:
+    """A zero probed span uses the configured base rate without division."""
+    timestamps_ns = np.array([0], dtype=np.int64)
+    result = _collect(_plugin(sample_fps=2.0, min_samples=20), timestamps_ns, 0)
+    assert np.repeat(result.values, result.weights) == pytest.approx((0.0,))
+
+
+def test_cpu_evaluation_stops_after_rejection() -> None:
+    """Later CPU filters do not run after an all-pass rule has failed."""
+    first = _plugin(name="first", passed=False)
+    second = _plugin(name="second", passed=True)
+    block = FilterBlockConfig(filters=(first.config, second.config))
+    collector = FilterFrameCollector([first, second], _index(np.array([0], dtype=np.int64)), 0)
+    collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+    assert [result.name for result in collector.cpu_results(block)] == ["first"]
+    assert second.evaluations == 0
+
+
+def test_evaluate_all_runs_every_cpu_filter() -> None:
+    """Diagnostic mode evaluates later CPU filters after a rejection."""
+    first = _plugin(name="first", passed=False)
+    second = _plugin(name="second", passed=True)
+    block = FilterBlockConfig(evaluate_all=True, filters=(first.config, second.config))
+    collector = FilterFrameCollector([first, second], _index(np.array([0], dtype=np.int64)), 0)
+    collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+    assert [result.name for result in collector.cpu_results(block)] == ["first", "second"]
+
+
+@pytest.fixture
+def gpu_plugin() -> Mock:
+    """Return a GPU plugin that selects both frames of a two-frame source."""
+    return stub_gpu_filter(FakeGpuFilterConfig(kind="blockiness", name="gpu", sample_fps=2.0, max_score=0.5))
+
+
+@pytest.fixture
+def gpu_collector(gpu_plugin: Mock) -> FilterFrameCollector:
+    """Plan two distinct samples, half a second apart."""
+    return FilterFrameCollector([gpu_plugin], _index(np.array([0, 500_000_000], dtype=np.int64)), 1_000_000_000)
+
+
+def test_gpu_prepared_frames_must_be_uint8(gpu_collector: FilterFrameCollector, gpu_plugin: Mock) -> None:
+    """Refuse conversion of a plugin's prepared values to transport bytes."""
+    gpu_plugin.prepare.side_effect = lambda frame: frame.astype(np.float32)
+
+    with pytest.raises(ValueError, match=r"prepared frame must be uint8, got float32"):
+        gpu_collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+
+
+def test_gpu_prepared_frame_shape_cannot_change_mid_source(gpu_collector: FilterFrameCollector) -> None:
+    """Report changing frame dimensions as invalid source media."""
+    gpu_collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+
+    with pytest.raises(InvalidMediaError, match=r"prepared frame shape \(3, 2, 3\) differs from earlier frames"):
+        gpu_collector.offer(1, np.zeros((3, 2, 3), dtype=np.uint8))
+
+
+def test_gpu_buffer_is_preallocated_once_for_the_distinct_frames(
+    gpu_collector: FilterFrameCollector, gpu_plugin: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reserve the whole prepared buffer on the first sample and reuse it for the second."""
+    block = FilterBlockConfig(filters=(gpu_plugin.config,))
+    allocate = Mock(wraps=np.empty)
+    first = np.full((2, 3, 3), 11, dtype=np.uint8)
+    second = np.full_like(first, 29)
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "empty", allocate)
+        gpu_collector.offer(0, first)
+        allocate.assert_called_once_with((2, 2, 3, 3), dtype=np.uint8)
+        gpu_collector.offer(1, second)
+
+    allocate.assert_called_once_with((2, 2, 3, 3), dtype=np.uint8)
+    payload = gpu_collector.gpu_frames([], block)[gpu_plugin.config.name]
+    np.testing.assert_array_equal(payload.frames, np.stack([first, second]))
+
+
+def test_gpu_frames_omits_plugins_after_a_deciding_cpu_result(gpu_plugin: Mock) -> None:
+    """Keep prepared frames only when the CPU prefix has not settled the verdict."""
+    cpu = _plugin(name="cpu", passed=False)
+    block = FilterBlockConfig(filters=(cpu.config, gpu_plugin.config))
+    collector = FilterFrameCollector([cpu, gpu_plugin], _index(np.array([0], dtype=np.int64)), 0)
+    collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+    collector.finish()
+
+    assert gpu_plugin.config.name in collector.gpu_frames([], block)
+    assert collector.gpu_frames(collector.cpu_results(block), block) == {}

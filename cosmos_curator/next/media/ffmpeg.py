@@ -61,7 +61,7 @@ class TranscodeSettings(Protocol):
 
 @dataclass(frozen=True)
 class VideoMetadata:
-    """Media fields needed by the v1 source and clip outcome contract."""
+    """Media fields needed by the source and clip outcome contracts."""
 
     duration_ns: int
     width: int
@@ -322,17 +322,25 @@ def _metadata_from_ffprobe(payload: dict[str, Any]) -> VideoMetadata:
     format_duration = format_payload.get("duration") if isinstance(format_payload, dict) else None
     raw_frame_count = video_stream.get("nb_frames")
     try:
+        duration_ns = _first_valid_duration_ns(video_stream.get("duration"), format_duration)
+        frame_rate = _first_valid_frame_rate(video_stream.get("avg_frame_rate"), video_stream.get("r_frame_rate"))
+        # Left unknown rather than estimated from duration and frame rate:
+        # the published column is nullable precisely so a container that
+        # does not carry a frame count says so instead of guessing. A
+        # fragmented MP4 whose moov lists only its first fragment declares
+        # that fragment's sample count, which falls short of the stream's
+        # duration; a count more than one frame below duration * frame_rate
+        # is treated as unknown so partial header counts cannot stand in
+        # for the full stream.
+        frame_count = int(raw_frame_count) if isinstance(raw_frame_count, str) and raw_frame_count.isdigit() else None
+        if frame_count is not None and frame_count + 1 < Fraction(duration_ns, 1_000_000_000) * frame_rate:
+            frame_count = None
         return VideoMetadata(
-            duration_ns=_first_valid_duration_ns(video_stream.get("duration"), format_duration),
+            duration_ns=duration_ns,
             width=int(video_stream["width"]),
             height=int(video_stream["height"]),
-            frame_rate=_first_valid_frame_rate(video_stream.get("avg_frame_rate"), video_stream.get("r_frame_rate")),
-            # Left unknown rather than estimated from duration and frame rate:
-            # the published column is nullable precisely so a container that
-            # does not carry a frame count says so instead of guessing.
-            frame_count=int(raw_frame_count)
-            if isinstance(raw_frame_count, str) and raw_frame_count.isdigit()
-            else None,
+            frame_rate=float(frame_rate),
+            frame_count=frame_count,
             video_codec=str(video_stream["codec_name"]),
         )
     except (KeyError, TypeError, ValueError) as exc:
@@ -354,7 +362,7 @@ def _first_valid_duration_ns(*values: Any) -> int:  # noqa: ANN401
     raise UnsupportedMediaError(msg)
 
 
-def _first_valid_frame_rate(*values: Any) -> float:  # noqa: ANN401
+def _first_valid_frame_rate(*values: Any) -> Fraction:  # noqa: ANN401
     for value in values:
         if not isinstance(value, str):
             continue
@@ -363,6 +371,6 @@ def _first_valid_frame_rate(*values: Any) -> float:  # noqa: ANN401
         except (ValueError, ZeroDivisionError):
             continue
         if rate > 0:
-            return float(rate)
+            return rate
     msg = "FFprobe did not report a valid positive frame rate"
     raise UnsupportedMediaError(msg)

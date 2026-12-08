@@ -30,11 +30,13 @@ its terminal-error policy, and span expansion.
 
 Inputs are explicit MP4 sources (`input.uris`) or a recursive root (`input.root_uri`). Explicit sources can mix S3
 URIs, local paths, and `file://` URIs. A root is an S3 prefix or a local directory, also accepting `file://`.
-`discovery.discover_items(config)` normalizes, sorts, and deduplicates selected URIs, preserves literal S3 keys,
-and returns identified work items in `INPUT_SCHEMA`. Production and the conformance suite use this same entry point.
-Each work item also carries `listed_size_bytes`, the size from the S3 listing or a local `stat`, which only orders
-TransNetV2 processing. Explicit S3 URIs have none, because finding one would cost a request per object.
-The invocation opens the target table and reconciles saved work
+Only MP4 sources are supported, recognized by a `.mp4` key suffix in any letter case; the container itself is not
+checked. An explicit URI with another suffix fails config validation, while root discovery skips such objects, so
+they get no outcome row. `discovery.discover_items(config)` normalizes, sorts, and deduplicates selected URIs,
+preserves literal S3 keys, and returns identified work items in `INPUT_SCHEMA`. Production and the conformance suite
+use this same entry point. Each work item also carries `listed_size_bytes`, the size from the S3 listing or a local
+`stat`, which only orders TransNetV2 processing. Explicit S3 URIs have none, because finding one would cost a request
+per object. The invocation opens the target table and reconciles saved work
 before discovery. An unfinished selection resumes without listing. For new work, listing failures propagate before
 selection or Ray starts; an empty target table may already have been created. A successful empty listing selects no
 work and starts no Ray.
@@ -59,8 +61,12 @@ Explicit URIs and root discovery are interchangeable when they select identical 
 | `span_id` | Hash of source ID, first video stream (`stream_index: 0`), start, and end. |
 | Cutting contract | Method, result settings, stream selection, behavior version, and (for TransNetV2) pinned model identity; the append result contract, which binds the span table. |
 
-Span identity is independent of cutting settings. Intervals are half-open `[start_ns, end_ns)` on a zero-relative video
-timeline. The source endpoint is FFprobe's stream duration, falling back to container duration.
+Span identity is independent of cutting settings. Intervals are half-open `[start_ns, end_ns)` on a video timeline
+whose zero is the first decoded frame. Fixed-stride uses FFprobe's stream duration, falling back to container duration, when `source_frame_count` is present; when the probe leaves `source_frame_count` null (no declared count, or a count more than one frame below `duration * frame_rate`, such as a hybrid MP4 whose `moov` counts only its first fragment), it runs a `FULL_DEMUX` packet scan and caps the extent at the final frame's end, and a final frame that
+starts at or after the probed duration is a terminal `source-decode` error. That indexed fixed-stride path calls
+`next.media.spans.validate_display_extent` before planning: an empty display timeline or a first-to-last display span
+greater than the probed duration is also a terminal `source-decode` error, while equality passes.
+TransNetV2 ends its final scene at the same final-frame extent, capped by the probed duration.
 [`next.media.spans`](../../../cosmos_curator/next/media/spans.py) defines rounding and fixed-stride tail rules.
 
 Lance stores flat span rows and durable source outcomes. Every row carries source references and media metadata.
@@ -76,6 +82,92 @@ One logical cutter owns source selection for each output. Transcode and other pr
 may run concurrently. Cut only appends fragments; existing rows, fragment boundaries, and span columns are immutable.
 Compaction, deletion, and overwrites are outside this contract. Execution tuning is excluded from identity and recovery
 compatibility.
+
+### Source gates, source filters and rejected sources
+
+Each selected source ends in exactly one persisted outcome:
+
+- **Spans:** `span_id` is set; `rejection_reason` and `error_stage` are null.
+- **Empty:** `span_id`, `rejection_reason`, and `error_stage` are null.
+- **Rejected:** `span_id` is null, `rejection_reason` is set, and probed media fields are retained.
+- **Error:** `span_id` is null and `error_stage` is set.
+
+TransNetV2 uses the indexed video bit-rate estimate only to evaluate `min_bit_rate_bps`; it does not carry the rate
+into decoded rows, checkpoints, or Lance output. See
+[Gate semantics and reason names](curator-next-filters.md#gate-semantics-and-reason-names). Fixed-stride uses its
+optional index only to bound the source extent.
+
+`filter_results` is a list of filter outcomes. A null list or a missing filter entry means "not evaluated" rather than
+evidence of rejection:
+
+- **Null list:** no filters were configured; an earlier source gate rejected the source before filtering; or a
+  source-read, probe, or decode error occurred before filtering could run (`error_stage IS NOT NULL`). A
+  source-decode error recorded after the filters accepted the source keeps their evaluated results.
+- **Missing filter entry:** an earlier deciding filter rejected the source (when `evaluate_all: false`); or an early
+  accepting decision satisfied the decision rule (for example, under `any_pass` or `at_least` when `evaluate_all: false`),
+  leaving subsequent deciding filters unevaluated without rejecting the source.
+
+Each filter entry stores its configured `name` and `kind`, nullable decision in `passed`, and source-level `score`.
+Blockiness computes that score as the weighted mean of transient per-frame measurements, so each sampled frame keeps
+its nearest-frame share of the probed duration without adding frame-level arrays to the canonical table.
+
+Use these query boundaries:
+
+- spans: `span_id IS NOT NULL`;
+- all rejections: `rejection_reason IS NOT NULL`;
+- filter rejections: `rejection_reason LIKE 'filter:%'`;
+- errors: `error_stage IS NOT NULL`;
+- one filter's source outcome: unnest `filter_results` and select the entry by `name`.
+
+`filter_results` describes the whole source: every span row for one source carries the same value, while a source
+without spans has one outcome row. Per-source statistics, audits, and re-thresholding must therefore select one row
+per `source_id` before unnesting.
+
+Representative rows are:
+
+```json
+{"source_id": "9f..", "span_id": "41..", "start_ns": 0, "end_ns": 4000000000, "rejection_reason": null, "filter_results": [{"name": "blockiness", "kind": "blockiness", "passed": true, "score": 0.118}], "error_stage": null}
+{"source_id": "e7..", "span_id": null, "source_duration_ns": 2100000000, "rejection_reason": "min_duration", "filter_results": null, "error_stage": null}
+{"source_id": "5a..", "span_id": null, "source_duration_ns": 61000000000, "rejection_reason": "filter:blockiness", "filter_results": [{"name": "blockiness", "kind": "blockiness", "passed": false, "score": 0.31}], "error_stage": null}
+{"source_id": "0b..", "span_id": null, "source_duration_ns": null, "rejection_reason": null, "filter_results": null, "error_stage": "source-read", "error_message": "S3 source unavailable: NoSuchKey"}
+```
+
+The example uses the built-in `blockiness` plugin, which evaluates in the CPU decode task.
+
+For an explicit source list, the operator generates a JSON config whose `input.uris` contains the list. When the input
+is Parquet, read its legacy `clip_url` column. Normalize every URI with
+`cosmos_curator.next.utils.uris.normalize_s3_uri` and refuse duplicates while generating the config, so its source
+count remains equal to the list's row count. Video-cut itself deduplicates `input.uris`, so generation is the only
+place a duplicate can be reported. No new generator script or input-validation behavior belongs to video-cut.
+Adding a later list appends only new source identities; removing a source from a list does not remove published rows.
+
+Source gates are configured under `source_gates` and require `split.method: transnetv2` with `split.decoder: pyav`;
+validation refuses them with fixed-stride cutting or NVDEC, which have no PyAV decode task to run them. Each PyAV task
+checks duration, frame rate, and resolution after the probe. For a passing source, it builds one packet index when a
+bit-rate gate or source filter needs it, then checks any configured bit-rate bound before filters and decoding.
+A rejected source is never decoded: it reaches the inference actor without
+frames and publishes one rejected outcome row that keeps its probed media fields and names the first failing gate.
+The gates are part of the cutting contract, so adding, changing, or removing a gate requires a new output location.
+With neither `source_gates` nor `source_filters`, the cutting contract is the split's alone; each configured block
+extends it only with that block's shared contract.
+[Curator Next: Filters](curator-next-filters.md) defines the gate semantics, their configuration, and the reason
+names.
+
+Frame filters are configured under `source_filters` and have the same PyAV TransNetV2 requirement. Video-cut reuses
+the sensor library's presentation index after a source passes its source gates, then offers selected
+native-resolution frames to the shared collector inside its existing decode loop before resizing those frames for
+TransNetV2. The `blockiness` plugin keeps only a score and dimensions per selected frame, so it adds no transient frame
+column. A configured GPU plugin instead carries its prepared frames through one transient Arrow column to its actor
+stage. Neither path decodes the source twice. After the bit-rate gate passes, collector construction validates the
+display extent before planning any filter samples.
+
+Filters run in configuration order under `all_pass`, `any_pass`, or `at_least`. A deciding failure can reject early;
+`evaluate_all: true` records every result instead. A filter without its threshold is score-only: it records a null
+`passed` value and cannot reject. Each configured filter and decision setting belongs to the cutting contract, so
+adding, removing, renaming, reordering, or retuning filters requires a new output location. A filter rejection travels
+through the existing inference actor without frames and publishes one rejected outcome with its `filter_results`.
+[Curator Next: Filters](curator-next-filters.md) defines sampling, decision, result, blockiness, and GPU-stage
+semantics.
 
 ## Execution and recovery
 
@@ -98,12 +190,19 @@ owns its execution graph and uses the shared media reader in
 [`media_reader.py`](../../../cosmos_curator/next/utils/media_reader.py):
 
 ```text
-fixed-stride: one task per source: local probe or S3 probe with download/probe fallback -> plan
-transnetv2:   download -> probe + decode (CPU, or NVDEC on the GPU actor) -> inference + plan
+fixed-stride: one task per source: probe -> FULL_DEMUX packet index only if source_frame_count is null -> plan
+transnetv2:   download -> probe -> [FULL_DEMUX packet index (PyAV, only with a bit-rate gate or source filters)]
+                       -> decode (CPU, or NVDEC on the GPU actor) -> inference + plan
 ```
 
-Fixed-stride needs only metadata and probes local inputs in place. S3 inputs normally finish through remote probing.
-An inconclusive remote probe streams the source to a temporary file and probes it there within the same task.
+TransNetV2 runs the full packet index after probe-metadata gates only when a bit-rate gate or source filter reads it.
+NVDEC accepts neither, so it never indexes. Without the index, the decoder alone decides whether a source is usable:
+a source this index would refuse can yield spans if the decoder can read it. With a bit-rate gate or source filters,
+the same index refusal is a terminal `source-decode` error.
+Indexing the staged local file adds no remote read or pixel decode.
+
+Fixed-stride probes local inputs in place, while S3 inputs normally finish through remote probing. An inconclusive
+remote probe, or a null `source_frame_count` that needs a packet scan, streams the source to a temporary file in the same task.
 Source bytes never enter Ray, and the task's
 CPU reservation bounds concurrency, including rare fallback downloads. It needs no `curator_io` resources or actor
 pool. If many sources require fallback, increase `execution.fixed_stride.probe_cpus` to reduce concurrent disk and
@@ -125,9 +224,16 @@ final fragment. Every committed fragment is ready for transcode; there is no who
 table can coexist with an active cut run. Append preserves enrichment columns, and newly appended narrow span rows read
 those nullable columns as null.
 
-This implementation assumes freshly created datasets and recovery workspaces. Tables from earlier video-cut formats
-lack the shared contract binding or the current span schema and are rejected at open with a request to use a new output
-location; they have no migration path.
+To append or resume cutting, use an output with the current producer binding and leading span fields. A table from an
+earlier format with a missing binding, missing required fields, or the former bit-rate column within that prefix is
+rejected at open; cut into a new output location. The checkpoint workspace also includes the input, staged result,
+and output schemas in its identity, so a new cut cannot resume an earlier schema's staged plans.
+
+Transcode requires the current span fields by name; caption and embedding require `CLIP_SCHEMA`, and `video-decide`
+requires that schema plus the caption fields. An extra bit-rate column alone does not prevent these recipes from using
+an earlier table if the required fields and other input checks pass. Input validation does not backfill missing fields.
+Publishing a new cut table leaves the original table unchanged and does not carry over enrichments, so rerun the
+downstream recipes the new table needs.
 
 The fixed-stride method has completed a managed Ray run on Slurm. Failure recovery is tested locally with synthetic
 probe metadata, through the shared append conformance suite and the fresh-cluster scenario, which runs for both methods.
@@ -139,7 +245,9 @@ and GPU inference stages:
 
 ```text
 checkpoint-filtered source blocks -> download actors (curator_io)
-  -> encoded bytes through Ray -> CPU tasks: probe, PyAV decode, resize
+  -> encoded bytes through Ray -> CPU tasks: cheap source gates, [packet index], [bit-rate gate],
+       one PyAV decode (CPU filters + GPU-filter preparation + TransNetV2 resize)
+  -> one GPU actor stage per configured GPU filter
   -> tiny RGB frames, timestamps, and media fields through Ray -> GPU actors: TransNetV2 inference
   -> one complete source plan -> checkpointed Arrow IPC -> shared Lance append
 ```
@@ -150,13 +258,31 @@ longer than 20,000 frames per thread decodes on more threads, up to eight, beyon
 on a helper thread so the decoder stays fed. Largest-first order starts these few sources early. Inference actors use
 1 CPU (`inference_cpus`), 0.25 GPU (`gpus`), and 2 GiB of host memory (`inference_memory_gib`). Their pool defaults to
 `inference_concurrency: auto`: queued selected-source work and available resources drive scaling, up to one actor per
-selected source. A positive integer sets a maximum inference actor count and can lower that ceiling. Each actor accepts
-a second source while it infers one, so the next source's frames arrive in the meantime. The different resource requests
-keep Ray from fusing decoding back into inference, so CPU decode concurrency can grow independently of the model pool.
+selected source. A positive integer can lower that ceiling. Each actor accepts a second source while it infers one,
+allowing Ray to prefetch the next source's frames; model calls remain serial within each actor. The different resource
+requests keep Ray from fusing decoding back into inference, so CPU decode concurrency can grow independently of the
+model pool.
 
 The plan sets `op_resource_reservation_ratio` to zero on its Ray Data context. Ray Data otherwise reserves an even
 slice of half the cluster for every operator, and the checkpoint writer's repartition and write steps, which never
 use more than a CPU, kept CPUs that decoding needed. Decoding then stayed near 60% of the cluster.
+
+Each GPU filter has a separate entry under `execution.source_filters` keyed by its configured filter name. Its actor
+defaults to 0.25 GPU, 1 CPU, 2 GiB of base host memory, `concurrency: auto`, and batches 8 prepared frames per model
+call. Auto caps each filter pool at one actor per selected source; an integer lowers that ceiling. These are execution
+settings and do not enter the cutting contract. Each actor admits a second source while evaluating one so Ray can
+prefetch that source's prepared payload; model calls remain serial within the actor. Video-cut adds the worst-case
+prepared-frame payload to the
+decode task's memory request; it does not repeat that charge in the GPU actor's base-memory reservation.
+`filter_payload_bytes` takes the maximum duration in integer nanoseconds; see
+[Stage topology](curator-next-filters.md#stage-topology) for the reservation formula. Ray's `memory=` request is a
+scheduling hint, not a hard cap.
+
+At the planner boundary, `frame_bytes` remains Arrow-backed until terminal-state and filter checks finish. Error and
+rejected rows therefore produce their source outcomes without materializing that column as Python bytes.
+
+For how the duration limit bounds prepared payloads, whose size grows with source duration, see
+[Stage topology](curator-next-filters.md#stage-topology).
 
 Set `split.decoder: nvdec` to opt into GPU preprocessing. Encoded bytes flow directly from download actors to GPU
 actors, where NVDEC decoding and inference share the same actor and GPU reservation. The actor's host memory
@@ -190,13 +316,25 @@ The host directory must contain `Sn4kehead/TransNetV2/transnetv2-pytorch-weights
 cutting. The registered model ID, revision, and precision are part of the cutting contract; host mount locations and
 resource/batch settings are not.
 
-With PyAV, each CPU decode task writes a temporary source file, probes it, and decodes the first video stream at its native cadence.
-Resizing reuses one single-threaded scaler per source. Decoded 48x27 RGB uint8 frames travel in Arrow binary buffers,
-alongside integer timestamps and probed media fields; encoded source bytes stop at the decode stage. These transient
-buffers are reconstructed as NumPy views by inference actors and are never part of the durable source-result schema.
+With PyAV, each CPU decode task writes a temporary source file, probes it, and indexes it as described above,
+demuxing every video packet once when indexing is needed. The task then
+decodes the first video stream at its native cadence. Selected native frames are prepared for filters before TransNetV2
+resizing; blockiness retains scalar measurements only, while each
+GPU plugin gets a separate transient `large_binary`-backed Arrow frame column. Resizing reuses one single-threaded
+scaler per source. A GPU filter reconstructs its prepared tensors as NumPy views over the transported child buffer,
+drops its own column, and nulls unnecessary later columns. Decoded 48x27 RGB uint8 frames then travel in Arrow binary
+buffers, alongside integer timestamps, probed media fields, and filter results; encoded source bytes stop at the
+decode stage. These transient buffers are never part of the durable source-result schema.
+
+GPU-filter model setup, plugin, and GPU failures propagate and do not become rejected or terminal media rows.
 Presentation timestamps are normalized to the first decoded frame,
 so variable-frame-rate input does not rely on average-FPS arithmetic. Missing/non-increasing timestamps or timestamps
-outside the probed duration produce terminal media errors. Sources must fit in worker memory and temporary storage;
+outside the probed duration produce terminal media errors. When filtering, collector construction refuses an empty
+display timeline or one whose indexed first-to-last span exceeds the probed duration before it plans samples or the
+decode begins. An indexed sampled PTS that the decoder does not produce is also a terminal `source-decode` media error.
+During packet indexing, only typed media refusals become terminal `source-decode` errors; any other indexing error
+stops the run. A filter grid whose rounded timestamps collide or leave the signed int64 nanosecond range becomes an
+`UnsupportedMediaError` at the same `source-decode` stage. Sources must fit in worker memory and temporary storage;
 the memory reservation is not a hard cap. Encoded bytes and decoded frames occupy Ray object-store memory at their
 respective stage boundaries, with Ray's normal backpressure bounding queued work. Source plans and checkpoints retain
 the same cutting contract; changing these execution settings does not invalidate existing progress.
@@ -210,8 +348,8 @@ predictions near the end of a source.
 Predictions strictly above `split.threshold` identify transition frames. Consecutive non-transition frames form scenes;
 transition runs are omitted, a source without transitions forms one scene, and an all-transition source has no spans.
 Long scenes are tiled into `max_duration_s` spans, and scenes/tails shorter than `min_duration_s` are dropped. The final
-scene includes the last frame and ends at the probed source duration. There is no extra boundary crop or frame-count
-minimum. These semantics are versioned independently of the legacy splitter.
+scene includes the last frame and ends at its decoded end, capped by the probed source duration. There is no extra
+boundary crop or frame-count minimum. These semantics are versioned independently of the legacy splitter.
 
 The checkpoint uses FP32 weights. In the GB200 runtime below, PyTorch enables TF32 for cuDNN convolutions and disables
 it for CUDA matrix multiplication. A small change in a predicted score near `split.threshold` can flip a frame's
@@ -237,9 +375,15 @@ first video stream, the source receives a terminal `source-decode` error. Rerun 
 
 A CPU Ray integration test exercises the separate decode and inference boundary with a deterministic CPU model and
 terminal missing/invalid-source outcomes; the shared fresh-cluster scenario covers source checkpoints across an
-interrupted run and Lance publication. The combined predecessor also completed a local GPU smoke run using the pinned
-model checkpoint. Both backends completed the managed Slurm runs below; qualification for changes in worker membership
-and worker loss remains outstanding.
+interrupted run and Lance publication. The shared GPU-filter stage remains available, but no built-in plugin currently
+reaches it. The TransNetV2 GPU test
+[`test_transnetv2_gpu.py`](../../../tests/cosmos_curator/next/recipes/video_cut/test_transnetv2_gpu.py) runs the
+planner's default PyAV path with the staged checkpoint on a synthetic source holding two 3 s scenes and requires a
+scene boundary within 0.2 s of the cut. Stage the checkpoint in the runtime container with
+`pixi run --as-is model-download --models transnetv2`. That test is
+env-marked, so default test runs deselect it; it runs in the `default` environment's `gpu-test` task, launched as in
+[Model and Stage Tests](../../developer-guide.md#model-and-stage-tests). Both backends completed the managed Slurm runs
+below; qualification for changes in worker membership and worker loss remains outstanding.
 
 The NVDEC prototype was compared locally with three 720p H.264 videos totaling 22,254 frames. Native timestamps and
 thresholded transition decisions matched PyAV for these samples, while antialiased GPU preprocessing was 2.4–3.7 times
@@ -305,13 +449,16 @@ attempts for transient download
 failures. `execution.source_max_bytes` defaults to 8 GiB to bound accepted full-source reads/downloads, including
 TransNetV2's local reads. This is an operational guard, not a benchmark-derived memory budget: tune it alongside IO
 concurrency and available worker memory/disk. Exceeding it fails the attempt without a terminal source row; raise it to resume.
-Fixed-stride's local probes and successful remote probes need no full download and are unaffected by that limit.
+Fixed-stride's local probes and successful remote probes need no full download and are unaffected by that limit unless
+the probe leaves `source_frame_count` null and requires a packet scan.
 Input storage is assumed immutable.
 
 - **Terminal errors:** missing/empty local files, local paths that are not regular files, missing or archived objects
   (`NoSuchKey`, `NoSuchObject`, `InvalidObjectState`, or a bare 404 whose bucket exists), unsupported media after a
   successful read, local FFprobe failures explicitly reporting
-  `AVERROR_INVALIDDATA`, and for TransNetV2, recognized invalid decoded media. These are checkpointed and skipped on
+  `AVERROR_INVALIDDATA`, typed packet-indexing media refusals (any other indexing error stops the run), and for
+  TransNetV2, recognized invalid decoded media. These are
+  checkpointed and skipped on
   later runs; retrying them requires a fresh output. A nonzero probe exit alone does not establish a terminal media
   problem.
 - **Retryable failures:** other storage failures, which describe the environment or a transient condition: missing
@@ -383,6 +530,16 @@ split:
   threshold: 0.4
   min_duration_s: 2.0
   max_duration_s: 60.0
+source_filters:
+  decision: all_pass
+  evaluate_all: false
+  filters:
+    - kind: blockiness
+      name: blockiness
+      sample_fps: 0.2
+      min_samples: 4
+      # Omit max_score to record scores without rejecting sources.
+      max_score: 0.3
 execution:
   transnetv2:
     cpus: 1
@@ -393,6 +550,10 @@ execution:
     inference_memory_gib: 2.0
     window_batch_size: 16
 ```
+
+A GPU filter requires an explicit
+[`source_gates.max_duration_s`](curator-next-filters.md#configuration); config validation refuses the configuration
+when that gate is unset, and sources longer than the configured maximum are published as `max_duration` rejections.
 
 Use a separate output location when changing methods or cutting settings. A Lance table is bound to one cutting
 contract, while more sources can be appended under that same contract. TransNetV2 requires the default runtime's CUDA,

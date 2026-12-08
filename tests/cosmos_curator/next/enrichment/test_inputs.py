@@ -219,6 +219,18 @@ def test_invalid_selections_are_rejected(
         )
 
 
+def test_missing_field_message_names_every_remedy(dataset: lance.LanceDataset, spec: contracts.EnrichmentSpec) -> None:
+    """A missing field's refusal names every remedy, since the check cannot tell their causes apart."""
+    required = pa.schema([*spec.input_fields, pa.field("new_field", pa.int64())])
+    with pytest.raises(ValueError, match="new_field") as excinfo:
+        inputs.validate_fields(dataset, required)
+    assert str(excinfo.value) == (
+        "Missing or incompatible Lance field: new_field. Check that this is the intended input table and that "
+        "every recipe that produces it has run; if another Cosmos Curator version wrote the table, re-create it "
+        "with this version in a new output location, then run this recipe against the new table."
+    )
+
+
 def test_mixed_pending_and_terminal_rows_are_rejected(
     dataset: lance.LanceDataset, spec: contracts.EnrichmentSpec
 ) -> None:

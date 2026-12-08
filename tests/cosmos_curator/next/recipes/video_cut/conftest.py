@@ -16,7 +16,7 @@ from cosmos_curator.next.media.ffmpeg import VideoMetadata
 from cosmos_curator.next.recipes.video_cut import pipeline
 from cosmos_curator.next.recipes.video_cut.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_cut.config import FixedStrideConfig, ResolvedVideoCutConfig
-from cosmos_curator.next.recipes.video_cut.contracts import error_result, make_source_id, media_fields
+from cosmos_curator.next.recipes.video_cut.contracts import error_result, make_source_id, media_fields, rejected_result
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
 from cosmos_curator.next.recipes.video_cut.fixed_stride import planned_source
 from tests.cosmos_curator.next.append.conformance import RecipeUnderTest
@@ -25,6 +25,7 @@ SOURCE_URIS = (
     "s3://test-bucket/long.mp4",
     "s3://test-bucket/long-2.mp4",
     "s3://test-bucket/short.mp4",
+    "s3://test-bucket/rejected.mp4",
     "s3://test-bucket/error.mp4",
 )
 
@@ -71,13 +72,15 @@ def plan_outcome(uri: str, config: ResolvedVideoCutConfig) -> dict[str, Any]:
     if uri.endswith("error.mp4"):
         source = {"source_id": make_source_id(uri), "source_uri": uri}
         return error_result(source, error_stage="source-read", error_message="synthetic missing source")
+    if uri.endswith("rejected.mp4"):
+        return rejected_result(probed_source(uri, 100), reason="min_duration")
     assert isinstance(config.split, FixedStrideConfig)
     return planned_source(probed_source(uri, 100 if uri.endswith("short.mp4") else 5_000_000_000), config.split)
 
 
 @pytest.fixture
 def results(config: ResolvedVideoCutConfig) -> pa.Table:
-    """Build canonical source outcomes: two with spans, an empty plan, and a missing source."""
+    """Build two spanned sources plus empty, rejected, and missing-source outcomes."""
     assert config.input.uris is not None
     return pa.Table.from_pylist(
         [plan_outcome(uri, config) for uri in config.input.uris], schema=resolve_bindings(config).spec.result_fields

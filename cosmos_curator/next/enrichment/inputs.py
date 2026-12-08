@@ -39,7 +39,14 @@ def validate_fields(dataset: lance.LanceDataset, schema: pa.Schema) -> None:
         if field.name not in dataset.schema.names or not field.equals(
             dataset.schema.field(field.name), check_metadata=True
         ):
-            msg = f"Missing or incompatible Lance field: {field.name}"
+            # The causes this check cannot tell apart need different remedies: a wrong table,
+            # a producing recipe that has not run, and a table another version wrote.
+            msg = (
+                f"Missing or incompatible Lance field: {field.name}. "
+                "Check that this is the intended input table and that every recipe that produces it has run; "
+                "if another Cosmos Curator version wrote the table, re-create it with this version "
+                "in a new output location, then run this recipe against the new table."
+            )
             raise ValueError(msg)
 
 

@@ -180,6 +180,7 @@ def test_processing_validates_results_before_ray_checkpoints_them(
     plan.map_batches.return_value = plan
     plan.repartition.return_value = plan
     with execution.checkpointed_processing(attempt) as processing:
+        assert processing.selected_items == items.num_rows
         processing.write(plan)
     ((validate,), options) = plan.map_batches.call_args
     # Default remote args after the strict repartition let Ray fuse validation into each group's write task.

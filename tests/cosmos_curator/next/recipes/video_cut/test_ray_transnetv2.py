@@ -9,6 +9,9 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 import attrs
+import av
+import lance
+import numpy as np
 import pyarrow as pa
 import pytest
 import ray
@@ -17,7 +20,10 @@ from ray.data.context import DataContext
 
 from cosmos_curator.next.append.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.append.execution import checkpointed_processing
+from cosmos_curator.next.filters.config import FilterBlockConfig
+from cosmos_curator.next.filters.gates import SourceGatesConfig
 from cosmos_curator.next.media import fetch
+from cosmos_curator.next.media.ffmpeg import probe_video_path
 from cosmos_curator.next.recipes.video_cut import pipeline, transnetv2
 from cosmos_curator.next.recipes.video_cut.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_cut.config import (
@@ -35,9 +41,16 @@ from tests.cosmos_curator.next.recipes.video_cut.conftest import RECIPE
 class _CPUPlanner(transnetv2.TransNetV2Planner):
     """Exercise the production inference callable with deterministic CPU predictions."""
 
-    def __init__(self, *, split: TransNetV2Config, execution: ExecutionConfig) -> None:
+    def __init__(
+        self,
+        *,
+        split: TransNetV2Config,
+        execution: ExecutionConfig,
+        block: FilterBlockConfig | None = None,
+    ) -> None:
         self._split = split
         self._execution = execution
+        self._block = block
         self._model = lambda inputs: torch.zeros((*inputs.shape[:2], 1))
 
     def __call__(self, batch: pa.Table) -> pa.Table:
@@ -69,8 +82,28 @@ def _scene_config(config: ResolvedVideoCutConfig, *, uris: list[str] | None = No
 def _without_gpus(config: ResolvedVideoCutConfig, **execution: object) -> ResolvedVideoCutConfig:
     """Drop the GPU reservation, which config validation rejects, so inference runs on CPU-only clusters."""
     transnetv2_execution = config.execution.transnetv2.model_copy(update={"gpus": 0})
-    updated = config.execution.model_copy(update={"transnetv2": transnetv2_execution, **execution})
+    filter_execution = {
+        name: settings.model_copy(update={"gpus": 0}) for name, settings in config.execution.source_filters.items()
+    }
+    updated = config.execution.model_copy(
+        update={"transnetv2": transnetv2_execution, "source_filters": filter_execution, **execution}
+    )
     return config.model_copy(update={"execution": updated})
+
+
+@pytest.fixture
+def short_video_path(tmp_path: Path) -> Path:
+    """Encode a two-frame video, shorter than the shared fixture source."""
+    path = tmp_path / "short-source.mp4"
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("mpeg4", rate=25)
+        stream.width, stream.height, stream.pix_fmt = 64, 48, "yuv420p"
+        for index in range(2):
+            frame = av.VideoFrame.from_ndarray(np.full((48, 64, 3), index * 30, dtype=np.uint8), format="rgb24")
+            frame.pts = index
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+    return path
 
 
 @pytest.mark.integration
@@ -106,12 +139,18 @@ def test_separate_decode_transport_and_terminal_errors(
 
     decode = transnetv2.decode_sources
 
-    def decode_on_cpu(batch: pa.Table, *, execution: ExecutionConfig) -> pa.Table:
+    def decode_on_cpu(
+        batch: pa.Table,
+        *,
+        execution: ExecutionConfig,
+        gates: SourceGatesConfig | None,
+        block: FilterBlockConfig | None,
+    ) -> pa.Table:
         resources = ray.get_runtime_context().get_assigned_resources()
         assert resources["CPU"] == 1
         assert resources.get("GPU", 0) == 0
         assert "curator_io" not in resources
-        return decode(batch, execution=execution)
+        return decode(batch, execution=execution, gates=gates, block=block)
 
     monkeypatch.setattr(fetch, "FetchMediaBytes", LocalDownloader)
     monkeypatch.setattr(transnetv2, "decode_sources", decode_on_cpu)
@@ -131,7 +170,11 @@ def test_separate_decode_transport_and_terminal_errors(
 
 
 def assert_transnetv2_resume(config_json: str, log_dir: str, phase: str) -> None:
-    """Run the shared fresh-cluster scenario through the download, decode, and inference stages."""
+    """Run the shared fresh-cluster scenario through the download, decode, and inference stages.
+
+    ``rejected.mp4`` is shorter than the long sources and fails the minimum-duration gate.
+    Every admitted source also records its score-only blockiness result.
+    """
     config = _without_gpus(ResolvedVideoCutConfig.model_validate_json(config_json))
     logs = Path(log_dir)
     steps = ("download", "decode", "infer")
@@ -147,9 +190,15 @@ def assert_transnetv2_resume(config_json: str, log_dir: str, phase: str) -> None
 
     decode = transnetv2.decode_sources
 
-    def recording_decode(batch: pa.Table, *, execution: ExecutionConfig) -> pa.Table:
+    def recording_decode(
+        batch: pa.Table,
+        *,
+        execution: ExecutionConfig,
+        gates: SourceGatesConfig | None,
+        block: FilterBlockConfig | None,
+    ) -> pa.Table:
         record("decode", batch["source_id"].to_pylist())
-        return decode(batch, execution=execution)
+        return decode(batch, execution=execution, gates=gates, block=block)
 
     class RecordingPlanner(_CPUPlanner):
         def __call__(self, batch: pa.Table) -> pa.Table:
@@ -175,24 +224,52 @@ def assert_transnetv2_resume(config_json: str, log_dir: str, phase: str) -> None
         checkpoint_first_item(recipe, config, process=pipeline.cut_sources, num_cpus=4)
         return
     summary = assert_fresh_cluster_resume(recipe, config, process=pipeline.cut_sources, work_logs=work_logs, num_cpus=4)
+    # Two spanned long sources, one gate-rejected outcome row, and one terminal error row.
     assert (summary["appended_rows"], summary["errors"]) == (4, 1)
+    rows = lance.dataset(resolve_bindings(config).uri).to_table().to_pylist()
+    if config.source_gates is not None:
+        (rejected,) = [row for row in rows if row["source_uri"].endswith("rejected.mp4")]
+        assert (rejected["rejection_reason"], rejected["span_id"], rejected["error_stage"]) == (
+            "min_duration",
+            None,
+            None,
+        )
+        spanned = {row["source_uri"] for row in rows if row["span_id"] is not None}
+        assert spanned == {uri for uri in config.input.uris or () if not uri.endswith(("rejected.mp4", "error.mp4"))}
+    if config.source_filters is not None:
+        assert all(row["filter_results"][0]["name"] == "blockiness" for row in rows if row["span_id"] is not None)
 
 
 @pytest.mark.integration
 def test_fresh_cluster_resumes_scene_checkpoints(
-    config: ResolvedVideoCutConfig, video_path: Path, tmp_path: Path
+    config: ResolvedVideoCutConfig, video_path: Path, short_video_path: Path, tmp_path: Path
 ) -> None:
-    """Each scene-cutting stage runs once per source across an interrupted run and a fresh cluster."""
+    """Each scene-cutting stage runs once per source across an interrupted run and a fresh cluster.
+
+    A minimum-duration gate rejects ``rejected.mp4``, which publishes a rejected outcome row; the missing
+    ``error.mp4`` publishes a terminal error row and the two long sources span.
+    """
     uris = []
-    for filename in ("long.mp4", "long-2.mp4", "short.mp4", "error.mp4"):
+    for filename in ("long.mp4", "long-2.mp4", "rejected.mp4", "error.mp4"):
         path = tmp_path / filename
-        if filename != "error.mp4":
+        if filename == "rejected.mp4":
+            path.write_bytes(short_video_path.read_bytes())
+        elif filename != "error.mp4":
             path.hardlink_to(video_path)
         uris.append(str(path))
+    min_duration_s = (probe_video_path(video_path).duration_ns + probe_video_path(short_video_path).duration_ns) / 2e9
+    scene = _scene_config(config, uris=uris).model_dump(mode="json")
+    gated = ResolvedVideoCutConfig.resolve_data(
+        scene
+        | {
+            "source_gates": {"min_duration_s": min_duration_s},
+            "source_filters": {"filters": [{"kind": "blockiness", "name": "blockiness", "sample_fps": 25.0}]},
+        }
+    )
     for phase in ("checkpoint", "resume"):
         run_in_fresh_driver(
             "tests.cosmos_curator.next.recipes.video_cut.test_ray_transnetv2:assert_transnetv2_resume",
-            _scene_config(config, uris=uris).model_dump_json(),
+            gated.model_dump_json(),
             str(tmp_path),
             phase,
         )

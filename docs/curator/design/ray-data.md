@@ -233,8 +233,9 @@ Model pools are sized from selected work. `next.core.ray_autoscaling.actor_pool_
 batch (at least one actor), using counts such as `enrichment.ProcessingScope.selected_rows` or
 `append.ProcessingScope.selected_items`. With `auto`, queued work and available resources drive scaling up to that
 ceiling; a configured actor count can lower it. The ceiling is fixed at plan build so a large cluster does not load more
-model actors than a small run can use. On resume, checkpoint filtering can remove completed work from the selection, so
-the selection count remains an upper bound. vLLM recipes use `next.inference.vllm.replica_range`, which adds a floor:
+model actors than a small run can use. Video-cut's TransNetV2 planner and each configured GPU-filter pool use the
+append selection's source count. On resume, checkpoint filtering can skip completed work, so the selection count
+remains an upper bound on pending work. vLLM recipes use `next.inference.vllm.replica_range`, which adds a floor:
 the replicas that the GPUs free at build time can hold start at once, because engines take minutes to load and Ray adds
 actors only as utilization rises. The embeddings fill remains the exception: it sizes its pool from the resources the
 cluster shows at startup.

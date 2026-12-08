@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Build runtime frame-filter plugins from import-light configurations."""
+
+from typing import Any, assert_never
+
+from cosmos_curator.next.filters.base import FrameFilter
+from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
+from cosmos_curator.next.filters.config import FrameFilterConfig
+
+
+def build_filter(config: FrameFilterConfig) -> FrameFilter[Any]:
+    """Build the runtime plugin selected by a validated filter configuration."""
+    # Each case imports its own plugin, so importing this module loads no plugin runtime
+    # and a process loads only the plugins it builds.
+    match config:
+        case BlockinessFilterConfig():
+            from cosmos_curator.next.filters.blockiness.plugin import BlockinessFilter  # noqa: PLC0415
+
+            return BlockinessFilter(config)
+        case _:
+            assert_never(config)

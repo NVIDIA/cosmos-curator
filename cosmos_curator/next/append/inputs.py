@@ -60,7 +60,7 @@ def validate_target(dataset: lance.LanceDataset, spec: AppendSpec) -> None:
     if leading != owned.names or any(
         not field.equals(dataset.schema.field(field.name), check_metadata=True) for field in owned
     ):
-        msg = f"Lance table {dataset.uri} does not begin with this producer's fields"
+        msg = f"Lance table {dataset.uri} does not begin with this producer's fields; use a new output location"
         raise ValueError(msg)
     required = [field.name for field in dataset.schema if field.name not in owned.names and not field.nullable]
     if required:

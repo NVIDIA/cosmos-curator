@@ -16,6 +16,87 @@ _SIGNED = "https://private.invalid/source.mp4?signature=secret"
 _INVALID_DATA = b'{"error": {"code": -1094995529, "string": "Invalid data found when processing input"}}'
 
 
+@pytest.mark.parametrize(("nb_frames", "expected"), [(None, None), ("23", 23)])
+def test_probe_metadata_preserves_declared_or_missing_frame_count(nb_frames: str | None, expected: int | None) -> None:
+    """Parse only an explicitly stated frame count without estimating a missing one."""
+    stream = {
+        "codec_type": "video",
+        "codec_name": "h264",
+        "duration": "1.0",
+        "width": 64,
+        "height": 48,
+        "avg_frame_rate": "24/1",
+    }
+    if nb_frames is not None:
+        stream["nb_frames"] = nb_frames
+
+    metadata = ffmpeg._metadata_from_ffprobe({"streams": [stream]})
+
+    assert metadata.frame_count == expected
+
+
+@pytest.mark.parametrize(
+    ("nb_frames", "expected"),
+    [
+        pytest.param("360", None, id="hybrid-first-fragment"),
+        pytest.param("598", None, id="more-than-one-frame-short"),
+        pytest.param("599", 599, id="within-one-frame"),
+        pytest.param("600", 600, id="matches-duration"),
+        pytest.param(None, None, id="missing-count"),
+    ],
+)
+def test_probe_metadata_discards_frame_count_shorter_than_duration(
+    nb_frames: str | None,
+    expected: int | None,
+) -> None:
+    """Treat a declared count more than one frame below duration * frame_rate as unknown."""
+    stream: dict[str, object] = {
+        "codec_type": "video",
+        "codec_name": "h264",
+        "duration": "20.0",
+        "width": 64,
+        "height": 48,
+        "avg_frame_rate": "30/1",
+    }
+    if nb_frames is not None:
+        stream["nb_frames"] = nb_frames
+
+    metadata = ffmpeg._metadata_from_ffprobe({"streams": [stream]})
+
+    assert metadata.frame_count == expected
+
+
+@pytest.mark.parametrize(
+    ("duration", "nb_frames", "expected"),
+    [
+        pytest.param("20.02", "598", None, id="more-than-one-frame-short"),
+        pytest.param("20.02", "599", 599, id="within-one-frame"),
+        pytest.param("20.02", "600", 600, id="matches-duration"),
+        pytest.param("128.2281", "3842", 3842, id="float-rounding-boundary"),
+    ],
+)
+def test_probe_metadata_checks_frame_count_with_exact_selected_rate(
+    duration: str,
+    nb_frames: str,
+    expected: int | None,
+) -> None:
+    """Use exact rational arithmetic with the selected fallback rate at the one-frame boundary."""
+    stream: dict[str, object] = {
+        "codec_type": "video",
+        "codec_name": "h264",
+        "duration": duration,
+        "width": 64,
+        "height": 48,
+        "avg_frame_rate": "0/0",
+        "r_frame_rate": "30000/1001",
+        "nb_frames": nb_frames,
+    }
+
+    metadata = ffmpeg._metadata_from_ffprobe({"streams": [stream]})
+
+    assert metadata.frame_count == expected
+
+
 @pytest.mark.parametrize(
     ("source", "returncode", "stdout", "expected"),
     [

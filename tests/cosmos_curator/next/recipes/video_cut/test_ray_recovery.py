@@ -63,7 +63,9 @@ def _probe(uri: str, *, execution: object, allowed: set[str], log: Path, failure
     duration = 100 if uri.endswith("short.mp4") else 5_000_000_000
     if "/large-" in uri:
         duration = 120_000_000_000_000
-    return VideoMetadata(duration, 64, 48, 30.0, None, "h264"), 50
+    # A stated frame count keeps planning probe-only; a missing count would packet-scan these fake URIs.
+    frame_count = duration * 30 // 1_000_000_000
+    return VideoMetadata(duration, 64, 48, 30.0, frame_count, "h264"), 50
 
 
 def _plan_with_probe(
@@ -209,7 +211,7 @@ def assert_source_resume(config_json: str, log_dir: str, phase: str) -> None:
         },
         num_cpus=4,
     )
-    assert (summary["appended_rows"], summary["errors"]) == (8, 1)
+    assert (summary["appended_rows"], summary["errors"]) == (11, 1)
 
 
 @pytest.mark.integration
@@ -259,12 +261,12 @@ def test_interrupted_publication_resumes_without_media_work_and_matches_a_clean_
         interrupt=True,
         fails_with="injected driver loss before commit",
     )
-    assert json.loads((tmp_path / "staged-fragments.json").read_text()) == [4, 4]
+    assert json.loads((tmp_path / "staged-fragments.json").read_text()) == [3, 4, 4]
     unpublished = lance.dataset(config.output.spans_lance_uri)
     assert (unpublished.count_rows(), len(unpublished.get_fragments())) == (0, 0)
     workspace = _workspace_root(config)
     staged = list(Path(workspace, "results").glob(f"*.{STAGED_FILE_EXTENSION}"))
-    assert sorted(read_staged_table(str(path)).num_rows for path in staged) == [1, 1, 1, 1]
+    assert sorted(read_staged_table(str(path)).num_rows for path in staged) == [1, 1, 1, 1, 1]
 
     expected_uris = config.input.uris or ()
     (tmp_path / "listed-sources.json").write_text(json.dumps(list(expected_uris)))
@@ -276,11 +278,11 @@ def test_interrupted_publication_resumes_without_media_work_and_matches_a_clean_
     _attempt(resumed, tmp_path, "resumed", ())
     assert not workspace.exists()
     summary = _summary(tmp_path, "resumed")
-    assert (summary["selected_items"], summary["appended_rows"], summary["errors"]) == (4, 8, 1)
+    assert (summary["selected_items"], summary["appended_rows"], summary["errors"]) == (5, 11, 1)
     assert summary["input_items"] is summary["remaining_items"] is None
     assert summary["cleanup_complete"] is True
     recovered = lance.dataset(resumed.output.spans_lance_uri)
-    assert sorted(fragment.count_rows() for fragment in recovered.get_fragments()) == [3, 5]
+    assert sorted(fragment.count_rows() for fragment in recovered.get_fragments()) == [1, 5, 5]
     assert sorted((tmp_path / "probes.txt").read_text().splitlines()) == sorted(expected_uris)
 
     reference = ResolvedVideoCutConfig.resolve_data(
@@ -299,9 +301,9 @@ def test_interrupted_publication_resumes_without_media_work_and_matches_a_clean_
         .sort_by([("source_id", "ascending"), ("span_id", "ascending")])
     )
     assert actual.equals(expected, check_metadata=False)
-    assert len(actual) == 8
+    assert len(actual) == 11
     span_ids = actual["span_id"].drop_null().to_pylist()
-    assert len(set(span_ids)) == len(span_ids) == 6
+    assert len(set(span_ids)) == len(span_ids) == 9
 
 
 @pytest.mark.integration
@@ -325,7 +327,7 @@ def test_native_pending_write_is_replayed_within_the_saved_selection(
     )
     _attempt(config, tmp_path, "pending", config.input.uris or ())
     assert not workspace.exists()
-    assert lance.dataset(config.output.spans_lance_uri).count_rows() == 8
+    assert lance.dataset(config.output.spans_lance_uri).count_rows() == 11
     assert sorted((tmp_path / "probes.txt").read_text().splitlines()) == sorted(config.input.uris or ())
 
 

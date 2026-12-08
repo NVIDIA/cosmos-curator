@@ -13,6 +13,8 @@ from pydantic import Field, field_validator, model_validator
 from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.next.append.config import AppendExecutionConfig
 from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
+from cosmos_curator.next.filters.config import FilterBlockConfig, gpu_filter_names
+from cosmos_curator.next.filters.gates import SourceGatesConfig
 from cosmos_curator.next.media.spans import seconds_to_nanoseconds
 from cosmos_curator.next.utils.local_uri import uri_scheme
 from cosmos_curator.next.utils.uris import normalize_location, normalize_s3_uri
@@ -98,7 +100,7 @@ class FixedStrideConfig(ConfigSection):
             # shared rounding, interval boundaries, tail retention, or duration
             # interpretation. Execution tuning and behavior-preserving refactors
             # do not require a bump.
-            "behavior_version": 1,
+            "behavior_version": 2,
             "method": self.method,
             "stream_index": 0,
             "duration_ns": seconds_to_nanoseconds(self.duration_s),
@@ -151,7 +153,12 @@ class TransNetV2Config(ConfigSection):
     def cutting_contract(self) -> dict[str, object]:
         """Bind scene semantics, preprocessing, and immutable weights to the output."""
         return {
-            "behavior_version": 1,
+            # TransNet timestamps are relative to the first decoded frame, so v2
+            # interprets the final-scene end on that timeline. Bump this version
+            # when identical settings produce different spans: which frames a
+            # span contains, the timeline those frames use, or how source
+            # measurements decide the gates.
+            "behavior_version": 2,
             "method": self.method,
             "stream_index": 0,
             "model": transnetv2_model_contract(),
@@ -255,6 +262,28 @@ class FixedStrideExecutionConfig(ConfigSection):
     )
 
 
+class FrameFilterStageExecutionConfig(ConfigSection):
+    """Tune one configured GPU filter's Ray Data actor stage."""
+
+    gpus: float = Field(default=0.25, gt=0, le=1, allow_inf_nan=False)
+    concurrency: Concurrency = Field(
+        default="auto",
+        description="Maximum actors for this filter. Auto caps the pool at one actor per selected source.",
+    )
+    cpus: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    # This is the actor's whole host-memory reservation. Prepared frames remain
+    # object-store views; video-cut charges their payload to the decode task.
+    memory_gib: float = Field(default=2.0, gt=0, allow_inf_nan=False)
+    batch_size: int = Field(
+        default=8,
+        ge=1,
+        description=(
+            "Prepared frames per model call; execution tuning outside the cutting contract. All frames have the "
+            "same padded shape, so changing it can move results only through floating-point round-off."
+        ),
+    )
+
+
 class ExecutionConfig(AppendExecutionConfig):
     """Tuning excluded from cutting identity and workspace compatibility.
 
@@ -281,6 +310,13 @@ class ExecutionConfig(AppendExecutionConfig):
     transnetv2: TransNetV2ExecutionConfig = Field(
         default_factory=TransNetV2ExecutionConfig, description="Applies only to split.method transnetv2."
     )
+    source_filters: dict[str, FrameFilterStageExecutionConfig] = Field(
+        default_factory=dict,
+        description=(
+            "Ray Data actor settings for each GPU filter, keyed by that filter's name in source_filters. "
+            "A GPU filter without an entry uses the defaults; a key naming no GPU filter is rejected."
+        ),
+    )
 
 
 class ResolvedVideoCutConfig(RecipeConfig):
@@ -299,6 +335,24 @@ class ResolvedVideoCutConfig(RecipeConfig):
         ),
     )
     output: OutputConfig
+    source_gates: SourceGatesConfig | None = Field(
+        default=None,
+        description=(
+            "Optional probe-metadata gates; a rejected source publishes one outcome row and is never decoded. "
+            "Requires split.method transnetv2 with decoder pyav, and the gates are part of the cutting contract."
+        ),
+    )
+    source_filters: FilterBlockConfig | None = Field(
+        default=None,
+        description=(
+            "Optional ordered frame filters prepared in the existing PyAV decode pass. CPU filters evaluate there; "
+            "each GPU filter evaluates in its own actor stage. Requires split.method transnetv2 with decoder pyav, "
+            "and the filter block is part of the cutting contract. With a GPU filter, source_gates.max_duration_s "
+            "is required; it rejects longer sources and bounds the prepared-frame payload added to each PyAV decode "
+            "task's memory request. A generous value raises every decode task's reservation, and a request larger "
+            "than every node's memory cannot be scheduled."
+        ),
+    )
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
 
     @model_validator(mode="before")
@@ -311,3 +365,46 @@ class ResolvedVideoCutConfig(RecipeConfig):
         if isinstance(split, Mapping):
             resolved["split"] = {"method": "fixed-stride", **split}
         return resolved
+
+    @model_validator(mode="after")
+    def _decode_features_fit_the_split(self) -> Self:
+        # The gates run in the PyAV decode task right after its probe, and frame
+        # filters use that task's native-resolution decode. Fixed-stride and NVDEC
+        # do not provide those host points.
+        if self.source_filters is not None and not (
+            isinstance(self.split, TransNetV2Config) and self.split.decoder == "pyav"
+        ):
+            msg = "source_filters requires split.method transnetv2 with decoder pyav"
+            raise ValueError(msg)
+        if self.source_gates is not None and not (
+            isinstance(self.split, TransNetV2Config) and self.split.decoder == "pyav"
+        ):
+            msg = "source_gates requires split.method transnetv2 with decoder pyav"
+            raise ValueError(msg)
+        gpu_names = set(gpu_filter_names(self.source_filters))
+        if gpu_names and (self.source_gates is None or self.source_gates.max_duration_s is None):
+            msg = (
+                f"GPU filters {sorted(gpu_names)} require source_gates.max_duration_s; "
+                "set source_gates.max_duration_s explicitly"
+            )
+            raise ValueError(msg)
+        if unknown := sorted(set(self.execution.source_filters) - gpu_names):
+            msg = f"execution.source_filters names no GPU filter: {unknown}; GPU filters: {sorted(gpu_names)}"
+            raise ValueError(msg)
+        return self
+
+    @property
+    def cutting_contract(self) -> dict[str, object]:
+        """Return the split contract plus settings that decide which sources survive.
+
+        With neither gates nor filters, this is ``split.cutting_contract``
+        itself, preserving existing identities.
+        """
+        if self.source_gates is None and self.source_filters is None:
+            return self.split.cutting_contract
+        contract = dict(self.split.cutting_contract)
+        if self.source_gates is not None:
+            contract["source_gates"] = self.source_gates.contract
+        if self.source_filters is not None:
+            contract["source_filters"] = self.source_filters.contract
+        return contract

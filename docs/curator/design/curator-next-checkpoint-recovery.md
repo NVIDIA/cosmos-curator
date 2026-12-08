@@ -481,10 +481,11 @@ no processing or completion commit once the clip fields are registered.
 
 Append publication adds rows to a producer-owned Lance table. The producer discovers work items, checkpoints one
 complete result per item, and expands all selected results into one atomic append. Every item contributes at least
-one canonical row: derived records for a successful result, or a placeholder outcome for an empty result or terminal
-error. Current row presence is the completion record, so pruning history cannot make finished items pending again.
-[Video-cut](curator-next-video-cut.md) is the reference: successful sources produce flat span rows; empty and failed
-sources produce one row with a null `span_id`, and failed sources also record `error_stage` and `error_message`.
+one canonical row: derived records for a successful result, or a placeholder outcome for an empty result, rejection,
+or terminal error. Current row presence is the completion record, so pruning history cannot make finished items pending
+again. [Video-cut](curator-next-video-cut.md) is the reference: successful sources produce flat span rows; empty,
+rejected, and failed sources produce one row with a null `span_id`. Rejected rows retain probed media fields and record
+`rejection_reason`; failed rows record `error_stage` and `error_message`.
 
 Recipes use `AppendSpec` and `AppendBindings` from [`contracts`](../../../cosmos_curator/next/append/contracts.py),
 `run_append`, `ProcessingScope`, and `summary_message` from
@@ -519,7 +520,7 @@ checkpoint, atomic append, and cleanup remain owned by `run_append`; see the
   table, on one outcome row or on each of several rows a failed item expands to.
 
 One staged result per item prevents a checkpoint from advancing after only part of its output is durable. Expansion
-happens during publication. Empty results and terminal errors must never disappear during expansion.
+happens during publication. Empty results, rejected results, and terminal errors must never disappear during expansion.
 
 `ProcessingScope.read()` produces one block per item, allowing workers that arrive later to contribute. If the first
 task stage sets only `num_cpus`, pass the same value to `read` so Ray can fuse the read and processing task. Packing
@@ -738,7 +739,7 @@ Record these decisions in the recipe's contract before replacing its existing re
 | Work item and identity | One stable ID exists at the read boundary and in its complete staged result. Output rows also carry it, but can have a separate row identity: a source produces many spans, or an item produces words distinguished by `word_index`. Do not checkpoint an item after emitting only some of its results. |
 | Durable result and payloads | Emit one complete canonical result per item in `scope.result_schema`; the shared writer stages it unchanged. Large payloads belong in durable, replay-safe external storage before checkpointing; return their references. Discovery records must conform to the declared Arrow input schema; shared recovery persists their complete nested values in the selection snapshot. |
 | Publication and visibility | One frozen selection becomes visible atomically. By default it holds every pending item, so nothing is visible until the run publishes; set `execution.max_items` to publish in smaller selections, and arrange later invocations for `remaining_items`. Migrating incremental producers changes when downstream consumers can see results. |
-| Failure policy | Every item has a canonical row, including empty outcomes and terminal errors with diagnostic fields. Retryable failures must propagate without a terminal result. Retrying a published terminal failure needs a deliberate contract extension or a fresh output, not deletion of checkpoints. |
+| Failure policy | Every item has a canonical row, including empty outcomes, rejected results, and terminal errors with diagnostic fields. Retryable failures must propagate without a terminal result. Retrying a published rejection or terminal failure needs a deliberate contract extension or a fresh output, not deletion of checkpoints. |
 | Compatibility and ownership | One producer and result contract own the table. Version changes to validation, expansion, or processing semantics; keep execution tuning outside the contract. Preserve immutable source content and table files, and retain required history. |
 
 By default, a migration adopts the shared policy: terminal errors become canonical rows, retryable failures raise,

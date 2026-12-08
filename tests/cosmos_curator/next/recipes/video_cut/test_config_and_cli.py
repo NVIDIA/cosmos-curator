@@ -4,7 +4,9 @@
 """Public config/CLI contracts and stable work identities."""
 
 import json
+import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -12,6 +14,7 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from cosmos_curator.models.registry import resolve_registered_model
+from cosmos_curator.next.filters.config import FilterBlockConfig
 from cosmos_curator.next.recipes.video_cut import pipeline
 from cosmos_curator.next.recipes.video_cut.config import (
     InputConfig,
@@ -21,6 +24,7 @@ from cosmos_curator.next.recipes.video_cut.config import (
 )
 from cosmos_curator.next.recipes.video_cut.contracts import make_source_id, make_span_id
 from cosmos_curator.next.recipes.video_cut.pipeline_kind import PIPELINE_KIND
+from tests.cosmos_curator.next.gpu_filter_fakes import FakeGpuFilterConfig
 
 
 def test_normalization_and_contract_scope(config: ResolvedVideoCutConfig) -> None:
@@ -42,6 +46,7 @@ def test_normalization_and_contract_scope(config: ResolvedVideoCutConfig) -> Non
     assert tuned.execution.media_concurrency == 2
     assert tuned.execution.max_items == 2
     assert tuned.input == config.input
+    assert config.split.cutting_contract["behavior_version"] == 2
     assert tuned.split.cutting_contract == config.split.cutting_contract
     changed = ResolvedVideoCutConfig.resolve_data(raw, overrides=["split.stride_s=1.0"])
     assert changed.split.cutting_contract != config.split.cutting_contract
@@ -241,6 +246,7 @@ def test_transnetv2_resolution_and_contract(config: ResolvedVideoCutConfig) -> N
     resolved = ResolvedVideoCutConfig.resolve_data(raw)
     assert isinstance(resolved.split, TransNetV2Config)
     assert resolved.split.decoder == "pyav"
+    assert resolved.split.cutting_contract["behavior_version"] == 2
     assert resolved.split.cutting_contract != config.split.cutting_contract
     model = resolve_registered_model("transnetv2")
     assert resolved.split.cutting_contract["model"] == {
@@ -311,3 +317,273 @@ def test_invalid_transnetv2_settings(config: ResolvedVideoCutConfig, override: s
     raw["split"] = {"method": "transnetv2"}
     with pytest.raises(ValidationError):
         ResolvedVideoCutConfig.resolve_data(raw, overrides=[override])
+
+
+# Gate and filter config tests below intentionally use resolve_data directly.
+
+
+@pytest.mark.parametrize(
+    "split",
+    [{"method": "fixed-stride"}, {"method": "transnetv2", "decoder": "nvdec"}],
+    ids=["fixed-stride", "nvdec"],
+)
+def test_source_gates_require_pyav_scene_cuts(config: ResolvedVideoCutConfig, split: dict[str, str]) -> None:
+    """The gates run in the PyAV decode task, so a cutting path without that task refuses them offline."""
+    raw = config.model_dump(mode="json") | {"split": split, "source_gates": {"min_duration_s": 2.0}}
+    with pytest.raises(
+        ValidationError, match=re.escape("source_gates requires split.method transnetv2 with decoder pyav")
+    ):
+        ResolvedVideoCutConfig.resolve_data(raw)
+
+
+def test_source_gates_are_accepted_for_pyav_scene_cuts(config: ResolvedVideoCutConfig) -> None:
+    """The PyAV scene-cut path, the one with a decode task, accepts the gates."""
+    split = {"method": "transnetv2", "decoder": "pyav"}
+    raw = config.model_dump(mode="json") | {"split": split, "source_gates": {"min_duration_s": 2.0}}
+    resolved = ResolvedVideoCutConfig.resolve_data(raw)
+    assert resolved.source_gates is not None
+    assert resolved.source_gates.min_duration_s == 2.0
+
+
+@pytest.mark.parametrize(
+    "split",
+    [{"method": "fixed-stride"}, {"method": "transnetv2", "decoder": "nvdec"}],
+    ids=["fixed-stride", "nvdec"],
+)
+def test_source_filters_require_pyav_scene_cuts(config: ResolvedVideoCutConfig, split: dict[str, str]) -> None:
+    """Frame filters must run in the existing native-resolution PyAV decode pass."""
+    raw = config.model_dump(mode="json") | {
+        "split": split,
+        "source_filters": {"filters": [{"kind": "blockiness", "name": "blockiness", "sample_fps": 0.2}]},
+    }
+    with pytest.raises(
+        ValidationError, match=re.escape("source_filters requires split.method transnetv2 with decoder pyav")
+    ):
+        ResolvedVideoCutConfig.resolve_data(raw)
+
+
+def test_source_filters_are_accepted_for_pyav_scene_cuts(config: ResolvedVideoCutConfig) -> None:
+    """The path that already decodes native frames accepts the filter block."""
+    raw = config.model_dump(mode="json") | {
+        "split": {"method": "transnetv2", "decoder": "pyav"},
+        "source_filters": {"filters": [{"kind": "blockiness", "name": "blockiness", "sample_fps": 0.2}]},
+    }
+    resolved = ResolvedVideoCutConfig.resolve_data(raw)
+    assert resolved.source_filters is not None
+    assert resolved.source_filters.filters[0].name == "blockiness"
+
+
+@pytest.fixture
+def gpu_filter_settings(config: ResolvedVideoCutConfig) -> dict[str, Any]:
+    """Supply a validated fake GPU filter to the PyAV recipe."""
+    gpu = FakeGpuFilterConfig(kind="blockiness", name="gpu", sample_fps=1.0)
+    return config.model_dump(mode="json") | {
+        "split": {"method": "transnetv2", "decoder": "pyav"},
+        "source_filters": FilterBlockConfig(filters=(gpu,)),
+    }
+
+
+@pytest.mark.parametrize("gates", [{}, {"source_gates": {"min_duration_s": 2.0}}], ids=["missing", "minimum-only"])
+def test_gpu_filters_require_a_maximum_source_duration(
+    gpu_filter_settings: dict[str, Any], gates: dict[str, dict[str, float]]
+) -> None:
+    """A missing or minimum-only gate does not bound the prepared GPU payload."""
+    with pytest.raises(ValidationError, match=r"GPU filters \['gpu'\] require source_gates\.max_duration_s"):
+        ResolvedVideoCutConfig.resolve_data(gpu_filter_settings | gates)
+
+
+def test_explicit_maximum_source_duration_allows_gpu_filters(gpu_filter_settings: dict[str, Any]) -> None:
+    """Resolve the recipe with a GPU filter and its explicit duration bound."""
+    resolved = ResolvedVideoCutConfig.resolve_data(gpu_filter_settings | {"source_gates": {"max_duration_s": 10.0}})
+
+    assert resolved.source_gates is not None
+    assert resolved.source_gates.max_duration_ns == 10_000_000_000
+    assert resolved.source_filters is not None
+    assert [config.name for config in resolved.source_filters.gpu_filters()] == ["gpu"]
+
+
+def test_execution_tuning_accepts_the_configured_gpu_filter_name(gpu_filter_settings: dict[str, Any]) -> None:
+    """Bind host execution settings to the GPU filter by name."""
+    gpu_filter_settings["execution"]["source_filters"] = {"gpu": {"gpus": 0.5}}
+    resolved = ResolvedVideoCutConfig.resolve_data(gpu_filter_settings | {"source_gates": {"max_duration_s": 10.0}})
+
+    assert resolved.execution.source_filters["gpu"].gpus == 0.5
+
+
+def test_invalid_source_filter_field_keeps_its_location_without_cascade(
+    config: ResolvedVideoCutConfig,
+) -> None:
+    """Report a malformed filter once at its nested source_filters field."""
+    raw = config.model_dump(mode="json") | {
+        "split": {"method": "transnetv2", "decoder": "pyav"},
+        "source_filters": {"filters": [{"kind": "blockiness", "name": "blockiness", "sample_fps": 0.0}]},
+    }
+
+    with pytest.raises(ValidationError, match="Input should be greater than 0") as exc_info:
+        ResolvedVideoCutConfig.resolve_data(raw)
+
+    errors = exc_info.value.errors()
+    assert [error["loc"] for error in errors] == [("source_filters", "filters", 0, "blockiness", "sample_fps")]
+    assert [error["type"] for error in errors] == ["greater_than"]
+
+
+@pytest.mark.parametrize("name", ["missing", "blockiness"])
+def test_execution_tuning_must_name_a_configured_gpu_filter(
+    config: ResolvedVideoCutConfig,
+    name: str,
+) -> None:
+    """Host execution settings cannot target an absent plugin or a CPU plugin."""
+    raw = config.model_dump(mode="json") | {
+        "split": {"method": "transnetv2", "decoder": "pyav"},
+        "source_filters": {"filters": [{"kind": "blockiness", "name": "blockiness", "sample_fps": 0.2}]},
+    }
+    raw["execution"]["source_filters"] = {name: {"gpus": 0.5}}
+    with pytest.raises(ValidationError, match=r"execution.source_filters names no GPU filter.*GPU filters: \[\]"):
+        ResolvedVideoCutConfig.resolve_data(raw)
+
+
+@pytest.mark.parametrize(
+    "split", [{"method": "fixed-stride"}, {"method": "transnetv2"}], ids=["fixed-stride", "transnetv2"]
+)
+def test_cutting_contract_without_gates_is_the_split_contract(
+    config: ResolvedVideoCutConfig, split: dict[str, str]
+) -> None:
+    """An unset gate decides nothing, so an ungated config is bound by the split's contract alone."""
+    resolved = ResolvedVideoCutConfig.resolve_data(config.model_dump(mode="json") | {"split": split})
+    assert resolved.cutting_contract == resolved.split.cutting_contract
+
+
+def test_source_gates_join_the_cutting_contract(config: ResolvedVideoCutConfig) -> None:
+    """Gates decide which sources survive, so a changed gate value is a different cutting contract."""
+    raw = config.model_dump(mode="json") | {"split": {"method": "transnetv2"}, "source_gates": {"min_duration_s": 2.0}}
+    gated = ResolvedVideoCutConfig.resolve_data(raw)
+    assert gated.cutting_contract == {
+        **gated.split.cutting_contract,
+        "source_gates": {"behavior_version": 2, "min_duration_ns": 2_000_000_000},
+    }
+    changed = ResolvedVideoCutConfig.resolve_data(raw, overrides=["source_gates.min_duration_s=3.0"])
+    assert changed.cutting_contract != gated.cutting_contract
+
+
+def test_source_filters_join_the_cutting_contract(config: ResolvedVideoCutConfig) -> None:
+    """Filter sampling, scoring, and decisions bind the source plans they can reject."""
+    raw = config.model_dump(mode="json") | {
+        "split": {"method": "transnetv2"},
+        "source_filters": {
+            "filters": [
+                {
+                    "kind": "blockiness",
+                    "name": "blockiness",
+                    "sample_fps": 0.2,
+                    "min_samples": 4,
+                    "max_score": 0.3,
+                }
+            ]
+        },
+    }
+    filtered = ResolvedVideoCutConfig.resolve_data(raw)
+    assert filtered.cutting_contract == {
+        **filtered.split.cutting_contract,
+        "source_filters": {
+            "decision": "all_pass",
+            "evaluate_all": False,
+            "filters": [
+                {
+                    "kind": "blockiness",
+                    "name": "blockiness",
+                    "version": 2,
+                    "sample_fps": 0.2,
+                    "min_samples": 4,
+                    "max_score": 0.3,
+                    "algorithm": "multiscale-boundary-interior-v1",
+                    "sampling": "closest-frame-grid-v2",
+                }
+            ],
+        },
+    }
+    changed_raw = filtered.model_dump(mode="json")
+    changed_raw["source_filters"]["filters"][0]["max_score"] = 0.4
+    changed = ResolvedVideoCutConfig.resolve_data(changed_raw)
+    assert changed.cutting_contract != filtered.cutting_contract
+
+
+def test_gated_config_renders_canonical_gates_that_resolve_back(config: ResolvedVideoCutConfig, tmp_path: Path) -> None:
+    """Rendered JSON, which a fresh driver revalidates, carries every gate field and sorted frame rates."""
+    raw = config.model_dump(mode="json") | {
+        "split": {"method": "transnetv2"},
+        "source_gates": {"min_duration_s": 2.0, "frame_rates": [30, 24]},
+    }
+    path = tmp_path / "gated.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    rendered = json.loads(PIPELINE_KIND.render(path, ()))
+    assert rendered["source_gates"] == {
+        "min_duration_s": 2.0,
+        "max_duration_s": None,
+        "min_bit_rate_bps": None,
+        "frame_rates": [24, 30],
+        "min_long_side": None,
+        "min_short_side": None,
+    }
+    assert ResolvedVideoCutConfig.resolve_data(rendered) == ResolvedVideoCutConfig.resolve_data(raw)
+
+
+def test_filtered_config_renders_canonical_filters_that_resolve_back(
+    config: ResolvedVideoCutConfig,
+    tmp_path: Path,
+) -> None:
+    """Rendered config preserves ordered plugin settings and decision policy."""
+    raw = config.model_dump(mode="json") | {
+        "split": {"method": "transnetv2"},
+        "source_filters": {
+            "decision": "all_pass",
+            "evaluate_all": True,
+            "filters": [
+                {
+                    "kind": "blockiness",
+                    "name": "compression",
+                    "sample_fps": 0.2,
+                    "min_samples": 4,
+                    "max_score": None,
+                }
+            ],
+        },
+    }
+    path = tmp_path / "filtered.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    rendered = json.loads(PIPELINE_KIND.render(path, ()))
+    assert rendered["source_filters"] == raw["source_filters"]
+    assert ResolvedVideoCutConfig.resolve_data(rendered) == ResolvedVideoCutConfig.resolve_data(raw)
+
+
+def test_schema_describes_source_gates() -> None:
+    """The published schema lists every gate."""
+    schema = json.loads(PIPELINE_KIND.schema_json())
+    assert "source_gates" in schema["properties"]
+    assert set(schema["$defs"]["SourceGatesConfig"]["properties"]) == {
+        "min_duration_s",
+        "max_duration_s",
+        "min_bit_rate_bps",
+        "frame_rates",
+        "min_long_side",
+        "min_short_side",
+    }
+
+
+def test_schema_describes_source_filters() -> None:
+    """The public schema exposes blockiness and shared GPU execution settings without loading runtimes."""
+    schema = json.loads(PIPELINE_KIND.schema_json())
+    assert "source_filters" in schema["properties"]
+    assert set(schema["$defs"]["BlockinessFilterConfig"]["properties"]) == {
+        "kind",
+        "name",
+        "sample_fps",
+        "min_samples",
+        "max_score",
+    }
+    assert set(schema["$defs"]["FrameFilterStageExecutionConfig"]["properties"]) == {
+        "gpus",
+        "concurrency",
+        "cpus",
+        "memory_gib",
+        "batch_size",
+    }

@@ -9,18 +9,26 @@ method's stages by its own test module.
 
 import json
 from functools import partial
+from pathlib import Path
 from unittest.mock import Mock
 
 import lance
 import pyarrow as pa
 import pytest
 
+from cosmos_curator.next.append.inputs import target_schema
 from cosmos_curator.next.core.run_report import RUN_PHASES
 from cosmos_curator.next.recipes.video_cut import pipeline, transnetv2
 from cosmos_curator.next.recipes.video_cut.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_cut.config import ResolvedVideoCutConfig
-from cosmos_curator.next.recipes.video_cut.contracts import SPAN_SCHEMA, make_source_id, source_result
+from cosmos_curator.next.recipes.video_cut.contracts import (
+    MEASUREMENT_FIELDS,
+    SPAN_SCHEMA,
+    make_source_id,
+    source_result,
+)
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
+from cosmos_curator.next.utils.lance_utils import LANCE_DATA_STORAGE_VERSION
 from tests.cosmos_curator.next.append.helpers import replace_ray, select, stage_results
 from tests.cosmos_curator.next.recipes.video_cut.conftest import probed_source
 
@@ -37,12 +45,12 @@ def test_summary_adds_the_span_table(
     dataset = lance.dataset(config.output.spans_lance_uri)
     assert list(summary.pop("phase_seconds")) == list(RUN_PHASES)
     assert summary == {
-        "input_items": 4,
-        "selected_items": 4,
+        "input_items": 5,
+        "selected_items": 5,
         "remaining_items": 0,
         # The stand-in processing stages results without the shared writer, so it reports no executed plan.
         "processed_items": 0,
-        "appended_rows": 8,
+        "appended_rows": 9,
         "errors": 1,
         "cleanup_complete": True,
         "contract_digest": resolve_bindings(config).spec.contract_digest,
@@ -101,3 +109,25 @@ def test_tables_from_earlier_formats_are_rejected_without_mutation(
     ):
         pipeline.run_config(config)
     assert lance.dataset(config.output.spans_lance_uri).version == legacy.version
+
+
+def test_tables_without_measurement_fields_are_rejected_without_mutation(
+    config: ResolvedVideoCutConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tables bound to this contract but lacking the trailing measurement fields need a new output location."""
+    current = target_schema(resolve_bindings(config).spec)
+    measurements = {field.name for field in MEASUREMENT_FIELDS}
+    earlier_schema = pa.schema(
+        [field for field in current if field.name not in measurements], metadata=current.metadata
+    )
+    earlier = lance.write_dataset(
+        earlier_schema.empty_table(),
+        config.output.spans_lance_uri,
+        schema=earlier_schema,
+        data_storage_version=LANCE_DATA_STORAGE_VERSION,
+    )
+    replace_ray(pipeline, monkeypatch, results=None, start_ray=Mock(side_effect=AssertionError("Ray started")))
+    with pytest.raises(ValueError, match="does not begin with this producer's fields; use a new output location"):
+        pipeline.run_config(config)
+    assert lance.dataset(config.output.spans_lance_uri).version == earlier.version
+    assert not Path(config.output.staging_root_uri).exists()

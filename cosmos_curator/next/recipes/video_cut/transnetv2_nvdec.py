@@ -13,6 +13,7 @@ import torch
 from torch.utils.dlpack import from_dlpack
 
 from cosmos_curator.next.media.failures import InvalidMediaError, UnsupportedMediaError
+from cosmos_curator.next.media.spans import round_pts_to_ns
 from cosmos_curator.next.recipes.video_cut.transnetv2 import normalize_frame_timestamps
 
 # One resize call per frame spent most GPU time on small launches, which also
@@ -100,7 +101,7 @@ def decode_frames_nvdec(path: Path) -> tuple[npt.NDArray[np.uint8], npt.NDArray[
             if pts == -(1 << 63):
                 msg = "Decoded video frame has no presentation timestamp"
                 raise InvalidMediaError(msg)
-            timestamps.append(round(pts * time_base * 1_000_000_000))
+            timestamps.append(round_pts_to_ns(pts, time_base))
             resize.add(from_dlpack(frame))
     resize.flush()
     times = normalize_frame_timestamps(timestamps)

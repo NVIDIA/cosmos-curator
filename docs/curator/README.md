@@ -43,6 +43,8 @@ This directory collects documentation for Cosmos Curator. It is organized by the
   maintained reference recipes.
 - [Curator Next Checkpointing and Recovery](design/curator-next-checkpoint-recovery.md) - shared durable progress,
   atomic enrichment and append publication, and convergence of recovery behavior across recipes.
+- [Curator Next Filters](design/curator-next-filters.md) - shared metadata gates and frame-filter plugins hosted in a
+  recipe's existing decode pass and per-plugin GPU actor stages.
 - [Curator Next Video Cut](design/curator-next-video-cut.md) - checkpointed fixed-stride or TransNetV2 scene planning
   and atomic Lance span appends.
 - [Curator Next Video Transcode](design/curator-next-video-transcode.md) - checkpointed CPU transcoding and atomic clip

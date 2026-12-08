@@ -24,6 +24,12 @@ affected callers and their respective contract versions. Video-cut's
 
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal
+from fractions import Fraction
+
+import numpy as np
+import numpy.typing as npt
+
+from cosmos_curator.next.media.failures import InvalidMediaError
 
 _NANOSECONDS_PER_SECOND = Decimal(1_000_000_000)
 
@@ -55,10 +61,76 @@ def seconds_to_nanoseconds(seconds: float | str | Decimal) -> int:
     return int(value.to_integral_value(rounding=ROUND_HALF_EVEN))
 
 
+def nearest_integer_frame_rate(frame_rate: float) -> int:
+    """Round to nearest with halves to even: 24.5 becomes 24 and 25.5 becomes 26."""
+    return round(frame_rate)
+
+
+def validate_display_extent(display_pts_ns: npt.NDArray[np.int64], duration_ns: int) -> None:
+    """Refuse a display timeline that cannot fit its probed duration."""
+    # An index builder that refuses empty timestamps can still index an
+    # all-discard stream, which leaves an extent with no display frame.
+    if len(display_pts_ns) == 0:
+        msg = "Source has no displayable frames in its packet index"
+        raise InvalidMediaError(msg)
+    span_ns = int(display_pts_ns[-1]) - int(display_pts_ns[0])
+    # Index timestamps floor while decoded timestamps round, so equality must
+    # pass even though the two representations may differ by one nanosecond.
+    if span_ns > duration_ns:
+        msg = f"Source frames span {span_ns} ns, past the probed duration of {duration_ns} ns"
+        raise InvalidMediaError(msg)
+
+
+def round_pts_to_ns(pts: int, time_base: Fraction) -> int:
+    """Convert a stream PTS to nanoseconds, with halves rounded to even.
+
+    The sensor index's ``pts_to_ns`` floors instead, so an index time can sit
+    1 ns below this value, enough to place one frame on opposite sides of the
+    probed duration.
+    """
+    return round(pts * time_base * 1_000_000_000)
+
+
 def nanoseconds_to_ffmpeg_timestamp(nanoseconds: int) -> str:
     """Render integer nanoseconds as an exact decimal timestamp accepted by FFmpeg."""
     seconds = Decimal(nanoseconds) / _NANOSECONDS_PER_SECOND
     return format(seconds, "f")
+
+
+def last_frame_end_ns(
+    timestamps_ns: npt.NDArray[np.int64],
+    *,
+    duration_ns: int,
+    source_frame_rate: float,
+) -> int:
+    """Return the final frame's exclusive end, capped by the probed duration.
+
+    The timestamps are strictly increasing frame starts relative to the first
+    observed frame. For multiple frames, the final observed spacing supplies
+    the last frame's duration and follows the stream's variable cadence. A
+    single frame has no observed spacing, so its probed frame rate supplies the
+    period. The cap preserves a shorter probed endpoint when the spacing-derived
+    end is later.
+
+    Raises:
+        InvalidMediaError: If the final frame starts at or after ``duration_ns``.
+
+    """
+    last_start_ns = int(timestamps_ns[-1])
+    # Spans are half-open: an end at or before the final frame's start leaves
+    # that frame outside every span, and an end past the probed duration would
+    # contradict the probe, so such a source has no consistent extent.
+    if last_start_ns >= duration_ns:
+        msg = f"Final frame starts at {last_start_ns} ns, not before the probed duration of {duration_ns} ns"
+        raise InvalidMediaError(msg)
+    # A probed duration can retain container zero and overstate this relative
+    # timeline; frame-start timestamps alone omit the final frame's duration.
+    frame_period_ns = (
+        int(timestamps_ns[-1] - timestamps_ns[-2])
+        if len(timestamps_ns) > 1
+        else max(1, round(1_000_000_000 / source_frame_rate))
+    )
+    return min(duration_ns, last_start_ns + frame_period_ns)
 
 
 def fixed_stride_spans(
@@ -68,7 +140,12 @@ def fixed_stride_spans(
     stride_ns: int,
     min_duration_ns: int,
 ) -> tuple[Span, ...]:
-    """Generate deterministic fixed-stride spans, retaining a sufficiently long tail."""
+    """Generate deterministic fixed-stride spans, retaining a sufficiently long tail.
+
+    Starts advance by ``stride_ns`` while they remain inside the extent. Each
+    end clips to that extent, so a tail at least ``min_duration_ns`` remains
+    and a shorter one is omitted.
+    """
     if source_duration_ns < 0:
         msg = f"source_duration_ns must be non-negative, got {source_duration_ns}"
         raise ValueError(msg)

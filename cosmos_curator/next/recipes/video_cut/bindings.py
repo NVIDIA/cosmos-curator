@@ -17,7 +17,7 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
 def resolve_bindings(config: ResolvedVideoCutConfig) -> AppendBindings:
     """Resolve one definition of the span table, source plans, recovery contract, and runtime settings.
 
-    The cutting contract is the result contract, which binds the span table.
+    The cutting contract, including any source gates, is the result contract, which binds the span table.
     """
     return AppendBindings(
         uri=config.output.spans_lance_uri,
@@ -27,7 +27,7 @@ def resolve_bindings(config: ResolvedVideoCutConfig) -> AppendBindings:
             input_fields=INPUT_SCHEMA,
             result_fields=SOURCE_SCHEMA,
             output_fields=SPAN_SCHEMA,
-            result_contract=config.split.cutting_contract,
+            result_contract=config.cutting_contract,
             validate_batch=validate_source_results,
             expand=expand_sources,
             error_column="error_stage",
