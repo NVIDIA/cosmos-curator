@@ -56,13 +56,13 @@ That manifest is generated from the main `pixi.toml` by a small script. The scri
 but applies the redistributable media policy:
 
 - remove conda-forge FFmpeg/OpenH264-dependent media packages;
-- use PyPI PyAV/OpenCV package entries as placeholders for Docker-built wheels;
+- use PyPI PyAV/OpenCV package entries as placeholders for Docker-built wheels (pinning PyAV to the version locked in root `pixi.lock`);
 - include only image-runtime environments, excluding developer and cluster tooling;
 - relock `distributable/pixi.lock`.
 
 The generated manifest and lockfile are checked in. Regenerate both with
-`pixi run -e tools python tools/update_distributable_pixi.py`. CI fails if they are stale after a main `pixi.toml`
-change.
+`pixi run -e tools python tools/update_distributable_pixi.py`. CI fails if they are stale after a main `pixi.toml` or
+`pixi.lock` change.
 
 The redistributable Docker build installs from `distributable/pixi.toml` and `distributable/pixi.lock`, but copies them
 into the image as the usual `pixi.toml` and `pixi.lock` so runtime commands do not need special paths.
@@ -97,7 +97,7 @@ CI enforces the split with lint, build, and e2e-gated Slurm smoke checks:
 - generated `distributable/pixi.toml` and `distributable/pixi.lock` are up to date.
 
 A scoped pre-commit hook mirrors the generated manifest and lockfile staleness check for changes to `pixi.toml`,
-`distributable/pixi.toml`, `distributable/pixi.lock`, or `tools/update_distributable_pixi.py`.
+`pixi.lock`, `distributable/pixi.toml`, `distributable/pixi.lock`, or `tools/update_distributable_pixi.py`.
 
 The full `slurm_end_to_end` job remains on the normal slim image because it exercises the standard media surface.
 The redistributable Slurm smoke jobs are automatic with `run-e2e-tests`, manual on ordinary MRs, and scoped to cases

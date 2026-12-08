@@ -178,6 +178,11 @@ RUN mkdir -p /tmp && chmod 1777 /tmp && \
         exit 1; \
     fi
 
+{% macro define_locked_pypi_version() -%}
+    locked_pypi_version() { \
+        pixi run --as-is -e default python -c 'import re, sys; from pathlib import Path; package = sys.argv[1]; contents = Path("pixi.lock").read_text(); match = re.search(r"- pypi: [^\n]+\n  name: " + re.escape(package) + r"\n  version: ([^\n]+)", contents); print(match.group(1)) if match else sys.exit(f"missing locked version for {package}")' "$1"; \
+    } && \
+{%- endmacro -%}
 # ---------------------------------------------------------------------------
 # PyAV builder stage
 # ---------------------------------------------------------------------------
@@ -213,11 +218,14 @@ RUN cd /pyav-build && \
     done && \
     pixi clean cache -y && \
     $success && \
+    {{ define_locked_pypi_version() }}
+    AV_VERSION="$(locked_pypi_version av)" && \
     export PKG_CONFIG_PATH="/opt/ffmpeg/lib/pkgconfig" && \
     export LD_LIBRARY_PATH="/opt/ffmpeg/lib:${LD_LIBRARY_PATH:-}" && \
     mkdir -p /pyav-wheelhouse && \
-    pixi run --as-is -e default pip wheel --no-binary av --no-cache-dir --no-build-isolation \
-        --wheel-dir /pyav-wheelhouse av==17.0.0 && \
+    printf '%s\n' 'cython==3.3.2' 'setuptools==84.2.1' > build-constraints.txt && \
+    pixi run --as-is -e default pip wheel --no-binary av --no-deps --no-cache-dir \
+        --build-constraint build-constraints.txt --wheel-dir /pyav-wheelhouse "av==${AV_VERSION}" && \
     rm -rf /pyav-build/.pixi /root/.cache/pip /tmp/pip-*
 
 # ---------------------------------------------------------------------------
@@ -281,9 +289,8 @@ RUN cd /opencv-build && \
     done && \
     pixi clean cache -y && \
     $success && \
-    locked_pypi_version() { \
-        pixi run --as-is -e default python -c 'import re, sys; from pathlib import Path; package = sys.argv[1]; contents = Path("pixi.lock").read_text(); match = re.search(r"- pypi: [^\n]+\n  name: " + re.escape(package) + r"\n  version: ([^\n]+)", contents); print(match.group(1)) if match else sys.exit(f"missing locked version for {package}")' "$1"; \
-    } && \
+    {{ define_locked_pypi_version() }}
+    AV_VERSION="$(locked_pypi_version av)" && \
     OPENCV_PYTHON_VERSION="$(locked_pypi_version opencv-python-headless)" && \
     OPENCV_PYTHON_TAG="${OPENCV_PYTHON_VERSION##*.}" && \
     git clone --recursive --depth 1 --branch "${OPENCV_PYTHON_TAG}" "${OPENCV_PYTHON_REPO}" /opencv-python-src && \
@@ -327,7 +334,7 @@ RUN cd /opencv-build && \
         export LOCK_WHEEL_SHA="$(sha256sum "$wheel_path" | awk '{print $1}')"; \
         pixi run --as-is -e default python -c 'import os, re; from pathlib import Path; package = os.environ["LOCK_PACKAGE"]; wheel_name = os.environ["LOCK_WHEEL_NAME"]; wheel_sha = os.environ["LOCK_WHEEL_SHA"]; path = Path("pixi.lock"); contents = path.read_text(); wheel_regex = re.escape(wheel_name.split("-")[0]) + r"-[^\s\"'"'"']+\.whl"; contents = re.sub(r"https://files\.pythonhosted\.org/[^\s\"'"'"']+/" + wheel_regex, f"file:///opt/cosmos-curator-wheelhouse/{wheel_name}", contents); section_pattern = re.compile(r"(- pypi: file:///opt/cosmos-curator-wheelhouse/" + re.escape(wheel_name) + r"\n  name: " + re.escape(package) + r"\n  version: [^\n]+\n  sha256: )[^\n]+"); contents, count = section_pattern.subn(r"\g<1>" + wheel_sha, contents); path.write_text(contents); raise SystemExit(0 if count else f"did not patch sha256 for {package}")'; \
     } && \
-    patch_lock_wheel av av-17.0.0 && \
+    patch_lock_wheel av "av-${AV_VERSION}" && \
     patch_lock_wheel opencv-python-headless "opencv_python_headless-${OPENCV_PYTHON_VERSION}"{% if 'paddle-ocr' in envs or 'default' in envs %} && \
     patch_lock_wheel opencv-python "opencv_python-${OPENCV_PYTHON_VERSION}" && \
     patch_lock_wheel opencv-contrib-python "opencv_contrib_python-${OPENCV_PYTHON_VERSION}"{% endif %} && \
@@ -520,7 +527,7 @@ RUN cd {{code_dir_str}} && \
         fi; \
 {% if redistributable %}        if pixi run --as-is -e "$env" python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('av') else 1)"; then \
             pixi run --as-is -e "$env" pip uninstall -y av && \
-            pixi run --as-is -e "$env" pip install --no-cache-dir /opt/cosmos-curator-wheelhouse/av-17.0.0-*.whl && \
+            pixi run --as-is -e "$env" pip install --no-cache-dir --no-deps /opt/cosmos-curator-wheelhouse/av-*.whl && \
             pixi run --as-is -e "$env" python -c "import av; print(av.__version__, av.library_versions)"; \
         fi; \
         if pixi run --as-is -e "$env" python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('cv2') else 1)"; then \
@@ -546,7 +553,7 @@ RUN cd {{code_dir_str}} && \
         echo "$found"; \
         exit 1; \
     fi && \
-    if grep -q 'files.pythonhosted.org/.*/av-17.0.0' pixi.lock || \
+    if grep -q 'files.pythonhosted.org/.*/av-' pixi.lock || \
        grep -q 'files.pythonhosted.org/.*/opencv_python_headless-' pixi.lock{% if 'paddle-ocr' in envs or 'default' in envs %} || \
        grep -q 'files.pythonhosted.org/.*/opencv_python-' pixi.lock || \
        grep -q 'files.pythonhosted.org/.*/opencv_contrib_python-' pixi.lock{% endif %}; then \

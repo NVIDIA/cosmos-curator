@@ -20,6 +20,7 @@ import argparse
 import copy
 import difflib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_MANIFEST_PATH = REPO_ROOT / "pixi.toml"
+SOURCE_LOCK_PATH = REPO_ROOT / "pixi.lock"
 TARGET_MANIFEST_PATH = REPO_ROOT / "distributable" / "pixi.toml"
 TARGET_LOCK_PATH = REPO_ROOT / "distributable" / "pixi.lock"
 UPDATE_COMMAND = "pixi run -e tools python tools/update_distributable_pixi.py"
@@ -49,17 +51,12 @@ EXCLUDED_FEATURES = {"tools", "cluster", "dev"}
 # wheel build must not keep a conda dependency in this feature.
 MEDIA_CONDA_PACKAGES = {"av", "ffmpeg", "libopencv", "opencv", "pillow", "py-opencv"}
 MEDIA_PYPI_PACKAGES = {
-    "av": "==17.0.0",
     "opencv-python-headless": "*",
-    # av==17.0.0 builds from source here: PyPI's prebuilt wheels bundle ffmpeg's H.264
-    # codecs, which this image can't redistribute (royalty encumbrance), so the build
-    # links against our own ffmpeg instead. That source build uses --no-build-isolation,
-    # so it compiles against whatever Cython is already resolved in this environment.
-    # Cython >=3.3 got stricter about redeclaring a Cython-typed local inside a
-    # conditional (av/container/pyio.py:40), which av 17.0.0 hits and fails to build.
-    # Cap below that until av's fix lands in a release compatible with this pin.
-    "cython": "<3.3",
 }
+CONDA_AV_LOCK_PATTERN = re.compile(
+    r"^- conda: https?://[^\s]+/av-([^-/\s]+)-[^-/\s]+\.(?:conda|tar\.bz2)$",
+    flags=re.MULTILINE,
+)
 TERMINAL_TABLE_NAMES = {
     "dependencies",
     "pypi-dependencies",
@@ -99,8 +96,23 @@ def main() -> int:
 def generate_manifest() -> str:
     """Return the generated distributable Pixi manifest text."""
     source = _load_toml(SOURCE_MANIFEST_PATH)
-    distributable = _build_distributable_config(source)
+    root_av_version = _locked_root_av_version(SOURCE_LOCK_PATH)
+    distributable = _build_distributable_config(source, av_version=root_av_version)
     return _render_manifest(distributable)
+
+
+def _locked_root_av_version(lock_path: Path) -> str:
+    # Pin redistributable PyPI av to the exact conda-forge version locked in pixi.lock
+    # so PyPI cannot jump ahead of the FFmpeg-compatible release tested in standard images.
+    lock_text = lock_path.read_text(encoding="utf-8")
+    versions = sorted(set(CONDA_AV_LOCK_PATTERN.findall(lock_text)))
+    if not versions:
+        msg = f"missing locked conda av package in {lock_path}"
+        raise ValueError(msg)
+    if len(versions) > 1:
+        msg = f"multiple locked conda av versions in {lock_path}: {versions}"
+        raise ValueError(msg)
+    return versions[0]
 
 
 def _print_manifest_diff(current: str, generated: str) -> None:
@@ -153,7 +165,7 @@ def _load_toml(path: Path) -> dict[str, Any]:
     return data
 
 
-def _build_distributable_config(source: dict[str, Any]) -> dict[str, Any]:
+def _build_distributable_config(source: dict[str, Any], *, av_version: str) -> dict[str, Any]:
     environments = {
         name: copy.deepcopy(features) for name, features in source["environments"].items() if name in IMAGE_ENVIRONMENTS
     }
@@ -179,7 +191,7 @@ def _build_distributable_config(source: dict[str, Any]) -> dict[str, Any]:
             continue
         feature_config = copy.deepcopy(feature)
         if feature_name == "media":
-            feature_config = _redistributable_media_feature(feature_config)
+            feature_config = _redistributable_media_feature(feature_config, av_version=av_version)
         features[feature_name] = feature_config
 
     return {
@@ -191,7 +203,7 @@ def _build_distributable_config(source: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _redistributable_media_feature(feature_config: dict[str, Any]) -> dict[str, Any]:
+def _redistributable_media_feature(feature_config: dict[str, Any], *, av_version: str) -> dict[str, Any]:
     conda_deps = feature_config.get("dependencies", {})
     if not isinstance(conda_deps, dict):
         msg = "feature.media.dependencies must be a table"
@@ -207,6 +219,7 @@ def _redistributable_media_feature(feature_config: dict[str, Any]) -> dict[str, 
     if not isinstance(pypi_deps, dict):
         msg = "feature.media.pypi-dependencies must be a table"
         raise TypeError(msg)
+    pypi_deps["av"] = f"=={av_version}"
     pypi_deps.update(MEDIA_PYPI_PACKAGES)
     return feature_config
 

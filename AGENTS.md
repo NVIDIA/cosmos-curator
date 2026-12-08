@@ -52,7 +52,7 @@ Use `tools` for linting, packaging, and the deployment CLI; `dev` for CPU unit t
 model-specific environment for runtime work. [pixi.toml](pixi.toml) is the source of truth for environments and tasks.
 `transformers` is a feature included by environments, not a standalone environment.
 
-After changing `pixi.toml`, regenerate the derived distributable manifest and lockfile with
+After changing `pixi.toml` or `pixi.lock`, regenerate the derived distributable manifest and lockfile with
 `pixi run -e tools python tools/update_distributable_pixi.py`. These files are generated; the pre-commit hook checks
 them with `--check`.
 

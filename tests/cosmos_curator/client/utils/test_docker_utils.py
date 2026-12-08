@@ -301,6 +301,15 @@ def test_redistributable_dockerfile_builds_custom_media_stack_from_distributable
         "/opt/cosmos-curator-wheelhouse/" in contents
     )
     assert "mv /opt/cosmos-curator-wheelhouse/pixi.lock /opt/cosmos-curator/pixi.lock" in contents
+    assert 'AV_VERSION="$(locked_pypi_version av)"' in contents
+    pyav_build = next(block for block in _run_blocks(contents) if "--wheel-dir /pyav-wheelhouse" in block)
+    assert re.search(r"'cython==[\d.]+' 'setuptools==[\d.]+' > build-constraints\.txt", pyav_build)
+    assert '--build-constraint build-constraints.txt --wheel-dir /pyav-wheelhouse "av==${AV_VERSION}"' in pyav_build
+    assert 'patch_lock_wheel av "av-${AV_VERSION}"' in contents
+    assert "grep -q 'files.pythonhosted.org/.*/av-' pixi.lock" in contents
+    assert "--no-build-isolation" not in contents
+    assert "av==17.0.0" not in contents
+    assert "av-17.0.0" not in contents
     assert "file:///opt/cosmos-curator-wheelhouse/" in contents
     assert "ERROR: full image runtime pixi.lock still references bundled PyPI wheels (av/opencv)" in contents
     assert "ERROR: redistributable runtime image contains libopenh264" in contents
@@ -325,7 +334,7 @@ def test_redistributable_dockerfile_replaces_bundled_video_wheels_in_pixi_instal
     assert len(install_blocks) == 1
     install_block = install_blocks[0]
     assert "pip uninstall -y av" in install_block
-    assert "pip install --no-cache-dir /opt/cosmos-curator-wheelhouse/av-17.0.0-*.whl" in install_block
+    assert "pip install --no-cache-dir --no-deps /opt/cosmos-curator-wheelhouse/av-*.whl" in install_block
     assert "pip uninstall -y opencv-python-headless opencv-python opencv-contrib-python" in install_block
     assert 'if [ "$env" = "paddle-ocr" ] || [ "$env" = "default" ]; then' in install_block
     assert "pip install --no-cache-dir --no-deps /opt/cosmos-curator-wheelhouse/opencv_python-*.whl" in install_block

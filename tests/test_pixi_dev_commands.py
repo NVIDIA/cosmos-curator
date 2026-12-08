@@ -25,6 +25,7 @@ substitutes for running the commands themselves. They verify that:
   lint tooling is not installed in production containers.
 """
 
+import importlib.util
 import inspect
 import json
 import re
@@ -33,6 +34,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 from cosmos_curator.client.image_cli.image_app import _parse_envs
@@ -60,6 +62,26 @@ def _script_lines(script: object) -> list[str]:
         assert isinstance(command, str)
         script_lines.append(command)
     return script_lines
+
+
+def _locked_root_av_versions(root_lock: str) -> set[str]:
+    return set(
+        re.findall(
+            r"^- conda: https?://[^\s]+/av-([^-/\s]+)-[^-/\s]+\.(?:conda|tar\.bz2)$",
+            root_lock,
+            flags=re.MULTILINE,
+        )
+    )
+
+
+def _locked_distributable_av_versions(distributable_lock: str) -> set[str]:
+    return set(
+        re.findall(
+            r"^- pypi: [^\n]+\n  name: av\n  version: ([^\n]+)$",
+            distributable_lock,
+            flags=re.MULTILINE,
+        )
+    )
 
 
 def test_workspace_default_feature_is_cross_platform_minimal() -> None:
@@ -332,12 +354,53 @@ def test_distributable_pixi_manifest_is_generated_runtime_subset() -> None:
     for feature_names in pixi_config["environments"].values():
         assert not {"tools", "cluster", "dev"} & set(feature_names)
 
+    root_av_versions = _locked_root_av_versions(_read_repo_file("pixi.lock"))
+    assert len(root_av_versions) == 1
+    expected_av_version = next(iter(root_av_versions))
+
     assert "dependencies" not in media_feature
     assert media_feature["pypi-dependencies"] == {
-        "av": "==17.0.0",
+        "av": f"=={expected_av_version}",
         "opencv-python-headless": "*",
-        "cython": "<3.3",
     }
+
+
+def test_update_distributable_pixi_extracts_locked_root_av_version(tmp_path: Path) -> None:
+    """Verify root lockfile PyAV parsing handles valid, missing, and conflicting entries."""
+    spec = importlib.util.spec_from_file_location(
+        "update_distributable_pixi",
+        _REPO_ROOT / "tools" / "update_distributable_pixi.py",
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    consistent_lock = tmp_path / "consistent.lock"
+    consistent_lock.write_text(
+        "- conda: https://conda.anaconda.org/conda-forge/linux-64/av-18.0.0-py313hbcb958e_0.conda\n"
+        "- conda: https://conda.anaconda.org/conda-forge/linux-aarch64/av-18.0.0-py313hcafd42b_0.conda\n"
+        "- conda: https://conda.anaconda.org/conda-forge/linux-64/av-extra-99.0.0-py313_0.conda\n",
+        encoding="utf-8",
+    )
+    assert module._locked_root_av_version(consistent_lock) == "18.0.0"
+
+    missing_lock = tmp_path / "missing.lock"
+    missing_lock.write_text(
+        "- conda: https://conda.anaconda.org/conda-forge/linux-64/ffmpeg-8.1.2-lgpl_0.conda\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="missing locked conda av package"):
+        module._locked_root_av_version(missing_lock)
+
+    conflicting_lock = tmp_path / "conflicting.lock"
+    conflicting_lock.write_text(
+        "- conda: https://conda.anaconda.org/conda-forge/linux-64/av-18.0.0-py313_0.conda\n"
+        "- conda: https://conda.anaconda.org/conda-forge/linux-aarch64/av-18.1.0-py313_0.conda\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="multiple locked conda av versions"):
+        module._locked_root_av_version(conflicting_lock)
 
 
 def test_media_policy_matches_root_and_distributable_locks() -> None:
@@ -371,8 +434,14 @@ def test_media_policy_matches_root_and_distributable_locks() -> None:
     assert "conda-forge/linux-64/ffmpeg-" not in distributable_lock
     assert "conda-forge/linux-aarch64/ffmpeg-" not in distributable_lock
     assert "openh264" not in distributable_lock
+    root_av_versions = _locked_root_av_versions(root_lock)
+    distributable_av_versions = _locked_distributable_av_versions(distributable_lock)
+    assert len(root_av_versions) == 1
+    assert distributable_av_versions == root_av_versions
+    expected_av_version = next(iter(root_av_versions))
+
     assert "opencv_python_headless-" in distributable_lock
-    assert "av-17.0.0-cp" in distributable_lock
+    assert f"av-{expected_av_version}-cp" in distributable_lock
 
 
 def test_cuml_owns_rapids_channel() -> None:
@@ -478,6 +547,15 @@ def test_pre_commit_ruff_hooks_use_pixi_tools_environment() -> None:
         hooks_by_id["distributable-pixi-check"]["entry"]
         == "pixi run --frozen -e tools python tools/update_distributable_pixi.py --check"
     )
+    distributable_hook_files = hooks_by_id["distributable-pixi-check"]["files"]
+    for watched_path in (
+        "pixi.toml",
+        "pixi.lock",
+        "distributable/pixi.toml",
+        "distributable/pixi.lock",
+        "tools/update_distributable_pixi.py",
+    ):
+        assert re.search(distributable_hook_files, watched_path)
 
     devset_script = _read_repo_file("devset.sh")
     assert "pixi run -e tools pre-commit install" in devset_script

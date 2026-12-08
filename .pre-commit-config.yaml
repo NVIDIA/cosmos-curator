@@ -34,7 +34,7 @@ repos:
         entry: pixi run --frozen -e tools python tools/update_distributable_pixi.py --check
         language: system
         pass_filenames: false
-        files: ^(pixi\.toml|distributable/pixi\.(toml|lock)|tools/update_distributable_pixi\.py)$
+        files: ^(pixi\.(toml|lock)|distributable/pixi\.(toml|lock)|tools/update_distributable_pixi\.py)$
       - id: submodule-check
         name: "WARNING: You are about to update the version of submodule cosmos-xenna, Are you sure? - y/N: "
         entry: .githooks/submodule-check.sh
