@@ -217,9 +217,10 @@ message; it preserves source timestamps rather than evaluating their quality.
 
 ## Static extrinsics
 
-A static mounting maps coordinates from a named source frame into a named target frame. Install
-Curator's `sensors` extra to use native NCore calibration. Select the static relationships you want from
-one or more NCore V4 ITAR archives by component name and stored endpoint pair. NCore composes or
+A static mounting maps coordinates from a named source frame into a named target frame.
+The standalone `cosmos-curator-sensors` package includes the calibration dependencies.
+With the full Curator distribution, use its `sensors` extra. Select static relationships from one
+or more NCore V4 ITAR archives by component name and stored endpoint pair. NCore composes or
 inverts the selected relationships to resolve the requested direction.
 
 ```python

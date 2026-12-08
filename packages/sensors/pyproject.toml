@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[project]
+name = "cosmos-curator-sensors"
+dynamic = ["version"]
+description = "Composable sensor readers, data models, alignment, and integrity checks for physical AI data"
+readme = "README.md"
+authors = [{ name = "NVIDIA Corporation" }]
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "attrs",
+    # Header indexing requires PyAV 17+. Version 17.0.1 can deadlock during
+    # multithreaded codec cleanup with Python logging callbacks.
+    "av>=17.0.0,!=17.0.1",
+    "cbor2>=5.9",
+    "loguru",
+    "mcap>=1.3.1,<2",
+    "numpy",
+    "nvidia-ncore==19.9.0",
+    "protobuf>=5,<7",
+    "pyarrow>=23.0.1",
+    "pydantic>=2.12,<3",
+    "pyyaml>=6.0.2,<7",
+    "scipy",
+    "zarr<3",
+]
+
+[project.urls]
+Homepage = "https://github.com/NVIDIA/cosmos-curator"
+Repository = "https://github.com/NVIDIA/cosmos-curator.git"
+
+[build-system]
+requires = ["setuptools==80.7.1", "setuptools-scm[simple]>=8", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["cosmos_curator.sensors", "cosmos_curator.sensors.*"]
+
+[tool.setuptools.package-data]
+"cosmos_curator.sensors" = ["examples/*.yaml", "schemas/*.proto"]
+
+[tool.setuptools_scm]
+local_scheme = "no-local-version"
