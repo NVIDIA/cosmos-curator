@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 from mcap.stream_reader import CRCValidationError, get_chunk_data_stream
-from mcap.writer import CompressionType
+from mcap.writer import CompressionType, Writer
 
 from cosmos_curator.sensors.containers.mcap import container as mcap
 from cosmos_curator.sensors.containers.mcap.container import McapContainer
@@ -54,6 +54,57 @@ def _build(source: io.BytesIO, channels: dict[str, int]) -> McapIndex:
             ),
         },
     )
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_expose_recording_profile_and_channel_metadata(*, indexed: bool) -> None:
+    """Read file and channel headers from a borrowed MCAP with or without an index."""
+    with io.BytesIO() as source:
+        writer = Writer(source)
+        writer.start(profile="example")
+        channel = writer.register_channel("sensor", "raw", 0, {"unit": "example"})
+        writer.add_message(channel, log_time=111, publish_time=222, data=b"packet")
+        writer.finish()
+        index = build_mcap_index(source, decoders={}) if indexed else None
+        with McapContainer(source, index=index) as container:
+            producer = container.packets(channel_id=channel)
+            (packet,) = producer.scan()
+            assert packet.data == b"packet"
+            assert container.profile == "example"
+            metadata = container.channel_metadata(channel)
+            assert metadata == {"unit": "example"}
+            with pytest.raises(TypeError):
+                metadata["unit"] = "changed"  # type: ignore[index]
+            assert list(producer.scan()) == [packet]
+        assert not source.closed
+
+
+@pytest.mark.parametrize("repeat_channels", [False, True])
+def test_channel_metadata_recovers_definition_missing_from_index(*, repeat_channels: bool) -> None:
+    """A channel ID selects its metadata even when another channel shares the topic."""
+    with io.BytesIO() as source:
+        writer = Writer(source, use_chunking=False, repeat_channels=repeat_channels, use_statistics=False)
+        writer.start()
+        first = writer.register_channel("/imu", "raw", 0, {"unit": "first"})
+        second = writer.register_channel("/imu", "raw", 0, {"unit": "second"})
+        writer.add_message(first, log_time=10, publish_time=10, data=b"first")
+        writer.add_message(second, log_time=20, publish_time=20, data=b"second")
+        writer.finish()
+        axis = TimeAxis("log_time_ns", "recorder")
+        index = build_mcap_index(source, decoders={second: PacketDecoder(time_axes=[axis])})
+        partial = replace(index, channels={first: index.channels[first]})
+        with McapContainer(source, index=partial) as container:
+            with patch.object(source, "read", side_effect=AssertionError("unexpected metadata read")):
+                assert container.channel_metadata(first) == {"unit": "first"}
+            metadata = container.channel_metadata(second)
+            assert metadata == {"unit": "second"}
+            with pytest.raises(TypeError):
+                metadata["unit"] = "changed"  # type: ignore[index]
+            with patch.object(source, "read", side_effect=AssertionError("unexpected metadata reread")):
+                assert container.channel_metadata(second) == metadata
+            (packet,) = container.packets(channel_id=second).scan()
+            assert packet.data == b"second"
+        assert not source.closed
 
 
 @pytest.mark.parametrize("packet_batches", [False, True])

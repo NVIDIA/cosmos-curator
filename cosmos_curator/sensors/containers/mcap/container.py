@@ -15,7 +15,7 @@ import numpy.typing as npt
 from mcap.data_stream import ReadDataStream
 from mcap.opcode import Opcode
 from mcap.reader import NonSeekingReader, make_reader
-from mcap.records import Channel, Chunk, DataEnd, McapRecord, Message, Schema
+from mcap.records import Channel, Chunk, DataEnd, McapRecord, Message, Schema, Statistics
 from mcap.stream_reader import StreamReader, get_chunk_data_stream, read_magic
 
 from cosmos_curator.sensors.containers.mcap.index import (
@@ -205,14 +205,24 @@ class McapContainer:
                 msg = "MCAP index source size does not match the supplied source"
                 raise ValueError(msg)
             self._streams = index.streams
+            self._channels = dict(index.channels)
             return
+        channels, schemas, self._statistics = self._discover_definitions()
+        self._channels, self._schemas = dict(channels), dict(schemas)
+        self._streams = MappingProxyType({key: _metadata(channel, schemas) for key, channel in channels.items()})
+
+    def _discover_definitions(
+        self, *, channel_id: int | None = None
+    ) -> tuple[dict[int, Channel], dict[int, Schema], Statistics | None]:
+        """Read channel and schema definitions from the summary or data section."""
         with cast("BinaryIO", _Cursor(self)) as cursor:
             reader = make_reader(cursor)
             summary = reader.get_summary()
-            self._statistics = summary.statistics if summary else None
+            statistics = summary.statistics if summary else None
             if (
                 summary is not None
                 and summary.channels
+                and (channel_id is None or channel_id in summary.channels)
                 and all(
                     channel.schema_id == 0 or channel.schema_id in summary.schemas
                     for channel in summary.channels.values()
@@ -225,10 +235,11 @@ class McapContainer:
                 for record in StreamReader(cursor, validate_crcs=True).records:
                     if isinstance(record, Channel):
                         channels[record.id] = record
+                        if record.id == channel_id:
+                            break
                     elif isinstance(record, Schema):
                         schemas[record.id] = record
-        self._channels, self._schemas = dict(channels), dict(schemas)
-        self._streams = MappingProxyType({key: _metadata(channel, schemas) for key, channel in channels.items()})
+        return channels, schemas, statistics
 
     @property
     def streams(self) -> Mapping[int, StreamMetadata]:
@@ -244,6 +255,26 @@ class McapContainer:
         if self._index is not None and channel_id in self._index.stream_indexes:
             return IndexedMcapPacketProducer(self, self._streams[channel_id], self._index.stream_indexes[channel_id])
         return McapPacketProducer(self, self._streams[channel_id])
+
+    @property
+    def profile(self) -> str:
+        """Return the file's declared profile without interpreting vendor conventions."""
+        self._require_open()
+        with cast("BinaryIO", _Cursor(self)) as cursor:
+            return make_reader(cursor).get_header().profile
+
+    def channel_metadata(self, channel_id: int) -> Mapping[str, str]:
+        """Expose the channel's original metadata fields."""
+        self._require_open()
+        with self._lock:
+            if channel_id not in self._channels and channel_id in self._streams:
+                channels, schemas, _ = self._discover_definitions(channel_id=channel_id)
+                channel = channels[channel_id]
+                if _metadata(channel, schemas) != self._streams[channel_id]:
+                    msg = f"channel metadata changed for channel {channel_id}"
+                    raise ValueError(msg)
+                self._channels[channel_id] = channel
+            return MappingProxyType(dict(self._channels[channel_id].metadata))
 
     def scan(self, *, topic: str) -> Generator[Packet]:
         """Stream a topic in physical recording order, one chunk at a time, across all its channels.
@@ -343,7 +374,7 @@ class McapPacketProducer:
     _container: McapContainer
     metadata: StreamMetadata
 
-    def scan(self) -> Iterator[Packet]:
+    def scan(self) -> Generator[Packet]:
         """Yield this channel's packets, using summary indexes to skip unrelated chunks when available."""
         with cast("BinaryIO", _Cursor(self._container)) as cursor:
             reader = make_reader(cursor, validate_crcs=True)
