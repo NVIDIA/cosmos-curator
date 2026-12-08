@@ -1,0 +1,19 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Generate Python and typing artifacts with:
+// protoc -I. --python_out=. --pyi_out=. cosmos_curator/sensors/schemas/hesai_intrinsics.proto
+syntax = "proto3";
+
+package cosmos_curator.sensors.lidar.v1;
+
+// Per-channel beam angles from Hesai angle correction data for one Pandar128E3X sensor.
+message HesaiP128Intrinsics {
+  uint32 schema_version = 1;  // Must be 1.
+  repeated HesaiP128LaserIntrinsics lasers = 2;
+}
+
+message HesaiP128LaserIntrinsics {
+  uint32 laser_id = 1;  // Vendor laser ID, 1..128; record order is not identity.
+  optional float elevation_deg = 2;  // Positive toward sensor +Z.
+  optional float azimuth_offset_deg = 3;  // Adds to the packet block azimuth.
+}
