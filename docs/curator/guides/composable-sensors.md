@@ -146,6 +146,20 @@ including duplicates and decreasing recorder readings. Optional packet validatio
 The payload tuple is immutable and retains the original packet bytes without copying them.
 Packet batches do not have measurement/alignment timestamp arrays and reject clock mapping and resampling.
 
+## LiDAR batches
+
+`LidarData` stores row timestamps and point arrays separately. XYZ, per-point timestamps, and optional intensity,
+ring, return and association arrays use read-only views. `points_timestamps_ns` is a one-dimensional `int64` array
+in the same order as the other point columns. Use a data integrity metric to assess timestamp ordering when
+the source is expected to emit points in time order. `LidarMetadata` identifies the coordinate frame,
+motion-compensation state and optional sensor model.
+
+The batch's `clock` applies to `sensor_timestamps_ns`, `align_timestamps_ns`, and `points_timestamps_ns`.
+The batch clock adapter converts all three arrays together, retaining point associations and XYZ coordinates.
+Every per-point time must be within mapping support, even when all row timestamps are supported.
+For a motion-compensated batch, the mapped alignment times must still refer to the instants used to position its points.
+Clock arithmetic in `clocks.py` remains independent of measurement batch types.
+
 ## Camera frames
 
 ```python

@@ -16,13 +16,14 @@ from cosmos_curator.sensors.data.camera import CameraData, CameraFrame
 from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
 from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.data.imu import ImuData
+from cosmos_curator.sensors.data.lidar import LidarData, LidarMetadata
 from cosmos_curator.sensors.sampling.ego_trajectory import align_ego_trajectory_nearest
 from cosmos_curator.sensors.sampling.gps import align_gps
 from cosmos_curator.sensors.sampling.policy import GpsInterpolationPolicy, NearestTimestampPolicy
 from tests.cosmos_curator.sensors.helpers import identity_mounting
 
 
-def batch(kind: str, size: int, mounting: object = None) -> CameraData | GpsData | ImuData | EgoTrajectory:
+def batch(kind: str, size: int, mounting: object = None) -> CameraData | GpsData | ImuData | EgoTrajectory | LidarData:
     """Construct a batch without binding calibration to the measurement values."""
     times = np.arange(size, dtype=np.int64) * 10
     settings = {
@@ -50,6 +51,13 @@ def batch(kind: str, size: int, mounting: object = None) -> CameraData | GpsData
         return ImuData(
             **settings, angular_velocity_rad_s=np.ones((size, 3)), linear_acceleration_m_s2=np.full((size, 3), 9.81)
         )
+    if kind == "lidar":
+        return LidarData(
+            **settings,
+            points_xyz=np.zeros((size, 3), dtype=np.float32),
+            points_timestamps_ns=times,
+            metadata=LidarMetadata(motion_compensated=False, reference_frame="sensor"),
+        )
     return EgoTrajectory(
         **settings,
         positions_m=np.zeros((size, 3)),
@@ -59,7 +67,7 @@ def batch(kind: str, size: int, mounting: object = None) -> CameraData | GpsData
     )
 
 
-@pytest.mark.parametrize("kind", ["gps", "imu", "ego"])
+@pytest.mark.parametrize("kind", ["gps", "imu", "ego", "lidar"])
 def test_binding_and_attrs_slicing_preserve_measurements(kind: str) -> None:
     """Binding and slicing carry calibration without changing measurement fields."""
     source = batch(kind, 2)
@@ -147,7 +155,7 @@ def test_lazy_camera_binding_does_not_consume_or_reset_iteration(monkeypatch: py
     frames.close()
 
 
-@pytest.mark.parametrize("kind", ["camera", "gps", "imu", "ego"])
+@pytest.mark.parametrize("kind", ["camera", "gps", "imu", "ego", "lidar"])
 def test_binding_reuses_equal_mounting_and_rejects_conflicting_mounting(kind: str) -> None:
     """Keep the original mounting on a batch with equivalent calibration."""
     attached = identity_mounting("sensor")
@@ -168,12 +176,13 @@ def test_camera_equality_uses_mounting_values() -> None:
     assert source != attrs.evolve(source, extrinsics=None)
 
 
-def test_unsupported_binding_and_invalid_geometry_fail_explicitly() -> None:
+@pytest.mark.parametrize("kind", ["gps", "imu", "lidar"])
+def test_unsupported_binding_and_invalid_geometry_fail_explicitly(kind: str) -> None:
     """Unsupported batch types and malformed mountings never silently lose calibration."""
     with pytest.raises(TypeError, match="unsupported for batch type"):
         bind_extrinsics(SimpleNamespace(), identity_mounting("sensor"))
     with pytest.raises(TypeError, match="native NCore"):
-        batch("gps", 1, np.eye(4))
+        batch(kind, 1, np.eye(4))
     invalid = PoseGraphInterpolator.Edge("sensor", "rig", np.diag([10.0, 1.0, 1.0, 1.0]), timestamps_us=None)
     with pytest.raises(ValueError, match="rigid"):
-        batch("imu", 1, invalid)
+        batch(kind, 1, invalid)

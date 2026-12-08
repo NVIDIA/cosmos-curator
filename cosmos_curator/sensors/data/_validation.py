@@ -301,7 +301,7 @@ def optional_finite_float32_vector(
 
 def require_finite_or_marked_invalid(
     name: str,
-    values: npt.NDArray[np.float64],
+    values: npt.NDArray[np.float32] | npt.NDArray[np.float64],
     validity: npt.NDArray[np.bool_] | None,
 ) -> None:
     """Allow non-finite values only when a matching validity mask entry is false."""

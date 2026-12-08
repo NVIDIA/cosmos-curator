@@ -16,9 +16,10 @@ from cosmos_curator.sensors.data.camera import CameraData, CameraFrame
 from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
 from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.data.imu import ImuData
+from cosmos_curator.sensors.data.lidar import LidarData
 
 
-def map_batch_clock[BatchT](
+def map_batch_clock[BatchT](  # noqa: C901 -- explicit dispatch retains each batch type's ownership/timestamp rules.
     source: BatchT,
     mapping: ClockMapping,
     *,
@@ -29,7 +30,7 @@ def map_batch_clock[BatchT](
     if source_time_axis.clock != mapping.source_clock:
         msg = "batch source clock does not match clock mapping"
         raise ValueError(msg)
-    if not isinstance(source, (CameraData, EgoTrajectory, GpsData, ImuData)):
+    if not isinstance(source, (CameraData, EgoTrajectory, LidarData, GpsData, ImuData)):
         msg = f"Clock mapping is not implemented for {type(source).__name__}"
         raise TypeError(msg)
     if source.clock != mapping.source_clock:
@@ -41,7 +42,25 @@ def map_batch_clock[BatchT](
         msg = "reference timestamps must match source observations"
         raise ValueError(msg)
     result: object
-    if isinstance(source, (EgoTrajectory, GpsData, ImuData)):
+    if isinstance(source, LidarData):
+        if source_time_axis.field != "sensor_timestamp_ns":
+            msg = "LiDAR point clock mapping requires the sensor_timestamp_ns device axis"
+            raise ValueError(msg)
+        if (
+            source.metadata.motion_compensated
+            and reference_timestamps_ns is not None
+            and not np.array_equal(references, mapping.map(source.align_timestamps_ns))
+        ):
+            msg = "Cannot change a motion-compensated LiDAR reference time without transforming its points"
+            raise ValueError(msg)
+        result = attrs.evolve(
+            source,
+            clock=mapping.target_clock,
+            align_timestamps_ns=references,
+            sensor_timestamps_ns=times,
+            points_timestamps_ns=mapping.map(source.points_timestamps_ns),
+        )
+    elif isinstance(source, (EgoTrajectory, GpsData, ImuData)):
         extra: dict[str, Any] = {}
         brackets = getattr(source, "source_bracket_timestamps_ns", None)
         if brackets is not None:

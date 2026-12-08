@@ -9,8 +9,9 @@ from cosmos_curator.sensors.data.camera import CameraData
 from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
 from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.data.imu import ImuData
+from cosmos_curator.sensors.data.lidar import LidarData
 
-_CALIBRATED_BATCH_TYPES = (CameraData, GpsData, ImuData, EgoTrajectory)
+_CALIBRATED_BATCH_TYPES = (CameraData, GpsData, ImuData, EgoTrajectory, LidarData)
 
 
 def batch_extrinsics(batch: object) -> NCoreEdge | None:

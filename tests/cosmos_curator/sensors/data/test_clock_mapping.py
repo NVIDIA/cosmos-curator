@@ -13,6 +13,7 @@ from cosmos_curator.sensors.clocks import ClockMap
 from cosmos_curator.sensors.contracts import TimeAxis
 from cosmos_curator.sensors.data.camera import CameraData, CameraFrame
 from cosmos_curator.sensors.data.clock_mapping import map_batch_clock
+from cosmos_curator.sensors.data.lidar import LidarData, LidarMetadata
 from cosmos_curator.sensors.sampling.ego_trajectory import align_ego_trajectory_nearest
 from cosmos_curator.sensors.sampling.policy import NearestTimestampPolicy
 from tests.cosmos_curator.sensors.helpers import identity_mounting
@@ -72,6 +73,48 @@ def test_camera_mapping_is_lazy_and_closes_the_original_pass(references: np.ndar
         mapped.frames()
 
 
+@pytest.mark.parametrize("references", [None, np.array([1021, 1039])])
+def test_lidar_mapping_keeps_one_point_timeline(references: np.ndarray | None) -> None:
+    """Mapping changes row and point times without changing point memberships."""
+    source = LidarData(
+        np.array([10, 20]),
+        np.array([10, 20]),
+        np.array([[1, 0, 0], [2, 0, 0]], dtype=np.float32),
+        np.array([11, 21]),
+        LidarMetadata(motion_compensated=False, reference_frame="sensor"),
+        points_align_index=np.array([0, 1], dtype=np.uint16),
+        extrinsics=identity_mounting("lidar"),
+        clock=AXIS.clock,
+    )
+    mapped = map_batch_clock(source, MAP, source_time_axis=AXIS, reference_timestamps_ns=references)
+    np.testing.assert_array_equal(mapped.align_timestamps_ns, [1020, 1040] if references is None else references)
+    np.testing.assert_array_equal(mapped.sensor_timestamps_ns, [1020, 1040])
+    np.testing.assert_array_equal(mapped.points_timestamps_ns, [1022, 1042])
+    np.testing.assert_array_equal(mapped.points_align_index, [0, 1])
+    assert mapped.extrinsics is source.extrinsics
+    assert mapped.clock == "common"
+    assert np.shares_memory(mapped.points_xyz, source.points_xyz)
+    np.testing.assert_array_equal(source.points_timestamps_ns, [11, 21])
+    np.testing.assert_array_equal(source.sensor_timestamps_ns, [10, 20])
+    assert source.clock == "device"
+    assert not hasattr(mapped, "points_align_timestamps_ns")
+    with pytest.raises(ValueError, match="device axis"):
+        map_batch_clock(source, MAP, source_time_axis=TimeAxis("log_time_ns", "device"))
+    with pytest.raises(ValueError, match="per-point arrays"):
+        attrs.evolve(mapped, points_timestamps_ns=np.array([1022]))
+    if references is not None:
+        compensated = attrs.evolve(source, metadata=LidarMetadata(motion_compensated=True, reference_frame="world"))
+        same_references = np.array([1020, 1040])
+        np.testing.assert_array_equal(
+            map_batch_clock(
+                compensated, MAP, source_time_axis=AXIS, reference_timestamps_ns=same_references
+            ).align_timestamps_ns,
+            same_references,
+        )
+        with pytest.raises(ValueError, match="motion-compensated LiDAR reference time"):
+            map_batch_clock(compensated, MAP, source_time_axis=AXIS, reference_timestamps_ns=references)
+
+
 def test_mapping_rejects_wrong_clock_and_unknown_batch_types() -> None:
     """Check both the selected axis and the batch's actual clock declaration."""
     with pytest.raises(ValueError, match="source clock"):
@@ -81,3 +124,41 @@ def test_mapping_rejects_wrong_clock_and_unknown_batch_types() -> None:
     source = _source_trajectory()
     with pytest.raises(ValueError, match="batch clock"):
         map_batch_clock(source, MAP, source_time_axis=AXIS)
+
+
+def test_lidar_mapping_preserves_fields_and_original() -> None:
+    """Convert all source event times together while retaining point association."""
+    original = LidarData(
+        align_timestamps_ns=np.array([10, 20]),
+        sensor_timestamps_ns=np.array([10, 20]),
+        points_xyz=np.array([[np.nan, 2, 3], [4, 5, 6]], dtype=np.float32),
+        points_timestamps_ns=np.array([11, 21]),
+        points_ring=np.array([3, 4], dtype=np.uint16),
+        points_intensity=np.array([0.2, 0.4], dtype=np.float32),
+        points_validity=np.array([False, True]),
+        points_radial_velocity=np.array([np.nan, 2], dtype=np.float32),
+        metadata=LidarMetadata(motion_compensated=False, reference_frame="sensor"),
+        clock="device",
+    )
+    mapping = ClockMap("device", "trajectory", np.array([0, 30]), np.array([100, 130]))
+    mapped = map_batch_clock(original, mapping, source_time_axis=AXIS)
+    np.testing.assert_array_equal(mapped.points_timestamps_ns, [111, 121])
+    np.testing.assert_array_equal(mapped.sensor_timestamps_ns, [110, 120])
+    assert mapped.clock == "trajectory"
+    assert original.clock == "device"
+    np.testing.assert_array_equal(mapped.align_timestamps_ns, [110, 120])
+    np.testing.assert_array_equal(original.points_timestamps_ns, [11, 21])
+    assert np.shares_memory(mapped.points_xyz, original.points_xyz)
+    np.testing.assert_array_equal(mapped.points_xyz, original.points_xyz)
+    np.testing.assert_array_equal(mapped.points_validity, original.points_validity)
+    np.testing.assert_array_equal(mapped.points_radial_velocity, original.points_radial_velocity)
+    np.testing.assert_array_equal(mapped.points_ring, original.points_ring)
+    np.testing.assert_array_equal(mapped.points_intensity, original.points_intensity)
+    with pytest.raises(ValueError, match="source clock"):
+        map_batch_clock(original, mapping, source_time_axis=TimeAxis("sensor_timestamp_ns", "wrong"))
+    with pytest.raises(ValueError, match="clock support"):
+        map_batch_clock(
+            original,
+            ClockMap("device", "trajectory", np.array([0, 20]), np.array([100, 120])),
+            source_time_axis=AXIS,
+        )
