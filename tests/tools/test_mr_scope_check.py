@@ -136,7 +136,20 @@ def test_reviewable_diff_omits_generated_files_and_bounds_long_files(
     assert "+line 0\n" in diff
     assert "+line 49\n" not in diff
     assert "more lines of this file omitted" in diff
-    assert "pixi.lock +1 -1 [generated, diff omitted]" in tool.build_state("feat: add big", files, diff)
+    assert "pixi.lock [generated, diff omitted]" in tool.build_state("feat: add big", files, diff)
+
+
+def test_model_request_ignores_generated_line_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Changing only the generated-file counts leaves the serialized request identical."""
+    requests = _serve_answers(monkeypatch, _answers())
+    manifest = tool.FileChange("pixi.toml", 1, 1, generated=False)
+    for added, deleted in ((10, 8), (11, 9)):
+        lockfile = tool.FileChange("pixi.lock", added, deleted, generated=True)
+        state = tool.build_state("Update dependencies", [manifest, lockfile], '-example = "1"\n+example = "2"\n')
+        tool.ask(state, "test-key")
+
+    first, second = requests
+    assert first.data == second.data
 
 
 def test_main_scores_ci_only_changes_since_the_target_merge_base(

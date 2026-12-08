@@ -52,7 +52,7 @@ GUIDELINE_LINES = 400
 MAX_FILE_DIFF_LINES = 600
 MAX_DIFF_CHARS = 400_000
 
-# At 0.8, a replay of 946 nvidia/main commits warned on 96 of the 255 over the size guideline.
+# At 0.8, a replay of 946 nvidia/main commits warned on 101 of the 255 over the size guideline.
 # Scores near the threshold can move with the title or diff. Re-score history when changing a question.
 TRIGGER_THRESHOLD = 0.8
 
@@ -200,7 +200,7 @@ def reviewable_diff(base: str) -> str:
 def build_state(title: str, files: list[FileChange], diff: str) -> str:
     """Assemble the evidence that every question is answered against."""
     listing = "\n".join(
-        f"  {file.path} +{file.added} -{file.deleted}" + (" [generated, diff omitted]" if file.generated else "")
+        f"  {file.path} " + ("[generated, diff omitted]" if file.generated else f"+{file.added} -{file.deleted}")
         for file in files
     )
     return f"Merge request title: {title}\n\nChanged files:\n{listing}\n\nDiff:\n{diff}"
