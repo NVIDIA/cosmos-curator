@@ -132,6 +132,7 @@ nvtop = "*"
 awscli = "*"
 awscli-plugin-endpoint = "*"
 pyasn1 = ">=0.6.5" # CVE remediation: 0.6.5 fixes CVE-2026-119194/119195/119196/119197; pulled in by awscli, same floor as core
+pylance = ">=15.0.0,<16.0.0" # conda-forge package is too old; keep in step with `core`
 
 [feature.cluster.tasks]
 nvitop = "nvitop"

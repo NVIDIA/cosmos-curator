@@ -163,6 +163,7 @@ def test_cluster_environment_declares_slurm_and_node_diagnostics() -> None:
     assert "nvtop" in conda_dependencies
     assert "awscli" in cluster_dependencies
     assert "awscli-plugin-endpoint" in cluster_dependencies
+    assert cluster_dependencies["pylance"] == pixi_config["feature"]["core"]["pypi-dependencies"]["pylance"]
     assert cluster_tasks["nvitop"] == "nvitop"
     assert cluster_tasks["nvtop"] == "nvtop"
     assert pixi_config["environments"]["cluster"] == ["tools", "cluster"]

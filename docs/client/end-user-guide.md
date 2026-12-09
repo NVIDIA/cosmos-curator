@@ -144,7 +144,8 @@ without a task alias.
 
 On Linux GPU hosts, the `cluster` and `dev` environments include `nvtop` and `nvitop`; run
 `pixi run -e cluster nvtop` or `pixi run -e cluster nvitop` to monitor GPU utilization and memory during local Docker
-launches.
+launches. The `cluster` environment also includes `pylance` for inspecting and manipulating Lance tables on Linux
+cluster hosts without installing `dev` or a runtime environment.
 
 ## Quick Start for Local Run
 
