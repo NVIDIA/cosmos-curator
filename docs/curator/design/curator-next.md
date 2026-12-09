@@ -84,6 +84,11 @@ Curator focuses on a few reusable areas:
 Shared schemas give components a common vocabulary while allowing customer-specific extensions. Their exact
 representation can evolve as the toolkit gains implementation experience.
 
+In the [ACT2 codec](../../../cosmos_curator/next/media/action_binary.py), `video_human_pose` uses
+`body_joint_positions_cam` for camera-frame XYZ positions in metres and `body_joint_rotations_cam` for camera-frame
+quaternions in `xyzw` order. Both fields are flattened in the same fixed order of 78 SOMA joints. The field names
+describe the values; they do not imply that a different joint order or skeleton can use the same layout.
+
 ## Agent-Friendly Workflows
 
 Agent-friendly has two complementary meanings:

@@ -18,5 +18,5 @@
 The package owns span arithmetic, probing and transcoding helpers, media
 failure types, whole-object media fetch in a Ray Data map, the frame-exact
 video cutter, the Arrow transport for decoded uint8 frames and their display
-timestamps, and the ACT2 codec for per-frame robot action data.
+timestamps, and the ACT2 codec for per-frame action data.
 """

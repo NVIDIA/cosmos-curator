@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ACT2 binary codec for per-frame robot action data.
+"""ACT2 binary codec for per-frame action data.
 
 Binary layout::
 
@@ -79,6 +79,8 @@ class ActionBinarySpec:
         return self.per_clip_value_count * _DTYPE.itemsize
 
 
+# Field order, shapes and the per-clip tail are part of the payload contract:
+# readers may select a layout by payload size and decode fields by position.
 ACTION_BINARY_SPECS: dict[str, ActionBinarySpec] = {
     "libero": ActionBinarySpec(
         per_frame_fields=(
@@ -129,6 +131,22 @@ ACTION_BINARY_SPECS: dict[str, ActionBinarySpec] = {
     ),
     "robomind_ur": ActionBinarySpec(
         per_frame_fields=(ActionFieldSpec(name="action", shape=(7,)),),
+    ),
+    "video_human_pose": ActionBinarySpec(
+        per_frame_fields=(
+            ActionFieldSpec(name="hand_left_cam", shape=(63,)),
+            ActionFieldSpec(name="hand_right_cam", shape=(63,)),
+            ActionFieldSpec(name="hand_left_cam_rotation", shape=(84,)),
+            ActionFieldSpec(name="hand_right_cam_rotation", shape=(84,)),
+            ActionFieldSpec(name="head_cam", shape=(3,)),
+            ActionFieldSpec(name="head_cam_rotation", shape=(4,)),
+            ActionFieldSpec(name="body_joint_positions_cam", shape=(234,)),
+            ActionFieldSpec(name="body_joint_rotations_cam", shape=(312,)),
+            ActionFieldSpec(name="camera_position", shape=(3,)),
+            ActionFieldSpec(name="camera_rotation", shape=(4,)),
+        ),
+        # intrinsics order: fx, fy, cx, cy, k1, k2, p1, p2.
+        per_clip_fields=(ActionFieldSpec(name="intrinsics", shape=(8,)),),
     ),
 }
 
