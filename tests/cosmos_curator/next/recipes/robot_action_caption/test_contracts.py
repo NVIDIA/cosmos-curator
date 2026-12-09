@@ -27,13 +27,13 @@ import pyarrow as pa
 import pytest
 
 from cosmos_curator.models.registry import RegisteredModel
+from cosmos_curator.next.inference.video_sampling import VideoSamplingConfig
 from cosmos_curator.next.recipes.robot_action_caption import contracts
 from cosmos_curator.next.recipes.robot_action_caption.config import (
     ResolvedRobotActionCaptionConfig,
     RobotActionCaptionExecutionConfig,
     RobotActionCaptionGenerationConfig,
     RobotActionCaptionMediaConfig,
-    RobotActionCaptionVideoConfig,
 )
 from cosmos_curator.next.recipes.robot_action_caption.contracts import (
     CAPTION_FIELDS,
@@ -86,7 +86,7 @@ MEDIA = RobotActionCaptionMediaConfig(max_clip_bytes=MAX_CLIP_BYTES)
 
 # Every video field is distinct, so a digest test that read the wrong one would
 # not coincide with the right one.
-VIDEO = RobotActionCaptionVideoConfig(
+VIDEO = VideoSamplingConfig(
     min_frames=8,
     max_frames=12,
     fps=3.75,
@@ -99,7 +99,7 @@ def _normalized_contract(
     *,
     context_fields: tuple[PromptContextField, ...] = CONTEXT_FIELDS,
     generation: RobotActionCaptionGenerationConfig = GENERATION,
-    video: RobotActionCaptionVideoConfig = VIDEO,
+    video: VideoSamplingConfig = VIDEO,
     media: RobotActionCaptionMediaConfig = MEDIA,
 ) -> dict[str, object]:
     """Build the normalized contract from test-owned semantic inputs."""
@@ -117,7 +117,7 @@ def _contract_digest(
     model: RegisteredModel = MODEL,
     context_fields: tuple[PromptContextField, ...] = CONTEXT_FIELDS,
     generation: RobotActionCaptionGenerationConfig = GENERATION,
-    video: RobotActionCaptionVideoConfig = VIDEO,
+    video: VideoSamplingConfig = VIDEO,
     media: RobotActionCaptionMediaConfig = MEDIA,
 ) -> str:
     """Build the digest from test-owned semantic inputs."""
@@ -567,7 +567,7 @@ def test_the_digested_video_block_is_the_mapping_pair_the_engine_receives() -> N
 
 def test_omitted_video_controls_are_digested_as_empty_mappings() -> None:
     """Record backend-owned temporal and pixel behavior without invented values."""
-    inherited = RobotActionCaptionVideoConfig()
+    inherited = VideoSamplingConfig()
 
     video = _normalized_contract(video=inherited)["video"]
 
@@ -578,7 +578,7 @@ def test_omitted_video_controls_are_digested_as_empty_mappings() -> None:
 
 def test_temporal_overrides_do_not_invent_digested_pixel_controls() -> None:
     """Keep independently omitted pixel behavior backend-owned in the digest."""
-    temporal_only = RobotActionCaptionVideoConfig(fps=2.25, min_frames=5, max_frames=33)
+    temporal_only = VideoSamplingConfig(fps=2.25, min_frames=5, max_frames=33)
 
     video = _normalized_contract(video=temporal_only)["video"]
 
@@ -589,9 +589,9 @@ def test_temporal_overrides_do_not_invent_digested_pixel_controls() -> None:
 
 def test_explicit_runtime_video_controls_move_the_digest_from_backend_ownership() -> None:
     """Do not reuse captions when runtime YAML takes video-policy ownership."""
-    inherited_digest = _contract_digest(video=RobotActionCaptionVideoConfig())
+    inherited_digest = _contract_digest(video=VideoSamplingConfig())
     explicit_digest = _contract_digest(
-        video=RobotActionCaptionVideoConfig(
+        video=VideoSamplingConfig(
             fps=3.0,
             min_frames=4,
             max_frames=64,

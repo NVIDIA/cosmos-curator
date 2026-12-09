@@ -44,13 +44,13 @@ from ray.data.checkpoint import CheckpointConfig
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.models.registry import RegisteredModel
+from cosmos_curator.next.inference.video_sampling import VideoSamplingConfig
 from cosmos_curator.next.inference.vllm import VllmStageMemory
 from cosmos_curator.next.recipes.robot_action_caption import inference
 from cosmos_curator.next.recipes.robot_action_caption.config import (
     ResolvedRobotActionCaptionConfig,
     RobotActionCaptionExecutionConfig,
     RobotActionCaptionGenerationConfig,
-    RobotActionCaptionVideoConfig,
 )
 from cosmos_curator.next.recipes.robot_action_caption.contracts import (
     CAPTION_DIGEST_COLUMN,
@@ -119,7 +119,7 @@ GENERATION = RobotActionCaptionGenerationConfig(
 # would pass against precisely the bug they exist to catch. The cap sits above the
 # declared per-frame floor and the frame bounds are whole temporal patches, as the
 # section validates.
-VIDEO = RobotActionCaptionVideoConfig(
+VIDEO = VideoSamplingConfig(
     min_frames=8,
     max_frames=12,
     fps=4.25,
@@ -906,7 +906,7 @@ def test_an_undeclared_video_group_echoes_as_delegation_rather_than_as_empty(
     recognises an undeclared group can satisfy it. Printing a bare mapping would
     read as "no cap applies" when a cap does - the artifact's.
     """
-    inference._report_video_policy(RobotActionCaptionVideoConfig())
+    inference._report_video_policy(VideoSamplingConfig())
 
     (reported,) = [record["message"] for record in loguru_records if record["level"].name == "INFO"]
     assert "the loader default decides frame sampling" in reported
@@ -1121,7 +1121,7 @@ def test_omitted_video_controls_reach_the_engine_as_empty_mappings() -> None:
     engine_kwargs = processor_config(
         MODEL,
         generation=GENERATION,
-        video=RobotActionCaptionVideoConfig(),
+        video=VideoSamplingConfig(),
         execution=EXECUTION,
         pending_rows=1,
     ).engine_kwargs
@@ -1135,7 +1135,7 @@ def test_temporal_controls_do_not_imply_pixel_overrides() -> None:
     engine_kwargs = processor_config(
         MODEL,
         generation=GENERATION,
-        video=RobotActionCaptionVideoConfig(fps=2.75, min_frames=5, max_frames=33),
+        video=VideoSamplingConfig(fps=2.75, min_frames=5, max_frames=33),
         execution=EXECUTION,
         pending_rows=1,
     ).engine_kwargs
@@ -1585,7 +1585,7 @@ def test_an_unbounded_temporal_group_falls_back_to_the_loader_frame_default() ->
     resolved = processor_config(
         MODEL,
         generation=GENERATION,
-        video=RobotActionCaptionVideoConfig(),
+        video=VideoSamplingConfig(),
         execution=EXECUTION,
         pending_rows=_MANY_PENDING_ROWS,
         available_gpus=_PLENTIFUL_GPUS,
@@ -1610,7 +1610,7 @@ def test_an_unbounded_temporal_group_warns_that_the_budget_is_not_this_runs_own(
     processor_config(
         MODEL,
         generation=GENERATION,
-        video=RobotActionCaptionVideoConfig(),
+        video=VideoSamplingConfig(),
         execution=EXECUTION,
         pending_rows=_MANY_PENDING_ROWS,
         available_gpus=_PLENTIFUL_GPUS,
@@ -1644,7 +1644,7 @@ def test_the_published_reservation_figures_still_match_the_shipped_defaults() ->
     resolved = processor_config(
         MODEL,
         generation=GENERATION,
-        video=RobotActionCaptionVideoConfig(fps=3, min_frames=4, max_frames=64),
+        video=VideoSamplingConfig(fps=3, min_frames=4, max_frames=64),
         execution=RobotActionCaptionExecutionConfig(),
         pending_rows=32,
     )

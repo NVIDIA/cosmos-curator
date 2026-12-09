@@ -105,6 +105,19 @@ See [`video_caption/inference.py`](../recipes/video_caption/inference.py) and
 [`robot_action_caption/inference.py`](../recipes/robot_action_caption/inference.py)
 for the two adoptions.
 
+## Video sampling configuration
+
+Use [`VideoSamplingConfig`](video_sampling.py) when a recipe exposes which
+frames and pixel bounds the model sees through configuration. Embed it as a section of the recipe config.
+Pass the mappings returned by `media_io_kwargs()` and `mm_processor_kwargs()` to
+`VllmProcessorConfig.engine_kwargs` under the corresponding keys. Include those
+same mappings in the recipe's result-contract digest.
+Send `do_sample_frames: False` in each request's `mm_processor_kwargs` and include it in the digest, as the
+robot action caption recipe does. The video loader samples frames even when `media_io_kwargs()` is empty, so
+without the flag the processor may sample those frames again.
+The config supplies a target frame rate and frame-count bounds to the video loader, and pixel bounds to
+the model processor. An omitted group delegates that choice to the backend.
+
 ## Typed decisions
 
 For typed questions answered with probabilities (yes/no `noul`, `choice`, and

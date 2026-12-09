@@ -29,6 +29,7 @@ from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.models.registry import RegisteredModel
 from cosmos_curator.next.core.ray_autoscaling import configure_model_actor_autoscaling
 from cosmos_curator.next.core.ray_checkpoints import installed_checkpoint
+from cosmos_curator.next.inference.video_sampling import VideoSamplingConfig
 from cosmos_curator.next.inference.vllm import (
     VllmProcessorConfig,
     VllmStageMemory,
@@ -40,7 +41,6 @@ from cosmos_curator.next.recipes.robot_action_caption.config import (
     ResolvedRobotActionCaptionConfig,
     RobotActionCaptionExecutionConfig,
     RobotActionCaptionGenerationConfig,
-    RobotActionCaptionVideoConfig,
 )
 from cosmos_curator.next.recipes.robot_action_caption.contracts import (
     CHAT_TEMPLATE_KWARGS,
@@ -360,7 +360,7 @@ def _report_pending_fragments(
     return fetch_blocks
 
 
-def _report_video_policy(video: RobotActionCaptionVideoConfig) -> None:
+def _report_video_policy(video: VideoSamplingConfig) -> None:
     """Echo the resolved video geometry the engine will be built with.
 
     The contract digest proves two runs agree; it cannot say what geometry ran,
@@ -670,7 +670,7 @@ def run_inference_phase(  # noqa: PLR0913 - a phase boundary; each input is inde
     )
 
 
-def _media_bytes_per_row(video: RobotActionCaptionVideoConfig, source_frame_pixels: int) -> int:
+def _media_bytes_per_row(video: VideoSamplingConfig, source_frame_pixels: int) -> int:
     """Return the largest decoded media payload one row can carry.
 
     Args:
@@ -703,7 +703,7 @@ def processor_config(  # noqa: PLR0913 - phase-facing semantic and execution inp
     model: RegisteredModel,
     *,
     generation: RobotActionCaptionGenerationConfig,
-    video: RobotActionCaptionVideoConfig,
+    video: VideoSamplingConfig,
     execution: RobotActionCaptionExecutionConfig,
     pending_rows: int,
     available_gpus: float = 0.0,

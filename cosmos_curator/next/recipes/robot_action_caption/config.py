@@ -30,7 +30,7 @@ owns them; legitimate experiment controls are explicit typed config values.
 """
 
 from pathlib import Path
-from typing import Any, Final, Literal, Self
+from typing import Final, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
@@ -38,6 +38,7 @@ from pydantic import Field, field_validator, model_validator
 from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
 from cosmos_curator.next.core.sharding import ShardConfig
+from cosmos_curator.next.inference.video_sampling import VideoSamplingConfig
 from cosmos_curator.next.utils.local_uri import local_media_path
 from cosmos_curator.next.utils.uris import normalize_s3_uri
 
@@ -245,104 +246,6 @@ class RobotActionCaptionGenerationConfig(ConfigSection):
             msg = "generation.max_output_tokens must be smaller than generation.max_model_len"
             raise ValueError(msg)
         return self
-
-
-class RobotActionCaptionVideoConfig(ConfigSection):
-    """Define recipe-owned sampling and optional processor-native overrides.
-
-    All fields are semantic: the exact mappings emitted by this class enter both
-    vLLM construction and the caption contract digest. Curator validates value
-    categories and ordering only; vLLM owns processor compatibility and
-    token/context admission.
-    """
-
-    fps: float | None = Field(
-        default=None,
-        gt=0.0,
-        allow_inf_nan=False,
-        description=(
-            "Optional target frames per second. Set it together with min_frames and "
-            "max_frames; null delegates temporal behavior to the selected backend."
-        ),
-    )
-    min_frames: int | None = Field(
-        default=None,
-        ge=1,
-        description=(
-            "Optional positive sampling floor. Set it together with fps and max_frames; "
-            "changing it changes captions and the digest."
-        ),
-    )
-    max_frames: int | None = Field(
-        default=None,
-        ge=1,
-        description=(
-            "Optional positive sampling ceiling. Set it together with fps and min_frames; "
-            "changing it changes captions and the digest."
-        ),
-    )
-    min_pixels: int | None = Field(
-        default=None,
-        gt=0,
-        description=(
-            "Optional processor-native pixel floor. Set it together with max_pixels; "
-            "null delegates pixel behavior to the selected backend."
-        ),
-    )
-    max_pixels: int | None = Field(
-        default=None,
-        gt=0,
-        description=(
-            "Optional processor-native pixel ceiling. Set it together with min_pixels; "
-            "null delegates pixel behavior to the selected backend."
-        ),
-    )
-
-    @model_validator(mode="after")
-    def _require_ordered_bounds(self) -> Self:
-        """Require complete optional groups and ordered bounds."""
-        temporal_values = (self.fps, self.min_frames, self.max_frames)
-        if any(value is None for value in temporal_values) and any(value is not None for value in temporal_values):
-            msg = "video.fps, video.min_frames, and video.max_frames must be set together or all be null"
-            raise ValueError(msg)
-        if self.min_frames is not None and self.max_frames is not None and self.max_frames < self.min_frames:
-            msg = f"video.max_frames must be at least video.min_frames, got {self.max_frames} < {self.min_frames}"
-            raise ValueError(msg)
-        if (self.min_pixels is None) != (self.max_pixels is None):
-            msg = "video.min_pixels and video.max_pixels must be set together or both be null"
-            raise ValueError(msg)
-        if self.min_pixels is not None and self.max_pixels is not None and self.max_pixels < self.min_pixels:
-            msg = f"video.max_pixels must be at least video.min_pixels, got {self.max_pixels} < {self.min_pixels}"
-            raise ValueError(msg)
-        return self
-
-    def media_io_kwargs(self) -> dict[str, Any]:
-        """Return a complete temporal group, or delegate to the backend."""
-        # ``num_frames`` is absent because it would COEXIST with fps rather than
-        # refine it. vLLM does have a rule making the two exclusive, but it fires
-        # only when a per-request mapping overrides a config-level one, and this
-        # mapping is config-level with no per-request counterpart. Emitting both
-        # would leave num_frames bound to VideoMediaIO's named parameter and fps
-        # loose in its **kwargs, and which one decides sampling would then be the
-        # resolved backend's business rather than this config's.
-        #
-        # The empty mapping below is delegation, not "no sampling": VideoMediaIO
-        # applies its own num_frames default to whichever backend resolves.
-        if self.fps is None:
-            return {}
-        return {
-            "video": {
-                "fps": self.fps,
-                "min_frames": self.min_frames,
-                "max_frames": self.max_frames,
-            }
-        }
-
-    def mm_processor_kwargs(self) -> dict[str, Any]:
-        """Return the configured pixel pair, or explicit processor delegation."""
-        if self.min_pixels is None:
-            return {}
-        return {"min_pixels": self.min_pixels, "max_pixels": self.max_pixels}
 
 
 class RobotActionCaptionMediaConfig(ConfigSection):
@@ -567,8 +470,8 @@ class ResolvedRobotActionCaptionConfig(RecipeConfig):
             "input scope. Prompt text and fixed request-shape invariants are frozen in code, not configured."
         ),
     )
-    video: RobotActionCaptionVideoConfig = Field(
-        default_factory=RobotActionCaptionVideoConfig,
+    video: VideoSamplingConfig = Field(
+        default_factory=VideoSamplingConfig,
         description=(
             "SEMANTIC: every field reaches the caption contract digest, so changing one recaptions the configured "
             "input scope. Temporal (fps, min_frames, max_frames) and pixel (min_pixels, max_pixels) controls are "

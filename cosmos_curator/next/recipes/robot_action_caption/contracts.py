@@ -32,11 +32,11 @@ from typing import Any, Final
 import pyarrow as pa
 
 from cosmos_curator.models.registry import RegisteredModel
+from cosmos_curator.next.inference.video_sampling import VideoSamplingConfig
 from cosmos_curator.next.recipes.robot_action_caption import prompt as prompt_contract
 from cosmos_curator.next.recipes.robot_action_caption.config import (
     RobotActionCaptionGenerationConfig,
     RobotActionCaptionMediaConfig,
-    RobotActionCaptionVideoConfig,
 )
 from cosmos_curator.next.recipes.robot_action_caption.prompt import (
     OUTPUT_INSTRUCTION,
@@ -193,7 +193,7 @@ def normalized_caption_contract(
     context_fields: Sequence[PromptContextField],
     *,
     generation: RobotActionCaptionGenerationConfig,
-    video: RobotActionCaptionVideoConfig,
+    video: VideoSamplingConfig,
     media: RobotActionCaptionMediaConfig,
 ) -> dict[str, Any]:
     """Return every result-defining value in a JSON-compatible, order-stable shape.
@@ -289,7 +289,7 @@ def caption_contract_digest(
     context_fields: Sequence[PromptContextField],
     *,
     generation: RobotActionCaptionGenerationConfig,
-    video: RobotActionCaptionVideoConfig,
+    video: VideoSamplingConfig,
     media: RobotActionCaptionMediaConfig,
 ) -> str:
     """Return the digest identifying the semantics that produced a caption row.

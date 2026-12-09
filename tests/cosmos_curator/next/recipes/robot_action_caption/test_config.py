@@ -17,13 +17,13 @@ import pytest
 from pydantic import ValidationError
 
 from cosmos_curator.models import registry as model_registry
+from cosmos_curator.next.inference.video_sampling import VideoSamplingConfig
 from cosmos_curator.next.recipes.robot_action_caption.config import (
     DEFAULT_MAX_CLIP_BYTES,
     MAX_SUPPORTED_CLIP_BYTES,
     ResolvedRobotActionCaptionConfig,
     RobotActionCaptionGenerationConfig,
     RobotActionCaptionModelConfig,
-    RobotActionCaptionVideoConfig,
 )
 from cosmos_curator.next.recipes.robot_action_caption.pipeline_kind import PIPELINE_KIND
 
@@ -57,7 +57,7 @@ def test_a_minimal_config_resolves_with_every_section_defaulted(raw_config: RawC
     assert resolved.input.selected_only is True
     assert resolved.model.variant == "qwen2.5_vl"
     assert resolved.generation == RobotActionCaptionGenerationConfig()
-    assert resolved.video == RobotActionCaptionVideoConfig()
+    assert resolved.video == VideoSamplingConfig()
     assert (resolved.video.fps, resolved.video.min_frames, resolved.video.max_frames) == (None, None, None)
     assert (resolved.video.min_pixels, resolved.video.max_pixels) == (None, None)
     assert resolved.media.max_clip_bytes == DEFAULT_MAX_CLIP_BYTES
@@ -82,17 +82,9 @@ def test_selected_only_can_be_disabled_by_a_dotted_override(raw_config: RawConfi
     assert resolved.input.selected_only is False
 
 
-def test_default_video_config_emits_no_backend_overrides() -> None:
-    """Leave temporal and pixel behavior to the selected backend by default."""
-    video = RobotActionCaptionVideoConfig()
-
-    assert video.media_io_kwargs() == {}
-    assert video.mm_processor_kwargs() == {}
-
-
 def test_explicit_qwen_runtime_policy_bounds_the_64_frame_visual_term() -> None:
     """Pin the documented run's visual bound without inventing a prompt allowance."""
-    video = RobotActionCaptionVideoConfig(
+    video = VideoSamplingConfig(
         fps=3.0,
         min_frames=4,
         max_frames=64,
@@ -128,63 +120,6 @@ def test_video_policy_emits_only_the_engine_keys_it_owns(raw_config: RawConfigFa
 
     assert video.media_io_kwargs() == {"video": {"fps": 5.0, "min_frames": 6, "max_frames": 80}}
     assert video.mm_processor_kwargs() == {"min_pixels": 100_352, "max_pixels": 1_204_224}
-
-
-@pytest.mark.parametrize(
-    "video",
-    [
-        pytest.param({"fps": 5.0, "min_frames": 6}, id="missing-ceiling"),
-        pytest.param({"fps": 5.0, "max_frames": 80}, id="missing-floor"),
-        pytest.param({"min_frames": 6, "max_frames": 80}, id="missing-rate"),
-    ],
-)
-def test_temporal_overrides_must_be_declared_as_a_group(
-    raw_config: RawConfigFactory,
-    video: dict[str, float | int],
-) -> None:
-    """Reject a partial temporal override group."""
-    with pytest.raises(
-        ValidationError,
-        match=r"fps, video\.min_frames, and video\.max_frames must be set together",
-    ):
-        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video=video))
-
-
-@pytest.mark.parametrize(
-    "video",
-    [
-        pytest.param({"min_pixels": 100_352}, id="floor-only"),
-        pytest.param({"max_pixels": 602_112}, id="ceiling-only"),
-    ],
-)
-def test_pixel_overrides_must_be_declared_as_a_pair(
-    raw_config: RawConfigFactory,
-    video: dict[str, int | None],
-) -> None:
-    """Reject a partial processor-native pixel override."""
-    with pytest.raises(ValidationError, match="must be set together"):
-        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video=video))
-
-
-@pytest.mark.parametrize(
-    "video",
-    [
-        pytest.param({"min_pixels": 0, "max_pixels": 1}, id="zero-floor"),
-        pytest.param({"min_pixels": 1, "max_pixels": 0}, id="zero-ceiling"),
-        pytest.param({"min_pixels": -1, "max_pixels": 1}, id="negative-floor"),
-        pytest.param({"min_pixels": 1, "max_pixels": -1}, id="negative-ceiling"),
-    ],
-)
-def test_pixel_overrides_must_be_positive(raw_config: RawConfigFactory, video: dict[str, int]) -> None:
-    """Reject non-positive processor-native pixel bounds."""
-    with pytest.raises(ValidationError, match="greater than 0"):
-        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video=video))
-
-
-def test_pixel_floor_cannot_exceed_the_ceiling(raw_config: RawConfigFactory) -> None:
-    """Reject an inverted processor-native pixel pair."""
-    with pytest.raises(ValidationError, match=r"video\.max_pixels must be at least video\.min_pixels"):
-        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video={"min_pixels": 602_112, "max_pixels": 100_352}))
 
 
 def test_an_arbitrary_registered_alias_needs_no_recipe_allow_list(
@@ -238,7 +173,7 @@ def test_semantic_models_expose_only_the_owned_fields() -> None:
         "max_output_tokens",
         "max_model_len",
     }
-    assert set(RobotActionCaptionVideoConfig.model_fields) == {
+    assert set(VideoSamplingConfig.model_fields) == {
         "fps",
         "min_frames",
         "max_frames",
@@ -253,7 +188,7 @@ def test_resolved_semantic_sections_use_default_factories() -> None:
 
     assert fields["model"].default_factory is RobotActionCaptionModelConfig
     assert fields["generation"].default_factory is RobotActionCaptionGenerationConfig
-    assert fields["video"].default_factory is RobotActionCaptionVideoConfig
+    assert fields["video"].default_factory is VideoSamplingConfig
 
 
 def test_schema_documents_which_sections_change_caption_identity() -> None:
@@ -268,7 +203,7 @@ def test_schema_documents_which_sections_change_caption_identity() -> None:
 def test_schema_keeps_supported_optional_fields_explicitly_null() -> None:
     """Expose every optional video and scheduler setting, with its null default, in the schema agents read."""
     definitions = json.loads(PIPELINE_KIND.schema_json())["$defs"]
-    video = definitions["RobotActionCaptionVideoConfig"]["properties"]
+    video = definitions["VideoSamplingConfig"]["properties"]
     execution = definitions["RobotActionCaptionExecutionConfig"]["properties"]
 
     for name in ("fps", "min_frames", "max_frames", "min_pixels", "max_pixels"):
@@ -347,40 +282,6 @@ def test_output_tokens_require_context_headroom(raw_config: RawConfigFactory) ->
         ResolvedRobotActionCaptionConfig.resolve_data(
             raw_config(generation={"max_output_tokens": 8, "max_model_len": 8})
         )
-
-
-@pytest.mark.parametrize("field", ["min_frames", "max_frames"])
-def test_frame_bounds_must_be_positive(raw_config: RawConfigFactory, field: str) -> None:
-    """Require at least one sampled frame."""
-    with pytest.raises(ValidationError, match=rf"{field}[\s\S]*greater than or equal to 1"):
-        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video={field: 0}))
-
-
-def test_frame_floor_cannot_exceed_the_ceiling(raw_config: RawConfigFactory) -> None:
-    """Reject inverted frame bounds."""
-    with pytest.raises(ValidationError, match=r"video\.max_frames must be at least video\.min_frames"):
-        ResolvedRobotActionCaptionConfig.resolve_data(
-            raw_config(video={"fps": 3.0, "min_frames": 65, "max_frames": 64})
-        )
-
-
-@pytest.mark.parametrize(
-    ("value", "message"),
-    [
-        pytest.param(0.0, "greater than 0", id="zero"),
-        pytest.param(-2.0, "greater than 0", id="negative"),
-        pytest.param(float("inf"), "finite number", id="infinite"),
-        pytest.param(float("nan"), "finite number", id="nan"),
-    ],
-)
-def test_sampling_rate_must_be_usable(
-    raw_config: RawConfigFactory,
-    value: float,
-    message: str,
-) -> None:
-    """Reject a target sampling rate the video loader cannot use."""
-    with pytest.raises(ValidationError, match=rf"fps[\s\S]*{message}"):
-        ResolvedRobotActionCaptionConfig.resolve_data(raw_config(video={"fps": value}))
 
 
 @pytest.mark.parametrize(

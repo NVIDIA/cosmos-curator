@@ -1924,6 +1924,8 @@ The media and sampling controls are digested:
 | `media.max_clip_bytes` | 128 MiB | config | Refused off the store's own `stat()` **before** the transfer starts, and re-checked against the delivered length because that stat is advisory and a backend may omit it. Digested — [why](#result-identity-the-contract-digest). |
 | `MAX_SUPPORTED_CLIP_BYTES` | 256 MiB | `config.py` | Hard ceiling on the configurable cap — see the arithmetic below. The floor is 1 byte by the field constraint; a cap below roughly 1 MiB cannot hold a decodable video at all. |
 
+The recipe's `video` section uses the shared
+[video sampling configuration](../../../cosmos_curator/next/inference/README.md#video-sampling-configuration).
 Each group is passed only when complete. An omitted temporal group emits an
 empty `media_io_kwargs` mapping; an omitted pixel group emits an empty
 `mm_processor_kwargs` mapping. The recipe does not infer either group from the
@@ -2647,7 +2649,7 @@ diagnosable from them alone, without reconstructing any of it from source.
   602112}.` The temporal group is nested under `video` because that is the shape
   the loader receives, and the processor mapping carries the pixel pair alone —
   `fps` is a loader concern and never appears there. Read from
-  [the same two accessors](../../../cosmos_curator/next/recipes/robot_action_caption/config.py)
+  [the same two accessors](../../../cosmos_curator/next/inference/video_sampling.py)
   the contract digest consumes, so the echo cannot describe a policy other than
   the one that ships. The digest proves two runs agree with each other; it cannot
   say *what geometry ran*, which is the question asked when a prompt overruns the

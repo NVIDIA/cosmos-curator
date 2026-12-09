@@ -10,5 +10,7 @@ and the recipe's row hooks into a ``Dataset`` transform. Everything else in
 ``vllm`` is internal. For typed decisions, ``decision_questions`` holds the
 question-set config, its System One rendering, and the Arrow answers struct,
 and ``decisions`` holds ``VllmDecisionConfig`` and ``build_decision_transform``.
+``video_sampling`` holds ``VideoSamplingConfig`` for recipes that configure
+which frames and pixel bounds the model sees.
 ``README.md`` is the adoption guide.
 """
