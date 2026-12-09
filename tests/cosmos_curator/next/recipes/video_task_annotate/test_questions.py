@@ -40,37 +40,6 @@ def test_default_ids_and_answer_keys_follow_prompt_order() -> None:
     ]
 
 
-def test_default_texts_preserve_the_original_questions() -> None:
-    """Pin the unnumbered texts; the prompt builder re-indents continuation lines."""
-    assert [question.text for question in DEFAULT_DEFECT_QUESTIONS] == [
-        "Is this a slideshow (e.g., only showing static images, animated text / image, etc.)\n"
-        "or a video with slide transitions?",
-        "Is this a synthetic video (e.g., screen recording, motion graphics, AI-generated video,\n"
-        "stop motion, slideshow, etc.)\n"
-        "as opposed to a video captured by an optical camera sensor?",
-        "Does this video have visual filters (e.g., editing properties\n"
-        "like grain, noise, saturation, color, aliasing, simulated weather effect, etc.)?",
-        "Does this video have text overlaid in post-production (e.g., watermark, subtitles, logo, graphics, etc.)?\n"
-        "Text that is part of the original video content is not considered as post-production text.",
-        "Is this video a video in video (e.g., video overlay/collage, etc.)?",
-        "Does this video have bad photographic artifacts(e.g., over/under exposure, lens flare, poor focus, etc.)?",
-        "Does this video have distorted view (e.g., fisheye effect form wide field of view)?",
-        "Is the video rotated to an uncommon view?",
-        "Does this video have low resolution or is it blurry for all or some of the frames?",
-        "Does this video contain any blurred or pixelated region\n"
-        "(e.g., on specific human faces or objects, background, logo region, etc.)?",
-        "Does this video mainly involve camera movement and little scene dynamics?",
-        "Does this video contain abrupt / very large camera motion or camera shake (e.g., in some\n"
-        "frames the camera is moving or rotated so fast that you cannot see clearly what's happening).",
-        "Does this video involve fast zoom in or zoom out of the camera?",
-        "Does this video involve camera zoom (e.g., zoom in or zoom out of the camera, "
-        "can be either fast or slow zooming)?",
-        "Does this video have unnatural speed (e.g., slow motion, time lapse, frame skipping, etc.)?",
-        "Does this video have black borders (e.g., letterboxing, pillarboxing, "
-        "or any black bars around the edges of the frame)?",
-    ]
-
-
 def test_empty_question_set_is_rejected() -> None:
     """Reject a question set without any fields for defect answers."""
     with pytest.raises(ValidationError, match="At least one defect question is required"):

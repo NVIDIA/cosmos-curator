@@ -3,6 +3,7 @@
 
 """Define the prompt questions and stored defect answers for video task annotation."""
 
+import enum
 from collections.abc import Sequence
 from typing import Annotated, Final
 
@@ -12,8 +13,17 @@ from pydantic import AfterValidator, BeforeValidator, Field, field_validator
 from cosmos_curator.next.core.config import ConfigSection
 from cosmos_curator.next.core.types import Identifier, Text
 
-# Keys the fixed task part of the prompt answers; a defect key equal to one would collide in the response JSON.
-RESERVED_ANSWER_KEYS: Final = frozenset({"human content type", "tasks", "task_description", "subtasks"})
+
+class TaskAnswerKey(enum.StrEnum):
+    """Name the response keys of the fixed task questions.
+
+    A defect answer key equal to one would collide in the response JSON, so the question rejects it.
+    """
+
+    BODY_TYPE_CATEGORY = "human content type"
+    TASK_NAME = "tasks"
+    TASK_DESCRIPTION = "task_description"
+    SUBTASK_NAME = "subtasks"
 
 
 class DefectQuestion(ConfigSection):
@@ -25,7 +35,7 @@ class DefectQuestion(ConfigSection):
         pattern=r'^[^"\\\x00-\x1f]+$',
         description=(
             "Exact JSON key for the model's answer. Double quotes, backslashes and control characters are not "
-            f"allowed, and the fixed task keys are reserved: {', '.join(sorted(RESERVED_ANSWER_KEYS))}."
+            f"allowed, and the fixed task keys are reserved: {', '.join(sorted(TaskAnswerKey))}."
         ),
     )
     text: Text = Field(description="Question text without numbering or indentation.")
@@ -33,7 +43,7 @@ class DefectQuestion(ConfigSection):
     @field_validator("answer_key")
     @classmethod
     def _not_reserved(cls, answer_key: str) -> str:
-        if answer_key in RESERVED_ANSWER_KEYS:
+        if answer_key in TaskAnswerKey:
             msg = f"Reserved defect answer key: {answer_key!r}"
             raise ValueError(msg)
         return answer_key
