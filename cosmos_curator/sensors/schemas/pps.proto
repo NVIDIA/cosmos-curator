@@ -1,0 +1,16 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+syntax = "proto3";
+package cosmos_curator.sensors.pps.v1;
+
+// One source-provided correlation record. Parallel clock columns have equal length.
+// A record does not certify simultaneous physical events or synchronization lock.
+message PpsSample {
+  uint32 schema_version = 1;
+  string source_id = 2;
+  string log_clock_id = 3;
+  repeated string clock_ids = 4;
+  repeated sint64 clock_values = 5;
+  repeated uint32 nanoseconds_per_unit = 6;
+  repeated bool clock_valid = 7;
+}
