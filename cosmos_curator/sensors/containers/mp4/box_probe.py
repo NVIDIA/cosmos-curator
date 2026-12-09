@@ -67,8 +67,8 @@ def _sample_entry_frame_size(moov_bytes: bytes, trak_start: int, trak_end: int) 
 
     Raises:
         BoxNotFoundError: the ``trak`` has no ``stsd``.
-        MalformedBoxHeaderError: *moov_bytes* is truncated or corrupt; see also
-            :func:`~.moov_track.read_visual_sample_entry`.
+        MalformedBoxHeaderError: *moov_bytes* is truncated or corrupt, or the visual sample entry
+            has an invalid size, extends past ``stsd``, or lacks its fixed fields.
 
     """
     try:

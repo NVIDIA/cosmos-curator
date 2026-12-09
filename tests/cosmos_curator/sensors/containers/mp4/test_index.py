@@ -254,6 +254,18 @@ def test_mp4_frame_index_from_video_track_matches_hand_computed_ticks() -> None:
     assert frame_index.dts_ns.tolist() == [(t * 1_000_000_000) // 12288 for t in [0, 512, 1024]]
 
 
+def test_mp4_frame_index_from_video_track_presents_version_0_ctts_offsets_unsigned() -> None:
+    """A version-0 offset with its high bit set delays presentation instead of preceding decode."""
+    moov = bf.synthetic_moov(frame_count=2, keyframe_index=0, ctts_offset=0x80000000)
+
+    frame_index = Mp4FrameIndex.from_video_track(parse_video_track(moov))
+
+    assert frame_index.composition_offset_ticks is not None
+    assert frame_index.composition_offset_ticks.tolist() == [0x80000000, 0x80000000]
+    offset_ns = (0x80000000 * 1_000_000_000) // 12288
+    assert frame_index.pts_ns.tolist() == [(t * 1_000_000_000) // 12288 + offset_ns for t in [0, 512]]
+
+
 def test_mp4_frame_index_from_video_track_defaults_is_keyframe_when_stss_absent() -> None:
     """No stss box -- every sample is a keyframe, the same spec-sanctioned inference processing.py already made."""
     moov = bf.synthetic_moov(frame_count=2, keyframe_index=None, ctts_offset=None)

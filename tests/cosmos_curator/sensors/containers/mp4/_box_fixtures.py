@@ -364,9 +364,10 @@ def synthetic_moov(
     elif ctts_offset is not None:
         # ctts_sample_count defaults to frame_count (a conformant file); a caller
         # passes a different value deliberately, to build a non-conformant one.
+        # Version 0 stores the offset unsigned.
         entry_sample_count = frame_count if ctts_sample_count is None else ctts_sample_count
         stbl_children += pack_full_box(
-            "ctts", 0, struct.pack(">I", 1) + struct.pack(">Ii", entry_sample_count, ctts_offset)
+            "ctts", 0, struct.pack(">I", 1) + struct.pack(">II", entry_sample_count, ctts_offset)
         )
     stbl = pack_box("stbl", stbl_children + stbl_extra_children)
 

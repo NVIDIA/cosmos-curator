@@ -303,6 +303,7 @@ support for every ISO-BMFF container are outside its scope.
 Nonfragmented sample tables must agree on frame count: `stsz` and the expanded `stsc`/`stco` or
 `co64` mapping must cover the samples defined by `stts`; `ctts`, when present, must cover that same
 sample count. B-frame composition offsets are retained for presentation-time calculation.
+`ctts` offsets are unsigned in version 0 and signed in version 1; other versions are rejected.
 
 Fragmented support covers single-track, single-run profiles: one track in `moov`, one `traf`
 and one nonempty `trun` per `moof`, with a `tfdt` decode time and an explicit `trun.data_offset`.

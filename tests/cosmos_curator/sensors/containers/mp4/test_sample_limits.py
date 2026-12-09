@@ -179,7 +179,7 @@ _NEXT_BOX = bf.pack_box("free", bytes(64))
 
 
 _TABLE_CASES = [
-    pytest.param(moov.parse_ctts, ">Ii", [(3, 512), (8, -512)], [(3, 512), (8, -512)], id="ctts"),
+    pytest.param(moov.parse_ctts, ">II", [(3, 512), (8, 1024)], [(3, 512), (8, 1024)], id="ctts"),
     pytest.param(moov.parse_stss, ">I", [(1,), (5,)], {1, 5}, id="stss"),
     pytest.param(moov.parse_stco, ">I", [(100,), (200,)], [100, 200], id="stco"),
     pytest.param(moov.parse_co64, ">Q", [(1 << 33,), (1 << 34,)], [1 << 33, 1 << 34], id="co64"),

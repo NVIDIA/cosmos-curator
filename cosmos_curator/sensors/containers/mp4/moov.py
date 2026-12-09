@@ -31,7 +31,10 @@ from cosmos_curator.sensors.containers.mp4.moov_track import (
 
 
 class MalformedCompositionOffsetError(UnindexableVideoError):
-    """``ctts``'s total sample count doesn't match ``stts``'s.
+    """``ctts`` has a version other than 0 or 1, or its total sample count doesn't match ``stts``'s.
+
+    ISO/IEC 14496-12 defines only ``ctts`` versions 0 and 1, so any other version has no
+    defined entry layout.
 
     ISO/IEC 14496-12 8.6.1.3.3 defines ``CT(n) = DT(n) + CTTS(n)`` for
     sample ``n`` -- every sample in the track, the same domain ``stts``
@@ -64,6 +67,10 @@ _STTS_ENTRY_BYTES = 2 * _UINT32_BYTES  # sample_count, sample_delta
 _CTTS_ENTRY_BYTES = 2 * _UINT32_BYTES  # sample_count, sample_offset
 
 
+#: ``ctts`` entry layouts indexed by version: ``sample_offset`` is unsigned in version 0, signed in version 1.
+_CTTS_ENTRY_LAYOUTS = (struct.Struct(">II"), struct.Struct(">Ii"))
+
+
 _STSC_ENTRY_BYTES = 3 * _UINT32_BYTES  # first_chunk, samples_per_chunk, sample_description_index
 
 
@@ -92,14 +99,22 @@ def parse_stts(buf: bytes, start: int, end: int) -> list[tuple[int, int]]:
 def parse_ctts(buf: bytes, start: int, end: int) -> list[tuple[int, int]]:
     """Parse ``ctts`` into ``[(sample_count, sample_offset), ...]`` run-length pairs.
 
-    ``sample_offset`` is signed from version 1 on; version 0 is unsigned but
-    never negative in practice, so reading both as signed ``i`` is exact either
-    way -- an unsigned version-0 offset large enough to look negative as signed
-    would already be a multi-gigasample file no MP4 track reaches.
+    ``sample_count`` is unsigned. ``sample_offset`` is in media-timescale ticks: unsigned in
+    version 0 and signed in version 1.
+
+    Raises:
+        MalformedBoxHeaderError: the header or declared entries extend past *end*.
+        MalformedCompositionOffsetError: the version is neither 0 nor 1.
+
     """
     entry_count = _entry_count(buf, start, end, _CTTS_ENTRY_BYTES)
-    pairs = struct.unpack_from(f">{2 * entry_count}i", buf, start + ENTRY_COUNT_HEADER_BYTES)
-    return list(zip(pairs[0::2], pairs[1::2], strict=True))
+    version = buf[start]
+    if version not in (0, 1):
+        msg = f"ctts version {version} is undefined (expected 0 or 1) -- non-conformant file"
+        raise MalformedCompositionOffsetError(msg)
+    entries_start = start + ENTRY_COUNT_HEADER_BYTES
+    entries = memoryview(buf)[entries_start : entries_start + entry_count * _CTTS_ENTRY_BYTES]
+    return list(_CTTS_ENTRY_LAYOUTS[version].iter_unpack(entries))
 
 
 def parse_stss(buf: bytes, start: int, end: int) -> set[int]:
@@ -206,6 +221,7 @@ def parse_video_track(
         BoxNotFoundError: *buf* is not a ``moov`` box, or carries no video
             ``trak``.
         MalformedBoxHeaderError: *buf* is truncated or corrupt partway through parsing.
+        MalformedCompositionOffsetError: see that class's own docstring.
         InvalidFrameByteRangeError: the declared sample bytes exceed the source size.
         ValueError: *file_size* is missing for constant-size expansion.
         UuidCallbackError: a registered UUID handler failed; ``error`` retains its exception.

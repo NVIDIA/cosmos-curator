@@ -185,6 +185,14 @@ The two indexers are known to differ on:
 
 - Negative composition offsets: libav raises every offset by one shift so none is negative, and
   lowers a nonfragmented track's decode times by the same amount; the walker keeps the stored values.
+- Large version-0 composition offsets: libav ignores the `ctts` version and reads every offset as
+  signed; the walker reads version 0 unsigned, as the format defines it. The indexers therefore
+  disagree on any version-0 offset of 2^31 ticks or more: `0xffffffff` is 4,294,967,295
+  media-timescale ticks to the walker and -1 tick to PyAV. A keyframe with such an offset can land
+  after the frames it should precede in presentation order. The walker's index still builds, but a read
+  starting at one of those frames fails with `no preceding keyframe can decode presentation position`
+  unless an earlier keyframe in decode order can start the decode. libav also accepts `ctts`
+  versions other than 0 and 1, which the walker refuses.
 - Duration: where the container states no duration for the final sample, libav estimates one.
   The walker takes a nonfragmented track's from `mdhd` and adds a fragmented track's stored final
   duration to its decode-time span.
@@ -212,7 +220,7 @@ indexer can join different frame columns, so `kind` keeps one from reusing anoth
 {
     "kind": config.kind,
     "format_version": 1,
-    "extraction_version": 3,  # bumped manually when extraction semantics change
+    "extraction_version": 4,  # bumped manually when extraction semantics change
     "indexer": indexer,  # "pyav", or "box_walker" when an extension runs
     "container_kind": config.input.container_kind,
 }
@@ -244,9 +252,14 @@ both find none, the second judges the first's artifact by the same rules instead
 **Known gap**: equal-size in-place replacements are not detected.
 
 After an `extraction_version` change, a run refuses an existing manifest and fails on any existing
-artifact at its placement. Rerun into a new `output.path`, with a new `index_placement.root` or
-`optional_path` if one is set. Version 3 refuses tables and sample entries whose declared contents
-extend past their box; well-formed videos index identically under versions 2 and 3.
+artifact at its placement. Rerun into a new `output.path`, and give the artifacts a new placement
+unless they follow it under the default `{output.path}/index`: with a `separate_root` `root` set,
+choose a new `root` or `optional_path`; with `beside_source`, whose artifacts stay in the source
+tree, set a new `optional_path`, even if none was set before. Version 3 refuses tables and sample entries whose declared contents
+extend past their box; well-formed videos index identically under versions 2 and 3. In version 4,
+the box walker accepts `ctts` versions 0 and 1, reading version-0 offsets as unsigned and
+version-1 offsets as signed, and refuses every other version; PyAV rows index identically under
+versions 3 and 4.
 
 | Outcome | Where it lands |
 | --- | --- |

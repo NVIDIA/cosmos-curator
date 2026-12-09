@@ -32,7 +32,7 @@ ContainerKind = Literal["fragmented", "nonfragmented"]
 IndexPlacementMode = Literal["separate_root", "beside_source"]
 
 #: Bumped manually when extraction semantics change.
-_EXTRACTION_VERSION = 3
+_EXTRACTION_VERSION = 4
 
 
 def _join(root: str, name: str) -> str:

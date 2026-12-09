@@ -131,6 +131,61 @@ def test_parse_video_track_rejects_ctts_completing_its_entries_from_the_next_box
         st.parse_video_track(moov)
 
 
+def _ctts_content(version: int, entry_format: str, entries: list[tuple[int, int]]) -> bytes:
+    """Pack ``ctts`` content (version/flags onward) holding *entries* packed as *entry_format*."""
+    packed_entries = b"".join(struct.pack(entry_format, *entry) for entry in entries)
+    return bytes([version, 0, 0, 0]) + struct.pack(">I", len(entries)) + packed_entries
+
+
+@pytest.mark.parametrize("offset", [0x7FFFFFFF, 0x80000000, 0xFFFFFFFF])
+def test_parse_ctts_reads_version_0_offsets_unsigned(offset: int) -> None:
+    """Version 0 offsets keep their full unsigned range, big-endian, run by run."""
+    content = _ctts_content(0, ">II", [(3, 512), (1, offset)])
+
+    assert st.parse_ctts(content, 0, len(content)) == [(3, 512), (1, offset)]
+
+
+@pytest.mark.parametrize("offset", [-1, -0x80000000, 0x7FFFFFFF])
+def test_parse_ctts_reads_version_1_offsets_signed(offset: int) -> None:
+    """Version 1 offsets are signed, so negative offsets survive."""
+    content = _ctts_content(1, ">Ii", [(3, 512), (1, offset)])
+
+    assert st.parse_ctts(content, 0, len(content)) == [(3, 512), (1, offset)]
+
+
+@pytest.mark.parametrize("version", [0, 1])
+@pytest.mark.parametrize("sample_count", [0x80000000, 0xFFFFFFFF])
+def test_parse_ctts_reads_sample_counts_unsigned(version: int, sample_count: int) -> None:
+    """Sample counts are unsigned in every supported version."""
+    content = _ctts_content(version, ">II", [(sample_count, 7)])
+
+    assert st.parse_ctts(content, 0, len(content)) == [(sample_count, 7)]
+
+
+@pytest.mark.parametrize("version", [2, 255])
+def test_parse_ctts_rejects_undefined_versions(version: int) -> None:
+    """Only versions 0 and 1 define an entry layout; any other is refused, not guessed."""
+    content = _ctts_content(version, ">II", [(1, 512)])
+
+    with pytest.raises(st.MalformedCompositionOffsetError, match=f"ctts version {version}"):
+        st.parse_ctts(content, 0, len(content))
+
+
+def test_parse_ctts_checks_header_bounds_before_version() -> None:
+    """A truncated header is malformed regardless of the version byte it holds."""
+    with pytest.raises(MalformedBoxHeaderError):
+        st.parse_ctts(bytes([2, 0, 0, 0]) + _NEXT_BOX, 0, 4)
+
+
+def test_parse_video_track_rejects_undefined_ctts_version() -> None:
+    """An undefined ctts version surfaces as an unindexable video, not a misread offset."""
+    ctts = bf.pack_box("ctts", _ctts_content(2, ">II", [(2, 512)]))
+    moov = bf.synthetic_moov(frame_count=2, keyframe_index=0, ctts_offset=None, stbl_extra_children=ctts)
+
+    with pytest.raises(st.MalformedCompositionOffsetError):
+        st.parse_video_track(moov)
+
+
 def test_parse_video_track_rejects_stsz_sample_count_disagreeing_with_stts() -> None:
     """Stsz declaring fewer samples than stts defines is non-conformant, not silently truncated.
 
