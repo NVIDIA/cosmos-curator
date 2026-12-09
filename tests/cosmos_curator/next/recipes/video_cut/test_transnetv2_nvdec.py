@@ -41,12 +41,12 @@ def _write_clip(path: Path, codec: str, b_frames: int) -> Path:
 def test_nvdec_preserves_native_timestamps_and_drains_delayed_frames(tmp_path: Path, codec: str, b_frames: int) -> None:
     """All frames survive GPU decode, including frames buffered by B-frame reordering."""
     path = _write_clip(tmp_path / "variable.mp4", codec, b_frames)
-    cpu_times = decode_source_frames(path, threads=1, collector=None).timestamps_ns
-    frames, gpu_times = decode_frames_nvdec(path)
-    assert frames.shape == (len(_OFFSETS), 27, 48, 3)
-    assert frames.dtype == np.uint8
-    np.testing.assert_array_equal(gpu_times, np.asarray(_OFFSETS) * 40_000_000)
-    np.testing.assert_array_equal(gpu_times, cpu_times)
+    cpu_times = decode_source_frames(path, threads=1, collector=None).pts_ns
+    decoded = decode_frames_nvdec(path)
+    assert decoded.frames.shape == (len(_OFFSETS), 27, 48, 3)
+    assert decoded.frames.dtype == np.uint8
+    np.testing.assert_array_equal(decoded.pts_ns, np.asarray(_OFFSETS) * 40_000_000)
+    np.testing.assert_array_equal(decoded.pts_ns, cpu_times)
 
 
 @pytest.mark.env("default")
@@ -78,8 +78,8 @@ def test_nvdec_matches_pyav_on_copy_trimmed_source(tmp_path: Path) -> None:
         packets = [packet for packet in container.demux(stream) if packet.dts is not None]
     assert any(packet.is_discard for packet in packets)
 
-    pyav_times = decode_source_frames(trimmed, threads=1, collector=None).timestamps_ns
-    _frames, nvdec_times = decode_frames_nvdec(trimmed)
+    pyav_times = decode_source_frames(trimmed, threads=1, collector=None).pts_ns
+    nvdec_times = decode_frames_nvdec(trimmed).pts_ns
 
     np.testing.assert_array_equal(nvdec_times, pyav_times)
 
@@ -91,9 +91,9 @@ def test_nvdec_resize_batching_does_not_change_frames(
 ) -> None:
     """Single-frame, partial, and byte-bounded resize batches match one batch holding every frame."""
     path = _write_clip(tmp_path / "variable.mp4", "mpeg4", 2)
-    expected, expected_times = decode_frames_nvdec(path)
+    expected = decode_frames_nvdec(path)
     monkeypatch.setattr(transnetv2_nvdec, "_RESIZE_BATCH_FRAMES", batch_frames)
     monkeypatch.setattr(transnetv2_nvdec, "_RESIZE_BATCH_BYTES", batch_bytes)
-    frames, times = decode_frames_nvdec(path)
-    np.testing.assert_array_equal(frames, expected)
-    np.testing.assert_array_equal(times, expected_times)
+    decoded = decode_frames_nvdec(path)
+    np.testing.assert_array_equal(decoded.frames, expected.frames)
+    np.testing.assert_array_equal(decoded.pts_ns, expected.pts_ns)

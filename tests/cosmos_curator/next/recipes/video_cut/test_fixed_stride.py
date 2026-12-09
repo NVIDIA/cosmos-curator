@@ -184,7 +184,7 @@ def test_fragmented_mp4_extent_ends_with_the_last_decoded_frame(tmp_path: Path) 
     assert metadata.frame_count is None
     decoded = decode_source_frames(path, threads=1, collector=None)
     decoded_end_ns = last_frame_end_ns(
-        decoded.timestamps_ns,
+        decoded.pts_ns,
         duration_ns=metadata.duration_ns,
         source_frame_rate=metadata.frame_rate,
     )

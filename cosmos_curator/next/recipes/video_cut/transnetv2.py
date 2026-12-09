@@ -10,7 +10,8 @@ PyAV task evaluates source gates, then prepares frame-filter samples at native
 resolution inside that same decode pass. NVDEC does not index.
 With the NVDEC backend, decoding and inference share a GPU actor and filters are
 unavailable. The model actor checks terminal state and filter decisions before
-materializing PyAV frame bytes, so a rejected source finishes without that copy.
+reading the shared Arrow frame payload, which can still be present for a late
+filter rejection.
 All persistent progress belongs to the shared source checkpoints and append
 publication.
 
@@ -32,7 +33,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, assert_never, cast
 
-import attrs
 import av
 import numpy as np
 import numpy.typing as npt
@@ -52,6 +52,7 @@ from cosmos_curator.next.filters.frames import GPU_FRAMES_TYPE, frames_column
 from cosmos_curator.next.filters.gates import SourceGatesConfig, bit_rate_rejection, metadata_rejection
 from cosmos_curator.next.filters.plugins import build_filter
 from cosmos_curator.next.filters.stage import FrameFilterStage
+from cosmos_curator.next.media.decoded_frames import DECODED_FRAMES_TYPE, DecodedFrames
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError
 from cosmos_curator.next.media.fetch import MediaFetch
 from cosmos_curator.next.media.ffmpeg import probe_video_path
@@ -95,27 +96,17 @@ _MAX_DECODE_THREADS = 8
 # Decoded full-resolution frames that may wait for the resize thread.
 _RESIZE_QUEUE_FRAMES = 32
 
-# Transient, Arrow-native transport between CPU tasks and GPU actors. Packed RGB
-# bytes avoid nested Python pixel lists and support different source frame counts.
-_BASE_DECODED_SOURCE_SCHEMA = pa.schema(
+# Transient metadata between CPU tasks and GPU actors. Frame payloads are
+# appended separately so RGB pixels never pass through the Python row builder.
+_DECODED_SOURCE_METADATA_SCHEMA = pa.schema(
     [
         *SOURCE_IDENTITY_FIELDS,
         *MEDIA_FIELDS,
         *MEASUREMENT_FIELDS,
-        pa.field("frame_bytes", pa.large_binary(), nullable=False),
-        pa.field("timestamps_ns", pa.large_list(pa.int64()), nullable=False),
         SOURCE_SCHEMA.field("error_stage"),
         SOURCE_SCHEMA.field("error_message"),
     ]
 )
-
-
-@attrs.frozen
-class DecodedSource:
-    """Carry TransNetV2 frames and their normalized presentation timestamps."""
-
-    frames: npt.NDArray[np.uint8]
-    timestamps_ns: npt.NDArray[np.int64]
 
 
 def validate_weights() -> Path:
@@ -159,7 +150,7 @@ def decode_source_frames(
     *,
     threads: int,
     collector: FilterFrameCollector | None,
-) -> DecodedSource:
+) -> DecodedFrames:
     """Decode once for TransNetV2 frames and native-resolution filter samples.
 
     With several decoder threads, a helper thread resizes frames in order so this
@@ -171,6 +162,9 @@ def decode_source_frames(
         collector: Planned filter sampling, or ``None`` to decode for TransNetV2 only. Each frame whose raw stream
             PTS it wants is offered as native-resolution RGB during this pass, and its ``finish`` runs after the
             last frame.
+
+    Returns:
+        48x27 RGB frames with timestamps in nanoseconds relative to the first decoded frame.
 
     Raises:
         InvalidMediaError: If the source has no video stream or invalid data, a frame lacks a timestamp, no frame
@@ -218,7 +212,7 @@ def decode_source_frames(
     times = normalize_frame_timestamps(timestamps)
     if collector is not None:
         collector.finish()
-    return DecodedSource(np.stack(frames), times)
+    return DecodedFrames(np.stack(frames), times)
 
 
 def _decode_source(
@@ -228,8 +222,8 @@ def _decode_source(
     gates: SourceGatesConfig | None,
     block: FilterBlockConfig | None = None,
     nvdec: bool = False,
-) -> dict[str, Any]:
-    """Return the decoded row for one downloaded source.
+) -> tuple[dict[str, Any], DecodedFrames | None]:
+    """Return one source's metadata and in-process frames, or None for a terminal source.
 
     The source is probed, checked against cheap metadata gates, and indexed once
     only when the bit-rate gate or a filter block needs the index. Any bit-rate
@@ -247,8 +241,6 @@ def _decode_source(
     result = {
         "source_id": row["source_id"],
         "source_uri": row["source_uri"],
-        "frame_bytes": b"",
-        "timestamps_ns": [],
         "error_stage": None,
         "error_message": None,
         "rejection_reason": None,
@@ -256,7 +248,7 @@ def _decode_source(
         "gpu_frames": {},
     }
     if row["media_error"] is not None:
-        return result | error_details("source-read", row["media_error"]["message"])
+        return result | error_details("source-read", row["media_error"]["message"]), None
     error_stage = "source-probe"
     collector = None
     try:
@@ -278,12 +270,12 @@ def _decode_source(
             # decides whether the source is usable. The index reads the local file
             # staged above, so it adds no remote read or pixel decode.
             if gates is not None and (reason := metadata_rejection(metadata, gates)) is not None:
-                return result | media | {"rejection_reason": str(reason)}
+                return result | media | {"rejection_reason": str(reason)}, None
             error_stage = "source-decode"
             if block is not None or (gates is not None and gates.min_bit_rate_bps is not None):
                 index, video_bit_rate = filter_index(path)
                 if gates is not None and (reason := bit_rate_rejection(video_bit_rate, gates)) is not None:
-                    return result | media | {"rejection_reason": str(reason)}
+                    return result | media | {"rejection_reason": str(reason)}, None
                 if block is not None:
                     duration_ns = cast("int", media["source_duration_ns"])
                     collector = FilterFrameCollector(
@@ -292,8 +284,7 @@ def _decode_source(
             if nvdec:
                 from cosmos_curator.next.recipes.video_cut.transnetv2_nvdec import decode_frames_nvdec  # noqa: PLC0415
 
-                frames, timestamps = decode_frames_nvdec(path)
-                decoded = DecodedSource(frames, timestamps)
+                decoded = decode_frames_nvdec(path)
             else:
                 threads = decoder_threads(execution.transnetv2.cpus, media)
                 decoded = decode_source_frames(
@@ -302,7 +293,7 @@ def _decode_source(
                     collector=collector,
                 )
     except MediaError as exc:
-        return result | error_details(error_stage, str(exc))
+        return result | error_details(error_stage, str(exc)), None
     decoded_row = result | media
     if collector is not None:
         assert block is not None
@@ -313,14 +304,10 @@ def _decode_source(
         # stays undetermined until every configured filter has a result.
         if decision.outcome is FilterOutcome.REJECT:
             assert decision.rejection is not None
-            return decoded_row | {"rejection_reason": str(decision.rejection)}
+            return decoded_row | {"rejection_reason": str(decision.rejection)}, None
         decoded_row["gpu_frames"] = collector.gpu_frames(results, block)
-    # Serialize only after the CPU decision: tobytes copies the whole decoded
-    # buffer, and a rejected row keeps the empty frame defaults from result.
-    return decoded_row | {
-        "frame_bytes": decoded.frames.tobytes(),
-        "timestamps_ns": decoded.timestamps_ns.tolist(),
-    }
+    # Only sources that survive the CPU decision carry frames to the caller.
+    return decoded_row, decoded
 
 
 def decode_sources(
@@ -330,10 +317,19 @@ def decode_sources(
     gates: SourceGatesConfig | None,
     block: FilterBlockConfig | None,
 ) -> pa.Table:
-    """Probe, filter, and decode on CPUs, dropping encoded payloads before the GPU boundary."""
-    rows = [_decode_source(row, execution, gates=gates, block=block) for row in batch.to_pylist()]
-    gpu_frames = [row.pop("gpu_frames") for row in rows]
-    table = pa.Table.from_pylist(rows, schema=_BASE_DECODED_SOURCE_SCHEMA)
+    """Run CPU decode, replacing the encoded payload with nullable Arrow frames."""
+    rows = []
+    gpu_frames = []
+    packed_frames: list[pa.Array] = []
+    for source in batch.to_pylist():
+        row, decoded = _decode_source(source, execution, gates=gates, block=block)
+        gpu_frames.append(row.pop("gpu_frames"))
+        rows.append(row)
+        packed_frames.append(decoded.to_arrow() if decoded is not None else pa.nulls(1, DECODED_FRAMES_TYPE))
+    table = pa.Table.from_pylist(rows, schema=_DECODED_SOURCE_METADATA_SCHEMA).append_column(
+        pa.field("decoded_frames", DECODED_FRAMES_TYPE),
+        pa.chunked_array(packed_frames, type=DECODED_FRAMES_TYPE),
+    )
     for config in block.gpu_filters() if block is not None else ():
         packed = [
             frames.to_arrow()
@@ -396,6 +392,11 @@ def scene_spans(
     return tuple(spans)
 
 
+def _read_frame_row(chunk: pa.Array, offset: int) -> DecodedFrames | None:
+    """Read one chunk-local row without materializing its pixel bytes."""
+    return next(DecodedFrames.from_arrow(pa.chunked_array([chunk.slice(offset, 1)])))
+
+
 class TransNetV2Planner:
     """Keep one model resident; NVDEC also decodes sources on the actor's GPU."""
 
@@ -417,26 +418,25 @@ class TransNetV2Planner:
     def __call__(self, batch: pa.Table) -> pa.Table:
         """Return exactly one typed terminal result per source, without media payloads."""
         if self._split.decoder == "nvdec":
-            results = [self._plan(row, frame_bytes=None, row_index=None) for row in batch.to_pylist()]
+            results = [self._plan(row) for row in batch.to_pylist()]
         else:
-            # Index only after terminal decisions: iterating a binary column materializes every scalar payload.
-            frame_bytes = batch["frame_bytes"]
-            rows = batch.drop_columns(["frame_bytes"]).to_pylist()
-            results = [
-                self._plan(row, frame_bytes=frame_bytes, row_index=row_index) for row_index, row in enumerate(rows)
-            ]
+            # Project out pixels before conversion. Walk chunk coordinates once so
+            # the planner can read accepted rows without rescanning preceding chunks.
+            rows = batch.drop_columns(["decoded_frames"]).to_pylist()
+            frame_rows = ((chunk, offset) for chunk in batch["decoded_frames"].chunks for offset in range(len(chunk)))
+            results = [self._plan(row, frame_row=frame_row) for row, frame_row in zip(rows, frame_rows, strict=True)]
         return pa.Table.from_pylist(results, schema=SOURCE_SCHEMA)
 
     def _plan(
         self,
         row: dict[str, Any],
         *,
-        frame_bytes: pa.ChunkedArray | None,
-        row_index: int | None,
+        frame_row: tuple[pa.Array, int] | None = None,
     ) -> dict[str, Any]:
+        decoded = None
         if self._split.decoder == "nvdec":
             # Config validation refuses source gates and frame filters with NVDEC.
-            row = _decode_source(row, self._execution, gates=None, block=None, nvdec=True)
+            row, decoded = _decode_source(row, self._execution, gates=None, block=None, nvdec=True)
         if row["error_stage"] is not None:
             return error_result(row, error_stage=row["error_stage"], error_message=row["error_message"])
         if row["rejection_reason"] is not None:
@@ -454,23 +454,20 @@ class TransNetV2Planner:
                     raise RuntimeError(msg)
                 case _:
                     assert_never(decision.outcome)
-        if frame_bytes is None:
-            frame_payload = row.pop("frame_bytes")
-        else:
-            assert row_index is not None
-            frame_payload = frame_bytes[row_index].as_py()
-        frames = np.frombuffer(frame_payload, dtype=np.uint8).reshape(-1, _HEIGHT, _WIDTH, 3)
-        timestamps = np.asarray(row["timestamps_ns"], dtype=np.int64)
+        decoded = _read_frame_row(*frame_row) if frame_row is not None else decoded
+        if decoded is None:
+            msg = "A source accepted for TransNetV2 inference must have decoded frames"
+            raise RuntimeError(msg)
         try:
             transitions = predict_transitions(
                 self._model,
-                frames,
+                decoded.frames,
                 threshold=self._split.threshold,
                 window_batch_size=self._execution.transnetv2.window_batch_size,
             )
             spans = scene_spans(
                 transitions,
-                timestamps,
+                decoded.pts_ns,
                 duration_ns=row["source_duration_ns"],
                 source_frame_rate=row["source_frame_rate"],
                 split=self._split,

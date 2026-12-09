@@ -248,7 +248,7 @@ checkpoint-filtered source blocks -> download actors (curator_io)
   -> encoded bytes through Ray -> CPU tasks: cheap source gates, [packet index], [bit-rate gate],
        one PyAV decode (CPU filters + GPU-filter preparation + TransNetV2 resize)
   -> one GPU actor stage per configured GPU filter
-  -> tiny RGB frames, timestamps, and media fields through Ray -> GPU actors: TransNetV2 inference
+  -> decoded_frames and source metadata through Ray -> GPU actors: TransNetV2 inference
   -> one complete source plan -> checkpointed Arrow IPC -> shared Lance append
 ```
 
@@ -278,8 +278,10 @@ decode task's memory request; it does not repeat that charge in the GPU actor's 
 [Stage topology](curator-next-filters.md#stage-topology) for the reservation formula. Ray's `memory=` request is a
 scheduling hint, not a hard cap.
 
-At the planner boundary, `frame_bytes` remains Arrow-backed until terminal-state and filter checks finish. Error and
-rejected rows therefore produce their source outcomes without materializing that column as Python bytes.
+The planner converts only source metadata to Python and checks for errors, existing rejections, and the combined
+filter decision before reading `decoded_frames`. A late filter rejection can still carry a non-null payload;
+the planner never reads it. An accepted row's pixels are viewed directly from its Arrow buffer. A missing payload
+on an accepted row is an internal error, not a media verdict.
 
 For how the duration limit bounds prepared payloads, whose size grows with source duration, see
 [Stage topology](curator-next-filters.md#stage-topology).
@@ -288,8 +290,9 @@ Set `split.decoder: nvdec` to opt into GPU preprocessing. Encoded bytes flow dir
 actors, where NVDEC decoding and inference share the same actor and GPU reservation. The actor's host memory
 reservation is the sum of `memory_gib` and `inference_memory_gib` (4 GiB by default). PyNvVideoCodec decodes in
 presentation order and CV-CUDA performs antialiased linear resizing to 48x27 RGB. Full-resolution frames stay on the
-GPU; only the tiny resized frames return to host memory for common windowing. NVDEC requires supported NVIDIA
-decoding hardware. Unclassified decoder/CUDA failures propagate.
+GPU; only the tiny resized frames return to host memory for common windowing. The actor passes those frames and their
+timestamps directly to the planner as `DecodedFrames`, without Arrow packing. NVDEC requires supported NVIDIA decoding
+hardware. Unclassified decoder/CUDA failures propagate.
 
 Both backends use an inference actor pool that can grow with available resources, including late workers, up to the
 selection-derived or configured ceiling. The actor autoscaling threshold is 1.0 for the media plan.
@@ -322,9 +325,11 @@ decodes the first video stream at its native cadence. Selected native frames are
 resizing; blockiness retains scalar measurements only, while each
 GPU plugin gets a separate transient `large_binary`-backed Arrow frame column. Resizing reuses one single-threaded
 scaler per source. A GPU filter reconstructs its prepared tensors as NumPy views over the transported child buffer,
-drops its own column, and nulls unnecessary later columns. Decoded 48x27 RGB uint8 frames then travel in Arrow binary
-buffers, alongside integer timestamps, probed media fields, and filter results; encoded source bytes stop at the
-decode stage. These transient buffers are never part of the durable source-result schema.
+drops its own column, and nulls unnecessary later filter columns. The nullable `decoded_frames` Arrow column uses
+the shared [`DecodedFrames`](../../../cosmos_curator/next/media/decoded_frames.py) struct to carry 48x27 RGB uint8
+frames and int64 nanosecond timestamps alongside probed media fields and filter results. A source that ends in
+the CPU task with an error or rejection has a null payload. Encoded source bytes stop at the decode stage.
+These transient buffers are never part of the durable source-result schema.
 
 GPU-filter model setup, plugin, and GPU failures propagate and do not become rejected or terminal media rows.
 Presentation timestamps are normalized to the first decoded frame,

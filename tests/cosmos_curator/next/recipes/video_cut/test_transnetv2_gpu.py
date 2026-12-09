@@ -12,10 +12,9 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.next.media.ffmpeg import probe_video_path
 from cosmos_curator.next.recipes.video_cut.config import ExecutionConfig, TransNetV2Config
-from cosmos_curator.next.recipes.video_cut.contracts import make_source_id, media_fields
-from cosmos_curator.next.recipes.video_cut.transnetv2 import TransNetV2Planner, decode_source_frames, validate_weights
+from cosmos_curator.next.recipes.video_cut.contracts import make_source_id
+from cosmos_curator.next.recipes.video_cut.transnetv2 import TransNetV2Planner, decode_sources, validate_weights
 
 _URI = "s3://test-bucket/two-scenes.mp4"
 _FRAME_RATE = 25
@@ -55,25 +54,20 @@ def test_staged_checkpoint_cuts_between_two_scenes(two_scene_video: Path) -> Non
     """Real GPU inference splits the source into scenes whose boundary lies within 0.2 s of the cut."""
     validate_weights()
     execution = ExecutionConfig()
-    decoded_source = decode_source_frames(two_scene_video, threads=execution.transnetv2.cpus, collector=None)
-    # Keep these keys in step with _DECODED_SOURCE_SCHEMA: the planner reads the row
-    # key by key, and only GPU runs execute this test.
+    # Use the CPU decode stage so this GPU-only test consumes the complete production schema.
     source = {
         "source_id": make_source_id(_URI),
         "source_uri": _URI,
-        **media_fields(probe_video_path(two_scene_video), two_scene_video.stat().st_size),
-        "frame_bytes": decoded_source.frames.tobytes(),
-        "timestamps_ns": decoded_source.timestamps_ns.tolist(),
-        "error_stage": None,
-        "error_message": None,
-        "rejection_reason": None,
-        "filter_results": None,
+        "listed_size_bytes": two_scene_video.stat().st_size,
+        "media_bytes": two_scene_video.read_bytes(),
+        "media_error": None,
     }
+    decoded = decode_sources(pa.Table.from_pylist([source]), execution=execution, gates=None, block=None)
     planner = TransNetV2Planner(
         split=TransNetV2Config(threshold=0.4, min_duration_s=1.0, max_duration_s=60.0), execution=execution
     )
 
-    (result,) = planner(pa.Table.from_pylist([source])).to_pylist()
+    (result,) = planner(decoded).to_pylist()
 
     assert result["error_stage"] is None, result["error_message"]
     spans = result["spans"]

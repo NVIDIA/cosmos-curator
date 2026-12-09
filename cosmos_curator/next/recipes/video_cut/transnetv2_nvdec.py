@@ -7,11 +7,10 @@ from fractions import Fraction
 from pathlib import Path
 
 import av
-import numpy as np
-import numpy.typing as npt
 import torch
 from torch.utils.dlpack import from_dlpack
 
+from cosmos_curator.next.media.decoded_frames import DecodedFrames
 from cosmos_curator.next.media.failures import InvalidMediaError, UnsupportedMediaError
 from cosmos_curator.next.media.spans import round_pts_to_ns
 from cosmos_curator.next.recipes.video_cut.transnetv2 import normalize_frame_timestamps
@@ -63,8 +62,8 @@ class _BatchedResize:
         self.frames.append(self._small[:count].clone())
 
 
-def decode_frames_nvdec(path: Path) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.int64]]:
-    """Keep full-resolution frames on the GPU; return only tiny RGB frames and native PTS."""
+def decode_frames_nvdec(path: Path) -> DecodedFrames:
+    """Keep full-resolution frames on GPU and return host 48x27 RGB with first-frame-relative PTS."""
     import PyNvVideoCodec as nvc  # type: ignore[import-not-found]  # noqa: PLC0415, N813
 
     # PyNvVideoCodec selects a video stream internally. Reject a different stream
@@ -107,4 +106,4 @@ def decode_frames_nvdec(path: Path) -> tuple[npt.NDArray[np.uint8], npt.NDArray[
     times = normalize_frame_timestamps(timestamps)
     # The common inference windowing code consumes NumPy. Only 3,888 bytes per
     # frame cross to the host, independent of the source's resolution.
-    return torch.cat(resize.frames).cpu().numpy(), times
+    return DecodedFrames(torch.cat(resize.frames).cpu().numpy(), times)

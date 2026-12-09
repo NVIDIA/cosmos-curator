@@ -4,13 +4,14 @@
 """TransNetV2 stages: download and GPU admission, native-cadence decoding, scene policy, and source outcomes."""
 
 import sys
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from fractions import Fraction
 from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import Mock
 
 import av
 import numpy as np
@@ -36,6 +37,7 @@ from cosmos_curator.next.filters.contracts import FILTER_RESULTS_FIELD, FilterRe
 from cosmos_curator.next.filters.frames import GPU_FRAMES_TYPE, GpuFrames, frames_column
 from cosmos_curator.next.filters.gates import SourceGatesConfig
 from cosmos_curator.next.filters.stage import FrameFilterStage
+from cosmos_curator.next.media.decoded_frames import DECODED_FRAMES_TYPE, DecodedFrames
 from cosmos_curator.next.media.failures import InvalidMediaError, UnsupportedMediaError
 from cosmos_curator.next.media.fetch import FetchMediaBytes
 from cosmos_curator.next.media.ffmpeg import VideoMetadata, probe_video_path
@@ -68,6 +70,7 @@ def downloaded_source(video_path: Path) -> dict[str, Any]:
     return {
         "source_id": make_source_id(_URI),
         "source_uri": _URI,
+        "listed_size_bytes": video_path.stat().st_size,
         "media_bytes": video_path.read_bytes(),
         "media_error": None,
     }
@@ -199,7 +202,7 @@ def test_decode_retains_native_pts_and_resizes(video_path: Path) -> None:
     decoded = transnetv2.decode_source_frames(video_path, threads=1, collector=None)
     assert decoded.frames.shape == (4, 27, 48, 3)
     assert decoded.frames.dtype == np.uint8
-    np.testing.assert_array_equal(decoded.timestamps_ns, [0, 40_000_000, 120_000_000, 240_000_000])
+    np.testing.assert_array_equal(decoded.pts_ns, [0, 40_000_000, 120_000_000, 240_000_000])
 
 
 def test_threaded_decode_resizes_frames_in_order(video_path: Path) -> None:
@@ -207,7 +210,7 @@ def test_threaded_decode_resizes_frames_in_order(video_path: Path) -> None:
     decoded = transnetv2.decode_source_frames(video_path, threads=1, collector=None)
     threaded = transnetv2.decode_source_frames(video_path, threads=4, collector=None)
     np.testing.assert_array_equal(threaded.frames, decoded.frames)
-    np.testing.assert_array_equal(threaded.timestamps_ns, decoded.timestamps_ns)
+    np.testing.assert_array_equal(threaded.pts_ns, decoded.pts_ns)
 
 
 @pytest.mark.parametrize(
@@ -249,18 +252,19 @@ def test_local_selection_reads_and_decodes_without_remote_storage(
     assert decoded["source_id"] == source[0]["source_id"]
     assert decoded["error_stage"] is None
     assert decoded["source_size_bytes"] == video_path.stat().st_size
-    assert decoded["timestamps_ns"] == [0, 40_000_000, 120_000_000, 240_000_000]
+    assert decoded["decoded_frames"]["pts_ns"] == [0, 40_000_000, 120_000_000, 240_000_000]
 
 
-def test_decode_transport_preserves_frames_and_drops_encoded_bytes(video_path: Path) -> None:
+def test_decode_transport_preserves_frames_and_drops_encoded_bytes(
+    video_path: Path, downloaded_source: dict[str, Any]
+) -> None:
     """Mixed success/error batches carry only small RGB frames and exact PTS across Arrow."""
     execution = ExecutionConfig()
-    source = {"source_id": make_source_id(_URI), "source_uri": _URI, "media_bytes": video_path.read_bytes()}
     decoded = transnetv2.decode_sources(
         pa.Table.from_pylist(
             [
-                source | {"media_error": None},
-                source
+                downloaded_source,
+                downloaded_source
                 | {
                     "media_bytes": None,
                     "media_error": {"type": "MediaObjectError", "message": "missing source", "code": None},
@@ -271,23 +275,34 @@ def test_decode_transport_preserves_frames_and_drops_encoded_bytes(video_path: P
         gates=None,
         block=None,
     )
-    assert "media_bytes" not in decoded.column_names
+    assert "decoded_frames" in decoded.column_names
+    assert decoded.schema.field("decoded_frames") == pa.field("decoded_frames", DECODED_FRAMES_TYPE)
+    assert {"media_bytes", "frame_bytes", "timestamps_ns"}.isdisjoint(decoded.column_names)
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, decoded.schema) as writer:
         writer.write_table(decoded)
-    rows = pa.ipc.open_stream(sink.getvalue()).read_all().to_pylist()
+    received = pa.ipc.open_stream(sink.getvalue()).read_all()
+    frames, failed_frames = DecodedFrames.from_arrow(received["decoded_frames"])
+    rows = received.drop_columns(["decoded_frames"]).to_pylist()
     decoded_source = transnetv2.decode_source_frames(video_path, threads=execution.transnetv2.cpus, collector=None)
-    np.testing.assert_array_equal(
-        np.frombuffer(rows[0]["frame_bytes"], dtype=np.uint8).reshape(decoded_source.frames.shape),
-        decoded_source.frames,
-    )
-    np.testing.assert_array_equal(rows[0]["timestamps_ns"], decoded_source.timestamps_ns)
+    assert frames is not None
+    np.testing.assert_array_equal(frames.frames, decoded_source.frames)
+    assert frames.pts_ns.dtype == np.int64
+    np.testing.assert_array_equal(frames.pts_ns, [0, 40_000_000, 120_000_000, 240_000_000])
     assert rows[0]["source_size_bytes"] == video_path.stat().st_size
     assert rows[0]["source_duration_ns"] == probe_video_path(video_path).duration_ns
     assert rows[1]["error_stage"] == "source-read"
     assert rows[1]["error_message"] == "missing source"
-    assert rows[1]["frame_bytes"] == b""
-    assert rows[1]["timestamps_ns"] == []
+    assert failed_frames is None
+
+
+def test_empty_decode_batch_keeps_typed_frame_column(downloaded_source: dict[str, Any]) -> None:
+    """An empty batch still has the same nullable payload type."""
+    empty = pa.Table.from_pylist([downloaded_source]).slice(0, 0)
+    decoded = transnetv2.decode_sources(empty, execution=ExecutionConfig(), gates=None, block=None)
+
+    assert decoded.num_rows == 0
+    assert decoded.schema.field("decoded_frames") == pa.field("decoded_frames", DECODED_FRAMES_TYPE)
 
 
 def test_ungated_decode_skips_indexing_without_carrying_the_video_bit_rate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -307,7 +322,7 @@ def test_ungated_decode_skips_indexing_without_carrying_the_video_bit_rate(monke
         transnetv2,
         "decode_source_frames",
         Mock(
-            return_value=transnetv2.DecodedSource(
+            return_value=DecodedFrames(
                 np.zeros((1, 27, 48, 3), dtype=np.uint8),
                 np.array([0], dtype=np.int64),
             )
@@ -344,7 +359,8 @@ def test_cheap_gate_rejection_skips_indexing_and_decoding(
     ).to_pylist()
 
     assert row["rejection_reason"] == "min_duration"
-    assert (row["frame_bytes"], row["timestamps_ns"], row["error_stage"]) == (b"", [], None)
+    assert row["decoded_frames"] is None
+    assert row["error_stage"] is None
     assert row["source_duration_ns"] == metadata.duration_ns
 
 
@@ -375,6 +391,7 @@ def test_indexed_bit_rate_rejection_skips_decoding(monkeypatch: pytest.MonkeyPat
     ).to_pylist()
 
     assert row["rejection_reason"] == "min_bit_rate"
+    assert row["decoded_frames"] is None
 
 
 def test_bit_rate_gate_precedes_filter_collector_extent_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -416,7 +433,7 @@ def test_a_source_passing_its_gates_is_decoded(video_path: Path, downloaded_sour
 
     assert row["rejection_reason"] is None
     decoded_source = transnetv2.decode_source_frames(video_path, threads=1, collector=None)
-    assert row["timestamps_ns"] == decoded_source.timestamps_ns.tolist()
+    assert row["decoded_frames"]["pts_ns"] == decoded_source.pts_ns.tolist()
 
 
 def test_blockiness_rejection_becomes_a_valid_source_outcome(
@@ -453,28 +470,12 @@ def test_blockiness_rejection_becomes_a_valid_source_outcome(
     inference.assert_not_called()
 
 
-class _UnserializableFrames(np.ndarray):
-    """A decoded frame array whose serialization fails the test."""
-
-    def tobytes(self, *_args: object, **_kwargs: object) -> bytes:
-        """Fail: the decoded buffer must not be copied into this row."""
-        message = "CPU-rejected sources must not serialize their frames"
-        raise AssertionError(message)
-
-
 def test_cpu_rejection_never_serializes_the_decoded_frames(
     blocky_video_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A source a CPU filter rejects drops its frames without copying them into the row."""
-    decode = transnetv2.decode_source_frames
-
-    def unserializable_decode(
-        path: Path, *, threads: int, collector: FilterFrameCollector | None
-    ) -> transnetv2.DecodedSource:
-        decoded = decode(path, threads=threads, collector=collector)
-        return transnetv2.DecodedSource(decoded.frames.view(_UnserializableFrames), decoded.timestamps_ns)
-
-    monkeypatch.setattr(transnetv2, "decode_source_frames", unserializable_decode)
+    """A source a CPU filter rejects has a null payload without packing its frames."""
+    pack = Mock(side_effect=AssertionError("CPU-rejected sources must not pack their frames"))
+    monkeypatch.setattr(DecodedFrames, "to_arrow", pack)
     source = {
         "source_id": make_source_id(_URI),
         "source_uri": _URI,
@@ -490,7 +491,8 @@ def test_cpu_rejection_never_serializes_the_decoded_frames(
     ).to_pylist()
 
     assert row["rejection_reason"] == "filter:blockiness"
-    assert (row["frame_bytes"], row["timestamps_ns"]) == (b"", [])
+    assert row["decoded_frames"] is None
+    pack.assert_not_called()
 
 
 @pytest.mark.parametrize("evaluate_all", [False, True])
@@ -546,8 +548,104 @@ def test_source_filter_sampling_uses_the_transnet_decode_call(
     ).to_pylist()
 
     decode.assert_called_once()
-    assert row["frame_bytes"]
+    assert row["decoded_frames"] is not None
     assert row["filter_results"][0]["score"] is not None
+
+
+@contextmanager
+def _record_arrow_row_conversions() -> Iterator[list[str]]:
+    """Record columns converted to Python rows, including direct frame reads.
+
+    A direct ``to_pylist`` on the frame struct is recorded as ``decoded_frames``
+    because the array does not carry its table column name.
+    """
+    converted_columns: list[str] = []
+
+    def observe(_code: object, _offset: int, callee: object, arg: object) -> None:
+        if getattr(callee, "__name__", None) != "to_pylist":
+            return
+        receiver = getattr(callee, "__self__", arg)
+        if isinstance(receiver, (pa.Table, pa.RecordBatch)):
+            converted_columns.extend(receiver.column_names)
+        elif isinstance(receiver, (pa.ChunkedArray, pa.StructArray)) and receiver.type.equals(DECODED_FRAMES_TYPE):
+            converted_columns.append("decoded_frames")
+
+    monitoring = sys.monitoring
+    tool = next(tool for tool in (3, 4) if monitoring.get_tool(tool) is None)
+    monitoring.use_tool_id(tool, "planner-arrow-conversion-test")
+    try:
+        monitoring.register_callback(tool, monitoring.events.CALL, observe)
+        monitoring.set_events(tool, monitoring.events.CALL)
+        yield converted_columns
+    finally:
+        monitoring.set_events(tool, 0)
+        monitoring.register_callback(tool, monitoring.events.CALL, None)
+        monitoring.free_tool_id(tool)
+
+
+def test_planner_reads_only_accepted_frames_across_chunks(
+    downloaded_source: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recorded filter rejection keeps its outcome without reading its non-null payload."""
+    rejected = DecodedFrames(np.full((2, 27, 48, 3), 11, dtype=np.uint8), np.array([0, 60_000_000], dtype=np.int64))
+    accepted = DecodedFrames(
+        np.full((3, 27, 48, 3), 22, dtype=np.uint8), np.array([0, 80_000_000, 140_000_000], dtype=np.int64)
+    )
+    monkeypatch.setattr(transnetv2, "decode_source_frames", Mock(side_effect=[rejected, accepted]))
+    monkeypatch.setattr(model_module, "load_transnetv2_model", Mock())
+    monkeypatch.setattr(transnetv2, "validate_weights", Mock(return_value=Path("/config/models/test.pth")))
+    infer = Mock(return_value=np.zeros(len(accepted.frames), dtype=np.bool_))
+    monkeypatch.setattr(transnetv2, "predict_transitions", infer)
+    uris = [f"s3://test-bucket/{name}.mp4" for name in ("missing", "rejected", "accepted")]
+    sources = [downloaded_source | {"source_id": make_source_id(uri), "source_uri": uri} for uri in uris]
+    sources[0].update(media_bytes=None, media_error={"type": "MediaObjectError", "message": "missing", "code": None})
+    execution = ExecutionConfig()
+    decoded = transnetv2.decode_sources(pa.Table.from_pylist(sources), execution=execution, gates=None, block=None)
+    summaries = [
+        None,
+        FilterResult.to_column([FilterResult("blockiness", "blockiness", passed=False, score=0.9)]),
+        FilterResult.to_column([FilterResult("blockiness", "blockiness", passed=True, score=0.1)]),
+    ]
+    batch = decoded.set_column(
+        decoded.schema.get_field_index(FILTER_RESULTS_FIELD.name),
+        FILTER_RESULTS_FIELD,
+        pa.array(summaries, type=FILTER_RESULTS_FIELD.type),
+    )
+    payload = batch["decoded_frames"]
+    # Place the accepted row at a nonzero local offset after a non-null rejection.
+    pixel_chunk = pa.concat_arrays(payload.chunks[1:])
+    batch = batch.set_column(
+        batch.schema.get_field_index("decoded_frames"),
+        batch.schema.field("decoded_frames"),
+        pa.chunked_array([payload.chunk(0), pixel_chunk]),
+    )
+    assert batch["rejection_reason"].null_count == 3
+    assert pixel_chunk.null_count == 0
+    read = Mock(wraps=DecodedFrames.from_arrow)
+    monkeypatch.setattr(DecodedFrames, "from_arrow", read)
+    planner = transnetv2.TransNetV2Planner(
+        split=TransNetV2Config(min_duration_s=0.01), execution=execution, block=_blockiness_block(max_score=0.5)
+    )
+
+    with _record_arrow_row_conversions() as converted_columns:
+        result = planner(batch)
+
+    assert converted_columns
+    assert "decoded_frames" not in converted_columns, "Planner row conversion must not materialize decoded_frames"
+    read.assert_called_once()
+    infer.assert_called_once()
+    inferred_frames = infer.call_args.args[1]
+    np.testing.assert_array_equal(inferred_frames, accepted.frames)
+    assert np.shares_memory(inferred_frames, np.frombuffer(pixel_chunk.field("frames").buffers()[2], dtype=np.uint8))
+    assert result.schema.equals(SOURCE_SCHEMA, check_metadata=True)
+    rows = result.to_pylist()
+    assert [row["source_uri"] for row in rows] == uris
+    assert (rows[0]["error_stage"], rows[0]["spans"]) == ("source-read", [])
+    assert (rows[1]["rejection_reason"], rows[1]["spans"]) == ("filter:blockiness", [])
+    assert rows[1]["filter_results"] == summaries[1]
+    assert rows[2]["spans"] == [
+        {"span_id": make_span_id(rows[2]["source_id"], 0, 200_000_000), "start_ns": 0, "end_ns": 200_000_000}
+    ]
 
 
 def test_planner_keeps_filter_results_when_scene_spans_refuses(
@@ -644,7 +742,7 @@ def test_missing_filter_sample_becomes_a_source_decode_error(
 
     assert row["error_stage"] == "source-decode"
     assert row["error_message"] == "sampled frame missing from decoded frames"
-    assert row["frame_bytes"] == b""
+    assert row["decoded_frames"] is None
     assert row["filter_results"] is None
 
 
@@ -756,7 +854,7 @@ def test_decode_failure_classification(
         assert row["error_stage"] == stage
         assert row["error_message"] == "injected failure"
         assert row["source_duration_ns"] is None
-        assert row["frame_bytes"] == b""
+        assert row["decoded_frames"] is None
 
 
 def test_weights_must_be_staged_without_checksum_verification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -839,15 +937,15 @@ def test_actor_reuses_model_and_emits_common_source_results(
         "media_error": None,
     }
     decode_cpu = transnetv2.decode_source_frames
-    decode_gpu = Mock(
-        side_effect=lambda path: (
-            (decoded := decode_cpu(path, threads=1, collector=None)).frames,
-            decoded.timestamps_ns,
-        )
-    )
+    decode_gpu = Mock(side_effect=lambda path: decode_cpu(path, threads=1, collector=None))
     monkeypatch.setattr(transnetv2_nvdec, "decode_frames_nvdec", decode_gpu)
     decoded = pa.Table.from_pylist([source])
-    if not nvdec:
+    if nvdec:
+        monkeypatch.setattr(DecodedFrames, "to_arrow", Mock(side_effect=AssertionError("NVDEC must not pack frames")))
+        monkeypatch.setattr(
+            DecodedFrames, "from_arrow", Mock(side_effect=AssertionError("NVDEC must not read Arrow frames"))
+        )
+    else:
         decoded = transnetv2.decode_sources(decoded, execution=ExecutionConfig(), gates=None, block=None)
     monkeypatch.setattr(
         transnetv2,
@@ -935,11 +1033,10 @@ def test_nvdec_invalid_data_becomes_source_error(video_path: Path, monkeypatch: 
         "media_bytes": video_path.read_bytes(),
         "media_error": None,
     }
-    row = transnetv2._decode_source(source, ExecutionConfig(), gates=None, nvdec=True)
+    row, frames = transnetv2._decode_source(source, ExecutionConfig(), gates=None, nvdec=True)
     assert row["error_stage"] == "source-decode"
     assert row["error_message"] == "Source contains invalid video data"
-    assert row["frame_bytes"] == b""
-    assert row["timestamps_ns"] == []
+    assert frames is None
 
 
 def test_nvdec_stream_mismatch_becomes_terminal_source_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1004,8 +1101,9 @@ def test_nvdec_errors_preserve_retry_policy(
         with pytest.raises(RuntimeError, match="NVDEC failed"):
             transnetv2._decode_source(source, ExecutionConfig(), gates=None, nvdec=True)
     else:
-        row = transnetv2._decode_source(source, ExecutionConfig(), gates=None, nvdec=True)
+        row, frames = transnetv2._decode_source(source, ExecutionConfig(), gates=None, nvdec=True)
         assert (row["error_stage"], row["error_message"]) == ("source-decode", "NVDEC failed")
+        assert frames is None
 
 
 def test_actor_keeps_model_failures_retryable(video_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1356,28 +1454,6 @@ def test_planner_refuses_an_undetermined_gpu_filter_outcome(
         actor(planner_input)
 
     inference.assert_not_called()
-
-
-def test_planner_reads_frame_bytes_only_for_admitted_rows(
-    planner: tuple[transnetv2.TransNetV2Planner, Mock], planner_input: pa.Table
-) -> None:
-    """Do not materialize rejected bytes; read the accepted row at its own index."""
-    actor, inference = planner
-    failed = FilterResult(name="gpu", kind="blockiness", passed=False, score=0.9)
-    passed = FilterResult(name="gpu", kind="blockiness", passed=True, score=0.1)
-    table = _with_gpu_results(pa.concat_tables([planner_input, planner_input]), failed, passed)
-    frame_bytes = MagicMock(spec=pa.ChunkedArray, wraps=table["frame_bytes"])
-    frame_bytes.__getitem__.side_effect = table["frame_bytes"].__getitem__
-    batch = MagicMock(spec=pa.Table, wraps=table)
-    batch.__getitem__.return_value = frame_bytes
-
-    result = actor(batch)
-
-    assert result["rejection_reason"].to_pylist() == ["filter:gpu", None]
-    assert frame_bytes.__getitem__.call_args_list == [call(1)]
-    frame_bytes.to_pylist.assert_not_called()
-    batch.to_pylist.assert_not_called()
-    inference.assert_called_once()
 
 
 @pytest.fixture
