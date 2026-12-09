@@ -11,7 +11,7 @@ from cosmos_curator.next.core.config import ConfigSection
 
 
 class VideoSamplingConfig(ConfigSection):
-    """Define optional video sampling and processor-native pixel overrides.
+    """Define optional video sampling, pixel bounds, and a processor-native frame pixel cap.
 
     All fields are semantic: the exact mappings emitted by this class enter both
     vLLM construction and the recipe's result contract. Curator validates value
@@ -60,6 +60,15 @@ class VideoSamplingConfig(ConfigSection):
             "null delegates pixel behavior to the selected backend."
         ),
     )
+    max_video_tokens: int | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Optional processor-native token budget for the processor's frame pixel cap; setting it also passes "
+            "`cap_pixels_per_frame=true`. The selected processor defines its unit (a per-frame ceiling or a "
+            "whole-video budget). Null passes neither key."
+        ),
+    )
 
     @model_validator(mode="after")
     def _require_ordered_bounds(self) -> Self:
@@ -102,7 +111,13 @@ class VideoSamplingConfig(ConfigSection):
         }
 
     def mm_processor_kwargs(self) -> dict[str, Any]:
-        """Return the configured pixel pair, or explicit processor delegation."""
-        if self.min_pixels is None:
-            return {}
-        return {"min_pixels": self.min_pixels, "max_pixels": self.max_pixels}
+        """Return configured pixel bounds and frame pixel cap overrides; omit unset controls."""
+        kwargs: dict[str, Any] = {}
+        if self.min_pixels is not None:
+            kwargs.update(min_pixels=self.min_pixels, max_pixels=self.max_pixels)
+        if self.max_video_tokens is not None:
+            # The processor reads the budget from its constructed instance, so this mapping must reach the engine
+            # build, not a per-request copy. The flag is explicit because an unset flag defers to a processor default
+            # the contract cannot see.
+            kwargs.update(cap_pixels_per_frame=True, max_video_tokens=self.max_video_tokens)
+        return kwargs

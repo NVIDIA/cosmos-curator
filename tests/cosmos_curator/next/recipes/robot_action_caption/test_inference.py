@@ -901,7 +901,7 @@ def test_an_undeclared_video_group_echoes_as_delegation_rather_than_as_empty(
 ) -> None:
     """An inherited pixel cap is what an unexplained context overflow arrives through.
 
-    Both groups are left at their defaults deliberately: the assertion is about
+    All video controls are left at their defaults deliberately: the assertion is about
     where the values come from, not what they are, so only the branch that
     recognises an undeclared group can satisfy it. Printing a bare mapping would
     read as "no cap applies" when a cap does - the artifact's.
@@ -910,7 +910,7 @@ def test_an_undeclared_video_group_echoes_as_delegation_rather_than_as_empty(
 
     (reported,) = [record["message"] for record in loguru_records if record["level"].name == "INFO"]
     assert "the loader default decides frame sampling" in reported
-    assert "the model artifact decides the pixel bounds" in reported
+    assert "the model processor decides the pixel bounds and cap" in reported
 
 
 def test_the_media_guard_names_the_actor_count_as_what_the_budgets_can_place(

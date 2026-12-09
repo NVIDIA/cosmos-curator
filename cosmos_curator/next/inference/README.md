@@ -117,6 +117,11 @@ robot action caption recipe does. The video loader samples frames even when `med
 without the flag the processor may sample those frames again.
 The config supplies a target frame rate and frame-count bounds to the video loader, and pixel bounds to
 the model processor. An omitted group delegates that choice to the backend.
+`max_video_tokens` optionally sets a processor-native token budget for the
+processor's frame pixel cap and also passes `cap_pixels_per_frame: true`. The
+selected processor defines the budget's unit. Pass the mapping where the engine
+builds its processor, because the processor reads the budget when it is
+constructed. When unset, neither key is passed.
 
 ## Typed decisions
 

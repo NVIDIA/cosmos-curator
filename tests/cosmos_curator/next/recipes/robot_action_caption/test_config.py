@@ -179,6 +179,7 @@ def test_semantic_models_expose_only_the_owned_fields() -> None:
         "max_frames",
         "min_pixels",
         "max_pixels",
+        "max_video_tokens",
     }
 
 
@@ -206,7 +207,7 @@ def test_schema_keeps_supported_optional_fields_explicitly_null() -> None:
     video = definitions["VideoSamplingConfig"]["properties"]
     execution = definitions["RobotActionCaptionExecutionConfig"]["properties"]
 
-    for name in ("fps", "min_frames", "max_frames", "min_pixels", "max_pixels"):
+    for name in ("fps", "min_frames", "max_frames", "min_pixels", "max_pixels", "max_video_tokens"):
         assert video[name]["default"] is None
     assert execution["max_num_batched_tokens"]["default"] is None
 

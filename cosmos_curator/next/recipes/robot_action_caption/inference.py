@@ -382,7 +382,7 @@ def _report_video_policy(video: VideoSamplingConfig) -> None:
     logger.info(
         f"Caption video policy reaching the engine: "
         f"media_io_kwargs={media_io or 'unset, so the loader default decides frame sampling'}, "
-        f"mm_processor_kwargs={processor or 'unset, so the model artifact decides the pixel bounds'}."
+        f"mm_processor_kwargs={processor or 'unset, so the model processor decides the pixel bounds and cap'}."
     )
 
 
@@ -740,8 +740,8 @@ def processor_config(  # noqa: PLR0913 - phase-facing semantic and execution inp
         # benefit. The field is two-state for that reason and the measurement
         # behind its default lives in its description.
         "enable_prefix_caching": execution.enable_prefix_caching,
-        # A configured pair passes through in processor-native units.
-        # Curator never derives it from the selected model identity.
+        # Configured pixel bounds and the frame pixel cap pass through in processor-native units.
+        # Curator never derives them from the selected model identity.
         "mm_processor_kwargs": video.mm_processor_kwargs(),
     }
     if execution.max_num_batched_tokens is not None:

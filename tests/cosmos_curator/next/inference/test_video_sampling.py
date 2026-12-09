@@ -103,3 +103,10 @@ def test_sampling_rejects_unknown_fields() -> None:
     """Reject an unrecognized video sampling field."""
     with pytest.raises(ValidationError, match="unknown_option"):
         VideoSamplingConfig.model_validate({"unknown_option": 1})
+
+
+def test_explicit_video_token_budget_emits_only_the_cap_overrides() -> None:
+    """Emit the frame pixel cap without requiring pixel bounds."""
+    video = VideoSamplingConfig(max_video_tokens=512)
+
+    assert video.mm_processor_kwargs() == {"cap_pixels_per_frame": True, "max_video_tokens": 512}

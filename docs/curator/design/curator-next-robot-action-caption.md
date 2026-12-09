@@ -684,7 +684,7 @@ The payload is `normalized_caption_contract()`, hashed by the repository's
 | `prompt` | `PROMPT_VERSION`, the system and output instruction text, the normalization rule, and the resolved context fields with their labels | the instruction *is* the contract, and the context decides which row values reach the model |
 | `request` | role, content item order, media type, video items per prompt, whether media preparation runs | decides what the model is *shown*, not merely how the bytes get there |
 | `sampling` | `generation.temperature`, `.top_p`, `.max_output_tokens`, `.max_model_len` | the output cap bounds the generation directly; the context length is the quieter second bound, cutting a caption short without anything raising — `caption_status` measures against it, so such a row publishes as `truncated`, and a row produced under a different context length was produced under different semantics |
-| `video` | exact `video.media_io_kwargs()` and `video.mm_processor_kwargs()` outputs, plus `DO_SAMPLE_FRAMES` | records only the temporal and pixel override groups the runtime config requested, under the same key names vLLM receives; an empty mapping means the selected backend or artifact owns that behavior |
+| `video` | exact `video.media_io_kwargs()` and `video.mm_processor_kwargs()` outputs, plus `DO_SAMPLE_FRAMES` | records configured temporal, pixel bounds, and frame pixel cap overrides under the same key names vLLM receives; an empty mapping delegates that behavior to the selected backend or processor |
 | `media` | `media.max_clip_bytes` | see below |
 | `terminal` | `TERMINAL_POLICY_VERSION`, the status vocabulary, **both** truncation bounds — the output cap and the context length — and the verdict for an empty generation and a deterministic media fault | a row's shape and vocabulary are part of its meaning |
 
@@ -1919,7 +1919,8 @@ The media and sampling controls are digested:
 | Value | Default | Where | Why |
 | --- | --- | --- | --- |
 | `video.fps` / `video.min_frames` / `video.max_frames` | unset | config | Optional all-or-none temporal group. When present, the loader owns timestamp selection, including variable-frame-rate inputs; when omitted, the backend owns temporal behavior. |
-| `video.min_pixels` / `video.max_pixels` | unset | config | Optional all-or-none processor-native pair. When omitted, the backend or artifact owns pixel behavior. |
+| `video.min_pixels` / `video.max_pixels` | unset | config | Optional all-or-none processor-native pair. When omitted, the processor supplies its pixel bounds. |
+| `video.max_video_tokens` | unset | config | Optional frame pixel cap; with the default Qwen2.5-VL model the token budget is for the whole video. |
 | `DO_SAMPLE_FRAMES` | `False` | `contracts.py` | Without it the model processor re-samples frames we already selected. A short clip is the visible case: it arrives with every frame retained and is then sampled again, so the frames the caption describes are not the frames we budgeted or digested. Not configurable: `True` has no correct setting here. |
 | `media.max_clip_bytes` | 128 MiB | config | Refused off the store's own `stat()` **before** the transfer starts, and re-checked against the delivered length because that stat is advisory and a backend may omit it. Digested — [why](#result-identity-the-contract-digest). |
 | `MAX_SUPPORTED_CLIP_BYTES` | 256 MiB | `config.py` | Hard ceiling on the configurable cap — see the arithmetic below. The floor is 1 byte by the field constraint; a cap below roughly 1 MiB cannot hold a decodable video at all. |
@@ -1927,9 +1928,9 @@ The media and sampling controls are digested:
 The recipe's `video` section uses the shared
 [video sampling configuration](../../../cosmos_curator/next/inference/README.md#video-sampling-configuration).
 Each group is passed only when complete. An omitted temporal group emits an
-empty `media_io_kwargs` mapping; an omitted pixel group emits an empty
-`mm_processor_kwargs` mapping. The recipe does not infer either group from the
-model alias.
+empty `media_io_kwargs` mapping. The `mm_processor_kwargs` mapping is empty only
+when the pixel pair and cap are both unset. The recipe does not infer overrides
+from the model alias.
 
 ### Why the byte cap has a ceiling
 
@@ -2027,6 +2028,7 @@ That is the entire surface:
 | `model.variant` | `qwen2.5_vl` | Nonblank key in the global `all_models.json` catalog. Registration supplies model ID, immutable revision, precision metadata, and the standard staged path; vLLM decides runtime compatibility. **Resolved identity is digested.** |
 | `video.fps` / `video.min_frames` / `video.max_frames` | unset | Optional all-or-none temporal group. Values must be positive and frame bounds ordered. **Digested as the exact produced mapping.** |
 | `video.min_pixels` / `video.max_pixels` | unset | Optional all-or-none processor-native pair. Values must be positive and ordered. **Digested as the exact produced mapping.** |
+| `video.max_video_tokens` | unset | Positive processor-native token budget; setting it enables the frame pixel cap. **Digested as the exact produced mapping.** |
 | `media.max_clip_bytes` | 128 MiB | Per-clip byte cap; a larger clip becomes a terminal `error` row. **Digested** — changing it recaptions the configured scope ([why](#result-identity-the-contract-digest)). Must be positive and at most 256 MiB. |
 | `execution.storage_profile` | `default` | Non-empty credential profile for clip reads, staged writes, and the commit. Surrounding whitespace is rejected rather than stripped. |
 | `execution.inference_concurrency` | `auto` | Maximum vLLM replicas; `auto` lets Ray scale with pending work and live GPUs. |
@@ -2090,12 +2092,12 @@ six times too narrow for the corpus (see [Limitations](#limitations)).
 
 ### Video sampling and override contract
 
-`video: {}` requests no overrides. It emits empty temporal and pixel mappings,
-so the selected backend or artifact owns both behaviors. A runtime config may
-provide the complete temporal group (`fps`, `min_frames`, `max_frames`), the
-complete pixel group (`min_pixels`, `max_pixels`), both groups, or neither. A
-partial group is rejected. The recipe does not inspect the model identity,
-derive controls from an alias, or classify the backend.
+`video: {}` requests no overrides. It emits empty loader and processor mappings,
+so the backend and processor supply their defaults. A runtime config can
+independently set the complete temporal group (`fps`, `min_frames`, `max_frames`),
+the complete pixel pair (`min_pixels`, `max_pixels`), or the cap
+(`max_video_tokens`). A partial group is rejected. The recipe does not inspect
+the model identity, derive controls from an alias, or classify the backend.
 
 The Qwen2.5 runtime YAML in the benchmark runbook explicitly requests 3 FPS,
 4-64 frames, and a 3,136/602,112 pixel pair. Under that run-specific temporal
@@ -2393,9 +2395,12 @@ placement is the point rather than an oversight. Ray forwards a row's
 `mm_processor_kwargs` into the vLLM prompt it constructs, so the flag reaches the
 model processor from there; restating it in the processor build's
 `mm_processor_kwargs` would put the same policy in two places, which is the copy
-trap this section exists to forbid. `video.mm_processor_kwargs()` carries the
-pixel pair and nothing else, and the digest stamps that mapping verbatim beside
-the constant, so neither can move without moving the digest.
+trap this section exists to forbid. `video.mm_processor_kwargs()` carries configured
+processor overrides at engine build: the pixel pair and, when requested, the
+frame pixel cap. The processor reads the budget at construction; with the
+default Qwen2.5-VL model it is a whole-video budget. The digest stamps that
+mapping verbatim beside the constant, so neither can move without moving the
+digest.
 
 The same rule extends to the **configured** digest inputs. The run threads the
 very `generation` and `video` sections it hashed into `build_request`,
@@ -2647,7 +2652,7 @@ diagnosable from them alone, without reconstructing any of it from source.
   reaching the engine: media_io_kwargs={'video': {'fps': 3.0, 'min_frames': 4,
   'max_frames': 64}}, mm_processor_kwargs={'min_pixels': 3136, 'max_pixels':
   602112}.` The temporal group is nested under `video` because that is the shape
-  the loader receives, and the processor mapping carries the pixel pair alone —
+  the loader receives, and the processor mapping in this example carries the pixel pair alone —
   `fps` is a loader concern and never appears there. Read from
   [the same two accessors](../../../cosmos_curator/next/inference/video_sampling.py)
   the contract digest consumes, so the echo cannot describe a policy other than
@@ -3374,11 +3379,11 @@ Useful readings:
   Ray or Lance bump.
 - **The video policy's engine-side path is verified only as far as Ray.**
   `media_io_kwargs["video"]` carries `fps`, `min_frames`, and `max_frames`, while
-  the processor mapping carries a complete `min_pixels`/`max_pixels`
-  pair. The transform copies the media mapping into the preparation stage's
-  `ModelConfig`; end-to-end decoded-frame observations still require a real
-  inference run. vLLM remains the authority if a selected artifact rejects those
-  settings.
+  the processor mapping carries any configured `min_pixels`/`max_pixels`
+  pair and `max_video_tokens` with its enabling flag. The transform copies the
+  media mapping into the preparation stage's `ModelConfig`; end-to-end
+  decoded-frame observations still require a real inference run. vLLM remains
+  the authority if a selected artifact rejects those settings.
 
 ## Ownership Rules
 

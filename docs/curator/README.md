@@ -51,6 +51,8 @@ This directory collects documentation for Cosmos Curator. It is organized by the
   metadata publication.
 - [Curator Next Video Captioning](design/curator-next-video-captioning.md) - checkpointed Qwen3.8 inference and
   atomic publication across all selected clip fragments.
+- [Curator Next Video Task Annotation](design/curator-next-video-task-annotate.md) - result contract for whole-clip
+  task text and defect answers, with verdicts derived at selection time.
 - [Curator Next Video Embedding](design/curator-next-video-embed.md) - model-card Cosmos-Embed1 inference and atomic
   publication across all clip fragments.
 - [Curator Next Video Deduplication](design/curator-next-video-dedup.md) - SemDeDup over Cosmos-Embed1 vectors,

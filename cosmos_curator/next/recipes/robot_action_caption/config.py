@@ -474,8 +474,9 @@ class ResolvedRobotActionCaptionConfig(RecipeConfig):
         default_factory=VideoSamplingConfig,
         description=(
             "SEMANTIC: every field reaches the caption contract digest, so changing one recaptions the configured "
-            "input scope. Temporal (fps, min_frames, max_frames) and pixel (min_pixels, max_pixels) controls are "
-            "independent optional groups; leaving a group null delegates that behavior to the selected backend. "
+            "input scope. The temporal group (fps, min_frames, max_frames), pixel bounds (min_pixels, max_pixels), "
+            "and frame pixel cap (max_video_tokens) are independently optional. The cap uses a whole-video token "
+            "budget with the default Qwen2.5-VL model. Unset controls delegate to the selected backend. "
             "vLLM remains the authority on model compatibility and control interpretation."
         ),
     )
