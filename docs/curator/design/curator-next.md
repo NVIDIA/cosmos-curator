@@ -96,10 +96,10 @@ Agent-friendly has two complementary meanings:
 - **Authoring.** Components expose clear, typed interfaces that coding agents can discover and combine.
 - **Operations.** Structured inputs and machine-readable results make runs reproducible and diagnosable by agentic tools.
 
-Two design notes explore the operations layer from different ends: the [Orca design note](orca.md) covers agentic
-orchestration, and the [managed Ray clusters design](curator-next-slurm-ray.md) covers the cluster substrate those
-runs execute on. Both remain separate from the reusable toolkit; Curator components and recipes remain usable without
-either.
+The [schema-validated pipeline configs design](pipeline-configs.md) covers structured, discoverable recipe inputs, and
+the [managed Ray clusters design](curator-next-slurm-ray.md) covers the Slurm cluster substrate those runs execute on.
+The reusable toolkit remains independent of both: components work directly in user programs, and recipes run on any Ray
+cluster.
 
 ## Reference Recipes
 
