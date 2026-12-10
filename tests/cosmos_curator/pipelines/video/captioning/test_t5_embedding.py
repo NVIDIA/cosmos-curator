@@ -46,11 +46,16 @@ def test_t5_encoding() -> None:
     """Tests the t5 encoding."""
     # Set up the t5 model
     model = t5_encoder.T5Encoder(t5_encoder.ModelVariant.T5_XXL)
-    model.setup()
+    try:
+        model.setup()
 
-    # obtain the caption to pass to the model
-    captions = get_captions()
-    results = model.encode(captions)
+        # obtain the caption to pass to the model
+        captions = get_captions()
+        results = model.encode(captions)
+    finally:
+        # Drop the ~19 GiB fp32 weights before teardown so a failure traceback
+        # cannot pin them across the CUDA cache flush.
+        del model
 
     # get model embeddings
     embeddings = [result.encoded_text for result in results]

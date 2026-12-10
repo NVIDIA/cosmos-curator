@@ -36,8 +36,11 @@ def test_real_model_encodes_eight_rgb_frames() -> None:
     model = resolve_model("cosmos_embed1_336p")
     preprocessor = CosmosEmbed1VideoPreprocessor(model)
     encoder = CosmosEmbed1VideoEncoder(model)
-    frames = tuple(np.full((336, 336, 3), index * 16, dtype=np.uint8) for index in range(8))
-    vector = validate_projection(encoder.encode_batch(preprocessor.preprocess(frames)[None, ...]), dimension=768)
+    try:
+        frames = tuple(np.full((336, 336, 3), index * 16, dtype=np.uint8) for index in range(8))
+        vector = validate_projection(encoder.encode_batch(preprocessor.preprocess(frames)[None, ...]), dimension=768)
+    finally:
+        del encoder
     assert vector.shape == (model.vector_dimension,)
     assert vector.dtype == np.float32
     assert np.isfinite(vector).all()

@@ -27,8 +27,12 @@ def test_gpt2_generate_text() -> None:
     weights_dir = model_utils.get_local_dir_for_weights_name(model.model_id_names[0])
     assert weights_dir.exists(), f"Expected pre-downloaded weights at {weights_dir}"
 
-    model.setup()
+    try:
+        model.setup()
 
-    prompt = "Cosmos Curator enables efficient video curation"
-    output = model.generate(prompt)
+        prompt = "Cosmos Curator enables efficient video curation"
+        output = model.generate(prompt)
+    finally:
+        del model
+
     assert output
