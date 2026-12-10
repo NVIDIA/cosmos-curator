@@ -54,6 +54,14 @@ class CaptionInferenceBindings:
     request_mm_processor_kwargs: Mapping[str, Any] = field(default_factory=lambda: {"do_sample_frames": False})
     sampling_params: Mapping[str, float | int] | None = None
     engine_kwargs: Mapping[str, Any] = field(default_factory=dict)
+    # Send vLLM the rendered prompt instead of Ray's token IDs. Enable only for a model whose staged test shows both
+    # paths expand to identical engine inputs, including multimodal placeholders.
+    tokenize_in_engine: bool = False
+
+
+# Both pinned Qwen3.8 variants share tokenizer, processor, and chat-template files. Their rendered prompts expand to
+# the same engine inputs as Ray's token IDs (test_tokenization_env), so no Ray tokenizer stage forwards decoded video.
+QWEN3_8_INFERENCE: Final = CaptionInferenceBindings(tokenize_in_engine=True)
 
 
 def resolved_sampling_params(inference: CaptionInferenceBindings) -> dict[str, float | int]:

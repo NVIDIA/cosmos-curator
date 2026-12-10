@@ -3,12 +3,14 @@
 
 """Tests for the strict, versioned video-caption configuration."""
 
+import json
 from pathlib import Path
 
 import pytest
 import yaml
 from pydantic import ValidationError
 
+from cosmos_curator.next.recipes.video_caption.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig, VideoCaptionExecutionConfig
 from cosmos_curator.next.recipes.video_caption.pipeline_kind import PIPELINE_KIND
 
@@ -64,9 +66,14 @@ def test_defaults_derive_absolute_local_paths(tmp_path: Path) -> None:
         {"unexpected": True},
         {"model": {"variant": "Qwen/Qwen3.8-27B-FP8"}},
         {"execution": {"inference_batch_size": "32"}},
+        {"execution": {"preset": "unknown"}},
+        {"execution": {"preset": "gb300_fp8"}, "model": {"variant": "qwen3_8_27b"}},
         {"execution": {"inference_concurrency": 0}},
         {"execution": {"media_concurrency": 0}},
         {"execution": {"max_model_len": 1}},
+        {"execution": {"max_num_batched_tokens": 0}},
+        {"execution": {"gpu_memory_utilization": 0.0}},
+        {"execution": {"gpu_memory_utilization": 1.1}},
         {"execution": {"max_model_len": "32768"}},
         {"execution": {"parquet_rows_per_file": 4_096}},
         {"execution": {"max_fragments": 0}},
@@ -95,6 +102,39 @@ def test_max_model_len_defaults_to_vllm_and_accepts_an_override() -> None:
 
     assert default.execution.max_model_len is None
     assert overridden.execution.max_model_len == 32_768
+
+
+def test_gb300_preset_renders_only_the_three_measured_overrides(tmp_path: Path) -> None:
+    """The shortcut expands to a runnable config without changing the caption contract."""
+    path = tmp_path / "caption.yaml"
+    path.write_text(PIPELINE_KIND.template_yaml(), encoding="utf-8")
+    defaults = ResolvedVideoCaptionConfig.resolve(path)
+    rendered = json.loads(PIPELINE_KIND.render(path, ["execution.preset=gb300_fp8"]))
+
+    assert rendered["execution"] == defaults.execution.model_dump() | {
+        "max_concurrent_batches": 4,
+        "max_num_batched_tokens": 16_384,
+        "gpu_memory_utilization": 0.90,
+    }
+    assert "preset" not in rendered["execution"]
+    resolved_with_preset = ResolvedVideoCaptionConfig.resolve(path, overrides=["execution.preset=gb300_fp8"])
+    tuned = ResolvedVideoCaptionConfig.resolve_data(rendered)
+    assert tuned == resolved_with_preset
+    assert resolve_bindings(tuned).spec.contract_digest == resolve_bindings(defaults).spec.contract_digest
+    with pytest.raises(ValidationError, match="has no effect"):
+        ResolvedVideoCaptionConfig.resolve_data(rendered, overrides=["execution.preset=gb300_fp8"])
+
+
+def test_explicit_execution_fields_win_over_the_preset() -> None:
+    """A file can request vLLM's default with null, and --set still wins over the file."""
+    config = ResolvedVideoCaptionConfig.resolve_data(
+        _minimal("s3://example-bucket/media")
+        | {"execution": {"preset": "gb300_fp8", "gpu_memory_utilization": None, "max_concurrent_batches": 2}},
+        overrides=["execution.max_concurrent_batches=3"],
+    )
+    assert config.execution.gpu_memory_utilization is None
+    assert config.execution.max_concurrent_batches == 3
+    assert config.execution.max_num_batched_tokens == 16_384
 
 
 def test_bf16_variant_and_execution_overrides_resolve() -> None:

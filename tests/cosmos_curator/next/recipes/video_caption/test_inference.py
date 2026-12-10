@@ -19,10 +19,11 @@ from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.next.core.lance_datasource import ROW_ADDRESS_FIELDS
 from cosmos_curator.next.inference.vllm import VllmProcessorConfig, VllmStageMemory
 from cosmos_curator.next.recipes.video_caption import inference
-from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig
+from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig, VideoCaptionExecutionConfig
 from cosmos_curator.next.recipes.video_caption.contracts import (
     DEFAULT_PROMPT,
     MAX_OUTPUT_TOKENS,
+    QWEN3_8_INFERENCE,
     CaptionInferenceBindings,
     CaptionModelSpec,
     resolved_sampling_params,
@@ -363,28 +364,15 @@ def test_download_error_preserves_identity_through_terminal_adapter(
 
 
 def test_llm_processor_configures_the_shared_transform(
-    tmp_path: Path,
     caption_spec: CaptionModelSpec,
     recorded_transforms: list[_RecordedTransform],
 ) -> None:
     """The recipe hands the shared builder its measured reservations, exact batches, and caption hooks."""
-    config = ResolvedVideoCaptionConfig.resolve_data(
-        {
-            "schema_version": 1,
-            "kind": "video-caption",
-            "input": {
-                "media_root": str(tmp_path / "media"),
-                "clips_lance_uri": str(tmp_path / "clips.lance"),
-            },
-            "model": {"variant": caption_spec.variant},
-            "output": {"staging_root_uri": str(tmp_path / "staging")},
-        }
-    )
-
     inference._build_llm_processor(
-        config.execution,
+        VideoCaptionExecutionConfig(),
         caption_spec.runtime_model_dir,
         ("clip_id",),
+        inference_bindings=QWEN3_8_INFERENCE,
         concurrency=(3, 4),
     )
 
@@ -398,6 +386,7 @@ def test_llm_processor_configures_the_shared_transform(
         prepare_multimodal=True,
         stage_memory=VllmStageMemory(preparation=24 * 1024**3, forwarding=16 * 1024**3),
         chat_template_kwargs={"enable_thinking": False},
+        tokenize_in_engine=True,
         exact_batches=True,
         engine_kwargs={"media_io_kwargs": {"video": {"num_frames": -1, "fps": 2}}},
     )
@@ -421,23 +410,11 @@ def test_llm_processor_configures_the_shared_transform(
 
 
 def test_llm_processor_applies_model_runtime_bindings(
-    tmp_path: Path,
     caption_spec: CaptionModelSpec,
     recorded_transforms: list[_RecordedTransform],
 ) -> None:
-    """Static model bindings reach the shared config and hooks without changing execution sizing."""
-    config = ResolvedVideoCaptionConfig.resolve_data(
-        {
-            "schema_version": 1,
-            "kind": "video-caption",
-            "input": {
-                "media_root": str(tmp_path / "media"),
-                "clips_lance_uri": str(tmp_path / "clips.lance"),
-            },
-            "model": {"variant": caption_spec.variant},
-            "output": {"staging_root_uri": str(tmp_path / "staging")},
-        }
-    )
+    """The shared transform receives both model bindings and explicit execution settings."""
+    execution = VideoCaptionExecutionConfig(max_num_batched_tokens=8_192, gpu_memory_utilization=0.9)
     bindings = CaptionInferenceBindings(
         assistant_prefill="<think></think>",
         chat_template_kwargs={},
@@ -448,7 +425,7 @@ def test_llm_processor_applies_model_runtime_bindings(
     )
 
     inference._build_llm_processor(
-        config.execution,
+        execution,
         caption_spec.runtime_model_dir,
         ("clip_id",),
         inference_bindings=bindings,
@@ -471,6 +448,7 @@ def test_llm_processor_applies_model_runtime_bindings(
             "max_tokens": 2_048,
         },
     }
+    assert recorded.config.tokenize_in_engine is False
     assert recorded.config.chat_template_kwargs == {}
     assert recorded.config.prepare_model_config_kwargs == {
         "hf_overrides": {"architectures": ["Cosmos3ForConditionalGeneration"]},
@@ -478,6 +456,8 @@ def test_llm_processor_applies_model_runtime_bindings(
     assert recorded.config.engine_kwargs == {
         "media_io_kwargs": {"video": {"num_frames": -1, "fps": 4}},
         "mm_encoder_tp_mode": "data",
+        "max_num_batched_tokens": 8_192,
+        "gpu_memory_utilization": 0.9,
     }
 
 

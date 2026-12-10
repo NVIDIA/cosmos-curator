@@ -49,6 +49,8 @@ class CaptionExecutionConfig:
     lance_read_batch_size: int
     parquet_rows_per_file: int
     max_model_len: int | None = None
+    max_num_batched_tokens: int | None = None
+    gpu_memory_utilization: float | None = None
 
 
 @dataclass(frozen=True)

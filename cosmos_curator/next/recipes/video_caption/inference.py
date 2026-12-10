@@ -101,6 +101,16 @@ class CaptionExecution(Protocol):
         ...
 
     @property
+    def max_num_batched_tokens(self) -> int | None:
+        """Token budget per engine step, or the backend default."""
+        ...
+
+    @property
+    def gpu_memory_utilization(self) -> float | None:
+        """Fraction of GPU memory available to vLLM, or the backend default."""
+        ...
+
+    @property
     def max_model_len(self) -> int | None:
         """Longest request the engine accepts, or vLLM's default."""
         ...
@@ -404,7 +414,7 @@ def _build_llm_processor(  # noqa: PLR0913 -- construction inputs map to indepen
     model_dir: Path,
     staged_binding_columns: tuple[str, ...],
     *,
-    inference_bindings: CaptionInferenceBindings | None = None,
+    inference_bindings: CaptionInferenceBindings,
     prompt_template: str = DEFAULT_PROMPT,
     carried_result_columns: tuple[str, ...] = (),
     concurrency: tuple[int, int],
@@ -416,18 +426,21 @@ def _build_llm_processor(  # noqa: PLR0913 -- construction inputs map to indepen
     settings. The one conflict it cannot see is a binding's own media IO
     arguments, which this recipe's frame policy would silently replace.
     """
-    bindings = inference_bindings or CaptionInferenceBindings()
-    sampling_params = resolved_sampling_params(bindings)
-    if "media_io_kwargs" in bindings.engine_kwargs:
+    sampling_params = resolved_sampling_params(inference_bindings)
+    if "media_io_kwargs" in inference_bindings.engine_kwargs:
         msg = "Model inference bindings cannot override shared engine setting: media_io_kwargs"
         raise ValueError(msg)
-    engine_kwargs = dict(bindings.engine_kwargs)
+    engine_kwargs = dict(inference_bindings.engine_kwargs)
     # A binding's context limit moves to the typed field, where an explicit
     # execution setting wins over it.
     max_model_len = engine_kwargs.pop("max_model_len", None)
     if config.max_model_len is not None:
         max_model_len = config.max_model_len
-    engine_kwargs["media_io_kwargs"] = {"video": {"num_frames": VIDEO_NUM_FRAMES, "fps": bindings.video_fps}}
+    if config.max_num_batched_tokens is not None:
+        engine_kwargs["max_num_batched_tokens"] = config.max_num_batched_tokens
+    if config.gpu_memory_utilization is not None:
+        engine_kwargs["gpu_memory_utilization"] = config.gpu_memory_utilization
+    engine_kwargs["media_io_kwargs"] = {"video": {"num_frames": VIDEO_NUM_FRAMES, "fps": inference_bindings.video_fps}}
     processor_config = VllmProcessorConfig(
         model=str(model_dir),
         max_model_len=max_model_len,
@@ -442,16 +455,17 @@ def _build_llm_processor(  # noqa: PLR0913 -- construction inputs map to indepen
             preparation=_PREPARE_MULTIMODAL_MEMORY_BYTES,
             forwarding=_FORWARDED_MEDIA_MEMORY_BYTES,
         ),
-        prepare_model_config_kwargs=dict(bindings.prepare_model_config_kwargs),
-        chat_template_kwargs=dict(bindings.chat_template_kwargs),
+        prepare_model_config_kwargs=dict(inference_bindings.prepare_model_config_kwargs),
+        chat_template_kwargs=dict(inference_bindings.chat_template_kwargs),
+        tokenize_in_engine=inference_bindings.tokenize_in_engine,
         exact_batches=True,
         engine_kwargs=engine_kwargs,
     )
     preprocess = partial(
         caption_llm_preprocess,
-        assistant_prefill=bindings.assistant_prefill,
+        assistant_prefill=inference_bindings.assistant_prefill,
         prompt_template=prompt_template,
-        request_mm_processor_kwargs=bindings.request_mm_processor_kwargs,
+        request_mm_processor_kwargs=inference_bindings.request_mm_processor_kwargs,
         sampling_params=sampling_params,
     )
     return build_vllm_transform(

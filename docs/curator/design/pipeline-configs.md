@@ -213,9 +213,8 @@ cosmos-curator pipeline render <config> [--set path=value]
 cosmos-curator pipeline schema <kind>
 ```
 
-An earlier version also exposed `pipeline presets list` and `pipeline presets show`. They were removed because no
-Curator Next recipe defined presets; `video_split` still resolves its inline preset references inside its own config
-resolver, and `render` shows the expanded values.
+Presets are recipe-local. `pipeline schema video-caption` lists the [GB300 FP8 execution preset](curator-next-video-captioning.md#measured-fp8-profile-on-16-gb300-gpus);
+legacy `video_split` defines its names in its packaged preset registry. `render` shows the expanded settings for both.
 
 Human-readable output is useful, but every command should support `--json`. Tools should not need to scrape prose. The
 `template` command should print editable YAML by default and machine-readable metadata with `--json`, including the

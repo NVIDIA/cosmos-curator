@@ -85,6 +85,9 @@ completed work.
   `prepare_model_config_kwargs` supplies additional preparation overrides, such
   as `hf_overrides`. The model, context length, and media IO settings cannot be
   overridden through this second mapping.
+- `tokenize_in_engine=True` passes the rendered prompt to vLLM instead of
+  forwarding the batch through a separate tokenizer actor. Leave it off unless
+  both paths produce equivalent model inputs, including multimodal placeholders.
 - `chat_template_kwargs` defaults to an empty mapping. Thinking policy,
   assistant prefills, sampling, and frame policy belong to the recipe/model
   contract. The shared builder imports no recipe defaults.

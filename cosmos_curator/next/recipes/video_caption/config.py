@@ -6,7 +6,7 @@
 import copy
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal, Self
 from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, field_validator, model_validator
@@ -18,6 +18,11 @@ from cosmos_curator.next.utils.uris import normalize_location
 SchemaVersion = Literal[1]
 VideoCaptionKind = Literal["video-caption"]
 ModelVariant = Literal["qwen3_8_27b_fp8", "qwen3_8_27b"]
+_GB300_FP8_EXECUTION_PRESET: Final[dict[str, object]] = {
+    "max_concurrent_batches": 4,
+    "max_num_batched_tokens": 16_384,
+    "gpu_memory_utilization": 0.90,
+}
 
 
 def _normalize_location(location: str, *, label: str) -> str:
@@ -95,6 +100,16 @@ class VideoCaptionOutputConfig(ConfigSection):
 class VideoCaptionExecutionConfig(EnrichmentExecutionConfig):
     """Execution-only tuning excluded from caption identity, except a set ``max_model_len``."""
 
+    preset: Literal["gb300_fp8"] | None = Field(
+        default=None,
+        exclude=True,
+        description=(
+            "Optional execution defaults measured for qwen3_8_27b_fp8 on GB300 "
+            "(max_concurrent_batches=4, max_num_batched_tokens=16384, gpu_memory_utilization=0.90). "
+            "Explicit execution fields win, and at least one preset field must be left unset; "
+            "render writes the effective values instead of the preset name."
+        ),
+    )
     inference_concurrency: Concurrency = Field(
         default="auto",
         description=(
@@ -119,6 +134,24 @@ class VideoCaptionExecutionConfig(EnrichmentExecutionConfig):
         description=(
             "Pipeline-parallel degree of each vLLM replica. Each replica uses tensor_parallel_size times "
             "pipeline_parallel_size GPUs."
+        ),
+    )
+    max_num_batched_tokens: int | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Token budget per vLLM scheduler step. Raising it can speed up prefill for long video prompts "
+            "at the cost of GPU memory. Null uses vLLM's default; this does not cap request length."
+        ),
+    )
+    gpu_memory_utilization: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Fraction of GPU memory available to each vLLM replica. Lower it to leave headroom for "
+            "peak multimodal activations beyond the startup profile. Null uses vLLM's default."
         ),
     )
     max_model_len: int | None = Field(
@@ -150,6 +183,19 @@ class VideoCaptionExecutionConfig(EnrichmentExecutionConfig):
         description="Clip rows per Lance scanner batch and per media-fetch task.",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _expand_preset(cls, value: object) -> object:
+        if isinstance(value, Mapping) and value.get("preset") == "gb300_fp8":
+            if _GB300_FP8_EXECUTION_PRESET.keys() <= value.keys():
+                msg = (
+                    "execution.preset gb300_fp8 has no effect when all of its fields are already set "
+                    "(such as in a saved render)"
+                )
+                raise ValueError(msg)
+            return {**_GB300_FP8_EXECUTION_PRESET, **value}
+        return value
+
 
 class ResolvedVideoCaptionConfig(RecipeConfig):
     """Canonical v1 execution config for Curator Next ``video-caption``."""
@@ -165,6 +211,15 @@ class ResolvedVideoCaptionConfig(RecipeConfig):
     )
     output: VideoCaptionOutputConfig = Field(default_factory=VideoCaptionOutputConfig)
     execution: VideoCaptionExecutionConfig = Field(default_factory=VideoCaptionExecutionConfig)
+
+    @model_validator(mode="after")
+    def _check_preset_variant(self) -> Self:
+        if self.execution.preset == "gb300_fp8":
+            if self.model.variant != "qwen3_8_27b_fp8":
+                msg = "execution.preset gb300_fp8 requires model.variant qwen3_8_27b_fp8"
+                raise ValueError(msg)
+            return self.model_copy(update={"execution": self.execution.model_copy(update={"preset": None})})
+        return self
 
     @model_validator(mode="before")
     @classmethod

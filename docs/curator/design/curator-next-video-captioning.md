@@ -9,8 +9,8 @@ video-cut -> video-transcode --+--> video-caption
                               +--> video-embed
 
 pending Lance clips -> checkpoint filter -> fixed-size blocks
-  -> CPU media-fetch tasks -> multimodal preparation, chat template, tokenization
-  -> exact-batch vLLM actors -> terminal caption rows
+  -> CPU media-fetch tasks -> multimodal preparation -> chat template
+  -> exact-batch vLLM actors (tokenization and generation) -> terminal caption rows
   -> strict repartition -> checkpointed Arrow IPC
   -> group by original fragment -> prepare column files on workers
   -> ONE Lance Update containing every selected fragment
@@ -183,9 +183,10 @@ task `execution.lance_read_batch_size` clips, independent of the fragment count 
 clips a resume leaves after checkpoint filtering. Fetch tasks download the exact
 `clip_uri`, validate its byte length against `clip_size_bytes`, and encode the MP4 as a data URL that can cross the
 Ray object store. The top-level data URL is removed once it has been moved into the OpenAI message, and multimodal
-preparation replaces that message with decoded inputs. The chat-template and tokenizer stages carry those decoded
-inputs to vLLM. The result hook keeps only identity, caption text, and small declared values, so media never reaches
-inference output or staged results.
+preparation replaces that message with decoded inputs. The chat-template stage carries those decoded inputs to vLLM,
+which tokenizes the rendered prompt itself: Qwen3.8 expands it to the same engine inputs as Ray's token IDs, and a Ray
+tokenizer stage would forward the decoded batch again. The result hook keeps only identity, caption text, and small
+declared values, so media never reaches inference output or staged results.
 
 The plan uses the [shared vLLM transform](../../../cosmos_curator/next/inference/README.md), which builds Ray Data LLM's
 public processor with built-in multimodal preparation. Processor actor stages keep Ray Data's unlimited restarts
@@ -213,8 +214,10 @@ The reference settings are execution choices, not result-contract inputs:
 | Media-fetch block | 256 rows | `lance_read_batch_size`, the scanner batch and fetch-task size; fixed blocks spread fetches across the cluster whatever the read parallelism. |
 | Media fetch | 4 clips, 0.25 CPU, one `curator_io` slot | Bounds simultaneous downloads and active encoded MP4s per node. |
 | Multimodal preparation | 24 GiB scheduling reservation per actor | Covers measured batch-32 heap peaks without host overcommit. |
-| Chat-template and tokenizer stages | 16 GiB scheduling reservation per actor | Both carry the decoded batch to vLLM; bounds CPU actor growth on large nodes. |
+| Chat-template stage | 16 GiB scheduling reservation per actor | Carries the decoded batch to vLLM; bounds CPU actor growth on large nodes. |
 | vLLM | Batch 32, 8 concurrent batch calls | Matches the benchmarked legacy Ray Data captioning baseline. |
+| vLLM scheduler token budget | Unset | `execution.max_num_batched_tokens` controls tokens per scheduler step. A larger budget can prefill long prompts in fewer steps, but needs more GPU memory. It does not shorten prompts or change the caption contract. |
+| vLLM GPU memory fraction | Unset | `execution.gpu_memory_utilization` can reserve headroom for clips that need more activation memory than the startup profile. Lowering it leaves less memory for KV cache. |
 | vLLM context length | Unset, the model's own maximum | `execution.max_model_len` caps prompt plus generated tokens per request. vLLM refuses to start unless one request of that length fits in the KV cache, so lowering it lets the model load on GPUs with less memory beyond the weights; a clip over the limit fails the run. A set limit is part of the caption contract and digest; null leaves both unchanged. |
 | Checkpoint group | 1,000 rows | The shared default; bounds the in-flight results that replay after an interruption. |
 
@@ -225,6 +228,39 @@ not a download actor pool. Ray Data may submit fetch tasks that then wait for sl
 and object-store budgets. That can slow later stages' scale-up but does not affect GPU or heap-memory reservations.
 Explicit concurrency limits remain available for diagnostics or deliberate resource sharing, while `auto` lets CPU and
 GPU pools follow live resources.
+
+### Measured FP8 profile on 16 GB300 GPUs
+
+On GB300 with `model.variant: qwen3_8_27b_fp8`, add one override to your video-caption run:
+
+```bash
+cosmos-curator slurm ray submit CLUSTER_CONFIG -- \
+  pixi run --as-is run-pipeline RECIPE_CONFIG --set execution.preset=gb300_fp8
+```
+
+Or put `preset: gb300_fp8` under `execution` in the recipe. It sets four concurrent batches, a 16,384-token scheduler
+budget, and a 0.90 GPU memory fraction. Explicit fields (including `null`) win over the preset; `--set` wins over the
+file. To see or pin the effective values, use `cosmos-curator pipeline render RECIPE_CONFIG --set execution.preset=gb300_fp8`.
+Apply it to an authored config; setting it when all three fields are already set (such as on a saved render) fails validation.
+
+The preset was measured on four nodes with four GB300 GPUs each (vLLM 0.34.0), with the default one GPU per replica
+and 32 clips per batch. It does not detect hardware, select a model, or change the context limit or caption contract.
+Remeasure on different hardware or clip distributions.
+
+| Execution settings (same 12,803 clips on a shared filesystem) | Caption dataset, seconds |
+| --- | ---: |
+| Defaults with a Ray tokenizer stage, no persistent kernel cache | 768 |
+| Warm FlashInfer cache, 0.90 GPU memory fraction, and a Ray tokenizer stage | 587 |
+| Warm cache, in-engine tokenization, and the measured settings | 476; 480 on repeat |
+
+Times include engine startup; Lance publication took about five additional seconds. The speedup over the first row
+includes kernel cache reuse, which these settings do not configure. For a
+[comparable replay](ray-data.md#performance-tuning-protocol), use the same pending clips.
+
+With the warm cache, the 0.90 memory fraction, four concurrent batches, and an 8,192-token budget, in-engine
+tokenization cut the run from 512 to 493 seconds and removed a Ray stage that forwarded 748 GiB of decoded frames.
+Every clip's prompt-token count matched the Ray-tokenized run; these timings are not a semantic quality comparison of
+the sampled captions.
 
 ## Failure and Concurrency Boundaries
 
@@ -267,9 +303,9 @@ construction, plan wiring, and clip readiness. The shared enrichment conformance
 fixtures, covering coverage rejection, concurrent writers, ambiguous publication, and recovery. A CPU integration test
 runs the shared fresh-cluster scenario with a vLLM stand-in: the native Ray plan resumes across fresh local clusters
 with one `curator_io` slot, previously checkpointed clips are neither fetched nor inferred again, a clip whose media
-disappears still records a terminal error, and the recipe's `run_config` publishes the result. These checks do not
-constitute managed Slurm worker-churn or head-loss qualification, and GPU throughput of the shared-enrichment plan has
-not been re-measured.
+disappears still records a terminal error, and the recipe's `run_config` publishes the result. A staged-model test
+checks that Qwen3.8's rendered prompt and Ray's token IDs expand to the same prompt token IDs, video placeholders, and
+media hashes in vLLM. These checks do not constitute managed Slurm worker-churn or head-loss qualification.
 
 ## Known Boundaries
 

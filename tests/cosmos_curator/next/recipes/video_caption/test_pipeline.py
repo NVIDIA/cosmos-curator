@@ -21,7 +21,7 @@ from cosmos_curator.next.enrichment.execution import checkpointed_processing
 from cosmos_curator.next.recipes.video_caption import inference, pipeline
 from cosmos_curator.next.recipes.video_caption.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig
-from cosmos_curator.next.recipes.video_caption.contracts import CaptionModelSpec
+from cosmos_curator.next.recipes.video_caption.contracts import QWEN3_8_INFERENCE, CaptionModelSpec
 from cosmos_curator.next.recipes.video_transcode.contracts import CLIP_SCHEMA
 from tests.cosmos_curator.next.enrichment.helpers import prepare_results
 from tests.cosmos_curator.next.recipes.video_caption.conftest import clip_rows, write_clips
@@ -78,6 +78,7 @@ def test_plan_reserves_io_for_fetches_and_bounds_replicas_by_the_selection(
     assert request.result_schema.equals(enrichment_input.bindings.spec.result_schema, check_metadata=True)
     (processor,) = built
     assert processor["args"][1:] == (Path("/unused-model"), ("clip_id",))
+    assert processor["inference_bindings"] is QWEN3_8_INFERENCE
     # Four selected clips fill one 32-clip batch, so one replica starts even with two live GPUs.
     assert processor["concurrency"] == (1, 1)
 

@@ -28,6 +28,7 @@ from cosmos_curator.next.recipes.video_caption.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig
 from cosmos_curator.next.recipes.video_caption.contracts import (
     DEFAULT_PROMPT,
+    QWEN3_8_INFERENCE,
     READ_COLUMNS,
     CaptionModelSpec,
     build_terminal_result_row,
@@ -61,6 +62,7 @@ def caption_clips(processing: ProcessingScope, config: ResolvedVideoCaptionConfi
         prompt_template=DEFAULT_PROMPT,
         build_terminal_row=partial(build_terminal_result_row, spec=spec, digest=digest),
         result_schema=processing.result_schema,
+        inference=QWEN3_8_INFERENCE,
     )
     clips = processing.read(READ_COLUMNS)
     processing.write(caption_rows(clips, request, execution, model_dir, max_rows=processing.selected_rows))

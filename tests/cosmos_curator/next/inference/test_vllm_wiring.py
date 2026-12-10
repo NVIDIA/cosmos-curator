@@ -200,6 +200,17 @@ def test_transform_enables_the_media_preparation_stage_when_media_is_requested(
     assert stage.enabled is True
 
 
+def test_engine_tokenization_skips_only_the_tokenizer_stage(
+    make_config: Callable[..., VllmProcessorConfig], build_transform: TransformBuilder
+) -> None:
+    """Pass rendered text and decoded media, not messages or a text-only request, to the engine."""
+    config = make_config(prepare_multimodal=True, stage_memory=_MEDIA_STAGE_MEMORY, tokenize_in_engine=True)
+    stages = build_transform(config).engine_config.kwargs
+    assert stages["prepare_multimodal_stage"].enabled
+    assert stages["chat_template_stage"].enabled
+    assert stages["tokenize_stage"] is False
+
+
 def test_transform_leaves_the_media_preparation_stage_off_for_text_only_rows(
     make_config: Callable[..., VllmProcessorConfig],
     build_transform: TransformBuilder,

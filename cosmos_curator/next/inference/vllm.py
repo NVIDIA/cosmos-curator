@@ -300,6 +300,8 @@ class VllmProcessorConfig:
             Nonempty overrides require ``prepare_multimodal=True``.
         prepare_multimodal_content_format: Ray's text conversion by default;
             ``openai`` preserves interleaved content blocks for templates that accept them.
+        tokenize_in_engine: Send rendered prompts to vLLM rather than sending decoded media through a
+            separate tokenizer stage. Enable only for models with equivalent prompt tokenization.
         exact_batches: Repartition immediately before the engine so every
             non-final input block has exactly ``batch_size`` rows.
         engine_kwargs: Additional engine arguments, validated at construction.
@@ -349,6 +351,7 @@ class VllmProcessorConfig:
     prepare_multimodal_content_format: Literal["string", "openai"] = attrs.field(
         default="string", validator=attrs.validators.in_(("string", "openai"))
     )
+    tokenize_in_engine: bool = attrs.field(kw_only=True, default=False, validator=attrs.validators.instance_of(bool))
     exact_batches: bool = attrs.field(default=False, validator=attrs.validators.instance_of(bool))
     engine_kwargs: dict[str, Any] = attrs.field(
         factory=dict,
@@ -643,11 +646,12 @@ def build_vllm_transform(
             if config.prepare_multimodal
             else False
         ),
-        # Declared here only to carry the reservation: both stages are enabled by
-        # default under this pin, and the resolver still fills batch_size,
-        # concurrency, runtime_env and model_source from the processor-level
-        # settings above. It does NOT propagate ``memory``, which is why each
-        # stage that holds the media has to name it.
+        # Declared here to carry the reservation (and disable tokenization when
+        # the engine owns it): both stages are enabled by default under this
+        # pin, and the resolver still fills batch_size, concurrency, runtime_env
+        # and model_source from the processor-level settings above. It does NOT
+        # propagate ``memory``, which is why each stage that holds the media has
+        # to name it.
         #
         # Detokenize is absent on purpose. It runs downstream of the engine,
         # which has already replaced the media with generated text, so its rows
@@ -657,9 +661,13 @@ def build_vllm_transform(
             memory=stage_memory.forwarding if stage_memory else None,
             chat_template_kwargs=copy.deepcopy(config.chat_template_kwargs),
         ),
-        tokenize_stage=TokenizerStageConfig(
-            enabled=True,
-            memory=stage_memory.forwarding if stage_memory else None,
+        tokenize_stage=(
+            False
+            if config.tokenize_in_engine
+            else TokenizerStageConfig(
+                enabled=True,
+                memory=stage_memory.forwarding if stage_memory else None,
+            )
         ),
         engine_kwargs=engine_kwargs,
         # Passed explicitly even though it matches the pinned default: True makes
