@@ -14,6 +14,7 @@ import yaml
 from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
+from cosmos_curator.next.recipes.multimodal_alignment import ToleranceSeconds
 from cosmos_curator.next.recipes.result_keys import RESULT_KEY_PATTERN, is_valid_result_key
 from cosmos_curator.next.utils.uris import normalize_s3_uri
 from cosmos_curator.sensors.clock_config import (
@@ -122,6 +123,8 @@ class EgoContextConfig(ConfigSection):
         default=None, min_length=1, description="Named mapping from measurements to the episode clock."
     )
 
+    max_delta_s: ToleranceSeconds = Field(default=0.02, description="Inclusive nearest pose tolerance in seconds.")
+
     @field_validator("protobuf_mapping")
     @classmethod
     def _mapping(cls, value: str | dict[str, object]) -> str | dict[str, object]:
@@ -182,6 +185,10 @@ class _CaptionContextBase(ConfigSection):
     )
     camera_clock_mapping: str | None = Field(
         default=None, min_length=1, description="Named camera-index to episode clock mapping."
+    )
+
+    camera_max_delta_s: ToleranceSeconds = Field(
+        default=0.05, description="Inclusive nearest frame tolerance in seconds."
     )
 
     @field_validator("camera_key")

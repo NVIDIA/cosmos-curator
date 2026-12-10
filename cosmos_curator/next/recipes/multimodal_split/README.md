@@ -73,8 +73,10 @@ Media contract version 10 uses strict intervals. Earlier clips could include nei
 cannot be reused as equivalent results. Use a fresh output directory; existing source MP4 and MCAP indexes
 remain compatible and need no rebuild.
 
-Captioning and embedding still consume aligned episodes and reject these source-window outputs. Their migration
-requires indexed-time selection instead of treating MP4 playback timestamps as episode timestamps.
+Captioning and CoC consume these indexed source-window episodes. See their
+[timestamp tolerance settings](../../../../docs/curator/design/multimodal-av-captioning.md#timestamp-tolerances)
+and [CoC configuration](../../../../docs/curator/design/multimodal-av-alpamayo-coc-labeling.md#configure-and-run-the-recipe).
+Embedding still requires earlier aligned episodes.
 
 Source selection, grouped reads, publication failures, and fresh-driver/cluster recovery are covered by the
 [recipe tests](../../../../tests/cosmos_curator/next/recipes/multimodal_split/). Managed-worker churn and

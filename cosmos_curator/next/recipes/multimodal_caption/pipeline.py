@@ -44,6 +44,7 @@ from cosmos_curator.next.legacy.caption_fragment_recovery.workspace import (
     resolve_workspace,
     workspace_manifest_exists,
 )
+from cosmos_curator.next.recipes.multimodal_alignment import seconds_to_ns
 from cosmos_curator.next.recipes.multimodal_caption.camera_context import prepare_camera_context_batch
 from cosmos_curator.next.recipes.multimodal_caption.config import EgoContextConfig, ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
@@ -132,17 +133,20 @@ def _resolve_selected_context(
     """Resolve context, configured Ego source, and one exact unrendered prompt."""
     definition = resolve_context_definition(config.context.variant)
     ego_config = getattr(config.context, "ego", None)
-    ego = resolve_ego_identity(
-        definition,
-        sensor_key=None if ego_config is None else ego_config.sensor_key,
-        topic=None if ego_config is None else ego_config.topic,
-        frame=None if ego_config is None else ego_config.frame,
-        clock=None if ego_config is None else ego_config.clock,
-        pose_convention=getattr(ego_config, "pose_convention", None),
-        schema_name=None if ego_config is None else ego_config.expected_schema_name,
-        decoder_mapping_digest=EGO_DECODER_MAPPING_DIGEST
+    ego = (
+        None
         if ego_config is None
-        else canonical_digest(_load_ego_mapping(ego_config)),
+        else resolve_ego_identity(
+            definition,
+            sensor_key=ego_config.sensor_key,
+            topic=ego_config.topic,
+            frame=ego_config.frame,
+            clock=ego_config.clock,
+            max_delta_ns=seconds_to_ns(ego_config.max_delta_s),
+            pose_convention=getattr(ego_config, "pose_convention", None),
+            schema_name=ego_config.expected_schema_name,
+            decoder_mapping_digest=canonical_digest(_load_ego_mapping(ego_config)),
+        )
     )
     prompt = config.inference.prompt
     prompt_template = resolve_prompt_template(
@@ -160,20 +164,22 @@ def _resolve_input_runtime(  # noqa: PLR0913 -- resolved context, camera, and cl
     camera_key: str,
     prompt_template: str,
     mapping: dict[str, Any] | None,
-    config: ResolvedMultimodalCaptionConfig | None = None,
+    config: ResolvedMultimodalCaptionConfig,
     video_fps: float = 2.0,
 ) -> tuple[CaptionInputBindings, ContextStage | None, tuple[str, ...]]:
     """Build physical input bindings from the selected context capability."""
-    mappings = {} if config is None else build_clock_mappings(config.clock_mappings)
-    selected_ego = None if config is None else getattr(config.context, "ego", None)
+    mappings = build_clock_mappings(config.clock_mappings)
+    selected_ego = getattr(config.context, "ego", None)
     ego_mapping_name = None if selected_ego is None else selected_ego.clock_mapping
     camera_mapping = (
-        None
-        if config is None or config.context.camera_clock_mapping is None
-        else mappings[config.context.camera_clock_mapping]
+        None if config.context.camera_clock_mapping is None else mappings[config.context.camera_clock_mapping]
     )
     camera_stage = partial(
-        prepare_camera_context_batch, camera_key=camera_key, video_fps=video_fps, clock_mapping=camera_mapping
+        prepare_camera_context_batch,
+        camera_key=camera_key,
+        video_fps=video_fps,
+        clock_mapping=camera_mapping,
+        max_delta_ns=seconds_to_ns(config.context.camera_max_delta_s),
     )
     if definition.input_profile is CaptionInputProfile.CAMERA:
         return (
@@ -280,7 +286,7 @@ def _preflight_and_register(
         )
         msg = (
             f"{exc} This result key is bound to a different contract "
-            f"(camera, prompt, model revision, or context settings). {action}"
+            f"(camera, prompt, model revision, tolerances, or context settings). {action}"
         )
         raise ValueError(msg) from exc
     return lance.dataset(uri, storage_options=storage_options), representative_camera_uri, representative_ego_uri
@@ -381,7 +387,14 @@ def run_config(config: ResolvedMultimodalCaptionConfig) -> dict[str, object]:  #
         "ego_mapping": getattr(getattr(config.context, "ego", None), "clock_mapping", None),
     }
     contract = normalized_caption_contract(
-        model, camera_key, definition, ego, prompt_template, result_key, clock_config=clocks
+        model,
+        camera_key,
+        definition,
+        ego,
+        prompt_template,
+        result_key,
+        clock_config=clocks,
+        camera_max_delta_ns=seconds_to_ns(config.context.camera_max_delta_s),
     )
     digest = canonical_digest(contract)
     input_bindings, context_stage, carried_result_columns = _resolve_input_runtime(

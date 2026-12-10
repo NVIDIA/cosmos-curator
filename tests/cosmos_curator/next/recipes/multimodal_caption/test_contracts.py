@@ -11,8 +11,14 @@ from typing import Any, get_args
 import pyarrow as pa
 import pytest
 
+from cosmos_curator.next.recipes.multimodal_alignment import seconds_to_ns
 from cosmos_curator.next.recipes.multimodal_caption import contracts
-from cosmos_curator.next.recipes.multimodal_caption.config import ContextVariant, ModelVariant
+from cosmos_curator.next.recipes.multimodal_caption.config import (
+    ContextVariant,
+    EgoContextConfig,
+    ModelVariant,
+    VideoOnlyContextConfig,
+)
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     ABSOLUTE_POSES_SERIALIZATION,
     CONTEXT_DEFINITIONS,
@@ -52,6 +58,9 @@ from cosmos_curator.next.recipes.video_caption.contracts import (
 )
 from cosmos_curator.next.recipes.video_caption.inference import caption_llm_preprocess
 
+_DEFAULT_CAMERA_MAX_DELTA_NS = seconds_to_ns(
+    VideoOnlyContextConfig(variant="video_only", camera_key="front").camera_max_delta_s
+)
 _MODELS = ("qwen3_8_27b_fp8", "qwen3_8_27b", "cosmos3_nano", "cosmos3_super")
 _CONTEXTS = (
     "video_only",
@@ -77,8 +86,35 @@ def _resolved_context(variant: str) -> tuple[CaptionContextDefinition, EgoContex
 def _identity(variant: str = "video_only", model_key: str = "qwen3_8_27b_fp8") -> tuple[Any, ...]:
     definition, ego, prompt = _resolved_context(variant)
     model = resolve_model(model_key)
-    digest = caption_contract_digest(model, "front_wide", definition, ego, prompt, "default")
+    digest = caption_contract_digest(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
     return model, definition, ego, prompt, digest
+
+
+def test_ego_identity_default_matches_alignment_config() -> None:
+    """Identity helper defaults must track the recipe's configured pose tolerance."""
+    assert (
+        seconds_to_ns(EgoContextConfig(sensor_key="ego", topic="/ego", frame="world").max_delta_s)
+        == EGO_CONTEXT_MAX_NEAREST_POSE_DELTA_NS
+    )
+
+
+@pytest.mark.parametrize(
+    ("variant", "expected"),
+    [
+        ("video_only", "ca2747954e49c68d858dc58f1012d4bf046bc2277ffa6fd8f5026528006e8f20"),
+        ("ego_trajectory_summary", "087074833c94a27700248fcb160633ace493e840795e68fbf730cd88768b48a4"),
+        ("ego_trajectory_absolute_poses", "2fefaa0b0e70afa396d2620309e76160ca69fd872cbf3a167045d8395a9b386f"),
+        (
+            "ego_trajectory_absolute_poses_with_relative_motion",
+            "33583c4208a5df7a2a5e43b287b52755f24a8d9be388b4ee987f96e937c9c58b",
+        ),
+    ],
+)
+def test_explicit_camera_bound_preserves_qualified_contracts(variant: str, expected: str) -> None:
+    """Pin the post-camera-bound contract digests for all four context variants."""
+    assert _identity(variant)[-1] == expected
 
 
 def test_independent_model_and_context_selections_compose() -> None:
@@ -91,7 +127,15 @@ def test_independent_model_and_context_selections_compose() -> None:
     for model_key in _MODELS:
         for variant in _CONTEXTS:
             model, definition, ego, prompt, digest = _identity(variant, model_key)
-            contract = normalized_caption_contract(model, "front_wide", definition, ego, prompt, "default")
+            contract = normalized_caption_contract(
+                model,
+                "front_wide",
+                definition,
+                ego,
+                prompt,
+                "default",
+                camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS,
+            )
             names = result_field_names(variant, "default", model_key)
             assert [field["name"] for field in contract["fields"]] == list(names)
             assert contract["context_variant"] == variant
@@ -128,7 +172,9 @@ def test_cosmos3_contracts_differ_only_in_model_identity(variant: str) -> None:
     contracts = []
     for model_key in ("cosmos3_nano", "cosmos3_super"):
         model, definition, ego, prompt, _ = _identity(variant, model_key)
-        contract = normalized_caption_contract(model, "front_wide", definition, ego, prompt, "default")
+        contract = normalized_caption_contract(
+            model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+        )
         contracts.append(_normalize_model_identity(contract, model_key))
     assert contracts[0] == contracts[1]
 
@@ -218,7 +264,9 @@ def test_relative_policy_and_source_declaration_are_contract_identity() -> None:
     """Derivation precision and source convention are identity without extending metadata."""
     model, definition, ego, prompt, digest = _identity("ego_trajectory_absolute_poses_with_relative_motion")
     assert ego is not None
-    contract = normalized_caption_contract(model, "front_wide", definition, ego, prompt, "default")
+    contract = normalized_caption_contract(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
     assert contract["ego_context"]["pose_convention"] == POSE_CONVENTION
     assert contract["ego_context"]["relative_motion_policy"] == {
         "displacement_decimal_places": 3,
@@ -226,7 +274,13 @@ def test_relative_policy_and_source_declaration_are_contract_identity() -> None:
         "min_horizontal_forward_norm": 1e-8,
     }
     assert digest != caption_contract_digest(
-        model, "front_wide", definition, replace(ego, pose_convention="different"), prompt, "default"
+        model,
+        "front_wide",
+        definition,
+        replace(ego, pose_convention="different"),
+        prompt,
+        "default",
+        camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS,
     )
     with pytest.raises(ValueError, match="requires pose_convention"):
         resolve_ego_identity(definition, sensor_key="ego", topic="/ego", frame="world")
@@ -255,9 +309,13 @@ def test_fixed_relative_motion_precision_changes_contract_digest(monkeypatch: py
         "RELATIVE_MOTION_POLICY",
         replace(contracts.RELATIVE_MOTION_POLICY, displacement_decimal_places=2),
     )
-    contract = normalized_caption_contract(model, "front_wide", definition, ego, prompt, "default")
+    contract = normalized_caption_contract(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
     assert contract["ego_context"]["relative_motion_policy"]["displacement_decimal_places"] == 2
-    assert digest != caption_contract_digest(model, "front_wide", definition, ego, prompt, "default")
+    assert digest != caption_contract_digest(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
 
 
 def test_field_formula_and_digest_tagged_registration_are_exact() -> None:
@@ -268,12 +326,28 @@ def test_field_formula_and_digest_tagged_registration_are_exact() -> None:
         "caption_ego_trajectory_summary_driving_summary_v2_qwen3_8_27b_fp8_v1",
         "caption_ego_trajectory_summary_driving_summary_v2_qwen3_8_27b_fp8_v1_metadata",
     )
-    digest = caption_contract_digest(model, "front_wide", definition, ego, prompt, "driving_summary_v2")
+    digest = caption_contract_digest(
+        model,
+        "front_wide",
+        definition,
+        ego,
+        prompt,
+        "driving_summary_v2",
+        camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS,
+    )
     logical = logical_result_fields(definition.variant, "driving_summary_v2", model.key, ego=ego)
     physical = result_fields(definition.variant, "driving_summary_v2", model.key, ego=ego, digest=digest)
     assert all(CONTRACT_DIGEST_METADATA not in (field.metadata or {}) for field in logical)
     assert all(field.metadata[CONTRACT_DIGEST_METADATA] == digest.encode() for field in physical)
-    contract = normalized_caption_contract(model, "front_wide", definition, ego, prompt, "driving_summary_v2")
+    contract = normalized_caption_contract(
+        model,
+        "front_wide",
+        definition,
+        ego,
+        prompt,
+        "driving_summary_v2",
+        camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS,
+    )
     assert digest not in str(contract)
     assert contract["field_registration"] == {
         "metadata_key": "cosmos_curator.contract_digest",
@@ -324,12 +398,20 @@ def test_normalized_ego_contract_binds_sensor_alignment_and_representation() -> 
     """Sensor source, timestamp roles, qualification, and serialization are identity."""
     model, summary, ego, prompt, summary_digest = _identity("ego_trajectory_summary")
     assert ego is not None
-    contract = normalized_caption_contract(model, "front_wide", summary, ego, prompt, "default")
+    contract = normalized_caption_contract(
+        model, "front_wide", summary, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
     context = contract["ego_context"]
     assert context["alignment_domain"] == "episode_timestamp_clock"
     assert context["clock"] == "test_clock"
     assert summary_digest != caption_contract_digest(
-        model, "front_wide", summary, replace(ego, clock="different_clock"), prompt, "default"
+        model,
+        "front_wide",
+        summary,
+        replace(ego, clock="different_clock"),
+        prompt,
+        "default",
+        camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS,
     )
     assert context["timestamp_roles"] == {
         "sensor_timestamp_ns": "mapped_sensor_timestamp_ns_used_for_span_nearest_and_summary",
@@ -361,11 +443,23 @@ def test_normalized_ego_contract_binds_sensor_alignment_and_representation() -> 
     assert context["serialization"] == SUMMARY_SERIALIZATION
     absolute, absolute_ego, absolute_prompt = _resolved_context("ego_trajectory_absolute_poses")
     absolute_contract = normalized_caption_contract(
-        model, "front_wide", absolute, absolute_ego, absolute_prompt, "default"
+        model,
+        "front_wide",
+        absolute,
+        absolute_ego,
+        absolute_prompt,
+        "default",
+        camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS,
     )
     assert absolute_contract["ego_context"]["serialization"] == ABSOLUTE_POSES_SERIALIZATION
     assert summary_digest != caption_contract_digest(
-        model, "front_wide", absolute, absolute_ego, absolute_prompt, "default"
+        model,
+        "front_wide",
+        absolute,
+        absolute_ego,
+        absolute_prompt,
+        "default",
+        camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS,
     )
 
 
@@ -375,7 +469,9 @@ def test_model_owned_runtime_is_composed_once_and_clip_contract_is_unchanged() -
         runtime = caption_inference_bindings(model_key)
         assert runtime.engine_kwargs["max_model_len"] == 32_768
         model, definition, ego, prompt, _ = _identity("video_only", model_key)
-        contract = normalized_caption_contract(model, "front_wide", definition, ego, prompt, "default")
+        contract = normalized_caption_contract(
+            model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+        )
         assert contract["model_runtime"]["engine_kwargs"]["max_model_len"] == 32_768
     for definition in CONTEXT_DEFINITIONS.values():
         assert not hasattr(definition, "max_model_len")
@@ -396,7 +492,9 @@ def test_shared_sampling_matches_runtime_and_both_contracts() -> None:
         sampling_params=resolved_sampling_params(runtime),
     )
     clip_contract = normalized_clip_caption_contract(resolve_model_spec(model.key))
-    episode_contract = normalized_caption_contract(model, "front_wide", definition, ego, prompt, "default")
+    episode_contract = normalized_caption_contract(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
 
     assert clip_contract["sampling"] == episode_contract["sampling"] == request["sampling_params"]
 
@@ -413,7 +511,9 @@ def test_cosmos3_contract_binds_native_runtime_and_closed_thinking(model_key: st
         request_mm_processor_kwargs=runtime.request_mm_processor_kwargs,
         sampling_params=resolved_sampling_params(runtime),
     )
-    contract = normalized_caption_contract(model, "front_wide", definition, ego, prompt, "default")
+    contract = normalized_caption_contract(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
 
     assert request["messages"][-1] == {"role": "assistant", "content": "<think></think>"}
     assert "mm_processor_kwargs" not in request
@@ -444,20 +544,34 @@ def test_cosmos3_contract_binds_native_runtime_and_closed_thinking(model_key: st
 def test_contract_is_deterministic_and_sensitive_to_every_public_axis() -> None:
     """Changes in direct result identity produce a new normalized digest."""
     model, definition, ego, prompt, digest = _identity()
-    assert digest == caption_contract_digest(model, "front_wide", definition, ego, prompt, "default")
-    assert digest != caption_contract_digest(model, "front_left", definition, ego, prompt, "default")
-    assert digest != caption_contract_digest(model, "front_wide", definition, ego, "custom", "custom")
-    assert digest != caption_contract_digest(model, "front_wide", definition, ego, prompt, "default_front")
+    assert digest == caption_contract_digest(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
+    assert digest != caption_contract_digest(
+        model, "front_left", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
+    assert digest != caption_contract_digest(
+        model, "front_wide", definition, ego, "custom", "custom", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
+    assert digest != caption_contract_digest(
+        model, "front_wide", definition, ego, prompt, "default_front", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
     other_model = resolve_model("qwen3_8_27b")
-    assert digest != caption_contract_digest(other_model, "front_wide", definition, ego, prompt, "default")
-    assert "prompt_mode" not in normalized_caption_contract(model, "front_wide", definition, ego, prompt, "default")
+    assert digest != caption_contract_digest(
+        other_model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
+    assert "prompt_mode" not in normalized_caption_contract(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
 
 
 @pytest.mark.parametrize("model_key", ["cosmos3_nano", "cosmos3_super"])
 def test_contract_runtime_mappings_are_fresh_copies(model_key: str) -> None:
     """A caller cannot mutate static Cosmos3 bindings through a returned contract."""
     model, definition, ego, prompt, _ = _identity("video_only", model_key)
-    contract = normalized_caption_contract(model, "front_wide", definition, ego, prompt, "default")
+    contract = normalized_caption_contract(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS
+    )
     original = deepcopy(contract)
     contract["model_runtime"]["prepare_model_config_kwargs"]["hf_overrides"]["architectures"].append("Mutated")
     contract["model_runtime"]["engine_kwargs"]["limit_mm_per_prompt"]["video"] = 99
@@ -466,7 +580,15 @@ def test_contract_runtime_mappings_are_fresh_copies(model_key: str) -> None:
     contract["video"]["request_mm_processor_kwargs"]["mutated"] = True
     for fresh_key in ("cosmos3_nano", "cosmos3_super"):
         fresh_model = resolve_model(fresh_key)
-        fresh = normalized_caption_contract(fresh_model, "front_wide", definition, ego, prompt, "default")
+        fresh = normalized_caption_contract(
+            fresh_model,
+            "front_wide",
+            definition,
+            ego,
+            prompt,
+            "default",
+            camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS,
+        )
         assert _normalize_model_identity(fresh, fresh_key) == _normalize_model_identity(original, model_key)
 
 
@@ -630,7 +752,25 @@ def test_clock_mapping_evidence_changes_caption_identity() -> None:
             }
         },
     }
-    mapped = caption_contract_digest(model, "front_wide", definition, ego, prompt, "default", clock_config=clocks)
+    mapped = caption_contract_digest(
+        model,
+        "front_wide",
+        definition,
+        ego,
+        prompt,
+        "default",
+        clock_config=clocks,
+        camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS,
+    )
     clocks["mappings"]["to_episode"]["target_timestamps_ns"] = [101, 111]
-    changed = caption_contract_digest(model, "front_wide", definition, ego, prompt, "default", clock_config=clocks)
+    changed = caption_contract_digest(
+        model,
+        "front_wide",
+        definition,
+        ego,
+        prompt,
+        "default",
+        clock_config=clocks,
+        camera_max_delta_ns=_DEFAULT_CAMERA_MAX_DELTA_NS,
+    )
     assert len({baseline, mapped, changed}) == 3

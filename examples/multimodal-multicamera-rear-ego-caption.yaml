@@ -5,10 +5,12 @@ input:
 context:
   variant: ego_trajectory_summary
   camera_key: rear_fisheye
+  camera_max_delta_s: 0.05
   ego:
     sensor_key: ego_pose
     topic: /egotrajectory
     clock: ptp_shared
+    max_delta_s: 0.02
     frame: clip_local_enu
 model:
   variant: qwen3_8_27b_fp8

@@ -34,11 +34,13 @@ PIPELINE_KIND = ConfigPipelineKind(
             "input": {"episodes_lance_uri": "s3://example-bucket/multimodal-split/episodes.lance"},
             "context": {
                 "camera_key": "front_wide",
+                "camera_max_delta_s": 0.017,
                 "ego": {
                     "sensor_key": "ego",
                     "topic": "/ego/pose",
                     "frame": "world_enu",
                     "pose_convention": "rfu_body_local_enu_v1",
+                    "max_delta_s": 0.02,
                 },
             },
             "model": {"variant": "qwen3_8_27b_fp8"},

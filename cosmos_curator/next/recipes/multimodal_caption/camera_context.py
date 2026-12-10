@@ -17,6 +17,7 @@ from cosmos_curator.sensors.containers.mp4.container import Mp4Container
 from cosmos_curator.sensors.containers.mp4.writer import write_mp4
 from cosmos_curator.sensors.data.camera import CameraData
 from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecoder
+from cosmos_curator.sensors.exceptions import AlignmentError
 from cosmos_curator.sensors.sampling.grid import SamplingGrid, make_ts_grid
 from cosmos_curator.sensors.sampling.nearest import NearestTimestampSampler
 from cosmos_curator.sensors.sampling.policy import NearestTimestampPolicy
@@ -31,6 +32,7 @@ def prepare_camera_context_batch(  # noqa: PLR0913 -- explicit storage, sampling
     attempts: int,
     camera_key: str,
     video_fps: float,
+    max_delta_ns: int,
     clock_mapping: ClockMapping | None = None,
     ego_stage: ContextStage | None = None,
 ) -> pa.Table:
@@ -70,7 +72,9 @@ def prepare_camera_context_batch(  # noqa: PLR0913 -- explicit storage, sampling
                     clock_mapping=clock_mapping,
                     sampler=NearestTimestampSampler(),
                 )
-                with closing(sensor.sample(sampling, policy=NearestTimestampPolicy())) as batches:
+                with closing(
+                    sensor.sample(sampling, policy=NearestTimestampPolicy(max_delta_ns=max_delta_ns))
+                ) as batches:
                     (selected,) = batches
                     with closing(selected.frames()) as frames:
                         write_mp4(
@@ -84,6 +88,10 @@ def prepare_camera_context_batch(  # noqa: PLR0913 -- explicit storage, sampling
             urls[position] = "data:video/mp4;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
         except av.codec.codec.UnknownCodecError:
             raise
+        except AlignmentError as exc:
+            urls[position] = None
+            error_types[position] = type(exc).__name__
+            error_messages[position] = f"{exc.reason.value}: max_delta_ns={max_delta_ns}"
         except (ValueError, KeyError, av.error.FFmpegError) as exc:
             urls[position] = None
             error_types[position] = type(exc).__name__

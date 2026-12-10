@@ -121,6 +121,9 @@ def test_ego_variants_require_exact_source_config(variant: str, tmp_path: Path) 
     }
     assert ResolvedMultimodalCaptionConfig.resolve_data(unresolved_config).context.ego.clock == "test_clock"  # type: ignore[union-attr]
 
+    unresolved_config["context"]["ego"]["max_delta_s"] = 0.009  # type: ignore[index]
+    assert ResolvedMultimodalCaptionConfig.resolve_data(unresolved_config).context.ego.max_delta_s == 0.009  # type: ignore[union-attr]
+
     for forbidden in ("cadence_period_ns", "max_delta_ns", "pose_convention"):
         invalid = dict(unresolved_config)
         invalid["context"] = dict(unresolved_config["context"])  # type: ignore[arg-type]
@@ -332,7 +335,7 @@ def test_custom_prompt_sentinels_are_checked_by_validate(
 def test_generated_configuration_surfaces_are_consistent() -> None:
     """The YAML template, payload, and schema expose the same required surface."""
     template = PIPELINE_KIND.template_config()
-    assert template["context"] == {"variant": "video_only", "camera_key": "front_wide"}
+    assert template["context"] == {"variant": "video_only", "camera_key": "front_wide", "camera_max_delta_s": 0.05}
     assert template["inference"] == {"prompt": {"mode": "default"}}
     # Defaults stay unset, among them the staging root derived from the input, so editing the input moves it.
     assert {"model", "output"}.isdisjoint(template)
@@ -521,4 +524,47 @@ def test_selected_camera_and_trajectory_mappings_share_destination(tmp_path: Pat
         with pytest.raises(ValidationError, match="target clock"):
             ResolvedMultimodalCaptionConfig.resolve_data(value)
     else:
+        ResolvedMultimodalCaptionConfig.resolve_data(value)
+
+
+@pytest.mark.parametrize("variant", ["video_only", "ego_trajectory_summary"])
+def test_prior_clock_config_and_rendered_shape_remain_supported(variant: str, tmp_path: Path) -> None:
+    """Earlier clock key locations reload without a migration or an inactive ego block."""
+    value = _unresolved_config(str(tmp_path / "episodes.lance"))
+    value["clock_mappings"] = {}
+    value["context"] = {"variant": variant, "camera_key": "front", "camera_clock_mapping": None}
+    if variant != "video_only":
+        value["context"]["ego"] = {
+            "sensor_key": "ego",
+            "topic": "/ego",
+            "frame": "world",
+            "clock": "test_clock",
+            "clock_mapping": None,
+        }  # type: ignore[index]
+    config = ResolvedMultimodalCaptionConfig.resolve_data(value)
+    assert config.context.camera_max_delta_s == 0.05
+    rendered = config.model_dump(mode="json")
+    rendered["context"].pop("camera_max_delta_s")
+    if variant != "video_only":
+        assert config.context.ego.max_delta_s == 0.02  # type: ignore[union-attr]
+        rendered["context"]["ego"].pop("max_delta_s")
+    else:
+        assert "ego" not in rendered["context"]
+    assert ResolvedMultimodalCaptionConfig.resolve_data(rendered) == config
+
+
+@pytest.mark.parametrize("sensor", ["camera", "ego"])
+def test_context_fields_reject_negative_tolerances(sensor: str, tmp_path: Path) -> None:
+    """Both concrete caption tolerance fields retain the shared validation."""
+    value = _unresolved_config(str(tmp_path / "episodes.lance"))
+    value["context"] = {
+        "variant": "ego_trajectory_summary",
+        "camera_key": "front",
+        "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world"},
+    }
+    if sensor == "camera":
+        value["context"]["camera_max_delta_s"] = -1  # type: ignore[index]
+    else:
+        value["context"]["ego"]["max_delta_s"] = -1  # type: ignore[index]
+    with pytest.raises(ValidationError, match="max_delta_s"):
         ResolvedMultimodalCaptionConfig.resolve_data(value)

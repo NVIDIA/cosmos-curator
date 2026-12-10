@@ -62,12 +62,18 @@ def test_camera_sampling_uses_a_supplied_index_and_explicit_mapping(fetched_came
     """A mapped 2 Hz request selects source frames 0 and 5 rather than treating MP4 PTS as episode time."""
     fetched, clock_mapping = fetched_camera
     unmapped = prepare_camera_context_batch(
-        fetched, storage_profile="default", attempts=1, camera_key="front", video_fps=2
+        fetched, storage_profile="default", attempts=1, camera_key="front", video_fps=2, max_delta_ns=50_000_000
     )
     assert unmapped["download_error_type"][0].as_py() == "ValueError"
     assert unmapped["video_data_url"][0].as_py() is None
     prepared = prepare_camera_context_batch(
-        fetched, storage_profile="default", attempts=1, camera_key="front", video_fps=2, clock_mapping=clock_mapping
+        fetched,
+        storage_profile="default",
+        attempts=1,
+        camera_key="front",
+        video_fps=2,
+        clock_mapping=clock_mapping,
+        max_delta_ns=50_000_000,
     )
     assert prepared["download_error_type"][0].as_py() is None
     encoded = base64.b64decode(prepared["video_data_url"][0].as_py().split(",", 1)[1])
@@ -86,9 +92,53 @@ def test_missing_encoder_aborts_camera_preparation(
     monkeypatch.setattr(camera_context, "write_mp4", Mock(side_effect=failure))
     with pytest.raises(av.codec.codec.UnknownCodecError) as caught:
         prepare_camera_context_batch(
-            fetched, storage_profile="default", attempts=1, camera_key="front", video_fps=2, clock_mapping=mapping
+            fetched,
+            storage_profile="default",
+            attempts=1,
+            camera_key="front",
+            video_fps=2,
+            clock_mapping=mapping,
+            max_delta_ns=50_000_000,
         )
     assert caught.value is failure
+
+
+@pytest.mark.parametrize(
+    ("bound", "error"), [(50_000_000, None), (49_999_999, "AlignmentError"), (0, "AlignmentError")]
+)
+def test_camera_bound_is_inclusive_and_failure_is_episode_local(
+    fetched_camera: tuple[pa.Table, ClockMap], bound: int, error: str | None
+) -> None:
+    """A midpoint request chooses the earlier frame; a camera gap records one episode error."""
+    fetched, mapping = fetched_camera
+    shifted = ClockMap(
+        mapping.source_clock,
+        mapping.target_clock,
+        np.array([-100_000_000, 1_000_000_000], dtype=np.int64),
+        np.array([1_950_000_000, 3_050_000_000], dtype=np.int64),
+    )
+    exact_row = fetched.to_pylist()[0]
+    exact_row["episode"]["start_ns"] += 50_000_000
+    mixed = pa.concat_tables([fetched, pa.Table.from_pylist([exact_row], schema=fetched.schema)])
+    result = prepare_camera_context_batch(
+        mixed,
+        storage_profile="default",
+        attempts=1,
+        camera_key="front",
+        video_fps=2,
+        clock_mapping=shifted,
+        max_delta_ns=bound,
+    )
+    assert result["download_error_type"].to_pylist() == [error, None]
+    assert result["download_error_message"].to_pylist() == [
+        None if error is None else f"tolerance_exceeded: max_delta_ns={bound}",
+        None,
+    ]
+    if error is None:
+        encoded = base64.b64decode(result["video_data_url"][0].as_py().split(",", 1)[1])
+        with av.open(io.BytesIO(encoded)) as output:
+            means = [frame.to_ndarray(format="rgb24").mean() for frame in output.decode(video=0)]
+        np.testing.assert_allclose(means, [0, 80], atol=3)
 
 
 @pytest.mark.parametrize("failure", [ValueError("invalid frame"), av.error.InvalidDataError(1094995529, "bad video")])
@@ -99,7 +149,13 @@ def test_invalid_video_remains_a_camera_item_error(
     fetched, mapping = fetched_camera
     monkeypatch.setattr(camera_context, "write_mp4", Mock(side_effect=failure))
     prepared = prepare_camera_context_batch(
-        fetched, storage_profile="default", attempts=1, camera_key="front", video_fps=2, clock_mapping=mapping
+        fetched,
+        storage_profile="default",
+        attempts=1,
+        camera_key="front",
+        video_fps=2,
+        clock_mapping=mapping,
+        max_delta_ns=50_000_000,
     )
     assert prepared["video_data_url"][0].as_py() is None
     assert prepared["download_error_type"][0].as_py() == type(failure).__name__

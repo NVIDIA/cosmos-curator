@@ -220,7 +220,9 @@ def test_complete_fragment_rejects_incompatible_episode_binding(
     model = resolve_model("qwen3_8_27b_fp8")
     definition = resolve_context_definition("video_only")
     prompt = resolve_prompt_template(definition, mode="default", custom_template=None)
-    digest = caption_contract_digest(model, "front_wide", definition, None, prompt, "default")
+    digest = caption_contract_digest(
+        model, "front_wide", definition, None, prompt, "default", camera_max_delta_ns=50_000_000
+    )
     caption_name, metadata_name = result_field_names(definition.variant, "default", model.key)
     selected = next(camera for camera in episode["camera_media"] if camera["camera_key"] == "front_wide")  # type: ignore[union-attr]
     staged = build_terminal_result_row(
@@ -462,7 +464,9 @@ def test_ego_terminal_binding_revalidates_sensor_identity(
     camera = next(item for item in episode["camera_media"] if item["camera_key"] == "front_wide")  # type: ignore[union-attr]
     sensor = episode["sensor_media"][0]  # type: ignore[index]
     model = resolve_model("qwen3_8_27b_fp8")
-    digest = caption_contract_digest(model, "front_wide", definition, ego, prompt, "default")
+    digest = caption_contract_digest(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=50_000_000
+    )
     _, metadata_name = result_field_names(definition.variant, "default", model.key)
     staged = build_terminal_result_row(
         {

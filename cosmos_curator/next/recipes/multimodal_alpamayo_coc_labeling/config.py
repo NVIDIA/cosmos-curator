@@ -10,6 +10,7 @@ from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
 from cosmos_curator.next.enrichment.config import EnrichmentExecutionConfig
+from cosmos_curator.next.recipes.multimodal_alignment import ToleranceSeconds, seconds_to_ns
 from cosmos_curator.next.recipes.multimodal_caption.config import RelativeEgoContextConfig
 from cosmos_curator.next.recipes.result_keys import is_valid_result_key
 from cosmos_curator.next.utils.uris import normalize_location
@@ -44,6 +45,9 @@ class ContextConfig(ConfigSection):
     camera_key: str = Field(min_length=1, description="Exactly one forward-facing camera descriptor per episode.")
     camera_clock_mapping: str | None = Field(
         default=None, min_length=1, description="Named camera-index to episode clock mapping."
+    )
+    camera_max_delta_s: ToleranceSeconds = Field(
+        default=0.017, description="Inclusive event frame tolerance in seconds."
     )
     ego: RelativeEgoContextConfig = Field(description="Qualified RFU body to local ENU trajectory source.")
 
@@ -239,8 +243,8 @@ class ResolvedConfig(RecipeConfig):
                 "clock_policy": "indexed_measurement_time_v1",
                 "clock_mappings": {name: spec.model_dump(mode="json") for name, spec in self.clock_mappings.items()},
                 "camera_clock_mapping": self.context.camera_clock_mapping,
-                "max_pose_delta_ns": 20_000_000,
-                "max_frame_delta_ns": 17_000_000,
+                "max_pose_delta_ns": seconds_to_ns(self.context.ego.max_delta_s),
+                "max_frame_delta_ns": seconds_to_ns(self.context.camera_max_delta_s),
                 "selection": self.selection.model_dump(),
                 "media_execution": {
                     key: getattr(self.execution, key)

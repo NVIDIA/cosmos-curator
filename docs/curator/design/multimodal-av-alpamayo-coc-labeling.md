@@ -66,6 +66,10 @@ Use the [versioned pipeline config](pipeline-configs.md) conventions and the
 [recipe README](../../../cosmos_curator/next/recipes/multimodal_alpamayo_coc_labeling/README.md)
 for template generation, runnable examples, model selection and resource controls.
 
+Use the [shared timestamp tolerance settings](multimodal-av-captioning.md#timestamp-tolerances).
+CoC differs in its camera tolerance: `context.camera_max_delta_s` defaults to 0.017 s.
+Existing clock configuration and CoC result identity/reuse are preserved for unchanged settings and source bindings.
+
 `selection.selected_actions: null` selects all ego actions supported by the pinned component; `[]` selects none.
 Require `min_duration_ticks >= 1` and `min_start_tick >= 0`; reject explicitly reversed bounds.
 Non-null `selected_actions` lists are deduplicated and sorted for rendered configuration and result identity.
@@ -100,9 +104,10 @@ snapshot. Physical axes and the producer-reported point still require source qua
    trajectory presets and inline protobuf field mappings. Require strictly increasing sensor timestamps and valid
    poses throughout the episode.
 2. **Sample in the episode clock.** The MCAP index declares the measurement clock; the episode declares
-   `timestamp_clock`. Select a named `ClockMap` or `ClockMapChain` when they differ, using the same `clock_mappings`,
-   `context.ego.clock_mapping`, and `context.camera_clock_mapping` configuration as captioning. Sample the half-open
-   episode interval at 10 Hz using mapped `sensor_timestamps_ns`, within an inclusive 20 ms, with earlier ties.
+   `timestamp_clock`. Select a named `ClockMap` or `ClockMapChain` when they differ, using the same
+   [clock and tolerance configuration](multimodal-av-captioning.md#timestamp-tolerances) as captioning.
+   Sample the half-open episode interval at 10 Hz using mapped `sensor_timestamps_ns` and the configured
+   `context.ego.max_delta_s` bound, with earlier ties.
    Pose values are not extrapolated or interpolated, and no predecessor outside the episode is selected. Clock
    conversion permits extrapolation only within an explicitly configured `max_extrapolation_ns` on each map;
    unsupported measurements fail preparation. MCAP recorder timestamps are unused.
@@ -132,7 +137,8 @@ anchor 2 s of history and 6 s of future context. The final speed sample at +6 s 
 complete window.
 
 Match each requested event frame time to the original frame times in the supplied MP4 index, mapped explicitly
-into the episode clock where needed. Break ties toward the earlier frame and require an inclusive 17 ms tolerance.
+into the episode clock where needed. Break ties toward the earlier frame and apply
+the inclusive `context.camera_max_delta_s` bound.
 A coverage miss excludes that event; playback PTS and a guessed uniform grid do not determine selection.
 
 Verify camera bytes and their supplied index once per episode. Reuse the index across events and sample the union
@@ -332,7 +338,7 @@ outcomes follow the preceding result rules.
 
 | Failure boundary | Conditions |
 | --- | --- |
-| Readiness: fail the run through `EnrichmentSpec.validate_input` | Unsupported record/media versions; missing/ambiguous selected descriptors; missing episode clock; malformed bounds or fewer than two motion ticks. Checks use metadata without opening media. They do not qualify the physical reference point, common camera/ego clock or 20/17 ms bounds; those remain source-owner responsibilities. |
+| Readiness: fail the run through `EnrichmentSpec.validate_input` | Unsupported record/media versions; missing/ambiguous selected descriptors; missing episode clock; malformed bounds or fewer than two motion ticks. Checks use metadata without opening media. They do not qualify the physical reference point, common camera/ego clock or configured pose/frame tolerances; those remain source-owner responsibilities. |
 | Episode preparation: terminal `status="error"`, `events=null` | Confirmed missing/corrupt consumed artifacts, malformed MCAP/MP4 content including corrupt Zstandard chunks or LZ4 frames, frame-count or grid-to-artifact mismatch, unsupported prepared frame dimensions (odd below-cap, zero-floored or inconsistent across retained frames), `pose_valid=False`, missing motion-grid boundary/tolerance coverage, non-increasing indexed or selected sensor timestamps, or degenerate horizontal forward projection. |
 | Attempt failure: raise and retain compatible recovery state | Exhausted media transport retries, systemic media failures, tunable execution-limit violations, missing runtime dependencies, unexpected decoder/encoder failures, and unrecovered engine, credential or storage failures. Exceeding an immutable descriptor size is an artifact error, not a tunable-limit violation. |
 

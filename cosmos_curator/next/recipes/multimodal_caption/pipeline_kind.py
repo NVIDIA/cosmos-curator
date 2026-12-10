@@ -30,7 +30,7 @@ PIPELINE_KIND = ConfigPipelineKind(
         ),
         example={
             "input": {"episodes_lance_uri": "s3://example-bucket/curated/multimodal-split/episodes.lance"},
-            "context": {"variant": "video_only", "camera_key": "front_wide"},
+            "context": {"variant": "video_only", "camera_key": "front_wide", "camera_max_delta_s": 0.05},
             "inference": {"prompt": {"mode": "default"}},
         },
     ),

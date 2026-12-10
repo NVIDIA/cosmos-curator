@@ -86,7 +86,7 @@ missing poses, classify motion, or assume a vehicle-forward axis.
 All Ego modes perform the same fixed-grid qualification. Summary mode omits the `samples` array; pose modes
 serialize the nearest qualified pose for every request. In each absolute sample, `relative_time_ns` and
 `requested_align_timestamp_ns` describe the requested grid instant, not an observed source-pose timestamp. The
-associated position and orientation come from the nearest recorded pose within the inclusive 20 ms tolerance.
+associated position and orientation come from the nearest recorded pose within `context.ego.max_delta_s`.
 
 ### Absolute poses with relative motion
 
@@ -180,7 +180,8 @@ establish synchronization: each index declares its source clock, and the episode
 
 Camera selection composes `Mp4Container`, `CpuVideoDecoder`, `Sensor`, and `NearestTimestampSampler`. The standalone
 index supplies the original frame times, independently of the encoded MP4's playback PTS. Sampling uses the selected
-model's `video_fps`; selected frames are encoded as transient model input. The source MP4 remains unchanged.
+model's `video_fps` and the inclusive `context.camera_max_delta_s` bound. Selected frames are encoded as
+transient model input. The source MP4 remains unchanged.
 
 Trajectory selection composes `McapContainer`, `ProtobufDecoder`, `Sensor`, and `EgoTrajectorySampler`.
 `context.ego.protobuf_mapping` accepts the `foxglove.PoseInFrame` preset, the
@@ -214,13 +215,33 @@ measured beyond its recorded endpoints in its source clock. Chains enforce each 
 that remain unsupported fail preparation rather than being silently omitted. Clock declarations, mapping
 values/chains and extrapolation limits, decoder mapping digest, and sampling policy are bound into result identity.
 
+### Timestamp tolerances
+
+`context.camera_max_delta_s` defaults to 0.05 s, and `context.ego.max_delta_s` defaults to 0.02 s.
+The existing `clock_mappings`, `context.camera_clock_mapping`, `context.ego.clock` and
+`context.ego.clock_mapping` keys remain unchanged. CoC uses the same tolerance fields with a
+[different camera default](multimodal-av-alpamayo-coc-labeling.md#configure-and-run-the-recipe).
+
+Nearest selection applies tolerances after clock mapping, in the episode's `timestamp_clock`.
+Bounds are inclusive; ties choose the earlier measurement; zero requires an exact timestamp.
+Seconds must be finite, nonnegative and less than `9.2e9`, and are rounded to integer nanoseconds using
+the same conversion for execution and result identity. Video-only contexts have no ego settings.
+An uncovered camera request records a terminal error for that episode and allows other episodes to proceed.
+
+The camera-bound contract fields change the digests for all caption variants compared with earlier unbounded
+selection. Choose a fresh result key; workspaces are already isolated by caption field and contract digest within
+the staging root. Earlier captions remain readable under their original keys. The default ego tolerance remains
+0.02 s. Effective nanosecond tolerances are included in the result contract.
+
+### Ego context qualification
+
 Ego context version 1 requires:
 
 - an episode duration of at most 10 seconds;
 - at least one recorded pose in the half-open episode span;
 - strictly increasing measurement times and `pose_valid == true` for every decoded row;
 - requests at `episode_start + k * 500 ms` while the request remains before `exclusive_end_ns`; and
-- nearest recorded poses within an inclusive 20 ms, without interpolation or observations outside the episode.
+- nearest recorded poses within `context.ego.max_delta_s`, without interpolation or observations outside the episode.
 
 The summary counts recorded measurements in the episode and computes their path length and net displacement.
 Sampling uses the original sensor independently of that summary. The recipe does not infer a physical coordinate

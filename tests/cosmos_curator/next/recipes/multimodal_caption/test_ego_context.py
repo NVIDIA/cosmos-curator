@@ -23,6 +23,7 @@ from cosmos_curator.next.legacy.caption_fragment_recovery.bindings import (
 )
 from cosmos_curator.next.legacy.caption_fragment_recovery.inference import caption_request
 from cosmos_curator.next.recipes.multimodal_caption import ego_context, ego_context_adapter, pipeline
+from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     EGO_CONTEXT_MAX_NEAREST_POSE_DELTA_NS,
     build_terminal_result_row,
@@ -923,7 +924,9 @@ def test_ego_context_composes_through_shared_engine_and_canonicalization(
     assert ego is not None
     prompt = "context={ego_trajectory_context}; keep {unrelated}"
     model = resolve_model("cosmos3_nano")
-    digest = caption_contract_digest(model, "front_wide", definition, ego, prompt, "composed")
+    digest = caption_contract_digest(
+        model, "front_wide", definition, ego, prompt, "composed", camera_max_delta_ns=50_000_000
+    )
     caption_name, metadata_name = result_field_names(definition.variant, "composed", model.key)
     input_bindings, context_stage, carried = pipeline._resolve_input_runtime(
         definition,
@@ -931,6 +934,19 @@ def test_ego_context_composes_through_shared_engine_and_canonicalization(
         camera_key="front_wide",
         prompt_template=prompt,
         mapping=pipeline._load_ego_mapping(),
+        config=ResolvedMultimodalCaptionConfig.resolve_data(
+            {
+                "schema_version": 1,
+                "kind": "multimodal-caption",
+                "input": {"episodes_lance_uri": str(tmp_path / "episodes.lance")},
+                "context": {
+                    "variant": "ego_trajectory_absolute_poses",
+                    "camera_key": "front_wide",
+                    "ego": {"sensor_key": "ego", "topic": _TOPIC, "frame": _FRAME, "clock": "test_clock"},
+                },
+                "inference": {"prompt": {"mode": "default"}},
+            }
+        ),
     )
     assert context_stage is not None
     assert carried == ("context_digest",)

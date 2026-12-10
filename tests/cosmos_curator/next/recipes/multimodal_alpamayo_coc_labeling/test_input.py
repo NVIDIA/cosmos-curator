@@ -139,6 +139,17 @@ def test_camera_phase_ties_and_boundary_exclusions(config: ResolvedConfig, tmp_p
     )
     tied = preparation.frame_positions(row, (1,), inputs, camera_index=replace(index, provenance=provenance))
     assert tied["positions"].tolist() == [1]
+    exact_boundary = {**inputs, "max_frame_delta_ns": 10_000_000}
+    assert preparation.frame_positions(row, (1,), exact_boundary, camera_index=replace(index, provenance=provenance))[
+        "positions"
+    ].tolist() == [1]
+    with pytest.raises(preparation.CameraCoverageError, match="tolerance"):
+        preparation.frame_positions(
+            row,
+            (1,),
+            {**inputs, "max_frame_delta_ns": 9_999_999},
+            camera_index=replace(index, provenance=provenance),
+        )
     with pytest.raises(preparation.CameraCoverageError, match="tolerance"):
         preparation.frame_positions(row, (190,), inputs)
     assert preparation.resolved_upper_bound({"min_start_tick": 200, "max_start_tick": None}, 190) == 200

@@ -279,7 +279,7 @@ def test_phase_a_restart_and_distinct_camera_results_coexist(  # noqa: PLR0915
         row["materialization_digest"] for row in rows
     ]
     expected_contract_digest = caption_contract_digest(
-        model, "front_wide", definition, None, prompt, "default_front_wide"
+        model, "front_wide", definition, None, prompt, "default_front_wide", camera_max_delta_ns=50_000_000
     )
     assert [row[metadata_field]["contract_digest"] for row in published] == [expected_contract_digest] * len(rows)
     assert not Path(interrupted_workspace.root_uri).exists()
@@ -329,7 +329,9 @@ def test_phase_a_restart_and_distinct_camera_results_coexist(  # noqa: PLR0915
     assert [row[left_metadata_field]["camera_key"] for row in together] == ["left_fisheye"] * len(rows)
     assert left_summary["result_key"] == "default_left_fisheye"
     assert [row[left_metadata_field]["contract_digest"] for row in together] == [
-        caption_contract_digest(model, "left_fisheye", definition, None, prompt, "default_left_fisheye")
+        caption_contract_digest(
+            model, "left_fisheye", definition, None, prompt, "default_left_fisheye", camera_max_delta_ns=50_000_000
+        )
     ] * len(rows)
     assert [row[left_metadata_field]["materialization_digest"] for row in together] == [
         row["materialization_digest"] for row in rows

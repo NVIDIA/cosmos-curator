@@ -1,15 +1,15 @@
 # Alpamayo CoC labeling
 
-`multimodal-alpamayo-coc` enriches an aligned `episodes.lance` table with driving-event
+`multimodal-alpamayo-coc` enriches source-window episodes in an `episodes.lance` table with driving-event
 annotations while preserving the original columns and media references.
 See the [recipe design](../../../../docs/curator/design/multimodal-av-alpamayo-coc-labeling.md)
 for the input, clock, selection, result and recovery contracts.
 
 ## Before you start
 
-Obtain a qualified record version 3 / media version 6 snapshot from the source owner, with sensor
-timestamps, one declared forward camera, and an RFU-body to local-ENU ego trajectory.
-Source-window media version 10 is unsupported. Metadata readiness does not establish source calibration.
+Obtain a qualified record schema 6 / media contract 10 source-window snapshot from the source owner, with
+standalone camera and MCAP indexes, sensor timestamps, one declared forward camera, and an RFU-body to
+local-ENU ego trajectory. Metadata readiness does not establish source calibration.
 The camera and ego keys, topic and frame must match the table's descriptors; the ego type must be `egotrajectory`.
 
 Use the default runtime image and its `default` Pixi environment, which includes the `alpamayo-coc` feature.
@@ -30,7 +30,7 @@ inside the default runtime image.
 
 ```bash
 pixi run -e tools cosmos-curator pipeline template multimodal-alpamayo-coc > coc.yaml
-# Edit coc.yaml for the supplied aligned table and its descriptors.
+# Edit coc.yaml for the supplied indexed episode table and its descriptors.
 pixi run -e tools cosmos-curator pipeline validate coc.yaml
 pixi run -e tools cosmos-curator pipeline render coc.yaml
 pixi run --as-is -e default run-pipeline coc.yaml --json

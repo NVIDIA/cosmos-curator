@@ -1,9 +1,13 @@
 # Multimodal AV: aligned episode workflow
 
-This guide describes the earlier aligned episode workflow used by captioning and embedding. For current
-episode creation and compatibility, see the
-[multimodal-split recipe](../../../cosmos_curator/next/recipes/multimodal_split/README.md).
-Use an earlier aligned-split release for the split commands below.
+Use the current [multimodal-split recipe](../../../cosmos_curator/next/recipes/multimodal_split/README.md)
+to create schema 6 / media 10 source-window episodes with standalone camera and MCAP indexes.
+Captioning and CoC consume those outputs. Embedding still requires aligned episodes.
+
+## Historical aligned workflow
+
+The commands below require an earlier aligned-split release and are retained for existing embedding workflows.
+They do not describe current split outputs or current caption input compatibility.
 
 Turn recordings into episodes, then add captions and video embeddings. Run `multimodal-split` to publish one
 `episodes.lance` table, inspect its rows and media, then run `multimodal-caption` and `multimodal-embedding` on that table.

@@ -293,6 +293,7 @@ def resolve_ego_identity(  # noqa: PLR0913 -- explicit source identity and optio
     pose_convention: str | None = None,
     schema_name: str | None = EGO_SCHEMA_NAME,
     decoder_mapping_digest: str = EGO_DECODER_MAPPING_DIGEST,
+    max_delta_ns: int = EGO_CONTEXT_MAX_NEAREST_POSE_DELTA_NS,
 ) -> EgoContextIdentity | None:
     """Resolve configured Ego identity exactly for Ego-capable contexts."""
     values = (sensor_key, topic, frame)
@@ -318,6 +319,7 @@ def resolve_ego_identity(  # noqa: PLR0913 -- explicit source identity and optio
         clock=clock,
         schema_name=schema_name,
         decoder_mapping_digest=decoder_mapping_digest,
+        max_delta_ns=max_delta_ns,
         pose_convention=pose_convention,
     )
 
@@ -478,6 +480,7 @@ def normalized_caption_contract(  # noqa: PLR0913 -- each value is independent c
     result_key: str,
     *,
     clock_config: Mapping[str, Any] | None = None,
+    camera_max_delta_ns: int,
 ) -> dict[str, Any]:
     """Return every result-defining value for one selected caption result."""
     fields = logical_result_fields(definition.variant, result_key, model.key, ego=ego)
@@ -493,6 +496,10 @@ def normalized_caption_contract(  # noqa: PLR0913 -- each value is independent c
         "do_sample_frames": do_sample_frames,
         "longest_edge_override": None,
         "selection": "indexed_source_times_nearest_on_episode_grid",
+        "max_delta_ns": camera_max_delta_ns,
+        "max_delta_boundary": "inclusive",
+        "tie_break": "earlier",
+        "uncovered_request": "terminal_episode_error",
         "encoding": {"codec": "h264", "bit_rate": 8_000_000, "pixel_format": "yuv420p", "gop_size": 30},
         "audio": "ignored",
     }
@@ -633,11 +640,19 @@ def caption_contract_digest(  # noqa: PLR0913 -- mirrors the complete normalized
     result_key: str,
     *,
     clock_config: Mapping[str, Any] | None = None,
+    camera_max_delta_ns: int,
 ) -> str:
     """Hash the normalized result contract canonically."""
     return canonical_digest(
         normalized_caption_contract(
-            model, camera_key, definition, ego, prompt_template, result_key, clock_config=clock_config
+            model,
+            camera_key,
+            definition,
+            ego,
+            prompt_template,
+            result_key,
+            clock_config=clock_config,
+            camera_max_delta_ns=camera_max_delta_ns,
         )
     )
 

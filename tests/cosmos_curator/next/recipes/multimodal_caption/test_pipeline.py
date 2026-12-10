@@ -13,6 +13,7 @@ import pyarrow as pa
 import pytest
 
 from cosmos_curator.next.legacy.caption_fragment_recovery.bindings import CaptionPublicationBindings
+from cosmos_curator.next.recipes.multimodal_alignment import seconds_to_ns
 from cosmos_curator.next.recipes.multimodal_caption import pipeline
 from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
@@ -103,6 +104,7 @@ def test_resolved_prompt_is_bound_into_ego_adapter(variant: str, tmp_path: Path)
         camera_key="front_wide",
         prompt_template=resolved,
         mapping=pipeline._load_ego_mapping(),
+        config=config,
     )
     assert isinstance(context_stage, partial)
     assert context_stage.keywords["ego_stage"].keywords["policy"].clock == "test_clock"
@@ -210,13 +212,18 @@ def test_video_only_default_and_custom_prompts_bind_exactly(tmp_path: Path) -> N
             camera_key="front_wide",
             prompt_template=prompt,
             mapping=None,
+            config=raw_config,
         )
         assert isinstance(context_stage, partial)
         assert carried == ()
         assert input_bindings.staged_binding_columns
         model = resolve_model("qwen3_8_27b_fp8")
-        contract = normalized_caption_contract(model, "front_wide", definition, ego, prompt, result_key)
-        digest = caption_contract_digest(model, "front_wide", definition, ego, prompt, result_key)
+        contract = normalized_caption_contract(
+            model, "front_wide", definition, ego, prompt, result_key, camera_max_delta_ns=50_000_000
+        )
+        digest = caption_contract_digest(
+            model, "front_wide", definition, ego, prompt, result_key, camera_max_delta_ns=50_000_000
+        )
         fields = result_fields(definition.variant, result_key, model.key, ego=ego, digest=digest)
         assert all(field.metadata[CONTRACT_DIGEST_METADATA] == digest.encode() for field in fields)
         row = {"video_data_url": "data:video/mp4;base64,AAAA", "download_error_type": None}
@@ -261,6 +268,7 @@ def test_changed_prompt_cannot_reuse_null_registered_namespace(
     before = lance.dataset(uri).to_table().to_pylist()
     with pytest.raises(ValueError, match=r"incompatible.*different contract.*camera, prompt, model revision") as caught:
         pipeline.run_config(config("changed prompt"))  # type: ignore[arg-type]
+    assert "model revision, tolerances, or context settings" in str(caught.value)
     assert "set tag_camera_key: true" in str(caught.value)
     assert lance.dataset(uri).to_table().to_pylist() == before
 
@@ -385,8 +393,12 @@ def test_workspace_and_publication_identity_are_complete(tmp_path: Path) -> None
     config = _config(tmp_path, "ego_trajectory_summary")
     definition, ego, prompt = pipeline._resolve_selected_context(config)  # type: ignore[arg-type]
     model = resolve_model("qwen3_8_27b_fp8")
-    contract = normalized_caption_contract(model, "front_wide", definition, ego, prompt, "default")
-    digest = caption_contract_digest(model, "front_wide", definition, ego, prompt, "default")
+    contract = normalized_caption_contract(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=50_000_000
+    )
+    digest = caption_contract_digest(
+        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=50_000_000
+    )
     caption_field, metadata_field = result_field_names(definition.variant, "default", model.key)
     manifest = pipeline._workspace_manifest(
         uri="/episodes.lance",
@@ -441,3 +453,51 @@ def test_run_composes_transaction_identity_and_context_builder(
     assert isinstance(context_stage, partial)
     builder = context_stage.keywords["ego_stage"].keywords["build_context"]
     assert builder.__name__ == f"build_{variant}"
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "video_only",
+        "ego_trajectory_summary",
+        "ego_trajectory_absolute_poses",
+        "ego_trajectory_absolute_poses_with_relative_motion",
+    ],
+)
+def test_caption_execution_uses_the_identity_policy(variant: str) -> None:
+    """Every caption variant binds its normalized camera and trajectory settings to execution."""
+    value = {
+        "schema_version": 1,
+        "kind": "multimodal-caption",
+        "input": {"episodes_lance_uri": "/data/episodes.lance"},
+        "context": {"variant": variant, "camera_key": "front", "camera_max_delta_s": 0.031},
+        "inference": {"prompt": {"mode": "default"}},
+    }
+    if variant != "video_only":
+        value["context"]["ego"] = {"sensor_key": "ego", "topic": "/ego", "frame": "world", "max_delta_s": 0.009}
+        if variant.endswith("with_relative_motion"):
+            value["context"]["ego"]["pose_convention"] = "rfu_body_local_enu_v1"
+    cfg = ResolvedMultimodalCaptionConfig.resolve_data(value)
+    definition, ego, prompt = pipeline._resolve_selected_context(cfg)
+    _, stage, _ = pipeline._resolve_input_runtime(
+        definition,
+        ego,
+        camera_key="front",
+        prompt_template=prompt,
+        mapping=None if ego is None else cfg.context.ego.resolved_mapping(),
+        config=cfg,
+    )
+    assert stage.keywords["max_delta_ns"] == seconds_to_ns(cfg.context.camera_max_delta_s)
+    contract = normalized_caption_contract(
+        resolve_model(cfg.model.variant),
+        "front",
+        definition,
+        ego,
+        prompt,
+        cfg.effective_result_key,
+        camera_max_delta_ns=seconds_to_ns(cfg.context.camera_max_delta_s),
+    )
+    assert contract["video"]["max_delta_ns"] == 31_000_000
+    if ego is not None:
+        assert stage.keywords["ego_stage"].keywords["policy"].max_delta_ns == 9_000_000
+        assert contract["ego_context"]["qualification"]["max_delta_ns"] == 9_000_000

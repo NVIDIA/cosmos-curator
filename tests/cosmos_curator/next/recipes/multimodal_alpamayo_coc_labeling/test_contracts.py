@@ -359,6 +359,22 @@ def test_configured_trajectory_clock_matches_selected_mapping(config: ResolvedCo
         ResolvedConfig.resolve_data(value)
 
 
+def test_default_coc_identity_is_preserved(config: ResolvedConfig) -> None:
+    """Configurable tolerances preserve the default CoC contract byte for byte."""
+    assert config.context.camera_max_delta_s == 0.017
+    assert config.context.ego.max_delta_s == 0.02
+    assert canonical_digest(contracts.result_contract(resolve_runtime(config))) == (
+        "07c2805c91bc65c2f759100a21c5ab56556036fb0319154683b1940e10e8015c"
+    )
+    changed = config.model_dump()
+    changed["context"]["camera_max_delta_s"] = 0.03
+    changed["context"]["ego"]["max_delta_s"] = 0.01
+    runtime = resolve_runtime(ResolvedConfig.resolve_data(changed))
+    assert runtime["inputs"]["max_frame_delta_ns"] == 30_000_000
+    assert runtime["inputs"]["max_pose_delta_ns"] == 10_000_000
+    assert contracts.result_contract(runtime) != contracts.result_contract(resolve_runtime(config))
+
+
 @pytest.mark.parametrize("target", ["ptp", "utc"])
 def test_configured_sensor_views_require_one_destination(config: ResolvedConfig, target: str) -> None:
     """Input clocks may differ but selected camera and pose mappings must agree on output clock."""
@@ -380,3 +396,23 @@ def test_configured_sensor_views_require_one_destination(config: ResolvedConfig,
             ResolvedConfig.resolve_data(value)
     else:
         ResolvedConfig.resolve_data(value)
+
+
+@pytest.mark.parametrize("sensor", ["camera", "ego"])
+def test_context_fields_reject_negative_tolerances(config: ResolvedConfig, sensor: str) -> None:
+    """Both concrete CoC tolerance fields retain the shared validation."""
+    value = config.model_dump()
+    if sensor == "camera":
+        value["context"]["camera_max_delta_s"] = -1
+    else:
+        value["context"]["ego"]["max_delta_s"] = -1
+    with pytest.raises(ValidationError, match="max_delta_s"):
+        ResolvedConfig.resolve_data(value)
+
+
+def test_prior_rendered_config_remains_supported(config: ResolvedConfig) -> None:
+    """Saved CoC configurations keep their original clock fields and acquire defaults."""
+    value = config.model_dump(mode="json")
+    value["context"].pop("camera_max_delta_s")
+    value["context"]["ego"].pop("max_delta_s")
+    assert ResolvedConfig.resolve_data(value) == config
