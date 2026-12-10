@@ -169,6 +169,7 @@ def test_slurm_shell_command_uses_srun_and_live_source_mounts(  # noqa: PLR0915
     assert "COSMOS_CURATOR_RAY_SLURM_JOB" in env_keys
     assert "PYTHONPATH" in env_keys
     assert "PIXI_CACHE_DIR" in env_keys
+    assert "XDG_CACHE_HOME" in env_keys
     assert "RATTLER_CACHE_DIR" in env_keys
     assert "UV_CACHE_DIR" in env_keys
     assert "TORCH_HOME" in env_keys
@@ -184,6 +185,7 @@ def test_slurm_shell_command_uses_srun_and_live_source_mounts(  # noqa: PLR0915
     assert subprocess_env["COSMOS_CURATOR_RAY_SLURM_JOB"] == "True"
     assert subprocess_env["PYTHONPATH"] == "/opt/cosmos-curator"
     assert subprocess_env["PIXI_CACHE_DIR"] == "/cache/rattler/cache"
+    assert subprocess_env["XDG_CACHE_HOME"] == "/cache"
     assert subprocess_env["RATTLER_CACHE_DIR"] == "/cache/rattler/cache"
     assert subprocess_env["UV_CACHE_DIR"] == "/cache/rattler/cache/uv-cache"
     assert subprocess_env["TORCH_HOME"] == "/cache/torch"

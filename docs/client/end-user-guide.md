@@ -746,6 +746,21 @@ export CONTAINER_MOUNTS="${CONTAINER_MOUNTS:+${CONTAINER_MOUNTS},}${USER_FFMPEG_
 The same `/opt/ffmpeg` requirements and PyAV compatibility notes from
 [Mount FFmpeg for Redistributable Images](#mount-ffmpeg-for-redistributable-images) apply.
 
+#### FlashInfer compilation cache
+
+Slurm jobs reuse FlashInfer C++ and CUDA compiler outputs automatically. The Curator runtime image enables `ccache`;
+`slurm shell`, `slurm submit`, and managed Ray already point `XDG_CACHE_HOME` at the `/cache` mount, so the compiler cache lives under
+`/cache/ccache`. No extra mount or environment variable is needed. An older image without these defaults keeps its
+previous behavior.
+
+The first build populates the cache. Later builds with matching compiler inputs can reuse its entries even on another
+node with the same cache mount. Use a trusted host cache because its object files are linked into executable code.
+Run `ccache --show-stats` inside a Slurm shell to see hits and misses.
+
+FlashInfer still generates sources and links the final library inside each container. Leave `FLASHINFER_WORKSPACE_BASE`
+at its default: sharing the writable build directory can race even when the underlying filesystem supports `flock`.
+This caches compilation, not downloaded cubins or kernels built by other toolchains.
+
 #### Email Notifications (Optional)
 
 You can optionally receive email notifications about your SLURM jobs using the `--mail-user` and `--mail-type` parameters.

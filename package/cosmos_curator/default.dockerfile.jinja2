@@ -361,7 +361,7 @@ RUN apt-get update \
     && apt-get install --no-install-recommends --option=Dpkg::Options::=--force-confdef --only-upgrade -y \
     apt libapt-pkg7.0 \
     && apt-get install --no-install-recommends --option=Dpkg::Options::=--force-confdef -y \
-    ca-certificates \
+    ca-certificates ccache \
 {%- if nsight %}
     nsight-systems-2026.5.2 \
 {%- endif %}
@@ -447,6 +447,11 @@ ENV AM_I_DOCKER=True \
     XFORMERS_IGNORE_FLASH_VERSION_CHECK="1" \
     VLLM_WORKER_MULTIPROC_METHOD="spawn"
 {% endif %}
+
+# Share compiler outputs, not FlashInfer's writable JIT workspace: some generators run before its build lock.
+# ccache follows XDG_CACHE_HOME, which the Slurm launchers already point at /cache.
+ENV FLASHINFER_CXX_LAUNCHER="ccache compiler_check=content" \
+    FLASHINFER_NVCC_LAUNCHER="ccache compiler_check=content"
 
 ENV RAY_DEDUP_LOGS=0 \
     RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1 \

@@ -228,6 +228,16 @@ def test_generated_dockerfile_has_no_empty_continuation_lines(
         assert "/opt/ffmpeg" not in contents
 
 
+@pytest.mark.parametrize(("slim", "redistributable"), [(False, False), (True, False), (False, True)])
+def test_runtime_image_caches_flashinfer_compilation(tmp_path: Path, *, slim: bool, redistributable: bool) -> None:
+    """The final stage must ship the compiler launcher in every image that enables it."""
+    contents = _render_dockerfile(tmp_path, slim=slim, redistributable=redistributable)
+    main_stage = contents.split(" AS main\n", maxsplit=1)[1]
+    assert any("apt-get install" in block and "ccache" in block.split() for block in _run_blocks(main_stage))
+    for compiler in ("CXX", "NVCC"):
+        assert f'FLASHINFER_{compiler}_LAUNCHER="ccache compiler_check=content"' in main_stage
+
+
 def test_normal_full_dockerfile_uses_root_pixi_media_stack(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

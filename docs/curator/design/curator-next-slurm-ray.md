@@ -272,6 +272,9 @@ name if a mount is inaccessible. On a renewing worker lane (`worker.time < head.
 slot immediately and Slurm may reschedule subsequent array tasks onto the same bad node until that node is excluded in
 `slurm.exclude_nodes` on a new submission (live `scale` reuses the submitted `worker.sbatch`).
 
+The head and workers [reuse FlashInfer compiler outputs](../../client/end-user-guide.md#flashinfer-compilation-cache)
+through the existing `runtime.cache_path` mount without sharing writable build directories.
+
 The command group exposes config tooling plus five lifecycle operations:
 
 ```text
