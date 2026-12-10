@@ -41,8 +41,8 @@ class IndexedSpanTimeline(SpanTimeline):
         display_pts_stream: Exact presentation-ordered stream ticks for every
             demuxed, non-discarded video packet that carries a presentation
             timestamp and byte position. Keeping them allows span membership
-            checks without decoding. Only the representation omits the packet-scale
-            array; equality includes it in the measured timeline value. The timeline
+            checks without decoding. The repr leaves this packet-scale array out,
+            but equality still compares it. The timeline
             covers only packets present in the indexed file and assumes each listed
             packet decodes to one frame.
 
@@ -87,8 +87,8 @@ def probe_video(path: Path) -> ProbedVideo:
     stream's full-demux packet index, read without decoding.
 
     Raises:
-        InvalidMediaError: When the source has no video stream, no decodable frame, no indexable keyframe,
-            or invalid data.
+        InvalidMediaError: When the source has no video stream, no decodable frame, or invalid data, or
+            the sensor refuses its packet index (for example, no keyframe or duplicate timestamps).
         ProbeError: PyAV has no decoder context for the first video stream.
 
     """
@@ -142,7 +142,7 @@ def _index_timeline(path: Path) -> tuple[tuple[int, ...], int | None, str, tuple
         except (UnindexableVideoError, av.error.InvalidDataError) as exc:
             # Typed sensor refusals and PyAV invalid-data errors describe bad media;
             # plain ValueError (caller or code faults) propagates to stop the run.
-            msg = f"Source keyframes cannot be indexed: {exc}"
+            msg = f"Source cannot be indexed: {exc}"
             raise InvalidMediaError(msg) from exc
     video_codec = Codec(metadata.codec_name, "r").canonical_name
     # Keep the packet-index rate beside its codec identity. The codec is canonical

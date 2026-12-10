@@ -32,7 +32,8 @@ picture dimensions; a source that keeps its resolution is not resized.
                       -> kept as context, never re-aligned to the video
                     encode -> one MP4 per span; a failed run leaves none
 
-Spans are offsets on a ``SpanTimeline`` (see ``video_timeline``): its zero is
+Spans are offsets on a ``SpanTimeline`` (defined in ``spans``; ``video_timeline.probe_video``
+measures one from a source): its zero is
 the first decoded video frame and it carries the stream's tick grid and
 keyframes, so a span names the same frames for every reader of that timeline.
 The spans of one run encode side by side, and each seeks on its own to the

@@ -3,6 +3,7 @@
 
 """Download reuse, FFmpeg batching, and media durability before checkpointing."""
 
+from collections.abc import Callable
 from contextlib import closing
 from fractions import Fraction
 from pathlib import Path
@@ -20,7 +21,7 @@ from cosmos_curator.next.media import video_timeline
 from cosmos_curator.next.media.failures import InvalidMediaError, ProbeError, UnsupportedMediaError
 from cosmos_curator.next.media.fetch import FetchMediaBytes
 from cosmos_curator.next.media.ffmpeg import TranscodeError, VideoMetadata
-from cosmos_curator.next.media.spans import SpanTimeline
+from cosmos_curator.next.media.spans import Span, SpanTimeline
 from cosmos_curator.next.media.video_timeline import IndexedSpanTimeline, ProbedVideo
 from cosmos_curator.next.recipes.video_cut.contracts import make_span_id
 from cosmos_curator.next.recipes.video_transcode import processing
@@ -42,6 +43,37 @@ _TIMELINE = IndexedSpanTimeline(
     display_pts_stream=(0, 90_000, 180_000, 270_000),
 )
 _PROBED = ProbedVideo(timeline=_TIMELINE, video_codec="h264", video_bit_rate=1_000_000)
+_CLIP_METADATA = VideoMetadata(1_000_000_000, 64, 64, 10.0, 10, "h264")
+
+
+def _write_stub_clips(
+    _source: Path,
+    outputs: tuple[tuple[Span, Path], ...],
+    _settings: object,
+    *,
+    timeline: SpanTimeline,
+    config: object,  # noqa: ARG001
+) -> None:
+    assert timeline == _TIMELINE
+    for _, path in outputs:
+        path.write_bytes(b"clip")
+
+
+def _stub_transcode(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    source_probe: ProbedVideo | Callable[[Path], ProbedVideo] = _PROBED,
+    encode: Callable[..., None] = _write_stub_clips,
+    clip_probe: Callable[..., VideoMetadata] | None = None,
+) -> None:
+    monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
+    monkeypatch.setattr(processing, "probe_video", source_probe if callable(source_probe) else lambda _: source_probe)
+    monkeypatch.setattr(processing, "_encode", encode)
+    monkeypatch.setattr(
+        processing,
+        "probe_video_path",
+        clip_probe if clip_probe is not None else lambda *_args, **_kwargs: _CLIP_METADATA,
+    )
 
 
 def _read_spans(enrichment_input: inputs.EnrichmentInput) -> pa.Table:
@@ -109,12 +141,7 @@ def test_download_once_and_stream_bounded_clips(
             path.write_bytes(b"encoded-clip")
 
     monkeypatch.setattr(MediaObjectReader, "_download", download_once)
-    monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
-    monkeypatch.setattr(processing, "probe_video", lambda _path: _PROBED)
-    monkeypatch.setattr(processing, "_encode", encode)
-    monkeypatch.setattr(
-        processing, "probe_video_path", lambda *_args, **_kwargs: VideoMetadata(1_000_000_000, 64, 64, 10.0, 10, "h264")
-    )
+    _stub_transcode(monkeypatch, encode=encode)
     downloaded = fetch_source(processing.group_source_spans(spans).to_pylist()[0])
     assert calls == ["download"]
     source_path.unlink()
@@ -192,9 +219,7 @@ def test_span_after_last_frame_yields_no_frames_result(
     """Yield one complete no_frames row without encoding an out-of-range span."""
     source = _source_after_last_frame(fetch_source, enrichment_input)
     encode = Mock()
-    monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
-    monkeypatch.setattr(processing, "probe_video", lambda _path: _PROBED)
-    monkeypatch.setattr(processing, "_encode", encode)
+    _stub_transcode(monkeypatch, encode=encode)
     rows = list(processing.transcode_source(source, config=config))
     assert len(rows) == 1
     row = rows[0]
@@ -222,12 +247,7 @@ def test_refused_source_yields_one_terminal_result_per_span(
     encode = Mock()
     log = Mock()
 
-    def refuse_source(_path: Path) -> ProbedVideo:
-        raise refusal
-
-    monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
-    monkeypatch.setattr(processing, "probe_video", refuse_source)
-    monkeypatch.setattr(processing, "_encode", encode)
+    _stub_transcode(monkeypatch, source_probe=Mock(side_effect=refusal), encode=encode)
     monkeypatch.setattr(processing, "logger", log)
     rows = list(processing.transcode_source(source, config=config))
 
@@ -308,9 +328,7 @@ def test_slow_source_finishes_all_spans_without_encoding(
     timeline = attrs.evolve(_TIMELINE, display_pts_stream=(0,))
     probed = attrs.evolve(_PROBED, timeline=timeline)
     encode = Mock()
-    monkeypatch.setattr(processing, "probe_video", lambda _path: probed)
-    monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
-    monkeypatch.setattr(processing, "_encode", encode)
+    _stub_transcode(monkeypatch, source_probe=probed, encode=encode)
 
     rows = list(processing.transcode_source(source, config=config))
     for span, row in zip(spans, rows, strict=True):
@@ -354,14 +372,9 @@ def test_source_probe_error_propagates(
     spans = _read_spans(enrichment_input)
     source = fetch_source(processing.group_source_spans(spans).to_pylist()[0])
     encode = Mock()
+    failure = ProbeError("temporary source probe failure")
 
-    def fail_probe(_path: Path) -> ProbedVideo:
-        message = "temporary source probe failure"
-        raise ProbeError(message)
-
-    monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
-    monkeypatch.setattr(processing, "probe_video", fail_probe)
-    monkeypatch.setattr(processing, "_encode", encode)
+    _stub_transcode(monkeypatch, source_probe=Mock(side_effect=failure), encode=encode)
     with pytest.raises(ProbeError, match="temporary source probe failure"):
         list(processing.transcode_source(source, config=config))
     encode.assert_not_called()
@@ -460,12 +473,7 @@ def test_failed_ffmpeg_batch_falls_back_to_individual_spans(
             raise TranscodeError(message)
         outputs[0][1].write_bytes(b"clip")
 
-    monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
-    monkeypatch.setattr(processing, "probe_video", lambda _path: _PROBED)
-    monkeypatch.setattr(processing, "_encode", encode)
-    monkeypatch.setattr(
-        processing, "probe_video_path", lambda *_args, **_kwargs: VideoMetadata(1_000_000_000, 64, 64, 10.0, 10, "h264")
-    )
+    _stub_transcode(monkeypatch, encode=encode)
     downloaded = fetch_source(processing.group_source_spans(spans).to_pylist()[0])
     output = pa.Table.from_pylist(list(processing.transcode_source(downloaded, config=config)))
     assert sizes == [2, 1, 1, 2, 1, 1]
@@ -497,9 +505,7 @@ def test_failed_individual_fallback_aborts_the_attempt(
         message = "individual fallback failed" if len(outputs) == 1 else "batch failed"
         raise TranscodeError(message)
 
-    monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
-    monkeypatch.setattr(processing, "probe_video", lambda _path: _PROBED)
-    monkeypatch.setattr(processing, "_encode", fail_encode)
+    _stub_transcode(monkeypatch, encode=fail_encode)
     source = fetch_source(processing.group_source_spans(spans).to_pylist()[0])
     with pytest.raises(TranscodeError, match="individual fallback failed"):
         next(processing.transcode_source(source, config=config))
@@ -521,25 +527,8 @@ def test_source_metadata_reaches_settings_resolution(
         resolved.update(kwargs)
         return resolve(**kwargs)
 
-    def encode(
-        _source: Path,
-        outputs: tuple,
-        _settings: object,
-        *,
-        timeline: SpanTimeline,
-        config: object,  # noqa: ARG001
-    ) -> None:
-        assert timeline == _TIMELINE
-        for _, path in outputs:
-            path.write_bytes(b"clip")
-
     monkeypatch.setattr(type(config.transcode), "resolve_for_source", record_resolution)
-    monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
-    monkeypatch.setattr(processing, "probe_video", lambda _path: attrs.evolve(_PROBED, video_codec="av1"))
-    monkeypatch.setattr(processing, "_encode", encode)
-    monkeypatch.setattr(
-        processing, "probe_video_path", lambda *_args, **_kwargs: VideoMetadata(1_000_000_000, 64, 64, 10.0, 10, "h264")
-    )
+    _stub_transcode(monkeypatch, source_probe=attrs.evolve(_PROBED, video_codec="av1"))
     source = fetch_source(processing.group_source_spans(spans).to_pylist()[0])
     next(processing.transcode_source(source, config=config))
     assert resolved == {
@@ -557,27 +546,7 @@ def test_streamless_clip_probe_names_the_indexed_span(
 ) -> None:
     """Name the indexed span and bounds when its encoded clip has no video stream."""
     spans = _read_spans(enrichment_input)
-
-    def encode(
-        _source: Path,
-        outputs: tuple,
-        _settings: object,
-        *,
-        timeline: SpanTimeline,
-        config: object,  # noqa: ARG001
-    ) -> None:
-        assert timeline == _TIMELINE
-        for _, path in outputs:
-            path.write_bytes(b"clip")
-
-    def unsupported(*_args: object, **_kwargs: object) -> VideoMetadata:
-        message = "No video stream found"
-        raise UnsupportedMediaError(message)
-
-    monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
-    monkeypatch.setattr(processing, "probe_video", lambda _path: _PROBED)
-    monkeypatch.setattr(processing, "_encode", encode)
-    monkeypatch.setattr(processing, "probe_video_path", unsupported)
+    _stub_transcode(monkeypatch, clip_probe=Mock(side_effect=UnsupportedMediaError("No video stream found")))
     source = fetch_source(processing.group_source_spans(spans).to_pylist()[0])
     first_span = spans.to_pylist()[0]
     with pytest.raises(
@@ -633,10 +602,7 @@ def test_clip_probe_retries_reuse_encoded_media(
 
     monkeypatch.setattr(retry_utils.time, "sleep", lambda _: None)
     monkeypatch.setattr(retry_utils, "logger", Mock())
-    monkeypatch.setattr(processing, "assert_video_encoder_available", lambda _: None)
-    monkeypatch.setattr(processing, "probe_video", lambda _path: _PROBED)
-    monkeypatch.setattr(processing, "_encode", encode)
-    monkeypatch.setattr(processing, "probe_video_path", probe)
+    _stub_transcode(monkeypatch, encode=encode, clip_probe=probe)
     source = fetch_source(processing.group_source_spans(spans).to_pylist()[0])
     with closing(processing.transcode_source(source, config=config)) as clips:
         if probe_recovers:

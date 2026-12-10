@@ -79,7 +79,7 @@ def test_first_frame_without_decoder_context_fails_the_attempt(monkeypatch: pyte
     container.streams.video = [Mock(codec_context=None)]
     monkeypatch.setattr(av, "open", Mock(return_value=nullcontext(container)))
     with pytest.raises(ProbeError, match="no decoder context"):
-        video_timeline._first_frame_time(Path("source.mp4"))
+        video_timeline.probe_video(Path("source.mp4"))
 
 
 def test_probe_returns_canonical_codec_for_decoder_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -116,7 +116,7 @@ def test_index_timeline_maps_typed_media_refusals_to_invalid_media(
         raise refusal
 
     monkeypatch.setattr(video_timeline, "make_index_and_metadata", fail_index)
-    with pytest.raises(InvalidMediaError, match="Source keyframes cannot be indexed"):
+    with pytest.raises(InvalidMediaError, match="Source cannot be indexed"):
         video_timeline._index_timeline(source)
 
 

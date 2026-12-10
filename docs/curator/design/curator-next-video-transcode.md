@@ -80,8 +80,8 @@ whole-source payloads and serialization copies must still fit alongside other wo
 high-memory warnings are suppressed for these large payloads; logical memory reservations and backpressure remain enabled.
 The worker releases its Python copy of the source bytes after writing the temporary source file.
 The `flat_map` transcode generator retains its source file and at most one FFmpeg batch of clip files, yielding one
-clip dictionary at a time. Separate upload tasks remove bytes and restore the canonical Arrow metadata types before
-metadata reaches the checkpoint sink.
+result dictionary at a time, a clip or a terminal error. Separate upload tasks remove bytes and restore the canonical
+Arrow metadata types before metadata reaches the checkpoint sink.
 
 The recipe reuses the shared CPU FFmpeg implementation: independently seekable multi-output encoding, optional audio
 copy/AAC, and an individual-span fallback after a multi-output failure. Decoder, filter, and encoder threads are
@@ -99,8 +99,9 @@ streaming repartition into bounded groups before checkpoint writes.
 - `clip_id` hashes the span ID and versioned encoding contract.
 - Media destinations are `<input.media_root>/clips/<clip_id>.mp4`. Retries replace the same destination.
 
-The encoding contract includes encoder, fixed fallback bitrate, source-relative per-codec factors, audio mode, the
-per-source integer-frame-rate retime switch, and a behavior version. CPU and memory reservations, encoder threads,
+The encoding contract includes encoder, `video_bitrate` (the fixed target, or the fallback under source-relative
+factors), source-relative per-codec factors, audio mode, the integer-frame-rate retime switch (each source resolves
+its own rate), and a behavior version. CPU and memory reservations, encoder threads,
 FFmpeg batch size, checkpoint size, retries, and worker placement do not affect identity.
 
 ## Span timeline, seek, and trim
@@ -172,8 +173,10 @@ frames onto the source frame-rate grid, moving them by up to half a frame interv
 frames closer together than one grid step.
 
 Each successfully indexed source with resolved rendition settings logs one INFO line with no URI:
-`video_transcode source <source_id> has timeline_start_ns=<ns> index_method=full_demux
+`video_transcode source <source_id> has timeline_start_ns=<ns> video_codec=<codec> video_bit_rate=<bits/s> frame_rate=<fps>
 display_packet_count=<count> timeline_probe_ms=<ms> video_target_bitrate=<rate> video_target_basis=<basis>`.
+`video_codec` is the canonical source codec name, `video_bit_rate` is the source's measured integer bit rate in bits per
+second (`None` if absent or zero), and `frame_rate` is the resolved integer output rate in fps (`None` in native mode).
 The packet count is the number of indexed display packets; probe time covers the first decoded frame and full index.
 `video_target_basis` is `fixed` when `source_relative_bitrate` is unset, `scaled_source_rate` when scaled from the
 source's packet rate, or `fixed_fallback` when an opted-in source uses `video_bitrate` because its codec is unlisted or
@@ -219,7 +222,7 @@ The defaults were tuned for libopenh264; the factors set bitrate targets, not qu
 Only MP4 sources are in scope today; other containers are unsupported.
 
 These argv choices work around behaviours of the FFmpeg version `pixi.toml` pins. The paragraphs above explain each
-one, and a short comment marks it at its decision point in [`ffmpeg.py`](../../../cosmos_curator/next/media/ffmpeg.py).
+one, and a comment marks it at its decision point in [`ffmpeg.py`](../../../cosmos_curator/next/media/ffmpeg.py).
 
 ### Clip conversion vs source filtering
 
@@ -275,8 +278,8 @@ about 1,000 result shards and ten Lance fragments.
 Incomplete write groups and other in-flight work may replay; 1,000 is not a bound on total work in flight.
 
 The checkpoint ID is `span_id`. Staged results contain span IDs, original fragment IDs and row offsets, plus clip
-metadata. It never contains media bytes. Upload must succeed before a result reaches the sink; an upload whose result
-was not checkpointed may repeat at the same deterministic clip destination.
+metadata or a terminal transcode error. It never contains media bytes. Upload must succeed before a clip result reaches
+the sink; an upload whose result was not checkpointed may repeat at the same deterministic clip destination.
 
 The workspace is `<output.staging_root_uri>/<contract-namespace>/`. Transcode contributes its
 encoding contract and media destination to the

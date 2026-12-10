@@ -124,9 +124,7 @@ def test_no_frames_result_builder_produces_a_canonical_no_frames_row(
     )
     assert tuple(row) == tuple(result_schema.names)
     assert all(row[name] == input_values[name] for name in ("fragment_id", "row_offset", "span_id"))
-    assert all(row[name] is None for name in result_schema.names if name.startswith("clip_"))
     assert row["transcode_error_type"] == TranscodeErrorType.NO_FRAMES
-    assert row["transcode_error_message"]
     validate_terminal_batch(
         pa.Table.from_pylist([row], schema=result_schema).to_batches()[0],
         contract_id=config.transcode.contract_id,
@@ -164,7 +162,7 @@ def test_validator_rejects_mixed_or_incomplete_result_forms(
     base: str,
     changes: dict[str, object],
 ) -> None:
-    """Reject every result outside the complete-success and complete-no-frames forms."""
+    """Reject every result outside the complete-success and complete supported-terminal-error forms."""
     source = terminal_result if base == "terminal" else results.slice(0, 1)
     row = source.to_pylist()[0] | changes
     batch = pa.Table.from_pylist([row], schema=results.schema).to_batches()[0]

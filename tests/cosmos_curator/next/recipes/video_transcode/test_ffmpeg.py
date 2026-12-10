@@ -171,8 +171,12 @@ def test_real_ffmpeg_skips_a_span_without_frame_starts(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("input_rate", "expected_error"),
-    [(15.0, "unsupported_frame_rate"), (90_000.0, "unsupported_frame_rate"), (29.97, None)],
+    ("input_rate", "expected_error", "expected_duration_ns"),
+    [
+        (15.0, "unsupported_frame_rate", None),
+        (90_000.0, "unsupported_frame_rate", None),
+        (29.97, None, 1_000_000_000),
+    ],
 )
 def test_integer_transcode_rejects_gross_source_frame_rate_mismatch(
     config: ResolvedVideoTranscodeConfig,
@@ -180,6 +184,7 @@ def test_integer_transcode_rejects_gross_source_frame_rate_mismatch(
     fetch_source: FetchMediaBytes,
     input_rate: float,
     expected_error: str | None,
+    expected_duration_ns: int | None,
 ) -> None:
     """Reject only a rate that would put a 30 fps source on a different integer grid."""
     ffmpeg = shutil.which("ffmpeg")
@@ -204,11 +209,7 @@ def test_integer_transcode_rejects_gross_source_frame_rate_mismatch(
 
     (row,) = processing.transcode_source(fetch_source(source), config=config)
 
-    assert row["transcode_error_type"] == expected_error, f"Clip duration: {row['clip_duration_ns']} ns"
-    if expected_error is None:
-        assert row["clip_duration_ns"] == 1_000_000_000
-    else:
-        assert row["clip_bytes"] is None
+    assert (row["transcode_error_type"], row["clip_duration_ns"]) == (expected_error, expected_duration_ns)
 
 
 @pytest.mark.integration

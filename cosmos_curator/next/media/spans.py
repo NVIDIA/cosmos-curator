@@ -60,7 +60,7 @@ class SpanTimeline:
     """Place span offsets on the tick grid of a source's first video stream.
 
     Spans are offsets from ``start_ns``, the first decoded frame's presentation time. Every frame
-    PTS is a whole number of positive ``time_base`` ticks, and a frame sits at
+    PTS is a whole, possibly negative, number of ``time_base`` ticks, ``time_base`` is positive, and a frame sits at
     ``round_pts_to_ns(pts, time_base)`` nanoseconds, so a span holds the frames whose times fall in
     ``[start_ns + span.start_ns, start_ns + span.end_ns)``. ``keyframe_ticks`` holds the stream's
     keyframe PTS in ``time_base`` ticks, ascending in presentation order and never empty.
@@ -75,7 +75,7 @@ class SpanTimeline:
         instant_ns = self.start_ns + offset_ns
         tick_ns = self.time_base * 1_000_000_000
         tick = math.ceil(instant_ns / tick_ns)
-        # A frame time rounded up to the instant (a scene start) is a tick below the ceiling.
+        # A frame time rounded up to the instant (such as a span bound placed on a frame) is a tick below the ceiling.
         while round_pts_to_ns(tick - 1, self.time_base) >= instant_ns:
             tick -= 1
         return tick

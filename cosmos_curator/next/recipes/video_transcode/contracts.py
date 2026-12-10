@@ -5,7 +5,7 @@
 
 import enum
 import math
-from typing import Any
+from typing import Any, Final
 
 import lance
 import pyarrow as pa
@@ -32,7 +32,7 @@ class TranscodeErrorType(enum.StrEnum):
 # video-cut's producer validation. A terminal result has exactly one of two
 # forms: a contract ID and complete clip values with null error fields, or a
 # contract ID, a supported TranscodeErrorType, and a nonempty message with null clip values.
-_CLIP_VALUE_FIELDS = (
+_CLIP_VALUE_FIELDS: Final = (
     pa.field("clip_id", pa.string(), nullable=False),
     pa.field("clip_uri", pa.large_string(), nullable=False),
     pa.field("clip_size_bytes", pa.int64(), nullable=False),
@@ -43,7 +43,7 @@ _CLIP_VALUE_FIELDS = (
     pa.field("clip_frame_count", pa.int64()),
     pa.field("clip_video_codec", pa.string(), nullable=False),
 )
-_CLIP_VALUE_NAMES = tuple(field.name for field in _CLIP_VALUE_FIELDS)
+_CLIP_VALUE_NAMES: Final = tuple(field.name for field in _CLIP_VALUE_FIELDS)
 CLIP_FIELDS = owned_fields(
     pa.schema(
         [
@@ -81,7 +81,7 @@ def make_transcode_error_result(
 
 
 # Span columns processing reads besides span_id and row addresses.
-READ_COLUMNS = (
+READ_COLUMNS: Final = (
     "source_id",
     "source_uri",
     "source_size_bytes",

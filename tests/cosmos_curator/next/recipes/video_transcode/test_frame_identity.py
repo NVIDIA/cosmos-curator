@@ -568,21 +568,16 @@ def test_timeline_indexes_sidx_fragments_beyond_hybrid_moov(tmp_path: Path) -> N
     assert probe_video(source).timeline.display_pts_stream == decoded_pts
 
 
-@pytest.mark.parametrize("rate_mode", ["native", "cfr"])
-@pytest.mark.parametrize("planner", list(_PLANNERS))
-@pytest.mark.parametrize("fixture_name", _FIXTURE_NAMES)
-def test_every_span_keeps_planned_frames(
-    fixture_name: str,
+def _transcode_and_check_planned_frames(
+    fixture: SourceFixture,
     planner: str,
-    rate_mode: str,
-    fixture_matrix: dict[str, SourceFixture],
     tmp_path: Path,
-) -> None:
-    """Each planned span transcodes to the same frame indices video-cut named."""
-    fixture = fixture_matrix[fixture_name]
+    *,
+    integer_frame_rate: bool,
+) -> tuple[SourceTranscodeSettings, tuple[Path, ...]]:
     spans = _PLANNERS[planner](fixture)
     assert spans
-    config = TranscodeConfig(integer_frame_rate=rate_mode == "cfr")
+    config = TranscodeConfig(integer_frame_rate=integer_frame_rate)
     settings = config.resolve_for_source(
         source_frame_rate=fixture.source_frame_rate,
         source_video_codec=fixture.probed.video_codec,
@@ -591,9 +586,30 @@ def test_every_span_keeps_planned_frames(
     clips = _transcode_all(fixture, spans, settings, tmp_path)
     expected = [_expected_frame_indices(fixture.timestamps_ns, span) for span in spans]
     assert list(clips.values()) == expected
-    if settings.frame_rate is not None:
-        for clip in clips:
-            assert ffmpeg.probe_video_path(clip).frame_rate == float(settings.frame_rate)
+    return settings, tuple(clips)
+
+
+@pytest.mark.parametrize("planner", list(_PLANNERS))
+@pytest.mark.parametrize("fixture_name", _FIXTURE_NAMES)
+def test_every_span_keeps_planned_frames_native_rate(
+    fixture_name: str, planner: str, fixture_matrix: dict[str, SourceFixture], tmp_path: Path
+) -> None:
+    """Each planned span transcodes to the same frame indices video-cut named."""
+    _transcode_and_check_planned_frames(fixture_matrix[fixture_name], planner, tmp_path, integer_frame_rate=False)
+
+
+@pytest.mark.parametrize("planner", list(_PLANNERS))
+@pytest.mark.parametrize("fixture_name", _FIXTURE_NAMES)
+def test_every_span_keeps_planned_frames_integer_rate(
+    fixture_name: str, planner: str, fixture_matrix: dict[str, SourceFixture], tmp_path: Path
+) -> None:
+    """Keep the planned frames and write every clip at the resolved integer rate."""
+    settings, clips = _transcode_and_check_planned_frames(
+        fixture_matrix[fixture_name], planner, tmp_path, integer_frame_rate=True
+    )
+    assert settings.frame_rate is not None
+    for clip in clips:
+        assert ffmpeg.probe_video_path(clip).frame_rate == float(settings.frame_rate)
 
 
 @pytest.mark.parametrize("fixture_name", list(_LONG_RATES))

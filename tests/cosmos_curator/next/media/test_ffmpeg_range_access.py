@@ -82,7 +82,7 @@ def test_http_transcode_uses_input_seek_before_signed_url(monkeypatch: pytest.Mo
     offset_index = seen.index("-itsoffset")
     duration_index = seen.index("-t")
     input_index = seen.index("-i")
-    assert seen.index("-seek_timestamp") < seek_index < offset_index < duration_index < input_index
+    assert max(seen.index("-seek_timestamp"), seek_index, offset_index, duration_index) < input_index
     # The span starts at 10.5 s; the input seeks to the keyframe before it and shifts the start to 0.
     assert seen[seek_index + 1] == "10"
     assert seen[offset_index + 1] == "-0.5"
@@ -122,14 +122,18 @@ def test_batched_transcode_maps_each_seekable_input_to_its_output(
     )
 
     input_positions = [index for index, value in enumerate(seen) if value == "-i"]
-    seek_positions = [index for index, value in enumerate(seen) if value == "-ss"]
-    duration_positions = [index for index, value in enumerate(seen) if value == "-t"]
-    assert len(input_positions) == len(seek_positions) == len(duration_positions) == 2
-    assert all(
-        seek < duration < input_
-        for seek, duration, input_ in zip(seek_positions, duration_positions, input_positions, strict=True)
-    )
-    assert seen.count("-seek_timestamp") == 2
+    assert len(input_positions) == 2
+    # An input option applies to the next -i, so each input's options run from the previous -i (or the
+    # command start) to its own; the last group holds the output options, which set encoder -threads.
+    option_groups = [
+        seen[start:end] for start, end in zip([0, *input_positions], [*input_positions, len(seen)], strict=True)
+    ]
+    per_input_options = ("-threads", "-seek_timestamp", "-ss", "-t")
+    assert [[group.count(option) for option in per_input_options] for group in option_groups] == [
+        [1, 1, 1, 1],
+        [1, 1, 1, 1],
+        [2, 0, 0, 0],
+    ]
     assert [seen[index + 1] for index in input_positions] == [source, source]
     filter_threads_position = seen.index("-filter_threads")
     assert filter_threads_position < input_positions[0]

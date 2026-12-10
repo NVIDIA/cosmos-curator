@@ -27,7 +27,7 @@ from cosmos_curator.next.media.ffmpeg import (
     transcode_spans_to_paths,
 )
 from cosmos_curator.next.media.spans import Span, SpanTimeline
-from cosmos_curator.next.media.video_timeline import TIMELINE_INDEX_METHOD, IndexedSpanTimeline, probe_video
+from cosmos_curator.next.media.video_timeline import IndexedSpanTimeline, probe_video
 from cosmos_curator.next.recipes.video_cut.contracts import make_source_id, make_span_id
 from cosmos_curator.next.recipes.video_transcode.config import (
     ExecutionConfig,
@@ -121,7 +121,7 @@ def transcode_source(source: dict[str, Any], *, config: ResolvedVideoTranscodeCo
         # Video-cut does not publish a source bitrate. The packet index already built for
         # keyframe times measures the staged bytes FFmpeg will read, so target bitrate
         # resolution uses its rate and canonical codec.
-        source_frame_rate = source.get("source_frame_rate")
+        source_frame_rate = source["source_frame_rate"]
         try:
             settings = config.transcode.resolve_for_source(
                 source_frame_rate=source_frame_rate,
@@ -135,11 +135,13 @@ def transcode_source(source: dict[str, Any], *, config: ResolvedVideoTranscodeCo
             )
             return
         logger.info(
-            "video_transcode source {} has timeline_start_ns={} index_method={} display_packet_count={} "
-            "timeline_probe_ms={:.1f} video_target_bitrate={} video_target_basis={}",
+            "video_transcode source {} has timeline_start_ns={} video_codec={} video_bit_rate={} frame_rate={} "
+            "display_packet_count={} timeline_probe_ms={:.1f} video_target_bitrate={} video_target_basis={}",
             source["source_id"],
             timeline.start_ns,
-            TIMELINE_INDEX_METHOD.value,
+            probed.video_codec,
+            probed.video_bit_rate,
+            settings.frame_rate,
             len(timeline.display_pts_stream),
             timeline_probe_ms,
             settings.video_bitrate,
@@ -325,10 +327,10 @@ def _encode(
 def upload_clips(batch: pa.Table, *, config: ResolvedVideoTranscodeConfig, result_schema: pa.Schema) -> pa.Table:
     """Upload clips and pass terminal transcode-error rows through as ``result_schema``."""
     for index in range(batch.num_rows):
-        payload = batch["clip_bytes"][index].as_py()
         if batch["transcode_error_type"][index].as_py() is not None:
             # Terminal error rows have no clip media, so they skip storage upload.
             continue
+        payload = batch["clip_bytes"][index].as_py()
         if not payload or len(payload) != batch["clip_size_bytes"][index].as_py():
             msg = f"Clip payload does not match its metadata for {batch['span_id'][index].as_py()}"
             raise ValueError(msg)
