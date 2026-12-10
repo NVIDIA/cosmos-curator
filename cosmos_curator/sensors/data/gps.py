@@ -15,7 +15,7 @@
 """GPS/GNSS data structures for the Sensor Library."""
 
 import enum
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import attrs
 import numpy as np
@@ -59,6 +59,9 @@ _SCALAR_VALIDITY_PAIRS = (
     ("vdop", "vdop_valid"),
     ("pdop", "pdop_valid"),
 )
+
+
+type GpsAltitudeReference = Literal["wgs84_ellipsoidal", "mean_sea_level"]
 
 
 class GpsFixType(enum.IntEnum):
@@ -195,6 +198,12 @@ def _batch_lengths(
 class GpsData:
     """GPS/GNSS samples in WGS-84 coordinates.
 
+    Altitude is measured in meters using one altitude_reference per batch.
+    The default is the WGS-84 ellipsoid. Keep different references in separate
+    batches unless their heights have been converted to a common reference.
+    The third column of position_valid records the altitude validity declared
+    by the producer or mapping. Check finiteness before using a height.
+
     Validates dtypes, shapes, shared row counts, value/validity pairing,
     and interpolation bracket consistency. Measurement quality and timestamp
     ordering are checked by consumers.
@@ -203,6 +212,11 @@ class GpsData:
     __hash__ = None  # type: ignore[assignment]
 
     clock: str = attrs.field(kw_only=True, validator=nonempty_str)
+    altitude_reference: GpsAltitudeReference = attrs.field(
+        kw_only=True,
+        default="wgs84_ellipsoidal",
+        validator=attrs.validators.in_(("wgs84_ellipsoidal", "mean_sea_level")),
+    )
 
     align_timestamps_ns: npt.NDArray[np.int64] = attrs.field(
         converter=as_readonly_view,

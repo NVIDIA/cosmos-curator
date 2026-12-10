@@ -22,6 +22,8 @@ from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
 from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.data.imu import ImuData
 from cosmos_curator.sensors.decoders.protobuf import ProtobufDecoder
+from cosmos_curator.sensors.exceptions import AlignmentError, AlignmentFailureReason
+from cosmos_curator.sensors.group import SensorGroup
 from cosmos_curator.sensors.sampling.ego_trajectory import EgoTrajectorySampler
 from cosmos_curator.sensors.sampling.gps import GpsSampler
 from cosmos_curator.sensors.sampling.policy import GpsInterpolationPolicy, NearestTimestampPolicy, NoSamplingPolicy
@@ -437,3 +439,24 @@ def test_iter_batches_keeps_backward_timestamp_jumps() -> None:
         np.testing.assert_array_equal(
             np.concatenate([batch.sensor_timestamps_ns for batch in batches]), _EPOCH + np.array([30, 10, 20])
         )
+
+
+def test_group_attributes_gps_interpolation_failure_for_msl_mapping() -> None:
+    """A configured GPS sensor ID identifies a batch incompatible with interpolation."""
+    mapping = "altitude_reference: mean_sea_level\n" + (_SENSORS / "examples/gps_protobuf_mapping.yaml").read_text()
+    decoder = ProtobufDecoder(mapping, data_type=GpsData, time_axes=_TIME_AXES)
+    source, channels = _recording(indexed=False)
+    with source, McapContainer(source) as container:
+        sensor = Sensor(
+            packets=container.packets(channel_id=channels["gps"]),
+            decoder=decoder,
+            time_axis=_AXIS,
+            sampler=GpsSampler(),
+        )
+        group = SensorGroup({"roof_gps": sensor})
+        spec = one_window_spec(_EPOCH + 25, _EPOCH + 26)
+        with pytest.raises(AlignmentError) as caught:
+            next(group.sample(spec, policies={"roof_gps": GpsInterpolationPolicy()}))
+    assert caught.value.reason is AlignmentFailureReason.GPS_INCOMPATIBLE_ALTITUDE_REFERENCE
+    assert caught.value.sensor_id == "roof_gps"
+    np.testing.assert_array_equal(caught.value.align_timestamps_ns, [_EPOCH + 25])

@@ -558,3 +558,21 @@ def test_nearest_preserves_optional_velocity_pair(*, include_velocity: bool, emp
     else:
         assert result.velocity_enu_m_s is None
         assert result.velocity_valid is None
+
+
+def test_nearest_preserves_msl_reference_and_values() -> None:
+    """Selecting fixes preserves the source altitude reference."""
+    source = _source_gps_data()
+    assert source.altitude_reference == "wgs84_ellipsoidal"
+    source = attrs.evolve(source, altitude_reference="mean_sea_level")
+    result = align_gps_nearest(source, np.array([101], dtype=np.int64), policy=NearestTimestampPolicy())
+    assert result.altitude_reference == "mean_sea_level"
+    np.testing.assert_array_equal(result.altitude_m, source.altitude_m[:1])
+
+
+def test_3d_interpolation_requires_ellipsoidal_height() -> None:
+    """MSL height cannot be passed to the WGS-84 ECEF transform."""
+    source = attrs.evolve(_source_gps_data(), altitude_reference="mean_sea_level")
+    with pytest.raises(AlignmentError, match="3D interpolation requires WGS-84 ellipsoidal altitude") as caught:
+        align_gps_interpolated(source, np.array([150], dtype=np.int64), policy=GpsInterpolationPolicy())
+    assert caught.value.reason is AlignmentFailureReason.GPS_INCOMPATIBLE_ALTITUDE_REFERENCE

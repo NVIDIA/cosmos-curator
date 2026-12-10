@@ -9,7 +9,7 @@ from typing import Any, SupportsInt
 import numpy as np
 import numpy.typing as npt
 
-from cosmos_curator.sensors.data.gps import GpsData
+from cosmos_curator.sensors.data.gps import GpsAltitudeReference, GpsData
 
 _VECTOR_COLUMNS = 3
 
@@ -87,6 +87,8 @@ def _gps_data_from_samples(
     samples: list[DecodedGpsSample],
     mapped_optional_scalar_names: Collection[str],
     clock: str,
+    *,
+    altitude_reference: GpsAltitudeReference,
 ) -> GpsData:
     """Build a ``GpsData`` batch from decoded GPS samples, keeping their values and order as decoded."""
     align_timestamps_ns = np.array([sample.align_timestamp_ns for sample in samples], dtype=np.int64)
@@ -136,6 +138,7 @@ def _gps_data_from_samples(
 
     return GpsData(
         clock=clock,
+        altitude_reference=altitude_reference,
         align_timestamps_ns=align_timestamps_ns,
         sensor_timestamps_ns=sensor_timestamps_ns,
         latitude_deg=np.array([sample.latitude_deg for sample in samples], dtype=np.float64),
@@ -161,6 +164,7 @@ def _empty_gps_data(
     *,
     mapped_optional_scalar_names: Collection[str],
     clock: str,
+    altitude_reference: GpsAltitudeReference,
 ) -> GpsData:
     """Build an empty GPS observation batch."""
     empty_ts = np.empty(0, dtype=np.int64)
@@ -169,6 +173,7 @@ def _empty_gps_data(
     empty_uint32 = np.empty(0, dtype=np.uint32)
     return GpsData(
         clock=clock,
+        altitude_reference=altitude_reference,
         align_timestamps_ns=empty_ts,
         sensor_timestamps_ns=empty_ts,
         latitude_deg=np.empty(0, dtype=np.float64),

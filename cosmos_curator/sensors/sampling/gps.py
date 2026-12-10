@@ -217,6 +217,7 @@ def align_gps_nearest(
         pdop_valid=_select(source.pdop_valid, indices),
         sequence_counter=_select(source.sequence_counter, indices),
         clock=source.clock,
+        altitude_reference=source.altitude_reference,
     )
 
 
@@ -232,6 +233,7 @@ def _empty_interpolated_gps_data(source: GpsData) -> GpsData:
         position_valid=np.empty((0, 3), dtype=np.bool_),
         source_bracket_timestamps_ns=np.empty((0, 2), dtype=np.int64),
         clock=source.clock,
+        altitude_reference=source.altitude_reference,
     )
 
 
@@ -245,7 +247,8 @@ def align_gps_interpolated(
 
     Every requested timestamp needs either an exact valid source fix or valid
     lower and upper source brackets. The splitter aligns against a whole session
-    rather than a clip, so a request at a clip boundary has both. The function
+    rather than a clip, so a request at a clip boundary has both. Interpolation
+    requires WGS-84 ellipsoidal altitude. The function
     never extrapolates: a missing required support fix raises
     :attr:`~cosmos_curator.sensors.exceptions.AlignmentFailureReason.GPS_MISSING_BRACKET`.
     Derived rows intentionally contain no source-only optional metadata; their
@@ -259,6 +262,13 @@ def align_gps_interpolated(
     require_strictly_increasing("requested_timestamps_ns", requested_timestamps_ns)
     if not len(requested_timestamps_ns):
         return _empty_interpolated_gps_data(source)
+    if source.altitude_reference != "wgs84_ellipsoidal":
+        msg = "GPS 3D interpolation requires WGS-84 ellipsoidal altitude. Convert MSL heights or use nearest selection."
+        raise AlignmentError(
+            AlignmentFailureReason.GPS_INCOMPATIBLE_ALTITUDE_REFERENCE,
+            msg,
+            align_timestamps_ns=requested_timestamps_ns,
+        )
 
     source_timestamps_ns = source.sensor_timestamps_ns
     # The bracket search needs sorted, distinct support times.
@@ -363,6 +373,7 @@ def align_gps_interpolated(
             (source_timestamps_ns[lower_indices], source_timestamps_ns[upper_indices])
         ).astype(np.int64),
         clock=source.clock,
+        altitude_reference=source.altitude_reference,
     )
 
 

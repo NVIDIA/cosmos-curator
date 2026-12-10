@@ -229,6 +229,42 @@ index, source reads scan and materialize observations before selection. Indexed 
 chunks, retaining one chunk per active iterator. Indexing supports stateless decoding with one observation per
 message; it preserves source timestamps rather than evaluating their quality.
 
+### GPS altitude and validity
+
+All heights in a `GpsData` batch share its `altitude_reference`. The default is
+`wgs84_ellipsoidal`. Set `altitude_reference="mean_sea_level"` when constructing a batch
+from known mean sea level heights. The third column of `GpsData.position_valid` records the
+altitude validity declared by the producer or mapping. Check finiteness before using a height.
+The [Sensor Library GpsSample mapping](../../../cosmos_curator/sensors/examples/gps_protobuf_mapping.yaml)
+and [Sensor Library LocationFix mapping](../../../cosmos_curator/sensors/examples/foxglove_location_fix_protobuf_mapping.yaml)
+use the default. To read a source known to report mean sea level height, set
+`altitude_reference: mean_sea_level` alongside `fields` in the GPS mapping YAML.
+This setting labels the entire batch and preserves the altitude values in the source.
+
+Keep heights with different references in separate batches unless you convert them to a
+common reference. Nearest selection retains the source reference. WGS-84 3D interpolation
+requires valid ellipsoidal heights and raises `AlignmentError` with reason
+`gps_incompatible_altitude_reference` for mean sea level input.
+
+- [NovAtel OEM7 BESTPOS](https://docs.novatel.com/OEM7/Content/Logs/BESTPOS.htm) reports MSL height
+  and signed undulation in meters. Add them to obtain ellipsoidal height after verifying the datum.
+  Differential fixes may report WGS-84 (ID 61) while using the correction source's datum, so verify
+  each source interval. A usable solution requires `SOL_COMPUTED` and a position type other than
+  `NONE`. Check finiteness per axis and coordinate bounds for latitude and longitude.
+- [u-blox F9 TIM 2.22, protocol 29.22, UBX-NAV-PVT](https://content.u-blox.com/sites/default/files/documents/u-blox-F9-TIM-2.22_InterfaceDescription_UBX-23004791.pdf#page=138)
+  reports ellipsoidal `height` and mean sea level `hMSL` in millimeters. After establishing the datum,
+  divide `height` by 1,000. `fixType` classifies the solution, `gnssFixOK` signals that it passed
+  receiver filters, and `invalidLlh` invalidates latitude, longitude and both heights. A passing 2D
+  fix can use latitude and longitude with altitude invalid. `hAcc` and `vAcc` are accuracy estimates.
+
+A NovAtel converter that writes ellipsoidal `GpsSample` heights produces the same height
+in both `GpsSample` and `foxglove.LocationFix`. For example, 18.97 m MSL plus −32.20 m
+undulation gives −13.23 m ellipsoidal. Reconvert older NovAtel recordings with a converter
+that writes ellipsoidal `GpsSample` heights before using the default mapping. The [LocationFix schema](https://docs.foxglove.dev/docs/sdk/schemas/location-fix)
+specifies meters, which the [Foxglove 3D panel](https://docs.foxglove.dev/docs/visualization/panels/3d#3d-map-custom-layer)
+interprets as WGS-84 ellipsoidal height. The example `LocationFix` mapping assumes
+valid position coordinates.
+
 ## Static extrinsics
 
 A static mounting maps coordinates from a named source frame into a named target frame.

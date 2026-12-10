@@ -12,7 +12,7 @@ from google.protobuf.message import DecodeError, Message
 
 from cosmos_curator.sensors.contracts import Observation, Packet, StreamMetadata, TimeAxis, _time_axis_clocks
 from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
-from cosmos_curator.sensors.data.gps import GpsData
+from cosmos_curator.sensors.data.gps import GpsAltitudeReference, GpsData
 from cosmos_curator.sensors.data.imu import ImuData
 from cosmos_curator.sensors.decoders.ego_trajectory import (
     DEFAULT_FRAME,
@@ -33,7 +33,7 @@ from cosmos_curator.sensors.decoders.imu import (
     _empty_imu_data,
     _imu_data_from_samples,
 )
-from cosmos_curator.sensors.decoders.protobuf_mapper import ProtobufRowMapper
+from cosmos_curator.sensors.decoders.protobuf_mapper import ProtobufRowMapper, load_spec
 
 type _DecodedSample = DecodedGpsSample | DecodedImuSample | DecodedEgoTrajectorySample
 
@@ -53,6 +53,20 @@ def protobuf_message_class(metadata: StreamMetadata) -> type[Message]:
     except (DecodeError, KeyError, TypeError, ValueError) as error:
         msg = f"invalid protobuf schema {metadata.schema_name!r} for stream {metadata.name!r}"
         raise ValueError(msg) from error
+
+
+def _gps_altitude_reference(mapping_spec: Mapping[str, Any], data_type: type) -> GpsAltitudeReference:
+    if "altitude_reference" in mapping_spec and data_type is not GpsData:
+        msg = "altitude_reference applies only to GPS mappings"
+        raise ValueError(msg)
+    if data_type is GpsData and (unknown_keys := mapping_spec.keys() - {"root", "fields", "altitude_reference"}):
+        msg = f"unknown top-level GPS mapping keys: {', '.join(sorted(map(str, unknown_keys)))}"
+        raise ValueError(msg)
+    altitude_reference = mapping_spec.get("altitude_reference", "wgs84_ellipsoidal")
+    if altitude_reference not in ("wgs84_ellipsoidal", "mean_sea_level"):
+        msg = "altitude_reference must be wgs84_ellipsoidal or mean_sea_level"
+        raise ValueError(msg)
+    return cast("GpsAltitudeReference", altitude_reference)
 
 
 class ProtobufDecoder[DataT: GpsData | ImuData | EgoTrajectory]:
@@ -82,7 +96,9 @@ class ProtobufDecoder[DataT: GpsData | ImuData | EgoTrajectory]:
             raise TypeError(msg)
         self._data_type: type[DataT] = data_type
         self._frame = frame
-        self._mapper: ProtobufRowMapper[_DecodedSample] = ProtobufRowMapper(mapping, target_cls=target)
+        mapping_spec = load_spec(mapping)
+        self._altitude_reference = _gps_altitude_reference(mapping_spec, data_type)
+        self._mapper: ProtobufRowMapper[_DecodedSample] = ProtobufRowMapper(mapping_spec, target_cls=target)
         self._fields = self._mapper.mapped_target_names
         if missing := required - self._fields:
             msg = f"mapping is missing required fields: {', '.join(sorted(missing))}"
@@ -144,11 +160,17 @@ class ProtobufDecoder[DataT: GpsData | ImuData | EgoTrajectory]:
         if self._data_type is GpsData:
             return cast(
                 "DataT",
-                _gps_data_from_samples(cast("list[DecodedGpsSample]", samples), self._fields, time_axis.clock)
+                _gps_data_from_samples(
+                    cast("list[DecodedGpsSample]", samples),
+                    self._fields,
+                    time_axis.clock,
+                    altitude_reference=self._altitude_reference,
+                )
                 if samples
                 else _empty_gps_data(
                     clock=time_axis.clock,
                     mapped_optional_scalar_names=self._fields,
+                    altitude_reference=self._altitude_reference,
                 ),
             )
         if self._data_type is ImuData:

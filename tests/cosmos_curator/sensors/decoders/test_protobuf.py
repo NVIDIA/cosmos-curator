@@ -4,6 +4,7 @@
 
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -141,3 +142,35 @@ def test_invalid_axis_declarations_are_rejected(axes: list[TimeAxis]) -> None:
     """Reject untyped declarations and ambiguous clocks before decoding any messages."""
     with pytest.raises((TypeError, ValueError), match=r"TimeAxis|duplicate time axis"):
         ProtobufDecoder(_SENSORS / "examples/gps_protobuf_mapping.yaml", data_type=GpsData, time_axes=axes)
+
+
+def test_gps_mapping_declares_batch_altitude_reference(tmp_path: Path) -> None:
+    """A YAML setting labels GPS heights without changing the values."""
+    mapping = _SENSORS / "examples/gps_protobuf_mapping.yaml"
+    configured_mapping = tmp_path / "gps_msl.yaml"
+    configured_mapping.write_text("altitude_reference: mean_sea_level\n" + mapping.read_text())
+    source, channels = _recording(indexed=False)
+    with source, McapContainer(source) as container:
+        for path, reference in ((mapping, "wgs84_ellipsoidal"), (configured_mapping, "mean_sea_level")):
+            decoder = ProtobufDecoder(path, data_type=GpsData, time_axes=_TIME_AXES)
+            with closing(container.packets(channel_id=channels["gps"]).scan()) as packets:
+                batch = decoder.batch(list(decoder.decode(packets)), time_axis=_AXIS)
+            assert batch.altitude_reference == reference
+            assert decoder.batch([], time_axis=_AXIS).altitude_reference == reference
+            np.testing.assert_array_equal(batch.altitude_m, [10, 20, 30, 40])
+
+
+def test_gps_mapping_rejects_invalid_altitude_reference_value() -> None:
+    """Fail when binding a decoder with an unsupported reference."""
+    mapping = yaml.safe_load((_SENSORS / "examples/gps_protobuf_mapping.yaml").read_text())
+    mapping["altitude_reference"] = "unknown"
+    with pytest.raises(ValueError, match="altitude_reference must be wgs84_ellipsoidal or mean_sea_level"):
+        ProtobufDecoder(mapping, data_type=GpsData, time_axes=_TIME_AXES)
+
+
+def test_gps_mapping_rejects_misspelled_altitude_reference_key() -> None:
+    """An unrecognized key cannot silently select the default altitude reference."""
+    mapping_spec = yaml.safe_load((_SENSORS / "examples/gps_protobuf_mapping.yaml").read_text())
+    mapping_spec["altitude_refernece"] = "mean_sea_level"
+    with pytest.raises(ValueError, match="unknown top-level GPS mapping keys: altitude_refernece"):
+        ProtobufDecoder(mapping_spec, data_type=GpsData, time_axes=_TIME_AXES)
