@@ -1,0 +1,14 @@
+# Video-transcode example for clip conversion at integer frame rate and source-relative bit rate
+# (encoding only, not source filtering).
+# Source retention and frame filters live in the video-cut config under source_gates and source_filters.
+schema_version: 1
+kind: video-transcode
+input:
+  media_root: s3://example-bucket/curated/videos
+transcode:
+  integer_frame_rate: true
+  source_relative_bitrate:
+    codec_scales:
+      h264: 1.0
+      vp9: 1.5
+      av1: 2.0

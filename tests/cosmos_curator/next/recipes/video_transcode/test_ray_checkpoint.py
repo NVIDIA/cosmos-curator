@@ -25,7 +25,12 @@ from cosmos_curator.next.recipes.video_cut.contracts import make_source_id, make
 from cosmos_curator.next.recipes.video_transcode import pipeline, processing
 from cosmos_curator.next.recipes.video_transcode.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_transcode.config import ResolvedVideoTranscodeConfig
-from cosmos_curator.next.recipes.video_transcode.contracts import make_clip_id
+from cosmos_curator.next.recipes.video_transcode.contracts import (
+    TranscodeErrorType,
+    make_clip_id,
+    make_transcode_error_result,
+    validate_clip_readiness,
+)
 from tests.cosmos_curator.next.core.helpers import staged_results
 from tests.cosmos_curator.next.enrichment.fresh_cluster import assert_fresh_cluster_resume
 from tests.cosmos_curator.next.fresh_driver import run_in_fresh_driver
@@ -146,7 +151,25 @@ def _synthetic_transcode(source: dict[str, Any], *, config: ResolvedVideoTransco
             "clip_frame_rate": 10.0,
             "clip_frame_count": 10,
             "clip_video_codec": "h264",
+            "transcode_error_type": None,
+            "transcode_error_message": None,
             "clip_bytes": b"clip",
+        }
+
+
+def _synthetic_frameless_transcode(
+    source: dict[str, Any], *, config: ResolvedVideoTranscodeConfig
+) -> Iterator[dict[str, Any]]:
+    """Emit no-frames rows so Ray must infer and cast all-null clip columns."""
+    for row in source["spans"]:
+        yield {
+            **make_transcode_error_result(
+                row,
+                contract_id=config.transcode.contract_id,
+                error_type=TranscodeErrorType.NO_FRAMES,
+                error_message="Span contains no frame start",
+            ),
+            "clip_bytes": None,
         }
 
 
@@ -251,3 +274,38 @@ def test_sources_in_one_partition_stream_from_one_download_task(
     results = staged_results(attempt.workspace.results)
     assert results.num_rows == 3
     assert set(results["span_id"].to_pylist()) == {row["span_id"] for row in rows}
+
+
+@pytest.mark.integration
+def test_terminal_no_frames_row_publishes_through_ray(
+    config: ResolvedVideoTranscodeConfig,
+    dataset: lance.LanceDataset,
+    curator_io_cluster: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Publish an all-null clip block as one counted terminal error that remains ready."""
+    del curator_io_cluster
+    one_span = dataset.to_table().slice(0, 1)
+    dataset = lance.write_dataset(
+        one_span,
+        dataset.uri,
+        mode="overwrite",
+        data_storage_version="2.2",
+    )
+    monkeypatch.setattr(pipeline, "transcode_source", _synthetic_frameless_transcode)
+    monkeypatch.setattr(
+        processing,
+        "upload_bytes",
+        lambda *_args, **_kwargs: pytest.fail("A terminal row must not upload media"),
+    )
+    summary = pipeline.run_config(config)
+    assert summary["errors"] == 1
+    assert summary["remaining_rows"] == 0
+    published = lance.dataset(dataset.uri)
+    row = published.to_table(
+        columns=["clip_id", "transcode_error_type", "transcode_error_message"],
+    ).to_pylist()[0]
+    assert row["clip_id"] is None
+    assert row["transcode_error_type"] == TranscodeErrorType.NO_FRAMES
+    assert row["transcode_error_message"]
+    validate_clip_readiness(published)

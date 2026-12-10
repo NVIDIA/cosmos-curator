@@ -158,7 +158,8 @@ def require_matching_fields(dataset: lance.LanceDataset, *, contract: DecisionCo
 def validate_caption_readiness(dataset: lance.LanceDataset, *, contract: DecisionContract) -> None:
     """Require a terminal caption for every clip, in one filtered count.
 
-    Rows with a null clip ID are source outcomes without clips and need none.
+    Rows with a null clip ID are source outcomes, spans not yet transcoded, or
+    terminal transcode-error spans; none has a clip that requires a caption.
     """
     pending = dataset.count_rows(filter=f"clip_id IS NOT NULL AND {contract.caption.metadata_field_name} IS NULL")
     if pending:

@@ -16,7 +16,11 @@ from cosmos_curator.next.recipes.video_cut.contracts import SPAN_SCHEMA, make_so
 from cosmos_curator.next.recipes.video_transcode import pipeline
 from cosmos_curator.next.recipes.video_transcode.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_transcode.config import ResolvedVideoTranscodeConfig
-from cosmos_curator.next.recipes.video_transcode.contracts import make_clip_id
+from cosmos_curator.next.recipes.video_transcode.contracts import (
+    TranscodeErrorType,
+    make_clip_id,
+    make_transcode_error_result,
+)
 from tests.cosmos_curator.next.enrichment.conformance import RecipeUnderTest
 
 
@@ -132,6 +136,19 @@ def results(config: ResolvedVideoTranscodeConfig, dataset: lance.LanceDataset, r
                 }
             )
     return pa.Table.from_pylist(rows, schema=result_schema)
+
+
+@pytest.fixture
+def terminal_result(results: pa.Table) -> pa.Table:
+    """Build one canonical no-frames terminal row with no clip metadata."""
+    row = results.slice(0, 1).to_pylist()[0]
+    terminal = make_transcode_error_result(
+        row,
+        contract_id=row["transcode_contract_id"],
+        error_type=TranscodeErrorType.NO_FRAMES,
+        error_message="Span contains no frame start",
+    )
+    return pa.Table.from_pylist([terminal], schema=results.schema)
 
 
 def _retune(config: ResolvedVideoTranscodeConfig) -> ResolvedVideoTranscodeConfig:

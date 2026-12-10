@@ -182,11 +182,16 @@ def test_ready_clips_do_not_require_a_retained_receipt(
     assert inputs.pending_fragment_ids(opened, bindings) == expected
 
 
+_MISSING_CLIP_MESSAGE = (
+    "Every span without a terminal transcode error requires a non-null clip_id; finish video-transcode first"
+)
+
+
 @pytest.mark.parametrize(
     ("fault", "message"),
     [
-        ("pending", "Every span requires a non-null clip_id"),
-        ("null_id", "Every span requires a non-null clip_id"),
+        ("pending", _MISSING_CLIP_MESSAGE),
+        ("null_id", _MISSING_CLIP_MESSAGE),
         ("duplicate_id", "clip_id values must be globally unique"),
         ("null_uri", "Clips require non-null URIs"),
         ("null_size", "Clips require non-null URIs and positive byte sizes"),

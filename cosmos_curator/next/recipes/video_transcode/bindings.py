@@ -24,8 +24,12 @@ def resolve_bindings(config: ResolvedVideoTranscodeConfig) -> EnrichmentBindings
             id_column="span_id",
             input_fields=SPAN_SCHEMA,
             output_fields=CLIP_FIELDS,
+            # The workspace manifest also fingerprints result_schema, so field additions invalidate
+            # staged rows and publication receipts without changing clip identity.
             result_contract={"transcode_contract_id": contract_id, "media_root": media_root},
             validate_batch=partial(validate_terminal_batch, contract_id=contract_id, media_root=media_root),
+            # Shared run summaries count supported transcode-error rows as terminal errors.
+            error_column="transcode_error_type",
         ),
         staging_root=config.output.staging_root_uri,
         execution=config.execution,

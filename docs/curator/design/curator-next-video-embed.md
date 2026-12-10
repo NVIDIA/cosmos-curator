@@ -102,12 +102,13 @@ Saved selections follow the [shared recovery rules](curator-next-checkpoint-reco
 Ray filters checkpointed string `clip_id` values before media reads or GPU work.
 Fragment counts follow the [shared run summary definitions](curator-next-checkpoint-recovery.md#run-summaries).
 
-Input readiness comes from data: the table must have the canonical clip schema, and every real span must have a globally
-unique non-null `clip_id`, a non-null `clip_uri`, and positive non-null `clip_size_bytes`. Source outcomes with null span
-and clip IDs remain in the table but are excluded from embedding work. No transcode publication receipt is required;
-valid clip tables remain usable after upstream history is pruned. Empty tables are valid. These checks cover the entire
-pinned snapshot; selecting individually ready fragments from a growing table remains follow-up work. Payload reads
-and decoding still validate the media during processing.
+Input readiness comes from data: embedding requires the canonical clip schema and uses the
+[downstream clip readiness check](curator-next-video-transcode.md#downstream-clip-readiness) it shares with
+captioning. Source outcomes and terminal transcode-error spans have null clip
+IDs and are excluded from embedding work. No transcode publication receipt is required; valid clip tables remain
+usable after upstream history is pruned. Empty tables are valid. These checks cover the entire pinned snapshot;
+selecting individually ready fragments from a growing table remains follow-up work. Payload reads and decoding still
+validate the media during processing.
 
 Staged results store `fragment_id`, `row_offset`, `clip_id`, the vector, and metadata. Encoded media and prepared
 tensors never enter durable result files. Processing emits canonical fixed-size vectors, including null vectors for

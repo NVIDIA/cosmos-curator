@@ -103,6 +103,8 @@ def decode_frames_nvdec(path: Path) -> DecodedFrames:
             timestamps.append(round_pts_to_ns(pts, time_base))
             resize.add(from_dlpack(frame))
     resize.flush()
+    # Both decoder paths zero time at the first displayed frame. PyNvVideoCodec returns no frame an MP4 edit list
+    # hides, so timestamps[0] is that frame's: test_nvdec_matches_pyav_on_copy_trimmed_source pins a stream-copy trim.
     times = normalize_frame_timestamps(timestamps)
     # The common inference windowing code consumes NumPy. Only 3,888 bytes per
     # frame cross to the host, independent of the source's resolution.

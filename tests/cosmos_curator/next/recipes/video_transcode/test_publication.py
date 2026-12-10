@@ -24,9 +24,13 @@ from cosmos_curator.next.recipes.video_transcode import pipeline
 from cosmos_curator.next.recipes.video_transcode.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_transcode.config import ResolvedVideoTranscodeConfig
 from cosmos_curator.next.recipes.video_transcode.contracts import (
+    CLIP_SCHEMA,
+    TranscodeErrorType,
     make_clip_id,
+    make_transcode_error_result,
     validate_clip_readiness,
     validate_clip_table,
+    validate_terminal_batch,
 )
 from tests.cosmos_curator.next.enrichment.helpers import prepare_results, publish_attempt, publish_results
 
@@ -95,6 +99,149 @@ def test_caption_readiness_survives_pruned_transcode_history(
     latest.cleanup_old_versions(older_than=timedelta(seconds=0))
     assert [version["version"] for version in latest.versions()] == [latest.version]
     _ready_for_caption(latest)
+
+
+def test_validator_accepts_a_success_result(config: ResolvedVideoTranscodeConfig, results: pa.Table) -> None:
+    """Use a complete clip with null transcode errors as the positive control."""
+    validate_terminal_batch(
+        results.slice(0, 1).to_batches()[0],
+        contract_id=config.transcode.contract_id,
+        media_root=config.input.media_root,
+    )
+
+
+def test_no_frames_result_builder_produces_a_canonical_no_frames_row(
+    config: ResolvedVideoTranscodeConfig,
+    result_schema: pa.Schema,
+) -> None:
+    """Build one schema-complete no-frames row accepted by terminal validation."""
+    input_values = {"fragment_id": 3, "row_offset": 4, "span_id": "span", "source_uri": "source.mp4"}
+    row = make_transcode_error_result(
+        input_values,
+        contract_id=config.transcode.contract_id,
+        error_type=TranscodeErrorType.NO_FRAMES,
+        error_message="Span contains no frame start",
+    )
+    assert tuple(row) == tuple(result_schema.names)
+    assert all(row[name] == input_values[name] for name in ("fragment_id", "row_offset", "span_id"))
+    assert all(row[name] is None for name in result_schema.names if name.startswith("clip_"))
+    assert row["transcode_error_type"] == TranscodeErrorType.NO_FRAMES
+    assert row["transcode_error_message"]
+    validate_terminal_batch(
+        pa.Table.from_pylist([row], schema=result_schema).to_batches()[0],
+        contract_id=config.transcode.contract_id,
+        media_root=config.input.media_root,
+    )
+
+
+@pytest.mark.parametrize(
+    ("base", "changes"),
+    [
+        ("terminal", {"clip_id": "unexpected"}),
+        ("terminal", {"clip_uri": "unexpected"}),
+        ("terminal", {"transcode_error_message": None}),
+        ("terminal", {"transcode_error_message": ""}),
+        ("terminal", {"transcode_error_type": "unknown"}),
+        ("terminal", {"transcode_contract_id": "wrong"}),
+        ("success", {"transcode_error_type": TranscodeErrorType.NO_FRAMES}),
+        ("success", {"transcode_error_message": "unexpected"}),
+    ],
+    ids=[
+        "clip-id-with-error",
+        "clip-uri-with-error",
+        "missing-error-message",
+        "empty-error-message",
+        "unknown-error-type",
+        "wrong-terminal-contract",
+        "success-with-error-type",
+        "success-with-message",
+    ],
+)
+def test_validator_rejects_mixed_or_incomplete_result_forms(
+    config: ResolvedVideoTranscodeConfig,
+    results: pa.Table,
+    terminal_result: pa.Table,
+    base: str,
+    changes: dict[str, object],
+) -> None:
+    """Reject every result outside the complete-success and complete-no-frames forms."""
+    source = terminal_result if base == "terminal" else results.slice(0, 1)
+    row = source.to_pylist()[0] | changes
+    batch = pa.Table.from_pylist([row], schema=results.schema).to_batches()[0]
+    with pytest.raises(ValueError, match=rf"for {row['span_id']} "):
+        validate_terminal_batch(
+            batch,
+            contract_id=config.transcode.contract_id,
+            media_root=config.input.media_root,
+        )
+
+
+@pytest.mark.parametrize("source_error", [TranscodeErrorType.INVALID_SOURCE, TranscodeErrorType.UNSUPPORTED_FRAME_RATE])
+def test_readiness_skips_terminal_error_spans(
+    enrichment_input: inputs.EnrichmentInput,
+    results: pa.Table,
+    terminal_result: pa.Table,
+    source_error: TranscodeErrorType,
+) -> None:
+    """Accept successful clips and valid terminal error spans as ready together."""
+    rows = results.to_pylist()
+    rows[0] = terminal_result.to_pylist()[0]
+    rows[1] = make_transcode_error_result(
+        rows[1],
+        contract_id=rows[1]["transcode_contract_id"],
+        error_type=source_error,
+        error_message="Source refused",
+    )
+    published = publish_results(pa.Table.from_pylist(rows, schema=results.schema), enrichment_input)
+    _ready_for_caption(published)
+    validate_clip_readiness(published, check_unique_ids=False)
+    terminal_span = published.to_table(
+        columns=["clip_id", "transcode_error_type"],
+        filter=f"transcode_error_type = '{TranscodeErrorType.NO_FRAMES}'",
+    )
+    assert terminal_span["clip_id"].null_count == 1
+    assert published.count_rows(filter=f"transcode_error_type = '{source_error}' AND clip_id IS NULL") == 1
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"transcode_error_message": None},
+        {"transcode_error_message": ""},
+        {"clip_id": "stray-clip"},
+    ],
+    ids=[
+        "null-error-message",
+        "empty-error-message",
+        "clip-id-with-error",
+    ],
+)
+def test_readiness_rejects_malformed_terminal_error_rows(
+    tmp_path: Path,
+    span_rows: list[dict[str, object]],
+    terminal_result: pa.Table,
+    changes: dict[str, object],
+) -> None:
+    """Reject terminal error rows with a clip ID or without a nonempty message."""
+    row = span_rows[0] | terminal_result.to_pylist()[0] | changes
+    corrupted = lance.write_dataset(
+        pa.Table.from_pylist([row], schema=CLIP_SCHEMA),
+        str(tmp_path / "corrupted_lance"),
+        data_storage_version="2.2",
+    )
+    with pytest.raises(ValueError, match="Terminal transcode error rows require"):
+        validate_clip_readiness(corrupted)
+
+
+def test_readiness_accepts_unknown_terminal_error_type(
+    tmp_path: Path, span_rows: list[dict[str, object]], terminal_result: pa.Table
+) -> None:
+    """Accept terminal errors from producers that define additional error types."""
+    row = span_rows[0] | terminal_result.to_pylist()[0] | {"transcode_error_type": "future_error"}
+    dataset = lance.write_dataset(
+        pa.Table.from_pylist([row], schema=CLIP_SCHEMA), str(tmp_path / "clips"), data_storage_version="2.2"
+    )
+    validate_clip_readiness(dataset)
 
 
 @pytest.mark.parametrize("corruption", ["wrong-contract", "wrong-uri"])

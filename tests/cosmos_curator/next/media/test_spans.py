@@ -1,16 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Display-extent checks and final-frame extents against the probed duration.
+"""Timeline rounding, keyframe lookup, display-extent checks, and final-frame extents.
 
 Final-frame extents are measured on a first-frame-relative timeline and capped by the probed duration.
 """
+
+from fractions import Fraction
 
 import numpy as np
 import pytest
 
 from cosmos_curator.next.media.failures import InvalidMediaError
-from cosmos_curator.next.media.spans import last_frame_end_ns, nearest_integer_frame_rate, validate_display_extent
+from cosmos_curator.next.media.spans import (
+    SpanTimeline,
+    last_frame_end_ns,
+    nearest_integer_frame_rate,
+    validate_display_extent,
+)
 
 _FINAL_START_NS = 1_000_000_000
 
@@ -19,6 +26,12 @@ _FINAL_START_NS = 1_000_000_000
 def test_nearest_integer_frame_rate_uses_halves_to_even(frame_rate: float, expected: int) -> None:
     """Frame-rate comparisons share Python's nearest-integer ties-to-even rule."""
     assert nearest_integer_frame_rate(frame_rate) == expected
+
+
+def test_keyframe_lookup_before_first_keyframe_returns_the_first() -> None:
+    """Clamp an early query to the first keyframe instead of wrapping to the last."""
+    timeline = SpanTimeline(start_ns=0, time_base=Fraction(1, 1_000_000_000), keyframe_ticks=(100, 200))
+    assert timeline.keyframe_at_or_before(99) == 100
 
 
 @pytest.mark.parametrize("duration_ns", [_FINAL_START_NS - 1, _FINAL_START_NS])

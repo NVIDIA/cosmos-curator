@@ -68,6 +68,8 @@ starts at or after the probed duration is a terminal `source-decode` error. That
 greater than the probed duration is also a terminal `source-decode` error, while equality passes.
 TransNetV2 ends its final scene at the same final-frame extent, capped by the probed duration.
 [`next.media.spans`](../../../cosmos_curator/next/media/spans.py) defines rounding and fixed-stride tail rules.
+[`video-transcode`](curator-next-video-transcode.md#span-timeline-seek-and-trim) cuts each span on the same first-frame
+zero, so each clip holds exactly the span's frames.
 
 Lance stores flat span rows and durable source outcomes. Every row carries source references and media metadata.
 Span rows have a `span_id` and interval boundaries. A source without spans has one outcome row with null `span_id`,

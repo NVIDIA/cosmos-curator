@@ -22,10 +22,12 @@ affected callers and their respective contract versions. Video-cut's
 ``behavior_version`` applies to its own cutting contract.
 """
 
-from dataclasses import dataclass
+import bisect
+import math
 from decimal import ROUND_HALF_EVEN, Decimal
 from fractions import Fraction
 
+import attrs
 import numpy as np
 import numpy.typing as npt
 
@@ -34,17 +36,15 @@ from cosmos_curator.next.media.failures import InvalidMediaError
 _NANOSECONDS_PER_SECOND = Decimal(1_000_000_000)
 
 
-@dataclass(frozen=True)
+@attrs.define(frozen=True)
 class Span:
     """Inclusive start and exclusive end on a source video's timeline."""
 
-    start_ns: int
+    start_ns: int = attrs.field(validator=attrs.validators.ge(0))
     end_ns: int
 
-    def __post_init__(self) -> None:  # noqa: D105
-        if self.start_ns < 0:
-            msg = f"Span.start_ns must be non-negative, got {self.start_ns}"
-            raise ValueError(msg)
+    def __attrs_post_init__(self) -> None:
+        """Require a nonempty half-open interval."""
         if self.end_ns <= self.start_ns:
             msg = f"Span.end_ns must be greater than start_ns, got end_ns={self.end_ns} <= start_ns={self.start_ns}"
             raise ValueError(msg)
@@ -53,6 +53,39 @@ class Span:
     def duration_ns(self) -> int:
         """Return the span duration in integer nanoseconds."""
         return self.end_ns - self.start_ns
+
+
+@attrs.define(frozen=True)
+class SpanTimeline:
+    """Place span offsets on the tick grid of a source's first video stream.
+
+    Spans are offsets from ``start_ns``, the first decoded frame's presentation time. Every frame
+    PTS is a whole number of positive ``time_base`` ticks, and a frame sits at
+    ``round_pts_to_ns(pts, time_base)`` nanoseconds, so a span holds the frames whose times fall in
+    ``[start_ns + span.start_ns, start_ns + span.end_ns)``. ``keyframe_ticks`` holds the stream's
+    keyframe PTS in ``time_base`` ticks, ascending in presentation order and never empty.
+    """
+
+    start_ns: int
+    time_base: Fraction
+    keyframe_ticks: tuple[int, ...]
+
+    def first_tick(self, offset_ns: int) -> int:
+        """Return the first tick whose rounded nanosecond time is at least ``start_ns + offset_ns``."""
+        instant_ns = self.start_ns + offset_ns
+        tick_ns = self.time_base * 1_000_000_000
+        tick = math.ceil(instant_ns / tick_ns)
+        # A frame time rounded up to the instant (a scene start) is a tick below the ceiling.
+        while round_pts_to_ns(tick - 1, self.time_base) >= instant_ns:
+            tick -= 1
+        return tick
+
+    def keyframe_at_or_before(self, tick: int) -> int:
+        """Return the last keyframe tick at or before ``tick``, or the first if none precedes it."""
+        index = bisect.bisect_right(self.keyframe_ticks, tick) - 1
+        # A tick before the first keyframe gets that keyframe: no sample decoded before it decodes
+        # correctly, and a negative index would wrap to the last keyframe.
+        return self.keyframe_ticks[max(index, 0)]
 
 
 def seconds_to_nanoseconds(seconds: float | str | Decimal) -> int:

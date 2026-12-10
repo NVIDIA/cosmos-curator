@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Media failure contract shared by the FFprobe/FFmpeg utilities and the recipes that call them.
+"""Media failure contract shared by probing and transcoding utilities and the recipes that call them.
 
 Media utilities identify a failure; recipes decide how a confirmed one becomes a
 row. A :class:`MediaError` is a permanent property of one source or clip, raised
@@ -22,7 +22,7 @@ class MediaError(RuntimeError):
 
 
 class InvalidMediaError(MediaError):
-    """FFprobe explicitly reported invalid data in a complete local source.
+    """A probe identified invalid media in a complete local source.
 
     Callers must finish staging immutable input before probing a local path.
     The same diagnostic over HTTP remains a :class:`ProbeError`, since a
@@ -48,7 +48,7 @@ class CutError(MediaError):
 
 
 class ProbeError(RuntimeError):
-    """FFprobe failed without establishing a permanent media problem.
+    """A media probe failed without establishing a permanent media problem.
 
     Timeouts, process termination, IO failures, and unrecognized responses may
     be retried. Exhausting retries must fail the task rather than turn this

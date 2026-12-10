@@ -289,9 +289,11 @@ addresses; it reads only declared `input_fields`, so recovery protects every val
 ID and row addresses through to `write`. `ProcessingScope.selected_rows` counts the selection's physical rows, an
 upper bound on the work that checkpoint filtering and null IDs only lower; video-caption bounds its vLLM replica pool by
 it rather than by a startup snapshot of cluster resources. `validate_batch` receives the ID and output columns, whether
-it is checking existing fragments or staged results. Transcode requires successful clips; embedding and captioning also
-accept declared terminal media errors. A recipe that accepts terminal errors names the field marking them with the
-spec's optional `error_column`: a nullable string output field, or a field nested in an output struct, such as
+it is checking existing fragments or staged results. Transcode accepts successful clips and
+[terminal transcode errors](curator-next-video-transcode.md#failure-policy-and-validation);
+embedding and captioning also accept declared terminal media errors.
+A recipe that accepts terminal errors names the field marking them with the spec's optional `error_column`:
+a nullable string output field, or a field nested in an output struct, such as
 embedding's `<vector>_metadata.error_type`. Preparation counts each fragment's errors in the validated values it
 publishes, and the outcome reports their sum as `errors` without reading the table again. The column only describes
 results, so it stays out of recovery identity, and declaring it does not invalidate saved work. Append, by contrast,
@@ -472,10 +474,11 @@ def run_config(config: ResolvedConfig) -> dict[str, object]:
 
 The shared publisher owns result grouping, preparation retries, receipts, proof verification, error counting, and
 workspace cleanup. Preserve deliberate differences: transcode's actors bound admission of large source downloads, while
-embed uses tasks for clips. Transcode requires successful payloads; embed permits terminal errors, declared by its
-`error_column`. Caption and embedding check
-clip readiness from the canonical schema and values. Empty tables and tables containing only source outcomes require
-no processing or completion commit once the clip fields are registered.
+embed uses tasks for clips. Transcode permits [terminal errors](curator-next-video-transcode.md#failure-policy-and-validation)
+without payloads; embed permits terminal media errors.
+Both declare their error field through `error_column`. Caption and embedding check clip
+readiness from the canonical schema and values, excluding transcode's terminal-error spans. Empty tables and tables
+containing only source outcomes require no processing or completion commit once the clip fields are registered.
 
 ## Append publication
 

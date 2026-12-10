@@ -30,21 +30,25 @@ or change row order.
 
 Empty/error source outcomes from video-cut have null span and clip IDs. Captioning skips these rows during reading,
 completion checks, and publication coverage, preserving their physical offsets and leaving caption fields null.
-Fragments containing only source outcomes need no caption work. The clip invariants below apply to real spans.
+Fragments containing only source outcomes need no caption work. The clip invariants below apply to rows with a
+non-null `clip_id`; spans with [terminal transcode errors](curator-next-video-transcode.md#failure-policy-and-validation)
+have no clip.
 
 The design relies on these properties of the upstream table:
 
 - `clip_id` is globally unique and immutable.
 - `clip_uri` and `clip_size_bytes` are non-null and immutable for an existing row; byte sizes are positive.
 - Each clip is a standalone H.264 MP4 that was probed after transcoding.
-- Transcoding publishes all clip metadata in one commit while preserving the cut fragment layout.
+- Transcoding publishes clip metadata and terminal error rows in one commit while preserving the cut fragment layout.
 - Nullable enrichment fields may be added without changing the upstream-owned fields.
 
 Input readiness comes from data. Shared validation requires the canonical clip schema and globally unique `clip_id`
-values; captioning adds the readiness validator it shares with embedding, which requires a non-null `clip_id`, a
-non-null `clip_uri`, and a positive `clip_size_bytes` on every real span. No transcode publication receipt is required,
-so history pruning and later empty/error source outcomes do not block ready clips. These checks cover the entire
-pinned snapshot: newly appended spans without clip metadata must finish transcoding before captioning starts.
+values; captioning uses the [downstream clip readiness check](curator-next-video-transcode.md#downstream-clip-readiness)
+it shares with embedding.
+Source outcomes and terminal transcode-error spans have null clip IDs and are
+excluded from caption work. No transcode publication receipt is required, so history pruning and later empty/error
+source outcomes do not block ready clips. These checks cover the entire pinned snapshot: newly appended spans without
+clip metadata must finish transcoding before captioning starts.
 
 One logical writer owns a given caption field set. Writers for disjoint field sets, including embedding and other
 caption variants, may publish concurrently under the shared contract. Multiple writers for the same field set are
