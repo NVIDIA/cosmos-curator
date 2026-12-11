@@ -70,7 +70,10 @@ into the image as the usual `pixi.toml` and `pixi.lock` so runtime commands do n
 The distributable lockfile does not capture the final custom PyAV/OpenCV wheel artifacts, because those wheels are built
 inside the Docker media path against `/opt/ffmpeg`. The image build still rewrites the redistributable lockfile from the
 locked PyPI wheel URLs to local `file://` wheelhouse URLs and patches the SHA256 values. This is a narrow substitution
-for packages that keep the same names and versions, not a solve-time policy transform.
+for packages that keep the same names and versions, not a solve-time policy transform. The supported OpenCV wheel
+flavors share one source tag; the generator pins them to one release without installing optional flavors. CI rejects a
+lock with mixed versions or any `opencv-contrib-python-headless` wheel, which the builder does not rebuild against
+`/opt/ffmpeg`.
 
 ### Custom Media Artifacts
 

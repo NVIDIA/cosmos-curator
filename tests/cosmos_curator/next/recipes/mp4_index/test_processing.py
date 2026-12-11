@@ -36,7 +36,9 @@ import pyarrow as pa
 import pytest
 import smart_open  # type: ignore[import-untyped]
 from av.container import InputContainer
+from botocore.stub import Stubber
 
+from cosmos_curator.core.utils.storage.s3_client import S3Client, S3ClientConfig
 from cosmos_curator.next.recipes.mp4_index import processing
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import (
@@ -941,14 +943,7 @@ def test_process_one_video_arrow_construction_failure_is_a_failed_row_not_a_cras
 
 
 def test_process_one_video_missing_media_location_fails_cleanly(tmp_path: pathlib.Path) -> None:
-    """A missing video file is a per-video failure, not a propagated crash.
-
-    Explicit uris entries get no upfront HEAD, so FileNotFoundError (StorageClient.stat's own
-    documented contract for "absent," matching pathlib's identical local behavior) joining the
-    caught exception tuple is what turns a missing one into a per-video error instead of a
-    crashed task. A genuine infrastructure error (permissions, timeout, a ClientError that isn't
-    "missing") is untouched by this and still propagates.
-    """
+    """An explicit input URI has no upfront HEAD; a missing file at stat time fails only its video."""
     media_path = tmp_path / "session-a" / "unit-00" / "does-not-exist.mp4"
 
     result = _call(tmp_path, media_path, container_kind=CONTAINER_KIND_NONFRAGMENTED)
@@ -957,6 +952,50 @@ def test_process_one_video_missing_media_location_fails_cleanly(tmp_path: pathli
     assert result["error_type"] == "FileNotFoundError"
     assert result["video_id"] == make_video_id(str(media_path))
     assert result["media_location"] == str(media_path)
+
+
+def _index_with_s3_error(tmp_path: pathlib.Path, operation: str, code: str) -> dict[str, Any]:
+    client = S3Client(
+        S3ClientConfig(aws_access_key_id="testing", aws_secret_access_key="testing", region="us-east-1")  # noqa: S106
+    )
+    uri = "s3://example-bucket/session-a/unit-00/video.mp4"
+    with Stubber(client.s3) as s3:
+        if operation == "get_object":
+            s3.add_response("head_object", {"ContentLength": 4096})
+        s3.add_client_error(operation, code, http_status_code=404)
+        result = processing.process_one_video(
+            {"video_id": make_video_id(uri), "media_location": uri},
+            config=_config_stub(tmp_path),
+            input_storage_client=client,
+        )
+        s3.assert_no_pending_responses()
+        return result
+
+
+@pytest.mark.parametrize(
+    ("operation", "code", "message"),
+    [("head_object", "404", "Object does not exist"), ("get_object", "NoSuchKey", "NoSuchKey")],
+)
+def test_process_one_video_records_missing_s3_video(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    operation: str,
+    code: str,
+    message: str,
+) -> None:
+    """A bare HEAD 404 or a key lost before the range GET is still a retryable per-video failure."""
+    _capture_warnings(monkeypatch)
+    result = _index_with_s3_error(tmp_path, operation, code)
+    assert result["status"] == "failed"
+    assert message in result["error_message"]
+    assert "could not be indexed" in capfd.readouterr().err
+
+
+def test_process_one_video_propagates_missing_s3_bucket(tmp_path: pathlib.Path) -> None:
+    """A range GET that identifies a missing bucket must stop the run, not produce a failed-video row."""
+    with pytest.raises(OSError, match="NoSuchBucket"):
+        _index_with_s3_error(tmp_path, "get_object", "NoSuchBucket")
 
 
 def test_process_one_video_nonfragmented_zero_samples_fails(tmp_path: pathlib.Path) -> None:

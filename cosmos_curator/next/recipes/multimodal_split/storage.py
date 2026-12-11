@@ -69,12 +69,7 @@ def resolve_sensor_pattern(
         session_paths if session_paths is not None else list_relative_files(session_uri, profile_name=storage_profile)
     )
     if "*" not in uri_pattern:
-        # Checked against the listing rather than joined unchecked. The listing is
-        # already in hand, so this costs nothing, and it is the only way absence
-        # is reported as absence: opening a missing key raises whatever the
-        # backend raises, and smart_open surfaces a missing S3 object as a plain
-        # OSError rather than FileNotFoundError. A caller deciding whether a
-        # sensor is optional cannot tell that apart from a timeout.
+        # An optional sensor absent from the listing can be skipped; a listed sensor that fails to read cannot.
         if uri_pattern not in listing:
             msg = f"no artifact in {session_uri} matches {uri_pattern!r}"
             raise FileNotFoundError(msg)

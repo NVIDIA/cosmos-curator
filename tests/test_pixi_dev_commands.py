@@ -25,7 +25,6 @@ substitutes for running the commands themselves. They verify that:
   lint tooling is not installed in production containers.
 """
 
-import importlib.util
 import inspect
 import json
 import re
@@ -39,6 +38,7 @@ import yaml
 
 from cosmos_curator.client.image_cli.image_app import _parse_envs
 from cosmos_curator.client.image_cli.image_app import build as build_image
+from tools import update_distributable_pixi
 
 _REPO_ROOT = Path(__file__).parents[1]
 
@@ -78,6 +78,16 @@ def _locked_distributable_av_versions(distributable_lock: str) -> set[str]:
     return set(
         re.findall(
             r"^- pypi: [^\n]+\n  name: av\n  version: ([^\n]+)$",
+            distributable_lock,
+            flags=re.MULTILINE,
+        )
+    )
+
+
+def _locked_distributable_opencv_wheels(distributable_lock: str) -> set[tuple[str, str]]:
+    return set(
+        re.findall(
+            r"^- pypi: [^\n]+\n  name: (opencv-[^\n]+)\n  version: ([^\n]+)$",
             distributable_lock,
             flags=re.MULTILINE,
         )
@@ -359,24 +369,17 @@ def test_distributable_pixi_manifest_is_generated_runtime_subset() -> None:
     assert len(root_av_versions) == 1
     expected_av_version = next(iter(root_av_versions))
 
+    opencv_pin = f"=={update_distributable_pixi.OPENCV_WHEEL_VERSION}"
     assert "dependencies" not in media_feature
     assert media_feature["pypi-dependencies"] == {
         "av": f"=={expected_av_version}",
-        "opencv-python-headless": "*",
+        "opencv-python-headless": opencv_pin,
     }
+    assert media_feature["pypi-constraints"] == {"opencv-python": opencv_pin, "opencv-contrib-python": opencv_pin}
 
 
 def test_update_distributable_pixi_extracts_locked_root_av_version(tmp_path: Path) -> None:
     """Verify root lockfile PyAV parsing handles valid, missing, and conflicting entries."""
-    spec = importlib.util.spec_from_file_location(
-        "update_distributable_pixi",
-        _REPO_ROOT / "tools" / "update_distributable_pixi.py",
-    )
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
     consistent_lock = tmp_path / "consistent.lock"
     consistent_lock.write_text(
         "- conda: https://conda.anaconda.org/conda-forge/linux-64/av-18.0.0-py313hbcb958e_0.conda\n"
@@ -384,7 +387,7 @@ def test_update_distributable_pixi_extracts_locked_root_av_version(tmp_path: Pat
         "- conda: https://conda.anaconda.org/conda-forge/linux-64/av-extra-99.0.0-py313_0.conda\n",
         encoding="utf-8",
     )
-    assert module._locked_root_av_version(consistent_lock) == "18.0.0"
+    assert update_distributable_pixi._locked_root_conda_version(consistent_lock, "av") == "18.0.0"
 
     missing_lock = tmp_path / "missing.lock"
     missing_lock.write_text(
@@ -392,7 +395,7 @@ def test_update_distributable_pixi_extracts_locked_root_av_version(tmp_path: Pat
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="missing locked conda av package"):
-        module._locked_root_av_version(missing_lock)
+        update_distributable_pixi._locked_root_conda_version(missing_lock, "av")
 
     conflicting_lock = tmp_path / "conflicting.lock"
     conflicting_lock.write_text(
@@ -401,7 +404,25 @@ def test_update_distributable_pixi_extracts_locked_root_av_version(tmp_path: Pat
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="multiple locked conda av versions"):
-        module._locked_root_av_version(conflicting_lock)
+        update_distributable_pixi._locked_root_conda_version(conflicting_lock, "av")
+
+
+def test_update_distributable_pixi_requires_opencv_pin_to_match_root_lock(tmp_path: Path) -> None:
+    """The redistributable OpenCV wheels must build the OpenCV release locked for the root media stack."""
+    lock = tmp_path / "pixi.lock"
+    lock.write_text(
+        "- conda: https://conda.anaconda.org/conda-forge/linux-64/libopencv-5.0.0-headless_py313h0000000_0.conda\n"
+        "- conda: https://conda.anaconda.org/conda-forge/linux-64/py-opencv-5.1.0-headless_py313h0000000_0.conda\n",
+        encoding="utf-8",
+    )
+    assert update_distributable_pixi._locked_root_conda_version(lock, "libopencv") == "5.0.0"
+    update_distributable_pixi._check_opencv_wheel_version("5.0.0.93", "5.0.0")
+    with pytest.raises(
+        ValueError, match=r"5\.0\.0\.93 builds OpenCV 5\.0\.0, but pixi\.lock locks conda libopencv 5\.1\.0"
+    ):
+        update_distributable_pixi._check_opencv_wheel_version("5.0.0.93", "5.1.0")
+    with pytest.raises(ValueError, match="must pin an exact"):
+        update_distributable_pixi._check_opencv_wheel_version("5.0.0.*", "5.0.0")
 
 
 def test_media_policy_matches_root_and_distributable_locks() -> None:
@@ -443,6 +464,10 @@ def test_media_policy_matches_root_and_distributable_locks() -> None:
 
     assert "opencv_python_headless-" in distributable_lock
     assert f"av-{expected_av_version}-cp" in distributable_lock
+    # The image builder rebuilds only these flavors, all from one opencv-python tag.
+    opencv_wheels = _locked_distributable_opencv_wheels(distributable_lock)
+    assert {name for name, _ in opencv_wheels} <= {"opencv-python-headless", "opencv-python", "opencv-contrib-python"}
+    assert {version for _, version in opencv_wheels} == {update_distributable_pixi.OPENCV_WHEEL_VERSION}
 
 
 def test_cuml_owns_rapids_channel() -> None:

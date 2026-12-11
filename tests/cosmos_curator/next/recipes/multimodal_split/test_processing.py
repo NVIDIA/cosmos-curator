@@ -15,7 +15,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 import tenacity
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from botocore.response import StreamingBody
 
 from cosmos_curator.core.sensors.utils.video import iter_video_frames
@@ -61,27 +61,47 @@ def sensor_work(
     return config, group_episode_plans(plans)
 
 
-@pytest.mark.parametrize(
-    ("error", "attempts"),
-    [(EndpointConnectionError(endpoint_url="https://unavailable.example"), 3), (PermissionError("denied"), 1)],
-)
-def test_mcap_infrastructure_failures_propagate(
+def _smart_open_s3_error(code: str, wrapper: type[OSError] = FileNotFoundError) -> OSError:
+    """Wrap an S3 GetObject failure as smart_open does."""
+    error = wrapper(f"unable to access bucket: 'example-bucket' key: 's/ego.mcap' error: {code}")
+    error.__cause__ = ClientError({"Error": {"Code": code, "Message": "test"}}, "GetObject")
+    return error
+
+
+@pytest.fixture
+def ego_mcap_work(
     tmp_path: Path,
     make_session: Callable[..., Path],
     make_ego_mcap: Callable[..., Path],
     make_config: Callable[..., ResolvedMultimodalSplitConfig],
-    monkeypatch: pytest.MonkeyPatch,
-    capfd: pytest.CaptureFixture[str],
-    error: Exception,
-    attempts: int,
-) -> None:
-    """Transport retries and permission failures cannot become terminal source errors."""
+) -> tuple[ResolvedMultimodalSplitConfig, list[dict[str, Any]], dict[str, Any]]:
+    """Episode plans for one session with an ego MCAP, and that MCAP's planned source."""
     root = tmp_path / "input"
     session = make_session(root, "s")
     make_ego_mcap(session)
     config = make_config(root, tmp_path / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
     plans = span_planner({"source_session_id": "s", "session_uri": str(session)}, config=config)
     source = next(source for source in plans[0]["sources"] if source["sensor_key"] == "ego")
+    return config, plans, source
+
+
+@pytest.mark.parametrize(
+    ("error", "attempts"),
+    [
+        (EndpointConnectionError(endpoint_url="https://unavailable.example"), 3),
+        (PermissionError("denied"), 1),
+        (_smart_open_s3_error("NoSuchBucket"), 1),
+    ],
+)
+def test_mcap_infrastructure_failures_propagate(
+    ego_mcap_work: tuple[ResolvedMultimodalSplitConfig, list[dict[str, Any]], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    error: Exception,
+    attempts: int,
+) -> None:
+    """Transport retries, permission failures, and a missing bucket cannot become terminal source errors."""
+    config, plans, source = ego_mcap_work
     reader = Mock(side_effect=error)
     monkeypatch.setattr(processing, "open_reader", reader)
     monkeypatch.setattr(storage, "_STORAGE_RETRY_WAIT", tenacity.wait_none())
@@ -90,6 +110,22 @@ def test_mcap_infrastructure_failures_propagate(
     assert caught.value is error
     assert reader.call_count == attempts
     assert ("Storage operation failed" in capfd.readouterr().err) == (attempts > 1)
+
+
+@pytest.mark.parametrize("wrapper", [OSError, FileNotFoundError])
+def test_mcap_missing_source_object_fails_its_clips(
+    ego_mcap_work: tuple[ResolvedMultimodalSplitConfig, list[dict[str, Any]], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    wrapper: type[OSError],
+) -> None:
+    """An MCAP source deleted after planning is a terminal input failure, not a failed run."""
+    config, plans, source = ego_mcap_work
+    monkeypatch.setattr(processing, "open_reader", Mock(side_effect=_smart_open_s3_error("NoSuchKey", wrapper)))
+    outcomes = list(processing.EpisodeSplitter(config=config)._mcap(plans, [source]))
+    assert len(outcomes) == len(plans)
+    assert all(row["status"] == "failure" and "InputDataError" in row["failures_json"] for row in outcomes)
+    assert "split_sensor" in capfd.readouterr().err
 
 
 def test_index_view_preserves_clocks_offsets_and_the_cached_full_index(

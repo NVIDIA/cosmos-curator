@@ -266,7 +266,9 @@ class NvVideoDecoder:
         for packet in self.nvDemux:
             list_frames = self.nvDec.Decode(packet)
             for decodedFrame in list_frames:
-                nvcvTensor = cvcuda.as_tensor(cvcuda.as_image(decodedFrame.nvcv_image(), cvcuda.Format.U8))
+                # Wrap decodedFrame directly via DLPack: nvcv_image() is deprecated and emits list
+                # shape/strides in __cuda_array_interface__, which cvcuda >= 0.19 rejects with std::bad_cast.
+                nvcvTensor = cvcuda.as_tensor(cvcuda.as_image(decodedFrame, cvcuda.Format.U8))
                 if nvcvTensor.layout == "NCHW":
                     nchw_shape = nvcvTensor.shape
                     nhwc_shape = (nchw_shape[0], nchw_shape[2], nchw_shape[3], nchw_shape[1])

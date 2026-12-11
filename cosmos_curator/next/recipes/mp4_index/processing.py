@@ -31,7 +31,11 @@ from loguru import logger  # type: ignore[import-untyped]
 
 from cosmos_curator.core.utils.storage.s3_client import S3Prefix
 from cosmos_curator.core.utils.storage.storage_client import StorageClient
-from cosmos_curator.core.utils.storage.storage_utils import get_smart_open_client_params, get_storage_client
+from cosmos_curator.core.utils.storage.storage_utils import (
+    get_smart_open_client_params,
+    get_storage_client,
+    is_missing_object_error,
+)
 from cosmos_curator.next.recipes.mp4_index.config import Mp4IndexRunConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import (
     CONTAINER_KIND_FRAGMENTED,
@@ -467,10 +471,12 @@ def process_one_video(
     except (
         UnindexableVideoError,
         UnresolvableMediaLocationError,
-        FileNotFoundError,
+        OSError,
         pa.ArrowInvalid,
         OverflowError,
     ) as exc:
+        if isinstance(exc, OSError) and not is_missing_object_error(exc):
+            raise
         logger.warning("mp4-index: {} could not be indexed: {}", media_location, exc)
         return failed_result({"video_id": video_id, "media_location": media_location}, exc)
 

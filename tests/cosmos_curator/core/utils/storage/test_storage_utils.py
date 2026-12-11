@@ -16,8 +16,11 @@
 
 import urllib.parse
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+import smart_open
+from botocore.exceptions import ClientError
 
 from cosmos_curator.core.utils.storage import azure_client, s3_client, storage_utils
 from cosmos_curator.core.utils.storage.storage_client import StoragePrefix
@@ -543,32 +546,40 @@ def test_extract_parquet_files_filters_and_limits(tmp_path: Path) -> None:
     assert results[0].name == "a.parquet"
 
 
-def _oserror_from_s3_code(code: str) -> OSError:
-    """Build the OSError-wraps-ClientError chain that smart_open produces for an S3 error."""
-    import botocore.exceptions  # noqa: PLC0415 -- only needed in this helper
-
-    boto_exc = botocore.exceptions.ClientError(
-        error_response={"Error": {"Code": code, "Message": "test"}},
-        operation_name="GetObject",
-    )
-    wrapped = OSError(f"unable to access object (code={code})")
-    wrapped.__cause__ = boto_exc
-    return wrapped
-
-
 def test_is_missing_object_error_detects_local_filenotfound() -> None:
     """FileNotFoundError (raised by Python's open() for local paths) reads as missing."""
     assert storage_utils.is_missing_object_error(FileNotFoundError("nope"))
 
 
-def test_is_missing_object_error_detects_s3_nosuchkey_chained_in_oserror() -> None:
-    """smart_open wraps boto3's NoSuchKey ClientError in OSError; the chained cause flags it as missing."""
-    assert storage_utils.is_missing_object_error(_oserror_from_s3_code("NoSuchKey"))
+@pytest.mark.parametrize(
+    ("code", "missing"),
+    [("NoSuchKey", True), ("NoSuchVersion", True), ("NoSuchBucket", False), ("AccessDenied", False)],
+)
+def test_is_missing_object_error_from_smart_open(code: str, *, missing: bool) -> None:
+    """Only a missing key or version can be dropped; a missing or inaccessible bucket must surface."""
+    client = Mock()
+    client.get_object.side_effect = ClientError({"Error": {"Code": code, "Message": "test"}}, "GetObject")
+    with (
+        pytest.raises(OSError, match=code) as exc_info,
+        smart_open.open("s3://example-bucket/clip.mp4", "rb", transport_params={"client": client}) as stream,
+    ):
+        stream.read(1)
+    assert storage_utils.is_missing_object_error(exc_info.value) is missing
 
 
-def test_is_missing_object_error_rejects_other_client_errors() -> None:
-    """A non-NoSuchKey ClientError (e.g. AccessDenied) is treated as 'present but unreadable'."""
-    assert not storage_utils.is_missing_object_error(_oserror_from_s3_code("AccessDenied"))
+@pytest.mark.parametrize("code", ["NoSuchKey", "NoSuchVersion"])
+def test_is_missing_object_error_from_older_smart_open(code: str) -> None:
+    """A checkout mounted in a smart_open 8 image sees a plain OSError for a missing key or version."""
+    error = OSError("unable to access object")
+    error.__cause__ = ClientError({"Error": {"Code": code}}, "GetObject")
+    assert storage_utils.is_missing_object_error(error)
+
+
+def test_is_missing_object_error_preserves_translated_head_404() -> None:
+    """S3Client.stat explicitly translates a HeadObject 404 into a missing object."""
+    missing = FileNotFoundError("object does not exist")
+    missing.__cause__ = ClientError({"Error": {"Code": "404"}}, "HeadObject")
+    assert storage_utils.is_missing_object_error(missing)
 
 
 def test_is_missing_object_error_rejects_unrelated_exceptions() -> None:

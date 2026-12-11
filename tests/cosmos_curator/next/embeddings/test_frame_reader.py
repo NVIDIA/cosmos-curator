@@ -26,6 +26,7 @@ import pathlib
 import threading
 from collections.abc import Callable
 from typing import Any, NoReturn
+from unittest.mock import Mock
 
 import av
 import botocore.exceptions
@@ -100,11 +101,17 @@ class _FailsMidTransferStream(io.BytesIO):
         self._fail()
 
 
+def _smart_open_s3_error(code: str) -> FileNotFoundError:
+    """Return the ``FileNotFoundError`` that ``smart_open`` raises for an S3 ``NoSuchKey`` or ``NoSuchBucket``."""
+    error = FileNotFoundError(f"unable to access the s3 object (code={code})")
+    error.__cause__ = botocore.exceptions.ClientError({"Error": {"Code": code}}, "GetObject")
+    return error
+
+
 def _raise_missing_object() -> NoReturn:
-    """Raise the ``OSError`` shape ``smart_open`` uses for an absent S3 key."""
-    client_error = botocore.exceptions.ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-    msg = "unable to read the s3 object"
-    raise OSError(msg) from client_error
+    """Raise the ``FileNotFoundError`` shape ``smart_open`` uses for an absent S3 key."""
+    error = _smart_open_s3_error("NoSuchKey")
+    raise error
 
 
 def _raise_connectivity_fault() -> NoReturn:
@@ -234,21 +241,31 @@ def test_clip_reader_propagates_systemic_open_failure(monkeypatch: pytest.Monkey
         ClipFrameReader().read(str(tmp_path / "clip.mp4"))
 
 
-def test_clip_reader_drops_wrapped_missing_s3_object(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
-    """An S3 NoSuchKey (which smart_open wraps in an OSError) is dropped, not raised.
+def test_clip_reader_drops_wrapped_missing_s3_object(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """An S3 NoSuchKey, which smart_open raises as ``FileNotFoundError``, is dropped, not raised.
 
     Pins the remote counterpart of the missing-file drop: a genuinely absent
-    object surfaces as an ``OSError`` whose cause is a boto3 ``NoSuchKey``
+    object surfaces as a ``FileNotFoundError`` whose cause is a boto3 ``NoSuchKey``
     ``ClientError``, which ``is_missing_object_error`` classifies as a per-row drop.
     """
-    client_error = botocore.exceptions.ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-
-    def _boom(_uri: str, _mode: str, **_kwargs: object) -> object:
-        msg = "unable to open the s3 object"
-        raise OSError(msg) from client_error
-
-    monkeypatch.setattr(frame_reader.smart_open, "open", _boom)
+    monkeypatch.setattr(frame_reader.smart_open, "open", Mock(side_effect=_smart_open_s3_error("NoSuchKey")))
     assert ClipFrameReader().read(str(tmp_path / "clip.mp4")) is None
+    assert "dropping" in capfd.readouterr().err
+
+
+def test_clip_reader_propagates_wrapped_missing_s3_bucket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """An S3 NoSuchBucket fails the leg even though smart_open raises the same ``FileNotFoundError``.
+
+    A missing bucket is wrong for every clip, so dropping each row would commit an
+    all-NULL image column while the run reports success.
+    """
+    monkeypatch.setattr(frame_reader.smart_open, "open", Mock(side_effect=_smart_open_s3_error("NoSuchBucket")))
+    with pytest.raises(FileNotFoundError, match="NoSuchBucket"):
+        ClipFrameReader().read(str(tmp_path / "clip.mp4"))
 
 
 def test_clip_reader_decodes_a_forward_only_transport_stream(

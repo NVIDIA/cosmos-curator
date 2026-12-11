@@ -13,13 +13,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from fractions import Fraction
 from functools import partial
-from itertools import pairwise
+from itertools import pairwise, product
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
 import numpy as np
 import pyarrow as pa
 
+from cosmos_curator.core.utils.storage.storage_utils import is_missing_object_error
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_split import split
 from cosmos_curator.next.recipes.multimodal_split.camera_source import (
@@ -385,9 +386,8 @@ class EpisodeSplitter:
         try:
             index = self._mcap_index(sources, axes)
         except Exception as error:  # noqa: BLE001 -- one input defect affects every selected channel.
-            for plan in plans:
-                for source in sources:
-                    yield _failed({"source": source}, plan["episode"], error, "read_sensor")
+            for plan, source in product(plans, sources):
+                yield _failed({"source": source}, plan["episode"], error, "read_sensor")
             return
         for plan in plans:
             entry = plan["episode"]
@@ -429,7 +429,9 @@ class EpisodeSplitter:
                         with io.BytesIO() as index_sink:
                             write_mcap_index(artifact, index_sink)
                             return sink.getvalue(), index_sink.getvalue(), channels
-                except (ValueError, FileNotFoundError) as error:
+                except (ValueError, OSError) as error:
+                    if isinstance(error, OSError) and not is_missing_object_error(error):
+                        raise
                     raise InputDataError(str(error)) from error
 
             stage = "split_sensor"

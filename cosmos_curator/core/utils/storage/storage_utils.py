@@ -1374,21 +1374,14 @@ def backend_key(url: str) -> str:
 
 
 def is_missing_object_error(exc: BaseException) -> bool:
-    """Return True iff ``exc`` represents 'file/object not found' for a supported backend.
+    """Return whether to treat the error as a missing file or object.
 
-    Covers two cases:
-
-    * Local filesystem -- Python raises :class:`FileNotFoundError` directly.
-    * S3 via ``smart_open`` -- ``smart_open`` wraps boto3's NoSuchKey
-      ``botocore.exceptions.ClientError`` in a plain :class:`OSError` and
-      preserves the original via ``__cause__`` / ``__context__``.
-
-    Lets callers do EAFP without an extra existence probe round-trip.
+    For S3 reads, use the chained ``GetObject`` code: smart_open 8 wraps every code in ``OSError``, while
+    smart_open 10 raises ``FileNotFoundError`` for a missing bucket as well as a missing key or version.
+    A bare ``HeadObject`` 404 translated by ``S3Client.stat`` counts as missing but cannot say whether the key or
+    the bucket is absent.
     """
-    if isinstance(exc, FileNotFoundError):
-        return True
     cause = exc.__cause__ or exc.__context__
-    if isinstance(cause, botocore.exceptions.ClientError):
-        response = cause.response or {}
-        return response.get("Error", {}).get("Code") == "NoSuchKey"
-    return False
+    if isinstance(cause, botocore.exceptions.ClientError) and cause.operation_name == "GetObject":
+        return cause.response.get("Error", {}).get("Code") in {"NoSuchKey", "NoSuchVersion"}
+    return isinstance(exc, FileNotFoundError)

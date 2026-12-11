@@ -75,6 +75,9 @@ _CONFIG_OPERATION_PACKAGES = frozenset(
 
 _CONFIG_OPERATIONS_PROBE = """
 import pathlib, sys, tempfile
+# pyarrow.compat opportunistically imports cloudpickle when installed (pulled into
+# dev via joblib); hide it so the probe matches the client environment.
+sys.modules["cloudpickle"] = None
 before = set(sys.modules)
 from cosmos_curator.pipelines.builtin_pipeline_kinds import BUILTIN_PIPELINE_KINDS as R
 for name in sys.argv[1:]:

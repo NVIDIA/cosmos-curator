@@ -27,6 +27,7 @@ astral = "*"
 attrs = "*"
 azure-identity = "*"
 azure-storage-blob = "*"
+boto3 = "*"
 brotli-python = ">=1.2.1" # CVE remediation: 1.2.1 fixes CVE-2026-111497; conda name for pypi "brotli" (pulled in by urllib3's conda recipe); conda dep so the conda solve doesn't pin a lower version out from under it
 cattrs = "*"
 certifi = ">=2026.10.18" # CVE remediation: 2026.10.18 fixes GHSA-6q48-6c7w-9gw2; conda dep (not pypi) so the conda solve doesn't pin a lower version out from under it
@@ -52,8 +53,8 @@ pytest = "*"
 pytest-asyncio = "*"
 pytest-cov = "*"
 pytest-xdist = "*"
+requests-toolbelt = "*"
 scipy = "*"
-setuptools = "<81" # prettytable 2.0 (via ngcsdk) requires pkg_resources, removed in setuptools 81
 starlette = ">=1.3.1,<2" # CVE-2026-54283; Ray Serve imports starlette during broad GPU test collection
 tabulate = "*"
 tblib = "*"
@@ -105,7 +106,6 @@ openssl = ">=3.6.5,<4.0a0" # CVE remediation: same floor as core; tools/cluster 
 pre-commit = "==4.2.0"
 pydantic = ">=2.12,<3"
 python-build = "*"
-setuptools = "<81" # prettytable 2.0 (via ngcsdk) requires pkg_resources, removed in setuptools 81
 setuptools-scm = ">=8"
 urllib3 = ">=2.8.0" # CVE remediation: 2.8.0 fixes CVE-2026-97687, CVE-2026-97689; same floor as core, tools/cluster don't pull in core
 virtualenv = ">=21.14.9" # CVE remediation: highest floor needed across CVE-2026-102925/102930/102937/113718/113722/113723/113725/113726/113732/113776; same floor as core, tools/cluster don't pull in core
@@ -233,6 +233,7 @@ nvidia-nvtx = "*"
 # the shared runtime feature.
 [feature.vllm.dependencies]
 huggingface_hub = ">=2.0.0" # vLLM 0.34.0 requires this floor; keep the conda solve compatible
+setuptools = "<81" # vLLM 0.34.0 requires setuptools<81 on Python 3.12+; keep conda pycountry's setuptools compatible
 transformers = ">=5.16.1,<5.23.0" # keep the conda solve within vLLM's supported range
 
 [feature.vllm.pypi-dependencies]
@@ -246,6 +247,7 @@ vllm = "==0.34.0" # not available on conda-forge
 # Pin its matching vLLM here so regular inference upgrades do not change this pair.
 [feature.vllm-omni.dependencies]
 huggingface_hub = ">=2.0.0" # vLLM 0.34.0 requires this floor; keep the conda solve compatible
+setuptools = "<81" # vLLM 0.34.0 requires setuptools<81 on Python 3.12+; keep conda pycountry's setuptools compatible
 transformers = ">=5.16.1,<5.23.0" # keep the conda solve within Omni's supported range
 
 [feature.vllm-omni.pypi-dependencies]
@@ -273,7 +275,6 @@ pillow = ">=13.0.0" # CVE remediation: same floor as core; RAPIDS installs conda
 pyjwt = ">=2.14.0" # CVE remediation: 2.14.0 fixes CVE-2026-102266/102267/102268/102271/102272/102273 (cuml env; same floor as core)
 msgpack-python = ">=1.2.3" # CVE remediation: 1.2.3 fixes CVE-2026-114613; conda name differs from the pypi "msgpack" dep in core.pypi-dependencies, and distributed/rapids-dask-dependency pull the conda build in here, so it needs its own conda-side floor
 raft-dask = "*"
-setuptools = "<81" # prettytable 2.0 (via ngcsdk) requires pkg_resources, removed in setuptools 81
 tornado = ">=6.5.9" # CVE remediation: 6.5.9 fixes GHSA-c2m8-h5v5-343r, GHSA-chx6-46f5-w4vp (cuml env)
 tqdm = "*"
 

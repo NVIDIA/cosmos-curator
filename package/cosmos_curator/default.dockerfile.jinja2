@@ -178,11 +178,6 @@ RUN mkdir -p /tmp && chmod 1777 /tmp && \
         exit 1; \
     fi
 
-{% macro define_locked_pypi_version() -%}
-    locked_pypi_version() { \
-        pixi run --as-is -e default python -c 'import re, sys; from pathlib import Path; package = sys.argv[1]; contents = Path("pixi.lock").read_text(); match = re.search(r"- pypi: [^\n]+\n  name: " + re.escape(package) + r"\n  version: ([^\n]+)", contents); print(match.group(1)) if match else sys.exit(f"missing locked version for {package}")' "$1"; \
-    } && \
-{%- endmacro -%}
 # ---------------------------------------------------------------------------
 # PyAV builder stage
 # ---------------------------------------------------------------------------
@@ -218,8 +213,7 @@ RUN cd /pyav-build && \
     done && \
     pixi clean cache -y && \
     $success && \
-    {{ define_locked_pypi_version() }}
-    AV_VERSION="$(locked_pypi_version av)" && \
+    AV_VERSION="$(pixi run --as-is -e default python -c 'from importlib.metadata import version; print(version("av"))')" && \
     export PKG_CONFIG_PATH="/opt/ffmpeg/lib/pkgconfig" && \
     export LD_LIBRARY_PATH="/opt/ffmpeg/lib:${LD_LIBRARY_PATH:-}" && \
     mkdir -p /pyav-wheelhouse && \
@@ -289,9 +283,8 @@ RUN cd /opencv-build && \
     done && \
     pixi clean cache -y && \
     $success && \
-    {{ define_locked_pypi_version() }}
-    AV_VERSION="$(locked_pypi_version av)" && \
-    OPENCV_PYTHON_VERSION="$(locked_pypi_version opencv-python-headless)" && \
+    AV_VERSION="$(pixi run --as-is -e default python -c 'from importlib.metadata import version; print(version("av"))')" && \
+    OPENCV_PYTHON_VERSION="$(pixi run --as-is -e default python -c 'from importlib.metadata import version; print(version("opencv-python-headless"))')" && \
     OPENCV_PYTHON_TAG="${OPENCV_PYTHON_VERSION##*.}" && \
     git clone --recursive --depth 1 --branch "${OPENCV_PYTHON_TAG}" "${OPENCV_PYTHON_REPO}" /opencv-python-src && \
     pixi run --as-is -e default bash -c 'cd /opencv-python-src && python find_version.py False True False False' && \
@@ -318,7 +311,7 @@ RUN cd /opencv-build && \
     export ENABLE_CONTRIB=1 && \
     pixi run --as-is -e default pip wheel --no-deps --no-cache-dir \
         --wheel-dir /opencv-wheelhouse /opencv-python-src{% endif %} && \
-    pixi run --as-is -e default pip uninstall -y opencv-python-headless opencv-python opencv-contrib-python || true && \
+    pixi run --as-is -e default pip uninstall -y opencv-python-headless opencv-python opencv-contrib-python && \
     pixi run --as-is -e default pip install --no-cache-dir --no-deps /opencv-wheelhouse/opencv_python_headless-*.whl && \
     pixi run --as-is -e default python -c 'import cv2; info = cv2.getBuildInformation(); print(cv2.__version__); print(next((line for line in info.splitlines() if "FFMPEG:" in line), "FFMPEG: <missing>")); raise SystemExit(0 if "FFMPEG:                      YES" in info else 1)' && \
     patch_lock_wheel() { \

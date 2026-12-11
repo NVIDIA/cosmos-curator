@@ -311,7 +311,8 @@ def test_redistributable_dockerfile_builds_custom_media_stack_from_distributable
         "/opt/cosmos-curator-wheelhouse/" in contents
     )
     assert "mv /opt/cosmos-curator-wheelhouse/pixi.lock /opt/cosmos-curator/pixi.lock" in contents
-    assert 'AV_VERSION="$(locked_pypi_version av)"' in contents
+    assert contents.count('from importlib.metadata import version; print(version("av"))') == 2
+    assert 'from importlib.metadata import version; print(version("opencv-python-headless"))' in contents
     pyav_build = next(block for block in _run_blocks(contents) if "--wheel-dir /pyav-wheelhouse" in block)
     assert re.search(r"'cython==[\d.]+' 'setuptools==[\d.]+' > build-constraints\.txt", pyav_build)
     assert '--build-constraint build-constraints.txt --wheel-dir /pyav-wheelhouse "av==${AV_VERSION}"' in pyav_build

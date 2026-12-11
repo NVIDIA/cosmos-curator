@@ -50,16 +50,11 @@ EXCLUDED_FEATURES = {"tools", "cluster", "dev"}
 # because the root media feature pins it only to move the conda av solve; the
 # wheel build must not keep a conda dependency in this feature.
 MEDIA_CONDA_PACKAGES = {"av", "ffmpeg", "libopencv", "opencv", "pillow", "py-opencv"}
-MEDIA_PYPI_PACKAGES = {
-    "opencv-python-headless": "*",
-}
-CONDA_AV_LOCK_PATTERN = re.compile(
-    r"^- conda: https?://[^\s]+/av-([^-/\s]+)-[^-/\s]+\.(?:conda|tar\.bz2)$",
-    flags=re.MULTILINE,
-)
+OPENCV_WHEEL_VERSION = "5.0.0.93"
 TERMINAL_TABLE_NAMES = {
     "dependencies",
     "pypi-dependencies",
+    "pypi-constraints",
     "tasks",
     "system-requirements",
     "environments",
@@ -96,23 +91,42 @@ def main() -> int:
 def generate_manifest() -> str:
     """Return the generated distributable Pixi manifest text."""
     source = _load_toml(SOURCE_MANIFEST_PATH)
-    root_av_version = _locked_root_av_version(SOURCE_LOCK_PATH)
+    root_av_version = _locked_root_conda_version(SOURCE_LOCK_PATH, "av")
+    _check_opencv_wheel_version(OPENCV_WHEEL_VERSION, _locked_root_conda_version(SOURCE_LOCK_PATH, "libopencv"))
     distributable = _build_distributable_config(source, av_version=root_av_version)
     return _render_manifest(distributable)
 
 
-def _locked_root_av_version(lock_path: Path) -> str:
-    # Pin redistributable PyPI av to the exact conda-forge version locked in pixi.lock
+def _locked_root_conda_version(lock_path: Path, package: str) -> str:
+    # Pin redistributable media wheels to the exact conda-forge release locked in pixi.lock
     # so PyPI cannot jump ahead of the FFmpeg-compatible release tested in standard images.
+    pattern = re.compile(
+        rf"^- conda: https?://[^\s]+/{re.escape(package)}-([^-/\s]+)-[^-/\s]+\.(?:conda|tar\.bz2)$",
+        flags=re.MULTILINE,
+    )
     lock_text = lock_path.read_text(encoding="utf-8")
-    versions = sorted(set(CONDA_AV_LOCK_PATTERN.findall(lock_text)))
+    versions = sorted(set(pattern.findall(lock_text)))
     if not versions:
-        msg = f"missing locked conda av package in {lock_path}"
+        msg = f"missing locked conda {package} package in {lock_path}"
         raise ValueError(msg)
     if len(versions) > 1:
-        msg = f"multiple locked conda av versions in {lock_path}: {versions}"
+        msg = f"multiple locked conda {package} versions in {lock_path}: {versions}"
         raise ValueError(msg)
     return versions[0]
+
+
+def _check_opencv_wheel_version(wheel_version: str, root_opencv_version: str) -> None:
+    # OpenCV wheel versions append a numeric wheel build number to the OpenCV release they build.
+    wheel_release, sep, wheel_build = wheel_version.rpartition(".")
+    if not sep or not wheel_build.isdigit():
+        msg = f"OPENCV_WHEEL_VERSION {wheel_version!r} must pin an exact <opencv-release>.<build> version"
+        raise ValueError(msg)
+    if wheel_release != root_opencv_version:
+        msg = (
+            f"OPENCV_WHEEL_VERSION {wheel_version} builds OpenCV {wheel_release}, but {SOURCE_LOCK_PATH.name} locks "
+            f"conda libopencv {root_opencv_version}; pin the opencv-python-headless release for that OpenCV version"
+        )
+        raise ValueError(msg)
 
 
 def _print_manifest_diff(current: str, generated: str) -> None:
@@ -219,8 +233,14 @@ def _redistributable_media_feature(feature_config: dict[str, Any], *, av_version
     if not isinstance(pypi_deps, dict):
         msg = "feature.media.pypi-dependencies must be a table"
         raise TypeError(msg)
+    opencv_pin = f"=={OPENCV_WHEEL_VERSION}"
     pypi_deps["av"] = f"=={av_version}"
-    pypi_deps.update(MEDIA_PYPI_PACKAGES)
+    pypi_deps["opencv-python-headless"] = opencv_pin
+    # Docker builds all OpenCV flavors from one tag. Constrain the optional flavors
+    # without installing them in environments that only need the headless wheel.
+    feature_config.setdefault("pypi-constraints", {}).update(
+        {"opencv-python": opencv_pin, "opencv-contrib-python": opencv_pin}
+    )
     return feature_config
 
 
