@@ -103,9 +103,9 @@ A scoped pre-commit hook mirrors the generated manifest and lockfile staleness c
 `pixi.lock`, `distributable/pixi.toml`, `distributable/pixi.lock`, or `tools/update_distributable_pixi.py`.
 
 The full `slurm_end_to_end` job remains on the normal slim image because it exercises the standard media surface.
-The redistributable Slurm smoke jobs are automatic with `run-e2e-tests`, manual on ordinary MRs, and scoped to cases
-where the redistributable image is built. They are not merge-train gates yet because they depend on Slurm availability
-and a Lustre-mounted FFmpeg override.
+The redistributable Slurm smoke jobs are only included when the redistributable image is built. On MR pipelines,
+including merge trains, `run-e2e-tests` runs them automatically unless `optional-slurm-tests` is also present.
+Otherwise they are manual and non-blocking.
 
 ## Non-Goals
 

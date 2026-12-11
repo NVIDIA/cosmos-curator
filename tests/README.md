@@ -37,6 +37,17 @@ Both jobs run automatically on merge requests. `optional-integration-tests` make
 only the Kubernetes integration job optional and manual; `optional-gpu-tests`
 does the same for the Slurm GPU job. Both still run automatically on merge trains.
 
+For cluster-wide opt-outs, add either or both of these MR labels:
+
+- `optional-slurm-tests` makes `gpu_tests`, `slurm_end_to_end`, and the
+  redistributable Slurm smoke tests (when included) manual and non-blocking.
+- `optional-nvcf-tests` makes `nvcf-helm` manual and non-blocking. If you start
+  it, `nvcf-helm-validate` follows automatically and is also non-blocking.
+
+These labels override `run-e2e-tests` and apply on merge trains too. Start any
+manual job with its play button. Labels are evaluated when the pipeline is
+created, so start a new MR pipeline after changing them.
+
 Pure functions and mocked Ray plans belong in the CPU suite. Request `ray_local`
 only for Curator Next integration tests that need a cluster, and use
 `curator_io_cluster` when stages reserve `curator_io` resources. Tests that exercise

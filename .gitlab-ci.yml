@@ -256,10 +256,8 @@ stages:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE != "merge_train"'
     - when: never
 
-  # Shared rule entries for the long-running SLURM + NVCF end-to-end jobs
-  # (slurm_end_to_end, nvcf-helm, nvcf-helm-validate). These dominate MR CI
-  # wall time, so they are opt-in on day-to-day MRs but always run before code
-  # reaches nvidia/main. Individual jobs determine whether failures are blocking.
+  # Long-running e2e jobs are opt-in on ordinary MRs and automatic on merge
+  # trains unless a backend-specific label makes them manual.
   e2e_merge_train_entry: &e2e_merge_train_entry
     # Merge train: automatic coverage before merging to nvidia/main
     if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"'
@@ -282,27 +280,52 @@ stages:
     when: on_success
     allow_failure: true
 
-  # slurm_end_to_end + nvcf-helm: optional MANUAL jobs on label-less MRs, so a
-  # developer can start each from the pipeline view (the "play" button) without
-  # them running by default or blocking the MR. allow_failure is explicit
-  # because `when: manual` inside `rules` defaults it to false (blocking).
-  slurm_nvcf_e2e_rules: &slurm_nvcf_e2e_rules
+  e2e_mr_manual_entry: &e2e_mr_manual_entry
+    if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    when: manual
+    allow_failure: true  # Manual jobs inside rules block by default.
+  e2e_rules: &e2e_rules
     - *skip_single_purpose_web_rule
     - *e2e_merge_train_entry
     - *e2e_label_entry
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      when: manual
-      allow_failure: true
+    - *e2e_mr_manual_entry
     - *e2e_web_strict_entry
     - *e2e_web_entry
     - when: never
 
-  # nvcf-helm-validate: like slurm_nvcf_e2e_rules, but on a label-less MR it
-  # stays on_success (not manual) so it chains automatically after nvcf-helm
-  # with no "play" button of its own. It `needs: nvcf-helm`, so GitLab keeps it
-  # skipped until nvcf-helm runs (via the label, merge train, or manual start).
+  slurm_optional_entry: &slurm_optional_entry
+    if: &slurm_optional_if '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)optional-slurm-tests($|,)/'
+    when: manual
+    allow_failure: true
+  slurm_e2e_rules: &slurm_e2e_rules
+    - *skip_single_purpose_web_rule
+    - *slurm_optional_entry
+    - *e2e_merge_train_entry
+    - *e2e_label_entry
+    - *e2e_mr_manual_entry
+    - *e2e_web_strict_entry
+    - *e2e_web_entry
+    - when: never
+
+  nvcf_e2e_rules: &nvcf_e2e_rules
+    - *skip_single_purpose_web_rule
+    - if: &nvcf_optional_if '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)optional-nvcf-tests($|,)/'
+      when: manual
+      allow_failure: true
+    - *e2e_merge_train_entry
+    - *e2e_label_entry
+    - *e2e_mr_manual_entry
+    - *e2e_web_strict_entry
+    - *e2e_web_entry
+    - when: never
+
+  # Validation follows nvcf-helm through `needs` even when deployment is manual.
+  # In that case neither job blocks the MR, and only deployment has a play button.
   nvcf_helm_validate_rules: &nvcf_helm_validate_rules
     - *skip_single_purpose_web_rule
+    - if: *nvcf_optional_if
+      when: on_success
+      allow_failure: true
     - *e2e_merge_train_entry
     - *e2e_label_entry
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
@@ -325,6 +348,7 @@ stages:
   # not run by default or block the MR.
   gpu_tests_rules: &gpu_tests_rules
     - *skip_single_purpose_web_rule
+    - *slurm_optional_entry
     - *gpu_post_merge_push_entry
     - *gpu_e2e_trigger_entry
     - *e2e_merge_train_entry
@@ -346,10 +370,12 @@ stages:
     - *gpu_mr_default_entry
     - when: never
 
-  # Coverage waits for all suites; either label makes it non-blocking when
-  # the corresponding runtime job is optional and manual.
+  # Coverage waits for all suites, but is non-blocking when a suite is manual.
   combine_coverage_rules: &combine_coverage_rules
     - *skip_single_purpose_web_rule
+    - if: *slurm_optional_if
+      when: on_success
+      allow_failure: true
     - *gpu_post_merge_push_entry
     - *gpu_e2e_trigger_entry
     - *e2e_merge_train_entry
@@ -410,14 +436,14 @@ stages:
   # Redistributable Slurm smoke tests are expensive cluster jobs. They are a
   # subset of distributable_rules so their build_deploy_curator_distributable
   # need is always present, but they are not merge-train gates yet: automatic
-  # with run-e2e-tests, manual on ordinary MRs, and non-blocking for web
-  # pipelines.
+  # with run-e2e-tests unless optional-slurm-tests is set, manual on ordinary
+  # MRs, and non-blocking for web pipelines.
   distributable_smoke_rules: &distributable_smoke_rules
     - *skip_single_purpose_web_rule
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)run-e2e-tests($|,)/ && $CI_MERGE_REQUEST_LABELS =~ /(^|,)build-all-images($|,)/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)run-e2e-tests($|,)/ && $CI_MERGE_REQUEST_LABELS =~ /(^|,)build-all-images($|,)/ && $CI_MERGE_REQUEST_LABELS !~ /(^|,)optional-slurm-tests($|,)/'
       when: on_success
       allow_failure: false
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)run-e2e-tests($|,)/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)run-e2e-tests($|,)/ && $CI_MERGE_REQUEST_LABELS !~ /(^|,)optional-slurm-tests($|,)/'
       changes: *distributable_changes
       when: on_success
       allow_failure: false
@@ -1252,7 +1278,7 @@ slurm_end_to_end:
     - job: build_xenna_wheels
       optional: true
       artifacts: true
-  rules: *slurm_nvcf_e2e_rules
+  rules: *slurm_e2e_rules
   tags:
     - ${SLURM_RUNNER_TAG}
   variables:
@@ -1380,7 +1406,7 @@ nvcf-helm:
     - job: resolve_version
       artifacts: true
     - job: build_deploy_curator
-  rules: *slurm_nvcf_e2e_rules
+  rules: *nvcf_e2e_rules
   image: ${CI_BUILDER_IMAGE}
   tags:
     - build-runner  # Override to Docker executor
@@ -1677,10 +1703,10 @@ k8s_gpu_tests:
 #                            video-caption (video-caption reads the transcode output). The
 #                            caption step runs Ray Data LLM + vLLM, so Ray/vLLM version
 #                            mismatches fail here.
-# Opt-in via slurm_nvcf_e2e_rules (run-e2e-tests label / manual on MRs).
+# Opt-in via e2e_rules (run-e2e-tests label / manual on MRs).
 k8s_gpu_extended:
   extends: k8s_gpu_tests
-  rules: *slurm_nvcf_e2e_rules
+  rules: *e2e_rules
   tags:
     - ${RUNNER_TAG}
   parallel:
