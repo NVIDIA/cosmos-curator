@@ -228,6 +228,28 @@ def test_generated_dockerfile_has_no_empty_continuation_lines(
         assert "/opt/ffmpeg" not in contents
 
 
+def test_first_failed_media_check_stops_install_layer(tmp_path: Path) -> None:
+    """A failure in the first environment must skip the second check and fail the RUN."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not available on this host")
+
+    contents = _render_dockerfile(tmp_path, slim=False, redistributable=False, conda_env_names=["default", "seedvr"])
+    (install_block,) = (block for block in _run_blocks(contents) if "=== pixi install attempt" in block)
+    checks = install_block.split("$success &&", 1)[1]
+    assert "pixi run --as-is -e seedvr python /tmp/check_env_media.py &&" in checks
+    fail_default = 'pixi() { echo "$*"; [[ "$*" != "run --as-is -e default "* ]]; }\n'
+    result = subprocess.run(  # noqa: S603
+        [bash, "-c", fail_default + checks],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert result.stdout.splitlines() == ["run --as-is -e default python /tmp/check_env_media.py"]
+
+
 @pytest.mark.parametrize(("slim", "redistributable"), [(False, False), (True, False), (False, True)])
 def test_runtime_image_caches_flashinfer_compilation(tmp_path: Path, *, slim: bool, redistributable: bool) -> None:
     """The final stage must ship the compiler launcher in every image that enables it."""
@@ -258,13 +280,15 @@ def test_normal_full_dockerfile_uses_root_pixi_media_stack(
     assert "ARG PIXI_VERSION=v0.86.0" in contents
     assert "/opt/cosmos-curator-wheelhouse" not in contents
     assert "file:///opt/cosmos-curator-wheelhouse/" not in contents
-    assert "pip uninstall -y av" not in contents
-    assert "pip uninstall -y opencv-python-headless opencv-python opencv-contrib-python" not in contents
     assert "COPY --chown=1000:1000 pixi.toml pixi.lock conda-pypi-map.json" in contents
     assert "pixi install  -e default -e seedvr --frozen" in contents
     assert "=== pixi install cuml attempt $attempt/10 ===" in contents
-    assert "import av; print(av.__version__, av.library_versions)" in contents
-    assert "import cv2; info = cv2.getBuildInformation()" in contents
+    assert (
+        "RUN --mount=type=bind,source=package/cosmos_curator/check_env_media.py,target=/tmp/check_env_media.py"
+        in contents
+    )
+    assert "pixi run --as-is -e default python /tmp/check_env_media.py &&" in contents
+    assert "--wheelhouse" not in contents
 
 
 def test_normal_slim_dockerfile_copies_root_lock_without_installing_envs(
@@ -311,6 +335,14 @@ def test_redistributable_dockerfile_builds_custom_media_stack_from_distributable
         "/opt/cosmos-curator-wheelhouse/" in contents
     )
     assert "mv /opt/cosmos-curator-wheelhouse/pixi.lock /opt/cosmos-curator/pixi.lock" in contents
+    assert (
+        "RUN --mount=type=bind,source=package/cosmos_curator/check_env_media.py,target=/tmp/check_env_media.py"
+        in contents
+    )
+    assert (
+        "pixi run --as-is -e default python /tmp/check_env_media.py "
+        "--wheelhouse /opt/cosmos-curator-wheelhouse &&" in contents
+    )
     assert contents.count('from importlib.metadata import version; print(version("av"))') == 2
     assert 'from importlib.metadata import version; print(version("opencv-python-headless"))' in contents
     pyav_build = next(block for block in _run_blocks(contents) if "--wheel-dir /pyav-wheelhouse" in block)
@@ -330,29 +362,6 @@ def test_redistributable_dockerfile_builds_custom_media_stack_from_distributable
     assert "pixi-nvidia-wheels" not in contents
     assert "/wheels-ready" not in contents
     assert "file:///pixi-cache/nvidia-wheels" not in contents
-
-
-def test_redistributable_dockerfile_replaces_bundled_video_wheels_in_pixi_install_layer(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Bundled PyPI video wheels must not survive in redistributable image layers."""
-    monkeypatch.chdir(REPO_ROOT)
-
-    contents = _render_dockerfile(tmp_path, slim=False, redistributable=True)
-    install_blocks = [block for block in _run_blocks(contents) if "=== pixi install attempt $attempt/10 ===" in block]
-
-    assert len(install_blocks) == 1
-    install_block = install_blocks[0]
-    assert "pip uninstall -y av" in install_block
-    assert "pip install --no-cache-dir --no-deps /opt/cosmos-curator-wheelhouse/av-*.whl" in install_block
-    assert "pip uninstall -y opencv-python-headless opencv-python opencv-contrib-python" in install_block
-    assert 'if [ "$env" = "paddle-ocr" ] || [ "$env" = "default" ]; then' in install_block
-    assert "pip install --no-cache-dir --no-deps /opt/cosmos-curator-wheelhouse/opencv_python-*.whl" in install_block
-    assert (
-        "pip install --no-cache-dir --no-deps /opt/cosmos-curator-wheelhouse/opencv_python_headless-*.whl"
-        in install_block
-    )
 
 
 def test_image_build_dry_run_renders_redistributable_branch(

@@ -421,6 +421,7 @@ stages:
     - distributable/pixi.lock
     - tools/update_distributable_pixi.py
     - package/cosmos_curator/default.dockerfile.jinja2
+    - package/cosmos_curator/check_env_media.py
     - cosmos_curator/client/image_cli/image_app.py
     - cosmos_curator/client/utils/docker_utils.py
     - cosmos_curator/core/utils/ffmpeg_utils.py

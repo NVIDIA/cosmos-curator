@@ -313,7 +313,7 @@ RUN cd /opencv-build && \
         --wheel-dir /opencv-wheelhouse /opencv-python-src{% endif %} && \
     pixi run --as-is -e default pip uninstall -y opencv-python-headless opencv-python opencv-contrib-python && \
     pixi run --as-is -e default pip install --no-cache-dir --no-deps /opencv-wheelhouse/opencv_python_headless-*.whl && \
-    pixi run --as-is -e default python -c 'import cv2; info = cv2.getBuildInformation(); print(cv2.__version__); print(next((line for line in info.splitlines() if "FFMPEG:" in line), "FFMPEG: <missing>")); raise SystemExit(0 if "FFMPEG:                      YES" in info else 1)' && \
+    pixi run --as-is -e default python -c 'import cv2; print(cv2.__version__); raise SystemExit(0 if cv2.videoio_registry.hasBackend(cv2.CAP_FFMPEG) else "OpenCV wheel has no FFmpeg backend")' && \
     patch_lock_wheel() { \
         package="$1"; \
         wheel_prefix="$2"; \
@@ -472,11 +472,13 @@ COPY --chown=1000:1000 pixi.toml pixi.lock conda-pypi-map.json {{code_dir_str}}/
 {% if not slim %}
 {% if redistributable %}
 # Copy the wheels and their generated lockfile from one build result so their hashes agree.
+# Pixi installs PyAV from this lock. OpenCV needs a flavor selected afterward because its wheels share cv2.
 COPY --from=opencv-builder /pyav-wheelhouse /opencv-wheelhouse /opencv-build/pixi.lock /opt/cosmos-curator-wheelhouse/
 RUN mv /opt/cosmos-curator-wheelhouse/pixi.lock {{code_dir_str}}/pixi.lock && \
     chown 1000:1000 {{code_dir_str}}/pixi.lock
 {% endif %}
 
+{% set main_install_envs = envs | reject('equalto', 'cuml') | list %}
 # If we install all the environments in a single layer, it's over 20GB and will cause slurm/NVCF to timeout pulling the
 # layer. Since the cuml environment is large and needs non-overlapping RAPIDS packages, we install it separately.
 #
@@ -491,7 +493,8 @@ RUN mv /opt/cosmos-curator-wheelhouse/pixi.lock {{code_dir_str}}/pixi.lock && \
 # Instead, let rattler use its default on-disk cache and clean it within the same RUN layer.
 # Optional Ray Java stripping unlinks only jars inside each installation RUN;
 # it must not move into a later layer or rewrite files shared by hardlinks.
-RUN cd {{code_dir_str}} && \
+RUN --mount=type=bind,source=package/cosmos_curator/check_env_media.py,target=/tmp/check_env_media.py \
+    cd {{code_dir_str}} && \
 {%- if verbose %}
     echo "=== pixi version ===" && pixi --version && \
 {%- endif %}
@@ -505,46 +508,18 @@ RUN cd {{code_dir_str}} && \
     success=false && \
     for attempt in {1..10}; do \
         echo "=== pixi install attempt $attempt/10 ===" && \
-        if pixi install {{ '-v' if verbose else '' }} -e {{ envs | reject('equalto', 'cuml') | join(' -e ') }} --frozen 2>&1; then \
+        if pixi install {{ '-v' if verbose else '' }} -e {{ main_install_envs | join(' -e ') }} --frozen 2>&1; then \
             success=true && break; \
         fi; \
         echo "pixi install attempt $attempt/10 failed, retrying in 3s..." && sleep 3; \
     done && \
     $success && \
-    for env in {{ envs | reject('equalto', 'cuml') | join(' ') }}; do \
-{% if strip_ray_java %}        rm -rf -- .pixi/envs/"$env"/lib/python*/site-packages/ray/jars || exit 1; \
-{% endif %}        if pixi run --as-is -e "$env" python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('imageio_ffmpeg') else 1)"; then \
-            echo "[imageio-ffmpeg] present in env '$env'; removing (unused -- we encode via PyAV -- and its bundled ffmpeg binary must not ship)" && \
-            pixi run --as-is -e "$env" pip uninstall -y imageio-ffmpeg && \
-            if pixi run --as-is -e "$env" python -c "import importlib.util, sys; sys.exit(1 if importlib.util.find_spec('imageio_ffmpeg') else 0)"; then \
-                echo "[imageio-ffmpeg] confirmed removed from env '$env'"; \
-            else \
-                echo "ERROR: imageio-ffmpeg still present in env '$env' after uninstall; aborting build (this package must not remain in the image)" >&2; \
-                exit 1; \
-            fi; \
-        fi; \
-{% if redistributable %}        if pixi run --as-is -e "$env" python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('av') else 1)"; then \
-            pixi run --as-is -e "$env" pip uninstall -y av && \
-            pixi run --as-is -e "$env" pip install --no-cache-dir --no-deps /opt/cosmos-curator-wheelhouse/av-*.whl && \
-            pixi run --as-is -e "$env" python -c "import av; print(av.__version__, av.library_versions)"; \
-        fi; \
-        if pixi run --as-is -e "$env" python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('cv2') else 1)"; then \
-            pixi run --as-is -e "$env" pip uninstall -y opencv-python-headless opencv-python opencv-contrib-python || true; \
-            if [ "$env" = "paddle-ocr" ] || [ "$env" = "default" ]; then \
-                pixi run --as-is -e "$env" pip install --no-cache-dir --no-deps /opt/cosmos-curator-wheelhouse/opencv_python-*.whl; \
-            else \
-                pixi run --as-is -e "$env" pip install --no-cache-dir --no-deps /opt/cosmos-curator-wheelhouse/opencv_python_headless-*.whl; \
-            fi; \
-            pixi run --as-is -e "$env" python -c 'import cv2; info = cv2.getBuildInformation(); print(cv2.__version__); print(next((line for line in info.splitlines() if "FFMPEG:" in line), "FFMPEG: <missing>")); raise SystemExit(0 if "FFMPEG:                      YES" in info else 1)'; \
-        fi; \
-{% else %}        pixi run --as-is -e "$env" python -c "print('pixi as-is smoke ok')"; \
-        if pixi run --as-is -e "$env" python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('av') else 1)"; then \
-            pixi run --as-is -e "$env" python -c "import av; print(av.__version__, av.library_versions)"; \
-        fi; \
-        if pixi run --as-is -e "$env" python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('cv2') else 1)"; then \
-            pixi run --as-is -e "$env" python -c 'import cv2; info = cv2.getBuildInformation(); print(cv2.__version__); print(next((line for line in info.splitlines() if "FFMPEG:" in line), "FFMPEG: <missing>")); raise SystemExit(0 if "FFMPEG:                      YES" in info else 1)'; \
-        fi; \
-{% endif %}    done && \
+{%- for env in main_install_envs %}
+{%- if strip_ray_java %}
+    rm -rf -- .pixi/envs/{{ env }}/lib/python*/site-packages/ray/jars && \
+{%- endif %}
+    pixi run --as-is -e {{ env }} python /tmp/check_env_media.py{% if redistributable %} --wheelhouse /opt/cosmos-curator-wheelhouse{% endif %} && \
+{%- endfor %}
 {% if redistributable %}    found=$(find /opt/ffmpeg /usr/lib /usr/local/lib {{code_dir_str}}/.pixi -name 'libopenh264*' 2>/dev/null) && \
     if [ -n "$found" ]; then \
         echo "ERROR: redistributable PyAV/OpenCV rebuild produced or retained libopenh264:"; \
@@ -558,9 +533,6 @@ RUN cd {{code_dir_str}} && \
         echo "ERROR: full image runtime pixi.lock still references bundled PyPI wheels (av/opencv)"; \
         exit 1; \
     fi && \
-    for env in {{ envs | reject('equalto', 'cuml') | join(' ') }}; do \
-        pixi run --as-is -e "$env" python -c "print('pixi as-is smoke ok')"; \
-    done && \
 {% endif %}    pixi clean cache -y
 
 {% if 'cuml' in envs %}
