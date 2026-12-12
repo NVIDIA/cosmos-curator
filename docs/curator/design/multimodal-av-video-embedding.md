@@ -142,8 +142,9 @@ readers see the selected new results together in one atomic table version.
 Atomic publication is the recipe's only publication path; there is no mode setting. The embedding recipe's
 `publication.py` owns its transaction, receipt, and recovery logic, reusing fragment preparation and guards from the
 deprecated two-phase engine in `legacy/caption_fragment_recovery`. Registering nullable result fields may be a separate
-setup commit; it does not publish any embeddings. Multimodal-caption retains that engine's per-fragment publication
-entry point.
+setup commit; it does not publish any embeddings. Multimodal-caption now uses shared enrichment for execution and
+atomic publication with recipe-local runtime values; see its
+[recovery contract](multimodal-av-captioning.md#result-contract).
 
 ### Storage requirements and qualification
 

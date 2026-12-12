@@ -6,8 +6,8 @@ index until publication is verified lets a fresh driver or Ray cluster finish th
 work.
 
 The shared implementation covers two kinds of publication. **Enrichment** fills a recipe's owned columns on existing
-Lance rows, one whole fragment at a time; `video-transcode`, `video-embed`, and `video-caption` use it. **Append** adds
-a producer's rows to a Lance table it owns; `video-cut` and `robot-action-split` use it. [The shared
+Lance rows, one whole fragment at a time; `video-transcode`, `video-embed`, `video-caption`, and `multimodal-caption` use it.
+**Append** adds a producer's rows to a Lance table it owns; `video-cut` and `robot-action-split` use it. [The shared
 model](#the-shared-model) describes what both kinds share: assumptions, run sequence, workspaces, failure handling, and
 summaries. [Enrichment
 publication](#enrichment-publication) and [append publication](#append-publication) each describe only what their kind
@@ -786,12 +786,13 @@ extensions.
 
 Check these before migrating a recipe. Embeddings and robot-action-caption select rows within fragments and checkpoint
 on row addresses, and multimodal-embedding publishes per-camera field sets in one commit; each needs an extension first.
-Video-caption has adopted shared enrichment. Multimodal-caption and multimodal-embedding still use the deprecated
+Video-caption and multimodal-caption have adopted shared enrichment. Caption's source-binding checks and
+[writer cutover](multimodal-av-captioning.md#result-contract) preserve published identities while
+unpublished legacy work restarts in the shared namespace. Multimodal-embedding still uses the deprecated
 two-phase engine that video-caption owned before its migration,
 [`caption_fragment_recovery`](../../../cosmos_curator/next/legacy/caption_fragment_recovery/__init__.py), which stages
-Parquet. Multimodal-caption also publishes through it, one fragment per commit, while multimodal-embedding uses its own
-atomic publisher. Multimodal-caption's whole-fragment, `episode_id`-checkpointed enrichment is the closest fit; the
-engine retires once both migrate. Mp4-index still appends through the deprecated
+Parquet. Multimodal-embedding uses its own atomic publisher. Retiring the package requires migrating that execution.
+Mp4-index still appends through the deprecated
 [`lance_fragment_recovery`](../../../cosmos_curator/next/utils/lance_fragment_recovery.py), which retires once its producers
 migrate to append publication. It appends rows in bounded fragments as work completes and treats row presence in the
 table as its progress record. Migrating means checkpointing one result per work item, representing empty outcomes and

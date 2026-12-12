@@ -6,15 +6,14 @@
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 
 import lance
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.next.legacy.caption_fragment_recovery.bindings import CaptionPublicationBindings
+from cosmos_curator.next.enrichment import inputs
 from cosmos_curator.next.recipes.multimodal_alignment import seconds_to_ns
-from cosmos_curator.next.recipes.multimodal_caption import pipeline
+from cosmos_curator.next.recipes.multimodal_caption import bindings, pipeline
 from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     CONTRACT_DIGEST_METADATA,
@@ -59,7 +58,7 @@ def _config(
 def test_video_only_does_not_load_ego_mapping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Context-free startup never touches the Ego decoder resource."""
     monkeypatch.setattr(
-        pipeline,
+        bindings,
         "_load_ego_mapping",
         lambda: pytest.fail("video_only must not load the Ego mapping"),
     )
@@ -68,7 +67,7 @@ def test_video_only_does_not_load_ego_mapping(tmp_path: Path, monkeypatch: pytes
         pass
 
     monkeypatch.setattr(
-        pipeline,
+        bindings,
         "resolve_model",
         lambda _variant: (_ for _ in ()).throw(ReachedModelResolutionError),
     )
@@ -78,7 +77,7 @@ def test_video_only_does_not_load_ego_mapping(tmp_path: Path, monkeypatch: pytes
 
 def test_sensorlib_mapping_shape_and_digest_are_pinned() -> None:
     """Production maps embedded measurement times and lets sampling assign alignment."""
-    mapping = pipeline._load_ego_mapping()
+    mapping = bindings._load_ego_mapping()
     assert mapping["fields"]["sensor_timestamp_ns"] == {  # type: ignore[index]
         "from": "timestamp",
         "type": "protobuf_timestamp",
@@ -92,25 +91,39 @@ def test_sensorlib_mapping_shape_and_digest_are_pinned() -> None:
     "variant",
     ["ego_trajectory_summary", "ego_trajectory_absolute_poses", "ego_trajectory_absolute_poses_with_relative_motion"],
 )
+def test_selected_ego_context_requires_mapping(variant: str, tmp_path: Path) -> None:
+    """An Ego identity must not bind the digest of a missing decoder mapping."""
+    config = _config(tmp_path, variant)
+    with pytest.raises(ValueError, match="Ego context resolution requires a decoder mapping"):
+        bindings._resolve_selected_context(config, mapping=None)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["ego_trajectory_summary", "ego_trajectory_absolute_poses", "ego_trajectory_absolute_poses_with_relative_motion"],
+)
 def test_resolved_prompt_is_bound_into_ego_adapter(variant: str, tmp_path: Path) -> None:
     """The adapter receives the single already resolved run template."""
     custom = "keep {unrelated} exactly: {ego_trajectory_context}"
     config = _config(tmp_path, variant, prompt={"mode": "custom", "template": custom}, result_key="custom")
-    definition, ego, resolved = pipeline._resolve_selected_context(config)  # type: ignore[arg-type]
+    definition, ego, resolved = bindings._resolve_selected_context(config, mapping=bindings._load_ego_mapping())  # type: ignore[arg-type]
     assert definition.input_profile is CaptionInputProfile.EGO_TRAJECTORY
-    _, context_stage, carried = pipeline._resolve_input_runtime(
+    input_runtime = bindings._resolve_input_runtime(
         definition,
         ego,
         camera_key="front_wide",
         prompt_template=resolved,
-        mapping=pipeline._load_ego_mapping(),
+        mapping=bindings._load_ego_mapping(),
         config=config,
     )
-    assert isinstance(context_stage, partial)
-    assert context_stage.keywords["ego_stage"].keywords["policy"].clock == "test_clock"
-    assert context_stage.keywords["ego_stage"].keywords["prompt_template"] == custom
-    assert context_stage.keywords["ego_stage"].keywords["prompt_template"] != definition.default_prompt_template
-    assert carried == ("context_digest",)
+    assert isinstance(input_runtime.context_stage, partial)
+    assert input_runtime.context_stage.keywords["ego_stage"].keywords["policy"].clock == "test_clock"
+    assert input_runtime.context_stage.keywords["ego_stage"].keywords["prompt_template"] == custom
+    assert (
+        input_runtime.context_stage.keywords["ego_stage"].keywords["prompt_template"]
+        != definition.default_prompt_template
+    )
+    assert input_runtime.carried_result_columns == ("context_digest",)
 
 
 def test_camera_preflight_failure_leaves_result_fields_absent(
@@ -205,8 +218,8 @@ def test_video_only_default_and_custom_prompts_bind_exactly(tmp_path: Path) -> N
     )
     identities: list[tuple[tuple[str, str], dict[str, object], str]] = []
     for raw_config, result_key in cases:
-        definition, ego, prompt = pipeline._resolve_selected_context(raw_config)  # type: ignore[arg-type]
-        input_bindings, context_stage, carried = pipeline._resolve_input_runtime(
+        definition, ego, prompt = bindings._resolve_selected_context(raw_config, mapping=None)  # type: ignore[arg-type]
+        input_runtime = bindings._resolve_input_runtime(
             definition,
             ego,
             camera_key="front_wide",
@@ -214,9 +227,9 @@ def test_video_only_default_and_custom_prompts_bind_exactly(tmp_path: Path) -> N
             mapping=None,
             config=raw_config,
         )
-        assert isinstance(context_stage, partial)
-        assert carried == ()
-        assert input_bindings.staged_binding_columns
+        assert isinstance(input_runtime.context_stage, partial)
+        assert input_runtime.carried_result_columns == ()
+        assert input_runtime.identity_columns
         model = resolve_model("qwen3_8_27b_fp8")
         contract = normalized_caption_contract(
             model, "front_wide", definition, ego, prompt, result_key, camera_max_delta_ns=50_000_000
@@ -245,6 +258,7 @@ def test_video_only_default_and_custom_prompts_bind_exactly(tmp_path: Path) -> N
 
 def test_changed_prompt_cannot_reuse_null_registered_namespace(
     episode_dataset_factory: Callable[..., tuple[str, lance.LanceDataset]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Digest-tagged fields reject a changed contract even before any terminal value exists."""
     uri, _ = episode_dataset_factory()
@@ -261,12 +275,17 @@ def test_changed_prompt_cannot_reuse_null_registered_namespace(
             }
         )
 
+    def stop(*_args: object, **_kwargs: object) -> None:
+        msg = "Model weights unavailable"
+        raise FileNotFoundError(msg)
+
+    monkeypatch.setattr(pipeline, "start_ray", stop)
     with pytest.raises(FileNotFoundError, match="Model weights"):
         pipeline.run_config(config("first prompt"))  # type: ignore[arg-type]
     fields = result_field_names("video_only", "custom", "qwen3_8_27b_fp8")
     assert set(fields) <= set(lance.dataset(uri).schema.names)
     before = lance.dataset(uri).to_table().to_pylist()
-    with pytest.raises(ValueError, match=r"incompatible.*different contract.*camera, prompt, model revision") as caught:
+    with pytest.raises(ValueError, match="Choose a new result_key") as caught:
         pipeline.run_config(config("changed prompt"))  # type: ignore[arg-type]
     assert "model revision, tolerances, or context settings" in str(caught.value)
     assert "set tag_camera_key: true" in str(caught.value)
@@ -303,7 +322,7 @@ def test_ambiguous_tagged_keys_reject_incompatible_camera(
     def stop_before_inference(*_args: object, **_kwargs: object) -> None:
         raise InterruptedError
 
-    monkeypatch.setattr(pipeline, "ensure_workspace", stop_before_inference)
+    monkeypatch.setattr(pipeline, "start_ray", stop_before_inference)
     with pytest.raises(InterruptedError):
         pipeline.run_config(ResolvedMultimodalCaptionConfig.resolve_data(unresolved_config))
     version = lance.dataset(uri).version
@@ -316,6 +335,7 @@ def test_ambiguous_tagged_keys_reject_incompatible_camera(
     )
     with pytest.raises(ValueError, match="Choose a new base result_key") as caught:
         pipeline.run_config(other)
+    assert "model revision, tolerances, or context settings" in str(caught.value)
     assert "set tag_camera_key: true" not in str(caught.value)
     assert lance.dataset(uri).version == version
 
@@ -332,126 +352,57 @@ def test_plain_registration_value_error_propagates_unchanged(
         str(tmp_path / "episodes.lance"),
         data_storage_version="2.2",
     )
-    monkeypatch.setattr(pipeline, "validate_episode_input", lambda *_a, **_k: None)
     original = ValueError("original registration diagnostic")
 
     def reject(*_args: object, **_kwargs: object) -> None:
         raise original
 
-    monkeypatch.setattr(pipeline, "ensure_caption_fields", reject)
+    monkeypatch.setattr(inputs, "register_fields", reject)
     with pytest.raises(ValueError, match="original registration diagnostic") as caught:
         pipeline.run_config(config)  # type: ignore[arg-type]
     assert caught.value is original
     assert str(caught.value) == "original registration diagnostic"
 
 
-def test_combined_ego_preflight_precedes_registration(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ego startup scans once, registers, and then reopens the table."""
-    config = SimpleNamespace(
-        input=SimpleNamespace(episodes_lance_uri="/episodes.lance"),
-        context=SimpleNamespace(camera_key="front_wide"),
-        execution=SimpleNamespace(commit_attempts=5),
+@pytest.mark.parametrize("field_index", [0, 1])
+def test_partial_caption_pair_keeps_registration_error(
+    episode_dataset_factory: Callable[..., tuple[str, lance.LanceDataset]],
+    field_index: int,
+) -> None:
+    """A missing half of the result pair is not diagnosed as a changed contract."""
+    uri, dataset = episode_dataset_factory()
+    config = ResolvedMultimodalCaptionConfig.resolve_data(
+        {
+            "schema_version": 1,
+            "kind": "multimodal-caption",
+            "input": {"episodes_lance_uri": uri},
+            "context": {"variant": "video_only", "camera_key": "front_wide"},
+            "inference": {"prompt": {"mode": "default"}},
+        }
     )
-    definition, ego, _ = pipeline._resolve_selected_context(
-        ResolvedMultimodalCaptionConfig.resolve_data(
-            {
-                "schema_version": 1,
-                "kind": "multimodal-caption",
-                "input": {"episodes_lance_uri": "/episodes.lance"},
-                "context": {
-                    "variant": "ego_trajectory_summary",
-                    "camera_key": "front_wide",
-                    "ego": {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock": "test_clock"},
-                },
-                "inference": {"prompt": {"mode": "default"}},
-                "output": {"result_key": "default"},
-            }
-        )
-    )
-    before = SimpleNamespace(name="before")
-    after = SimpleNamespace(name="after")
-    datasets = iter((before, after))
-    events: list[str] = []
-    monkeypatch.setattr(pipeline.lance, "dataset", lambda *_args, **_kwargs: next(datasets))
-    monkeypatch.setattr(
-        pipeline,
-        "validate_ego_episode_input",
-        lambda *_args, **_kwargs: events.append("validate") or (None, None),
-    )
-    monkeypatch.setattr(
-        pipeline,
-        "ensure_caption_fields",
-        lambda *_args, **_kwargs: events.append("register"),
-    )
-    dataset, _, _ = pipeline._preflight_and_register(config, definition, ego, SimpleNamespace(), None)  # type: ignore[arg-type]
-    assert dataset is after
-    assert events == ["validate", "register"]
-
-
-def test_workspace_and_publication_identity_are_complete(tmp_path: Path) -> None:
-    """Recovery and transaction surfaces carry direct identifiers plus the contract digest."""
-    config = _config(tmp_path, "ego_trajectory_summary")
-    definition, ego, prompt = pipeline._resolve_selected_context(config)  # type: ignore[arg-type]
-    model = resolve_model("qwen3_8_27b_fp8")
-    contract = normalized_caption_contract(
-        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=50_000_000
-    )
-    digest = caption_contract_digest(
-        model, "front_wide", definition, ego, prompt, "default", camera_max_delta_ns=50_000_000
-    )
-    caption_field, metadata_field = result_field_names(definition.variant, "default", model.key)
-    manifest = pipeline._workspace_manifest(
-        uri="/episodes.lance",
-        caption_field=caption_field,
-        metadata_field=metadata_field,
-        contract=contract,
-        definition=definition,
-        result_key="default",
-        camera_key="front_wide",
-        model=model,
-        digest=digest,
-    )
-    assert manifest["caption_contract"] == contract
-    assert manifest["model_key"] == model.key
-    assert manifest["context_variant"] == definition.variant
-    assert manifest["result_key"] == "default"
-    assert manifest["caption_contract_digest"] == digest
-    assert "prompt_mode" not in manifest
+    fields = bindings.resolve_bindings(config).spec.output_fields
+    dataset.add_columns(pa.schema([fields[field_index]]))
+    version = lance.dataset(uri).version
+    with pytest.raises(ValueError, match="Missing or incompatible Lance field") as caught:
+        pipeline.run_config(config)
+    assert "Choose a new" not in str(caught.value)
+    assert lance.dataset(uri).version == version
 
 
 @pytest.mark.parametrize(
     "variant", ["ego_trajectory_absolute_poses", "ego_trajectory_absolute_poses_with_relative_motion"]
 )
-def test_run_composes_transaction_identity_and_context_builder(
-    variant: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_bindings_compose_result_identity_and_context_builder(variant: str, tmp_path: Path) -> None:
     """Selected context and result identity reach bindings without a pair table."""
-
-    class BindingsCapturedError(Exception):
-        pass
-
-    captured: dict[str, object] = {}
-
-    def capture_bindings(**kwargs: object) -> None:
-        captured.update(kwargs)
-        raise BindingsCapturedError
-
-    monkeypatch.setattr(pipeline, "CaptionRunBindings", capture_bindings)
-    with pytest.raises(BindingsCapturedError):
-        pipeline.run_config(_config(tmp_path, variant))  # type: ignore[arg-type]
-
-    publication = captured["publication"]
-    assert isinstance(publication, CaptionPublicationBindings)
-    properties = dict(publication.transaction_properties)
-    assert properties["kind"] == "multimodal-caption"
-    assert properties["result_key"] == "default"
-    assert properties["context_variant"] == variant
-    assert properties["model_key"] == "qwen3_8_27b_fp8"
-    assert len(properties["caption_contract_digest"]) == 64
-    assert "prompt_mode" not in properties
-    context_stage = captured["context_stage"]
-    assert isinstance(context_stage, partial)
-    builder = context_stage.keywords["ego_stage"].keywords["build_context"]
+    config = _config(tmp_path, variant)
+    resolved = bindings.resolve_bindings(config)
+    runtime = bindings.resolve_runtime(config)
+    assert resolved.spec.result_contract == runtime.contract
+    assert resolved.spec.owner == "multimodal-caption"
+    assert resolved.spec.output_fields == runtime.fields
+    assert resolved.spec.error_column == f"{runtime.metadata_field_name}.error_type"
+    assert isinstance(runtime.context_stage, partial)
+    builder = runtime.context_stage.keywords["ego_stage"].keywords["build_context"]
     assert builder.__name__ == f"build_{variant}"
 
 
@@ -478,8 +429,10 @@ def test_caption_execution_uses_the_identity_policy(variant: str) -> None:
         if variant.endswith("with_relative_motion"):
             value["context"]["ego"]["pose_convention"] = "rfu_body_local_enu_v1"
     cfg = ResolvedMultimodalCaptionConfig.resolve_data(value)
-    definition, ego, prompt = pipeline._resolve_selected_context(cfg)
-    _, stage, _ = pipeline._resolve_input_runtime(
+    definition, ego, prompt = bindings._resolve_selected_context(
+        cfg, mapping=None if variant == "video_only" else cfg.context.ego.resolved_mapping()
+    )
+    input_runtime = bindings._resolve_input_runtime(
         definition,
         ego,
         camera_key="front",
@@ -487,7 +440,7 @@ def test_caption_execution_uses_the_identity_policy(variant: str) -> None:
         mapping=None if ego is None else cfg.context.ego.resolved_mapping(),
         config=cfg,
     )
-    assert stage.keywords["max_delta_ns"] == seconds_to_ns(cfg.context.camera_max_delta_s)
+    assert input_runtime.context_stage.keywords["max_delta_ns"] == seconds_to_ns(cfg.context.camera_max_delta_s)
     contract = normalized_caption_contract(
         resolve_model(cfg.model.variant),
         "front",
@@ -499,5 +452,5 @@ def test_caption_execution_uses_the_identity_policy(variant: str) -> None:
     )
     assert contract["video"]["max_delta_ns"] == 31_000_000
     if ego is not None:
-        assert stage.keywords["ego_stage"].keywords["policy"].max_delta_ns == 9_000_000
+        assert input_runtime.context_stage.keywords["ego_stage"].keywords["policy"].max_delta_ns == 9_000_000
         assert contract["ego_context"]["qualification"]["max_delta_ns"] == 9_000_000

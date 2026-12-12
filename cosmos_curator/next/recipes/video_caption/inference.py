@@ -4,9 +4,9 @@
 """Caption complete MP4s with Ray Data LLM: exact media fetch, vLLM, and terminal rows.
 
 ``caption_rows`` is the processing plan between a recipe's read and its durable
-write. Video-caption runs it inside shared enrichment's checkpoint scope;
-multimodal-caption's two-phase runner reuses it. A ``CaptionRequest`` names each
-row's media, the identity carried into terminal rows, and how to build them.
+write. Video-caption and multimodal-caption run it inside shared enrichment's
+checkpoint scope. A ``CaptionRequest`` names each row's media, the identity carried
+into terminal rows, and how to build them.
 """
 
 import base64

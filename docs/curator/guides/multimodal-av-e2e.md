@@ -293,6 +293,19 @@ curator_launch -- pixi run --as-is -e default python -m cosmos_curator.next.reci
 
 ## Inspect captions and recover
 
+When upgrading, stop the legacy writer for the selected caption pair and follow the
+[cutover and recovery contract](../design/multimodal-av-captioning.md#result-contract), including the config and
+JSON summary changes.
+
+Compatibility with the current caption result-field contract is targeted for retirement in the first release after
+January 31, 2027. Existing columns will remain readable; further caption enrichment after that cutover will require
+fresh result pairs. See the [planned retirement notice](../design/multimodal-av-captioning.md#result-contract).
+
+The three example commands process all pending fragments by default and print a JSON summary. Inspect `errors`
+and `cleanup_complete` after each run. If you set `execution.max_fragments` to bound a run, rerun the same command
+while `remaining_fragments > 0`. This count covers the input snapshot pinned for that run. If the episode producer
+appends during captioning, run again after those appends are visible, even if the previous run reported zero.
+
 Read caption metadata through the runtime:
 
 ```bash

@@ -45,7 +45,7 @@ output:
     } in PIPELINE_KIND.template_payload()["required_fields"]
 
     seen: list[ResolvedMultimodalCaptionConfig] = []
-    summary = {"published_fragments": 2, "skipped_complete_fragments": 1}
+    summary = {"selected_rows": 2, "input_rows": 3, "errors": 1, "remaining_fragments": 1}
 
     def run(resolved: ResolvedMultimodalCaptionConfig) -> dict[str, object]:
         seen.append(resolved)
@@ -55,5 +55,7 @@ output:
     output = PIPELINE_KIND.prepare_run(config, set_overrides=["execution.inference_batch_size=4"])()
 
     assert output.json_payload == summary
-    assert output.message == "multimodal-caption: 2 fragment(s) published, 1 complete fragment(s) skipped"
+    assert output.message == (
+        "multimodal-caption: published results for 2 of 3 input row(s) with 1 terminal error(s); 1 fragment(s) pending"
+    )
     assert seen == [ResolvedMultimodalCaptionConfig.resolve(config, overrides=["execution.inference_batch_size=4"])]

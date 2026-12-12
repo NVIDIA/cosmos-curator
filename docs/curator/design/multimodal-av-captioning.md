@@ -35,10 +35,10 @@ Tensor parallelism defaults to 1 and remains configurable through `execution.ten
 placement and batching. Configuration values are validated, but the recipe does not check whether the selected model
 and execution settings fit available GPU memory.
 
-The recipe shares `video-caption`'s complete-MP4 media fetch and Ray Data LLM plan. Its checkpoint, staging, and
-fragment-atomic Lance publication use the deprecated two-phase engine in `legacy/caption_fragment_recovery`, which
-`video-caption` used before adopting shared enrichment. `video-caption` keeps its clip schema, fields, literal contract
-digests, prompt, and runtime; the recipes share only private execution machinery.
+The recipe shares `video-caption`'s complete-MP4 media fetch and Ray Data LLM plan and uses
+[shared enrichment](curator-next-checkpoint-recovery.md#enrichment-publication) for checkpointing, staging,
+recovery, and atomic publication. Caption fields, Arrow metadata, normalized contracts and digests, model settings,
+prompts, context serialization, and alignment tolerances retain their existing identities.
 
 ## Context modes
 
@@ -147,25 +147,30 @@ Absolute position_m and orientation_xyzw are the reported source pose. Relative 
 ## Input and source binding
 
 The input must be a canonical episode table with globally unique `episode_id` values and the current record and media
-contract versions. Every invocation requires one non-empty `context.camera_key`. Before any result fields are
-registered, preflight scans the complete table and resolves exactly one matching descriptor from every row's complete,
+contract versions. Every invocation requires one non-empty `context.camera_key`. When the caption field pair is
+unregistered, preflight scans the complete table and resolves exactly one matching descriptor from every row's complete,
 lexicographically serialized `camera_media` list. For `video_only`, the camera-resolution scan reads `episode_id` and
 `camera_media` but does not scan `sensor_media`; separate base-schema and global-identity checks validate the contract
-versions and episode IDs. Missing or duplicate camera descriptors fail without claiming the result namespace. The scan
-cost is paid up front; after successful preflight and digest-bound field registration, the recipe reopens and pins the
-attempt version. Its execution projection then carries `materialization_digest` with the selected camera binding.
+versions and episode IDs. Missing or duplicate camera descriptors fail without claiming the result namespace.
+After successful preflight, shared enrichment registers the caption fields and pins its input snapshot. Pinned
+validation and reuse of validation evidence follow the [recovery contract](#result-contract).
+Its execution projection then carries `materialization_digest` with the selected camera binding.
 
 `materialization_digest` binds the complete published episode artifact set: every camera MP4 and timing sidecar plus
 every planned non-camera sensor MCAP. The selected camera's `media_sha256` and, for Ego modes, `ego_media_sha256`
 identify the exact artifacts consumed by this invocation. The composite digest and per-artifact hashes therefore serve
 different, complementary scopes.
 
-The selected MP4 is checked against its exact byte size and SHA-256. Its durable source binding is:
+The selected MP4 is checked against its exact byte size and SHA-256 using this processing source binding:
 
 ```text
 (episode_id, materialization_digest, camera_key,
  media_location, media_size_bytes, media_sha256)
 ```
+
+Terminal metadata persists `episode_id`, `materialization_digest`, `camera_key`, and `media_sha256` as camera
+source-binding evidence. Media location and size are transient processing columns and are not retained in canonical
+staged results.
 
 All Ego modes also resolve exactly one `egotrajectory` descriptor and validate the episode's declared
 `timestamp_clock` and positive duration. Preflight does not fetch media. Execution carries the canonical episode
@@ -367,7 +372,7 @@ Custom `video_only` prompts contain zero literal `{ego_trajectory_context}` sent
 exactly one. A custom template is persisted byte-for-byte after YAML parsing, so scalar folding, indentation, and
 chomping affect result identity.
 
-Prompt mode is provenance in resolved configuration and the run summary only. The exact resolved, unrendered prompt
+Prompt mode is provenance in resolved configuration only. The exact resolved, unrendered prompt
 template—not the mode—is persisted in terminal metadata and bound into the normalized contract and its digest.
 
 `output.staging_root_uri` defaults to `<episodes.lance parent>/staging/multimodal-caption`. Model weights must already
@@ -411,9 +416,11 @@ The normalized contract binds result key, context, camera, exact model identity 
 resolved message, sampling and model runtime, logical result schema, terminal policy, and all applicable Ego source and
 representation values. Its digest is attached to both registered top-level fields.
 
-The normalized contract, contract digest, row metadata, transaction properties, and recovery workspace use only the
-effective key as `result_key`. The run summary records `base_result_key`, `tag_camera_key`, and effective `result_key`.
-Base and flag are configuration provenance, excluded from row metadata, transaction properties, and contract identity.
+The normalized contract and row metadata use only the effective key as `result_key`; the recovery workspace binds
+that contract and its digest. The effective key is no longer a standalone transaction property: shared transactions
+identify the field set and contract digest, as described below. The run summary records `base_result_key`,
+`tag_camera_key`, and effective `result_key`. Base and flag are configuration provenance, excluded from row metadata,
+transaction properties, and contract identity.
 A manually named key and a tagged key resolving to the same effective key recover the same matching contract.
 
 Terminal metadata repeats the direct result, context, camera, model, prompt, and contract identifiers. Ego metadata
@@ -423,16 +430,77 @@ and the canonical context digest. Terminal states are `success`, `truncated`, an
 An item-scoped error leaves the caption null and records `status: error` with non-empty `error_type` and
 `error_message` values in terminal metadata. For current item-scoped Ego failures, `context_digest` is null because
 camera fetch, Ego fetch, decoding, pose validation, and alignment occur before context construction completes.
-Multimodal preparation, inference, shared-storage, and runtime failures abort the phase rather than producing terminal
+Multimodal preparation, inference, shared-storage, and runtime failures abort the attempt rather than producing terminal
 item rows.
 
-The workspace is rooted by caption field and contract digest. A run with a different caption field or contract digest
-does not resume, or automatically remove, an interrupted run's previous workspace. Its fail-closed manifest contains
-the complete normalized contract and direct field, model, context, and result identifiers. Transaction properties carry
-recipe kind, result key, context, model key, and contract digest. Completion classification, durable Phase A recovery,
-and fragment-atomic publication operate only on that selected field pair. An unchanged rerun skips valid terminal
-`success`, `truncated`, and `error` results; it does not retain a fresh sample or automatically retry terminal errors.
-A successful fragment commit remains canonical if later work fails.
+The shared workspace binds the input table, immutable input file layout, exact output schema, normalized contract,
+and saved whole-fragment selection. Execution tuning and disjoint output writes do not change compatibility.
+One active writer owns each caption pair and its workspace. Each nonempty selection publishes in one atomic
+result commit, preserving base and disjoint CoC columns; field registration is separate. By default,
+`execution.max_fragments: null` selects all pending fragments. A positive cap publishes a smaller selection sooner;
+rerun while `remaining_fragments > 0`. This count covers the input snapshot pinned for that run. If the episode
+producer appends during captioning, run again after those appends are visible, even if the previous run reported zero.
+Retuning the cap never changes a saved selection.
+The generated template intentionally sets `max_fragments: 1` for a bounded first run; remove it or set it to null
+to select all pending fragments. `execution.publication_memory_gib` is inherited from shared enrichment (default
+8 GiB per fragment-preparation task); size it for one fragment's staged results. This tuning does not affect identity.
+
+Every invocation requires storage format `2.2` and validates required fields by name, including their exact types,
+nullability and metadata. Base-field order and unrelated columns do not restrict enrichment. Before first registration,
+readiness preflight rejects a wrong camera/Ego selection so invalid input cannot claim digest-bound result fields.
+Shared execution then registers the fields, pins a snapshot and validates unique episode IDs, readiness and existing
+terminal source bindings unless matching input-validation evidence exists. This second validation covers the actual
+pinned input, including any intervening appends. Binding checks compare episode ID, materialization digest, camera
+key/hash, and applicable Ego sensor key/type/hash. Terminal `success`, `truncated`, and `error` values are reused.
+
+After shared publication records validation evidence, unchanged inputs can reuse those source-binding checks,
+including checks of compatible legacy results. Publication receipts separately let completed shared fragments skip
+output-value scans. Legacy fragments without receipts still undergo output-value scans to establish completion;
+input proof alone does not skip them. An unchanged, fully receipted rerun skips input SQL and output-value scans
+and performs no inference. Appends invalidate input-validation evidence, so source-binding validation rechecks populated
+results while filtering pending rows out of the binding scan. Input rewrites also invalidate the evidence and are
+unsupported for recovery. Local tables discover S3 access from the selected camera/Ego descriptors' media and index
+locations even when durable proof skips readiness.
+
+At cutover, stop the legacy writer for the pair. Published post-alignment captions can be reused after binding
+validation. Older incompatible-digest fields remain readable; new captions require a fresh result key.
+Restart unpublished work in the shared namespace with recomputation: legacy checkpoints, Parquet, and Phase A markers
+are not imported. The staging root can be reused because namespaces differ. Retain old artifacts for operator cleanup.
+Replace `execution.parquet_rows_per_file` with `execution.rows_per_checkpoint` (default 1000, formerly 4096).
+Transaction properties now use shared `kind`, `field`, and `contract_digest` keys plus publication receipts and
+validated-input evidence; JSON and CLI results use the shared selection, error, timing, and cleanup summaries.
+
+**Planned compatibility retirement:** The current caption result-field contract is targeted for retirement in the first
+release after January 31, 2027. The planned cutover will retire caption's extra field-level
+`cosmos_curator.contract_digest` binding and compatibility with existing caption/metadata pairs; shared owner/field-set
+metadata will remain. Further caption enrichment will require fresh pairs, including for results written by the current
+`multimodal-caption` recipe. Existing columns will remain readable. Detailed transition instructions will be published
+before the cutover release. Caption retirement does not depend on embedding's migration.
+
+Successful runs log the complete structured summary; the module CLI also prints it as JSON. Shared summary keys
+describe input, selected and remaining rows, selected and remaining fragments, terminal `errors`, processed rows,
+phase timings, processing statistics and
+`cleanup_complete`. Recipe additions identify the episode table/version, base and effective result keys, camera tag,
+caption and metadata fields, caption contract digest, context variant, camera and model key.
+`terminal_counts` retains success/truncated/error counts for this attempt's selected fragments, including recovered
+results; it does not count earlier completed fragments. Both retained `selected_fragments` and `terminal_counts`
+now describe only the shared selection, rather than the legacy attempt's complete-plus-pending fragments.
+The success/truncated split exposes truncation even when shared `errors` is zero. Reporting reads only the nested
+status field from selected fragments after publication.
+Transient storage failures retry the entire status-count read within `execution.commit_attempts`, without repeating
+publication or accumulating partial counts. Invalid terminal statuses and absent selected fragments raise validation
+errors without retrying. If reporting exhausts its storage retries, the invocation fails after results have been committed
+and workspace cleanup has been attempted; that failure does not roll back publication.
+
+JSON consumers must replace the legacy fragment counters (`pending_fragments`, `skipped_complete_fragments`,
+`published_fragments`, `already_committed_fragments`) with shared `selected_fragments`, `remaining_fragments` and
+`selected_rows`; these describe atomic selections rather than individual commits. `attempt_version` is removed;
+`episodes_lance_version` identifies the resulting table version. `model_id`, `model_revision`, `model_precision`,
+`prompt_mode` and `prompt_template` are removed from the summary; exact model and prompt provenance remain in the
+normalized result contract and terminal metadata.
+
+Local sanity evidence covers only the exercised inputs and runner; it does not establish release or managed-Ray
+deployment qualification.
 
 ## Extension, privacy, and unsupported behavior
 
@@ -440,10 +508,13 @@ A future multiview design must decide whether results are separate per camera, f
 formal camera naming axis is added. Audio, deriving clock correspondences from recording-specific evidence, new Ego representations, learned motion classifications,
 split-and-caption orchestration, and automatic prompt registries are outside this version.
 
-For Ego modes, neither the published Lance result nor the durable recovery Parquet stores the per-row rendered prompt
+For Ego modes, neither the published Lance result nor the durable staged results store the per-row rendered prompt
 or canonical Ego JSON. Published terminal metadata retains the exact unrendered prompt template and source identifiers;
-Ego metadata also retains the canonical context digest. The durable recovery Parquet additionally retains the staged
-source binding. Camera MP4s, Ego MCAPs, runtime requests containing rendered context, temporary execution data, and
+Ego metadata also retains the canonical context digest. Canonical staged results contain only physical addresses,
+episode ID and the owned caption pair. Processing validates transient source-binding columns before canonical
+staged-result projection removes those columns; terminal metadata retains the persisted source-binding evidence
+described above.
+Camera MP4s, Ego MCAPs, runtime requests containing rendered context, temporary execution data, and
 generated captions may contain sensitive location, trajectory, or scene information. Runtime checkpoints, spills, or
 logs may also contain sensitive intermediates. Tests and repository fixtures use synthetic data only. Operators must
 apply their storage access, retention, and logging policies to source artifacts, staging workspaces, terminal metadata,

@@ -16,13 +16,8 @@ from foxglove_schemas_protobuf.PoseInFrame_pb2 import PoseInFrame
 from google.protobuf import descriptor_pb2
 from google.protobuf.descriptor import FileDescriptor
 
-from cosmos_curator.next.legacy.caption_fragment_recovery.bindings import (
-    CaptionPublicationBindings,
-    CaptionResultBindings,
-    CaptionRunBindings,
-)
-from cosmos_curator.next.legacy.caption_fragment_recovery.inference import caption_request
-from cosmos_curator.next.recipes.multimodal_caption import ego_context, ego_context_adapter, pipeline
+from cosmos_curator.next.recipes.multimodal_caption import bindings as caption_bindings
+from cosmos_curator.next.recipes.multimodal_caption import ego_context, ego_context_adapter
 from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     EGO_CONTEXT_MAX_NEAREST_POSE_DELTA_NS,
@@ -33,7 +28,6 @@ from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     resolve_ego_identity,
     resolve_model,
     result_field_names,
-    result_fields,
     staged_result_schema,
 )
 from cosmos_curator.next.recipes.multimodal_caption.ego_context import (
@@ -44,8 +38,11 @@ from cosmos_curator.next.recipes.multimodal_caption.ego_context import (
     build_ego_trajectory_summary,
 )
 from cosmos_curator.next.recipes.multimodal_caption.ego_context_adapter import append_ego_context_batch
+from cosmos_curator.next.recipes.multimodal_caption.episode_input import EGO_EPISODE_MAPPED_INPUT_SCHEMA
 from cosmos_curator.next.recipes.video_caption.inference import (
+    CaptionRequest,
     ItemMediaError,
+    MediaColumns,
     canonicalize_llm_batch,
     caption_llm_postprocess,
     caption_llm_preprocess,
@@ -277,7 +274,7 @@ def test_combined_invalid_heading_is_safe_adapter_item_error(
 
 def test_context_bytes_pin_summary_grid_halo_and_digest(tmp_path: Path) -> None:
     """Measurement times drive qualification; unrelated recorder times leave pinned bytes unchanged."""
-    mapping = pipeline._load_ego_mapping()
+    mapping = caption_bindings._load_ego_mapping()
     payload = _mcap(tmp_path, [(900, 90, 9.0), (1_400, 140, 14.0), (2_000, 200, 20.0), (2_600, 260, 26.0)])
     context_bytes, digest = build_ego_trajectory_absolute_poses(
         payload,
@@ -380,7 +377,7 @@ def test_context_does_not_substitute_recorder_times_for_measurement_times(tmp_pa
             exclusive_end_ns=250,
             topic=_TOPIC,
             schema_name=_SCHEMA_NAME,
-            protobuf_mapping=pipeline._load_ego_mapping(),
+            protobuf_mapping=caption_bindings._load_ego_mapping(),
             frame=_FRAME,
             policy=EgoTrajectoryContextPolicy(
                 clock="test_clock", representation_version=1, cadence_period_ns=50, max_delta_ns=60
@@ -906,7 +903,7 @@ def test_ego_context_composes_through_shared_engine_and_canonicalization(
 ) -> None:
     """Real Ego bindings carry only source evidence and digest across the shared engine."""
     monkeypatch.setattr(
-        pipeline,
+        caption_bindings,
         "prepare_camera_context_batch",
         lambda batch, *, storage_profile, attempts, ego_stage, **_kwargs: ego_stage(
             batch, storage_profile=storage_profile, attempts=attempts
@@ -928,12 +925,12 @@ def test_ego_context_composes_through_shared_engine_and_canonicalization(
         model, "front_wide", definition, ego, prompt, "composed", camera_max_delta_ns=50_000_000
     )
     caption_name, metadata_name = result_field_names(definition.variant, "composed", model.key)
-    input_bindings, context_stage, carried = pipeline._resolve_input_runtime(
+    input_runtime = caption_bindings._resolve_input_runtime(
         definition,
         ego,
         camera_key="front_wide",
         prompt_template=prompt,
-        mapping=pipeline._load_ego_mapping(),
+        mapping=caption_bindings._load_ego_mapping(),
         config=ResolvedMultimodalCaptionConfig.resolve_data(
             {
                 "schema_version": 1,
@@ -948,14 +945,13 @@ def test_ego_context_composes_through_shared_engine_and_canonicalization(
             }
         ),
     )
-    assert context_stage is not None
-    assert carried == ("context_digest",)
-    result_bindings = CaptionResultBindings(
-        caption_field_name=caption_name,
-        metadata_field_name=metadata_name,
-        fields=result_fields(definition.variant, "composed", model.key, ego=ego, digest=digest),
-        staged_schema=staged_result_schema(definition.variant, "composed", model.key, ego=ego, digest=digest),
-        digest=digest,
+    assert input_runtime.context_stage is not None
+    assert input_runtime.carried_result_columns == ("context_digest",)
+    inference_settings = caption_inference_bindings(model.key)
+    request_spec = CaptionRequest(
+        media=MediaColumns(uri="media_location", size="media_size_bytes", sha256="media_sha256"),
+        identity_columns=input_runtime.identity_columns,
+        prompt_template=prompt,
         build_terminal_row=partial(
             build_terminal_result_row,
             model=model,
@@ -965,22 +961,10 @@ def test_ego_context_composes_through_shared_engine_and_canonicalization(
             result_key="composed",
             digest=digest,
         ),
-        validate_terminal_value=lambda *_args, **_kwargs: None,
-        validate_staged_row=lambda *_args, **_kwargs: None,
-        carried_result_columns=carried,
-    )
-    bindings = CaptionRunBindings(
-        input=input_bindings,
-        result=result_bindings,
-        publication=CaptionPublicationBindings(
-            validate_base_schema=lambda *_args, **_kwargs: None,
-            protected_field_names=(),
-            base_field_owner="multimodal-split",
-            transaction_properties={},
-        ),
-        prompt_template=prompt,
-        inference=caption_inference_bindings(model.key),
-        context_stage=context_stage,
+        result_schema=staged_result_schema(definition.variant, "composed", model.key, ego=ego, digest=digest),
+        inference=inference_settings,
+        context_stage=input_runtime.context_stage,
+        carried_result_columns=input_runtime.carried_result_columns,
     )
     mapped = pa.Table.from_pylist(
         [
@@ -1014,17 +998,17 @@ def test_ego_context_composes_through_shared_engine_and_canonicalization(
                 "ego_media_sha256": sha256(ego_payload).hexdigest(),
             }
         ],
-        schema=input_bindings.mapped_schema,
+        schema=EGO_EPISODE_MAPPED_INPUT_SCHEMA,
     )
-    fetched = fetch_media_batch(mapped, media=input_bindings.media, storage_profile="default", attempts=1)
-    contextual = context_stage(fetched, storage_profile="default", attempts=1)
+    fetched = fetch_media_batch(mapped, media=request_spec.media, storage_profile="default", attempts=1)
+    contextual = input_runtime.context_stage(fetched, storage_profile="default", attempts=1)
     engine_row = contextual.to_pylist()[0]
     context_digest = engine_row["context_digest"]
     request = caption_llm_preprocess(
         engine_row,
-        assistant_prefill=bindings.inference.assistant_prefill,
-        prompt_template=bindings.prompt_template,
-        request_mm_processor_kwargs=bindings.inference.request_mm_processor_kwargs,
+        assistant_prefill=inference_settings.assistant_prefill,
+        prompt_template=prompt,
+        request_mm_processor_kwargs=inference_settings.request_mm_processor_kwargs,
         sampling_params={"max_tokens": 10},
     )
     rendered = request["messages"][0]["content"][1]["text"]
@@ -1034,14 +1018,14 @@ def test_ego_context_composes_through_shared_engine_and_canonicalization(
 
     postprocessed = caption_llm_postprocess(
         engine_row | {"generated_text": "caption", "num_input_tokens": 4, "num_generated_tokens": 8},
-        staged_binding_columns=input_bindings.staged_binding_columns,
-        carried_result_columns=carried,
+        staged_binding_columns=input_runtime.identity_columns,
+        carried_result_columns=input_runtime.carried_result_columns,
     )
     assert postprocessed["context_digest"] == context_digest
     assert "rendered_prompt" not in postprocessed
     assert "video_data_url" not in postprocessed
-    terminal = canonicalize_llm_batch(pa.Table.from_pylist([postprocessed]), request=caption_request(bindings))
-    assert terminal.schema.equals(result_bindings.staged_schema, check_metadata=True)
+    terminal = canonicalize_llm_batch(pa.Table.from_pylist([postprocessed]), request=request_spec)
+    assert terminal.schema.equals(request_spec.result_schema, check_metadata=True)
     terminal_row = terminal.to_pylist()[0]
     assert terminal_row["timestamp_source"] == "sensor"
     assert terminal_row[caption_name] == "caption"

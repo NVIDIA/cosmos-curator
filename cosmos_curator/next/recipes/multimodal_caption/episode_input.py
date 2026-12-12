@@ -13,15 +13,39 @@ from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     validate_terminal_binding,
 )
 from cosmos_curator.next.recipes.multimodal_split.identities import MEDIA_CONTRACT_VERSION
-from cosmos_curator.next.recipes.multimodal_split.lance_sink import validate_episode_table
 from cosmos_curator.next.recipes.multimodal_split.records import (
     EPISODE_SCHEMA,
     RECORD_SCHEMA_VERSION,
     resolve_camera_media,
 )
+from cosmos_curator.next.utils.lance_utils import LANCE_DATA_STORAGE_VERSION
+from cosmos_curator.next.utils.uris import normalize_s3_uri
 
-_ROW_ADDRESS_FRAGMENT_SHIFT = 32
-_ROW_ADDRESS_OFFSET_MASK = (1 << _ROW_ADDRESS_FRAGMENT_SHIFT) - 1
+
+def representative_s3_media(
+    dataset: lance.LanceDataset, *, camera_key: str, ego_sensor_key: str | None = None
+) -> tuple[str, ...]:
+    """Discover storage access independently of readiness proof and processing's pinned snapshot."""
+    columns = ["camera_media"] if ego_sensor_key is None else ["camera_media", "sensor_media"]
+    for batch in dataset.scanner(columns=columns, batch_size=1024).to_batches():
+        for row in batch.to_pylist():
+            descriptors = [camera for camera in row["camera_media"] or () if camera["camera_key"] == camera_key]
+            descriptors.extend(
+                sensor
+                for sensor in row.get("sensor_media") or ()
+                if sensor["sensor_key"] == ego_sensor_key and sensor["sensor_type"] == "egotrajectory"
+            )
+            for descriptor in descriptors:
+                for name in ("media_location", "index_uri"):
+                    location = str(descriptor[name])
+                    if location.lower().startswith("s3://"):
+                        try:
+                            return (normalize_s3_uri(location),)
+                        except ValueError:
+                            # Discovery can see unselected rows; readiness validates the pinned input separately.
+                            continue
+    return ()
+
 
 EPISODE_SOURCE_COLUMNS = tuple(EPISODE_SCHEMA.names)
 EPISODE_SOURCE_SCHEMA = pa.schema([EPISODE_SCHEMA.field(name) for name in EPISODE_SOURCE_COLUMNS])
@@ -83,10 +107,20 @@ EGO_EPISODE_STAGED_BINDING_COLUMNS = (
 )
 
 
-def _validate_episode_identity(dataset: lance.LanceDataset, *, uri: str) -> None:
+def validate_episode_storage(dataset: lance.LanceDataset, *, uri: str) -> None:
+    """Preserve the episode storage-format boundary independently of enrichment field layout."""
+    actual = getattr(dataset, "data_storage_version", None)
+    if actual != LANCE_DATA_STORAGE_VERSION:
+        msg = f"Existing Lance table {uri} has data_storage_version={actual!r}; expected {LANCE_DATA_STORAGE_VERSION!r}"
+        raise ValueError(msg)
+
+
+def _validate_episode_identity(dataset: lance.LanceDataset, *, uri: str, check_unique_ids: bool = True) -> None:
     """Validate global episode identity and base contract versions once."""
+    validate_episode_storage(dataset, uri=uri)
+    uniqueness = "COUNT(DISTINCT episode_id) AS episode_ids, " if check_unique_ids else ""
     query = (
-        "SELECT COUNT(*) AS rows, COUNT(DISTINCT episode_id) AS episode_ids, "
+        f"SELECT COUNT(*) AS rows, {uniqueness}"  # noqa: S608 -- fixed SQL fragments only.
         "SUM(CASE WHEN episode_id IS NULL THEN 1 ELSE 0 END) AS null_episode_ids, "
         "MIN(record_schema_version) AS min_record_schema_version, "
         "MAX(record_schema_version) AS max_record_schema_version, "
@@ -98,7 +132,7 @@ def _validate_episode_identity(dataset: lance.LanceDataset, *, uri: str) -> None
         msg = f"Could not validate canonical episode identities in {uri}"
         raise RuntimeError(msg)
     row_count = int(rows[0]["rows"])
-    distinct = int(rows[0]["episode_ids"])
+    distinct = int(rows[0]["episode_ids"]) if check_unique_ids else row_count
     nulls = int(rows[0]["null_episode_ids"] or 0)
     if nulls:
         msg = f"Canonical episode_id values in {uri} must all be non-null"
@@ -132,43 +166,33 @@ def validate_episode_input(
     *,
     uri: str,
     camera_key: str,
-) -> str | None:
-    """Validate global episode identity and exact camera resolution on one pinned snapshot.
+    check_unique_ids: bool = True,
+) -> None:
+    """Validate global episode identity and exact camera resolution on one pinned snapshot."""
+    _validate_episode_identity(dataset, uri=uri, check_unique_ids=check_unique_ids)
 
-    Returns one representative selected S3 media URI when present for Ray's
-    storage-compatibility environment.
-    """
-    _validate_episode_identity(dataset, uri=uri)
-    validate_episode_table(dataset, uri=uri, schema=EPISODE_SCHEMA)
-
-    representative_s3_uri: str | None = None
     scanner = dataset.scanner(columns=["episode_id", "timestamp_clock", "camera_media"])
     for batch in scanner.to_batches():
         for row in batch.to_pylist():
             _validate_episode_clock(row)
-            selected = resolve_camera_media(row, camera_key)
-            location = str(selected["media_location"])
-            if representative_s3_uri is None and location.lower().startswith("s3://"):
-                representative_s3_uri = location
-    return representative_s3_uri
+            resolve_camera_media(row, camera_key)
 
 
 def project_episode_camera(batch: pa.Table, *, camera_key: str) -> pa.Table:
     """Flatten one selected camera descriptor while preserving physical row identity."""
-    required = {"_rowaddr", *EPISODE_SOURCE_COLUMNS}
+    required = {"fragment_id", "row_offset", *EPISODE_SOURCE_COLUMNS}
     missing = sorted(required - set(batch.schema.names))
     if missing:
         msg = f"Lance episode caption read is missing required column(s): {', '.join(missing)}"
         raise ValueError(msg)
     rows = []
-    for row in batch.select(["_rowaddr", *EPISODE_SOURCE_COLUMNS]).to_pylist():
+    for row in batch.select(["fragment_id", "row_offset", *EPISODE_SOURCE_COLUMNS]).to_pylist():
         selected = resolve_camera_media(row, camera_key)
-        row_address = int(row["_rowaddr"])
         rows.append(
             {
                 "episode": row,
-                "fragment_id": row_address >> _ROW_ADDRESS_FRAGMENT_SHIFT,
-                "row_offset": row_address & _ROW_ADDRESS_OFFSET_MASK,
+                "fragment_id": row["fragment_id"],
+                "row_offset": row["row_offset"],
                 "episode_id": row["episode_id"],
                 "media_location": selected["media_location"],
                 "media_size_bytes": selected["media_size_bytes"],
@@ -180,19 +204,17 @@ def project_episode_camera(batch: pa.Table, *, camera_key: str) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=EPISODE_MAPPED_INPUT_SCHEMA)
 
 
-def validate_ego_episode_input(
+def validate_ego_episode_input(  # noqa: PLR0913 -- source selection and standalone uniqueness policy.
     dataset: lance.LanceDataset,
     *,
     uri: str,
     camera_key: str,
     sensor_key: str,
     max_episode_duration_ns: int,
-) -> tuple[str | None, str | None]:
-    """Validate camera/Ego input together and return representative camera then Ego S3 URIs."""
-    _validate_episode_identity(dataset, uri=uri)
-    validate_episode_table(dataset, uri=uri, schema=EPISODE_SCHEMA)
-    representative_camera_s3_uri: str | None = None
-    representative_ego_s3_uri: str | None = None
+    check_unique_ids: bool = True,
+) -> None:
+    """Validate global episode identity and camera/Ego descriptors on one pinned snapshot."""
+    _validate_episode_identity(dataset, uri=uri, check_unique_ids=check_unique_ids)
     scanner = dataset.scanner(
         columns=[
             "episode_id",
@@ -206,18 +228,11 @@ def validate_ego_episode_input(
     )
     for batch in scanner.to_batches():
         for row in batch.to_pylist():
-            # Preflight validates every row before result fields are registered.
+            # Check every row on both preregistration preflight and pinned-snapshot readiness.
             _validate_episode_clock(row)
             _validate_episode_duration(row, max_episode_duration_ns=max_episode_duration_ns)
-            camera = resolve_camera_media(row, camera_key)
-            ego = _resolve_ego_sensor(row, sensor_key)
-            camera_location = str(camera["media_location"])
-            ego_location = str(ego["media_location"])
-            if representative_camera_s3_uri is None and camera_location.lower().startswith("s3://"):
-                representative_camera_s3_uri = camera_location
-            if representative_ego_s3_uri is None and ego_location.lower().startswith("s3://"):
-                representative_ego_s3_uri = ego_location
-    return representative_camera_s3_uri, representative_ego_s3_uri
+            resolve_camera_media(row, camera_key)
+            _resolve_ego_sensor(row, sensor_key)
 
 
 def project_episode_camera_and_ego(
@@ -228,25 +243,24 @@ def project_episode_camera_and_ego(
     max_episode_duration_ns: int,
 ) -> pa.Table:
     """Flatten one camera and one Ego descriptor with canonical episode bounds."""
-    required = {"_rowaddr", *EGO_EPISODE_SOURCE_COLUMNS}
+    required = {"fragment_id", "row_offset", *EGO_EPISODE_SOURCE_COLUMNS}
     missing = sorted(required - set(batch.schema.names))
     if missing:
         msg = f"Lance Ego caption read is missing required column(s): {', '.join(missing)}"
         raise ValueError(msg)
     rows = []
-    for row in batch.select(["_rowaddr", *EGO_EPISODE_SOURCE_COLUMNS]).to_pylist():
+    for row in batch.select(["fragment_id", "row_offset", *EGO_EPISODE_SOURCE_COLUMNS]).to_pylist():
         # Projection repeats the guards against the pinned Lance snapshot used by
         # execution, which can differ from the earlier pre-registration scan.
         _validate_episode_clock(row)
         _validate_episode_duration(row, max_episode_duration_ns=max_episode_duration_ns)
         camera = resolve_camera_media(row, camera_key)
         ego = _resolve_ego_sensor(row, ego_sensor_key)
-        row_address = int(row["_rowaddr"])
         rows.append(
             {
                 "episode": row,
-                "fragment_id": row_address >> _ROW_ADDRESS_FRAGMENT_SHIFT,
-                "row_offset": row_address & _ROW_ADDRESS_OFFSET_MASK,
+                "fragment_id": row["fragment_id"],
+                "row_offset": row["row_offset"],
                 "episode_id": row["episode_id"],
                 "materialization_digest": row["materialization_digest"],
                 "timestamp_source": row["timestamp_source"],
@@ -274,8 +288,10 @@ def validate_complete_fragment(
     ego_sensor_key: str | None = None,
 ) -> None:
     """Validate terminal metadata against current selected-camera bindings."""
-    columns = [*EPISODE_SOURCE_COLUMNS, metadata_field_name]
-    for raw_batch in fragment.scanner(columns=columns).to_batches():
+    columns = ["episode_id", "materialization_digest", "timestamp_clock", "camera_media", metadata_field_name]
+    if ego_sensor_key is not None:
+        columns.extend(["timestamp_source", "sensor_media"])
+    for raw_batch in fragment.scanner(columns=columns, filter=f"{metadata_field_name} IS NOT NULL").to_batches():
         for row in raw_batch.to_pylist():
             metadata = row[metadata_field_name]
             if not isinstance(metadata, dict):
@@ -287,7 +303,6 @@ def validate_complete_fragment(
             if ego_sensor_key is not None:
                 # Completed-fragment validation compares publication against the
                 # current live row, independently of preflight and projection.
-                _validate_episode_clock(row)
                 ego = _resolve_ego_sensor(row, ego_sensor_key)
                 ego_binding = {
                     "timestamp_source": row["timestamp_source"],

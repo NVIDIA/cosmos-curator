@@ -9,15 +9,13 @@ from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultim
 
 
 def _run(config: ResolvedMultimodalCaptionConfig) -> PipelineRunOutput:
+    from cosmos_curator.next.enrichment.execution import summary_message  # noqa: PLC0415
     from cosmos_curator.next.recipes.multimodal_caption.pipeline import run_config  # noqa: PLC0415
 
     summary = run_config(config)
     return PipelineRunOutput(
         json_payload=summary,
-        message=(
-            f"multimodal-caption: {summary['published_fragments']} fragment(s) published, "
-            f"{summary['skipped_complete_fragments']} complete fragment(s) skipped"
-        ),
+        message=summary_message("multimodal-caption", summary),
     )
 
 
@@ -32,6 +30,7 @@ PIPELINE_KIND = ConfigPipelineKind(
             "input": {"episodes_lance_uri": "s3://example-bucket/curated/multimodal-split/episodes.lance"},
             "context": {"variant": "video_only", "camera_key": "front_wide", "camera_max_delta_s": 0.05},
             "inference": {"prompt": {"mode": "default"}},
+            "execution": {"max_fragments": 1},
         },
     ),
     run=_run,

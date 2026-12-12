@@ -39,8 +39,10 @@ def fetched_camera(tmp_path: Path) -> tuple[pa.Table, ClockMap]:
     descriptor = camera("front", "a", location=str(path), size=len(payload), media_sha256=sha256(payload).hexdigest())
     row = episode(0, camera_media=[descriptor], start_ns=2_000_000_000, exclusive_end_ns=3_000_000_000)
     row["timestamp_clock"] = "ptp_shared"
-    source = pa.Table.from_pylist([row], schema=EPISODE_SOURCE_SCHEMA).append_column(
-        "_rowaddr", pa.array([0], type=pa.uint64())
+    source = (
+        pa.Table.from_pylist([row], schema=EPISODE_SOURCE_SCHEMA)
+        .append_column("fragment_id", pa.array([0], type=pa.int64()))
+        .append_column("row_offset", pa.array([0], type=pa.int64()))
     )
     mapped = project_episode_camera(source, camera_key="front")
     fetched = fetch_media_batch(

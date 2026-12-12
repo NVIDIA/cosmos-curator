@@ -475,6 +475,17 @@ def test_multicamera_examples_resolve() -> None:
         ResolvedMultimodalCaptionConfig.resolve(examples / f"multimodal-multicamera-{selection}-caption.yaml")
 
 
+def test_shared_execution_defaults_and_removed_parquet_setting(tmp_path: Path) -> None:
+    """Shared tuning keeps the media read size while rejecting the obsolete staging key."""
+    value = _unresolved_config(str(tmp_path / "episodes.lance"))
+    config = ResolvedMultimodalCaptionConfig.resolve_data(value)
+    assert config.execution.lance_read_batch_size == 256
+    assert config.execution.rows_per_checkpoint == 1000
+    assert config.model_dump(mode="json")["execution"]["max_fragments"] is None
+    with pytest.raises(ValidationError, match="parquet_rows_per_file"):
+        ResolvedMultimodalCaptionConfig.resolve_data(value | {"execution": {"parquet_rows_per_file": 4096}})
+
+
 @pytest.mark.parametrize("sensor_clock", [None, "gps", "recorder"])
 def test_trajectory_mapping_must_accept_its_declared_clock(tmp_path: Path, sensor_clock: str | None) -> None:
     """Clock contradictions fail configuration before any episode or index is opened."""

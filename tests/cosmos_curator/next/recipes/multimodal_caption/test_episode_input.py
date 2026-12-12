@@ -8,14 +8,16 @@ from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import lance
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.next.legacy.caption_fragment_recovery.bindings import CaptionInputBindings
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.recipes.multimodal_caption import episode_input
+from cosmos_curator.next.recipes.multimodal_caption.bindings import resolve_runtime
+from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.contracts import (
     EGO_CONTEXT_MAX_EPISODE_DURATION_NS,
     build_terminal_result_row,
@@ -33,7 +35,6 @@ from cosmos_curator.next.recipes.multimodal_caption.episode_input import (
     EGO_EPISODE_SOURCE_SCHEMA,
     EGO_EPISODE_STAGED_BINDING_COLUMNS,
     EPISODE_MAPPED_INPUT_SCHEMA,
-    EPISODE_SOURCE_COLUMNS,
     EPISODE_SOURCE_SCHEMA,
     EPISODE_STAGED_BINDING_COLUMNS,
     project_episode_camera,
@@ -48,7 +49,7 @@ from cosmos_curator.next.recipes.multimodal_split.records import (
     MEDIA_CONTRACT_VERSION,
     RECORD_SCHEMA_VERSION,
 )
-from cosmos_curator.next.recipes.video_caption.inference import fetch_media_batch
+from cosmos_curator.next.recipes.video_caption.inference import MediaColumns, fetch_media_batch
 from cosmos_curator.sensors.contracts import TimestampSource
 
 
@@ -115,14 +116,25 @@ def test_episode_input_rejects_duplicate_ids_and_ambiguous_camera(
         validate_episode_input(dataset, uri=uri, camera_key="front_wide")
 
 
-def test_episode_input_reports_null_id_before_uniqueness(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("ego", [False, True])
+@pytest.mark.parametrize("check_unique_ids", [False, True])
+def test_readiness_rejects_unsupported_storage_before_scanning(*, ego: bool, check_unique_ids: bool) -> None:
+    """Standalone and shared-callback helpers retain the format guard, including CoC's Ego helper."""
+    dataset = SimpleNamespace(data_storage_version="2.0")
+    validator = (
+        partial(validate_ego_episode_input, sensor_key="ego", max_episode_duration_ns=10_000_000_000)
+        if ego
+        else validate_episode_input
+    )
+    with pytest.raises(ValueError, match=r"data_storage_version='2\.0'; expected '2\.2'"):
+        validator(dataset, uri="episodes.lance", camera_key="front_wide", check_unique_ids=check_unique_ids)
+
+
+def test_episode_input_reports_null_id_before_uniqueness() -> None:
     """A null publication key is reported directly rather than as a duplicate."""
     batch = pa.RecordBatch.from_pylist([{"rows": 2, "episode_ids": 1, "null_episode_ids": 1}])
     query = SimpleNamespace(build=lambda: SimpleNamespace(to_batch_records=lambda: [batch]))
-    dataset = SimpleNamespace(sql=lambda _query: query)
-    monkeypatch.setattr(episode_input, "validate_episode_table", lambda *_args, **_kwargs: None)
+    dataset = SimpleNamespace(sql=lambda _query: query, data_storage_version="2.2")
 
     with pytest.raises(ValueError, match="must all be non-null"):
         validate_episode_input(dataset, uri="episodes.lance", camera_key="front_wide")  # type: ignore[arg-type]
@@ -149,8 +161,10 @@ def test_projector_flattens_only_the_selected_camera(
 ) -> None:
     """Projection emits only the selected camera and physical identity."""
     episode = episode_factory(0)
-    source = pa.Table.from_pylist([episode], schema=EPISODE_SOURCE_SCHEMA).append_column(
-        "_rowaddr", pa.array([(7 << 32) | 3], type=pa.uint64())
+    source = (
+        pa.Table.from_pylist([episode], schema=EPISODE_SOURCE_SCHEMA)
+        .append_column("fragment_id", pa.array([7], type=pa.int64()))
+        .append_column("row_offset", pa.array([3], type=pa.int64()))
     )
 
     projected = project_episode_camera(source, camera_key="front_wide")
@@ -168,17 +182,7 @@ def test_media_fetch_checks_selected_size_and_sha256(tmp_path: Path) -> None:
     payload = b"episode-mp4"
     media = tmp_path / "front-wide.mp4"
     media.write_bytes(payload)
-    input_bindings = CaptionInputBindings(
-        source_columns=EPISODE_SOURCE_COLUMNS,
-        source_schema=EPISODE_SOURCE_SCHEMA,
-        mapped_schema=EPISODE_MAPPED_INPUT_SCHEMA,
-        project_batch=partial(project_episode_camera, camera_key="front_wide"),
-        row_id_column="episode_id",
-        media_uri_column="media_location",
-        media_size_column="media_size_bytes",
-        media_sha256_column="media_sha256",
-        staged_binding_columns=EPISODE_STAGED_BINDING_COLUMNS,
-    )
+    media_columns = MediaColumns(uri="media_location", size="media_size_bytes", sha256="media_sha256")
     row = {
         "fragment_id": 0,
         "row_offset": 0,
@@ -193,7 +197,7 @@ def test_media_fetch_checks_selected_size_and_sha256(tmp_path: Path) -> None:
 
     fetched = fetch_media_batch(
         source,
-        media=input_bindings.media,
+        media=media_columns,
         storage_profile="default",
         attempts=1,
     ).to_pylist()[0]
@@ -202,7 +206,7 @@ def test_media_fetch_checks_selected_size_and_sha256(tmp_path: Path) -> None:
     row["media_sha256"] = "0" * 64
     mismatch = fetch_media_batch(
         pa.Table.from_pylist([row], schema=EPISODE_MAPPED_INPUT_SCHEMA),
-        media=input_bindings.media,
+        media=media_columns,
         storage_profile="default",
         attempts=1,
     ).to_pylist()[0]
@@ -266,8 +270,9 @@ def test_complete_fragment_rejects_incompatible_episode_binding(
         schema=pa.schema([*EPISODE_SOURCE_SCHEMA, metadata_field]),
     )
 
-    def scan(*, columns: list[str]) -> SimpleNamespace:
-        assert columns == [*EPISODE_SOURCE_COLUMNS, metadata_name]
+    def scan(*, columns: list[str], filter: str) -> SimpleNamespace:  # noqa: A002 -- Lance scanner keyword.
+        assert columns == ["episode_id", "materialization_digest", "timestamp_clock", "camera_media", metadata_name]
+        assert filter == f"{metadata_name} IS NOT NULL"
         return SimpleNamespace(to_batches=table.to_batches)
 
     fragment = SimpleNamespace(scanner=scan)
@@ -280,12 +285,97 @@ def test_complete_fragment_rejects_incompatible_episode_binding(
     assert staged[caption_name] == "caption"
 
 
+@pytest.mark.parametrize("variant", ["video_only", "ego_trajectory_summary"])
+@pytest.mark.parametrize(
+    "case", ["registered_null", "written_null", "valid_pending", "null_status", "camera_mismatch", "ego_mismatch"]
+)
+def test_complete_fragment_filters_pending_rows_and_preserves_binding_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+    case: str,
+    episode_factory: Callable[..., dict[str, object]],
+    sensor_factory: Callable[..., dict[str, object]],
+) -> None:
+    """Real Lance struct filtering skips pending rows without concealing populated or mismatched metadata."""
+    if variant == "video_only" and case == "ego_mismatch":
+        pytest.skip("Video-only captions have no Ego binding")
+    context = {"variant": variant, "camera_key": "front_wide"}
+    if variant != "video_only":
+        context["ego"] = {"sensor_key": "ego", "topic": "/ego", "frame": "world", "clock": "test_clock"}
+    config = ResolvedMultimodalCaptionConfig.resolve_data(
+        {
+            "schema_version": 1,
+            "kind": "multimodal-caption",
+            "input": {"episodes_lance_uri": str(tmp_path / "episodes.lance")},
+            "context": context,
+            "inference": {"prompt": {"mode": "default"}},
+        }
+    )
+    runtime = resolve_runtime(config)
+    base = pa.Table.from_pylist(
+        [episode_factory(i, sensor_media=[sensor_factory()]) for i in range(2)], schema=EPISODE_SCHEMA
+    )
+    source = base.append_column("fragment_id", pa.array([0, 0], type=pa.int64())).append_column(
+        "row_offset", pa.array([0, 1], type=pa.int64())
+    )
+    projected = runtime.project_batch(source).to_pylist()[0]
+    terminal = runtime.build_terminal_row(
+        {**projected, "context_digest": "a" * 64},
+        caption="A vehicle moves ahead.",
+        status="success",
+        prompt_token_count=4,
+        generated_token_count=8,
+        error_type=None,
+        error_message=None,
+    )
+    caption_name, metadata_name = runtime.fields.names
+    metadata = dict(terminal[metadata_name])
+    metadata_field = runtime.fields.field(metadata_name)
+    if case == "null_status":
+        metadata["status"] = None
+        # Canonical writes reject null status; relax only this deliberately malformed fixture.
+        metadata_field = metadata_field.with_type(
+            pa.struct(
+                [
+                    field.with_nullable(nullable=True) if field.name == "status" else field
+                    for field in metadata_field.type
+                ]
+            )
+        )
+    if case in {"camera_mismatch", "ego_mismatch"}:
+        metadata["media_sha256" if case == "camera_mismatch" else "ego_media_sha256"] = "f" * 64
+    if case == "registered_null":
+        dataset = lance.write_dataset(base, config.input.episodes_lance_uri, data_storage_version="2.2")
+        dataset.add_columns(runtime.fields)
+        dataset = lance.dataset(dataset.uri)
+    else:
+        all_pending = case == "written_null"
+        table = base.append_column(
+            runtime.fields.field(caption_name),
+            pa.array([None if all_pending else terminal[caption_name], None], type=pa.large_string()),
+        ).append_column(metadata_field, pa.array([None if all_pending else metadata, None], type=metadata_field.type))
+        dataset = lance.write_dataset(table, config.input.episodes_lance_uri, data_storage_version="2.2")
+    fragment = dataset.get_fragment(0)
+    validate_binding = Mock(wraps=episode_input.validate_terminal_binding)
+    monkeypatch.setattr(episode_input, "validate_terminal_binding", validate_binding)
+    if case in {"camera_mismatch", "ego_mismatch"}:
+        with pytest.raises(ValueError, match="media_sha256 does not match"):
+            runtime.validate_complete_fragment(fragment)
+    else:
+        runtime.validate_complete_fragment(fragment)
+    if case in {"registered_null", "written_null"}:
+        validate_binding.assert_not_called()
+    else:
+        validate_binding.assert_called_once()
+
+
 def test_combined_ego_input_validation_resolves_camera_and_ego_once(
     episode_dataset_factory: Callable[..., tuple[str, lance.LanceDataset]],
     episode_factory: Callable[..., dict[str, object]],
     sensor_factory: Callable[..., dict[str, object]],
 ) -> None:
-    """Ego startup validates both descriptor families and returns representatives in pinned order."""
+    """Ego startup validates both descriptor families, including remote media, without discovering storage."""
     episode = episode_factory(
         0,
         sensor_media=[sensor_factory(location="s3://bucket/ego.mcap")],
@@ -298,13 +388,13 @@ def test_combined_ego_input_validation_resolves_camera_and_ego_once(
     episode["camera_media"] = cameras
     uri, dataset = episode_dataset_factory(rows=[episode])
 
-    assert validate_ego_episode_input(
+    validate_ego_episode_input(
         dataset,
         uri=uri,
         camera_key="front_wide",
         sensor_key="ego",
         max_episode_duration_ns=EGO_CONTEXT_MAX_EPISODE_DURATION_NS,
-    ) == ("s3://bucket/front-wide.mp4", "s3://bucket/ego.mcap")
+    )
 
     with pytest.raises(ValueError, match="0 camera descriptors"):
         validate_ego_episode_input(
@@ -350,8 +440,10 @@ def test_ego_projector_repeats_episode_clock_enforcement(
         timestamp_source=TimestampSource.CONTAINER_PTS,
     )
     row["timestamp_clock"] = ""
-    source = pa.Table.from_pylist([row], schema=EGO_EPISODE_SOURCE_SCHEMA).append_column(
-        "_rowaddr", pa.array([0], type=pa.uint64())
+    source = (
+        pa.Table.from_pylist([row], schema=EGO_EPISODE_SOURCE_SCHEMA)
+        .append_column("fragment_id", pa.array([0], type=pa.int64()))
+        .append_column("row_offset", pa.array([0], type=pa.int64()))
     )
     with pytest.raises(ValueError, match="must declare timestamp_clock"):
         project_episode_camera_and_ego(
@@ -372,8 +464,10 @@ def test_ego_projector_has_exact_source_mapped_and_staged_boundaries(
         sensor_media=[sensor_factory()],
         exclusive_end_ns=EGO_CONTEXT_MAX_EPISODE_DURATION_NS,
     )
-    source = pa.Table.from_pylist([episode], schema=EGO_EPISODE_SOURCE_SCHEMA).append_column(
-        "_rowaddr", pa.array([(7 << 32) | 3], type=pa.uint64())
+    source = (
+        pa.Table.from_pylist([episode], schema=EGO_EPISODE_SOURCE_SCHEMA)
+        .append_column("fragment_id", pa.array([7], type=pa.int64()))
+        .append_column("row_offset", pa.array([3], type=pa.int64()))
     )
     projected = project_episode_camera_and_ego(
         source,
@@ -411,9 +505,9 @@ def test_ego_projector_accepts_ten_seconds_and_rejects_invalid_spans(
         exclusive_end_ns=EGO_CONTEXT_MAX_EPISODE_DURATION_NS,
     )
     project_episode_camera_and_ego(
-        pa.Table.from_pylist([accepted], schema=EGO_EPISODE_SOURCE_SCHEMA).append_column(
-            "_rowaddr", pa.array([0], type=pa.uint64())
-        ),
+        pa.Table.from_pylist([accepted], schema=EGO_EPISODE_SOURCE_SCHEMA)
+        .append_column("fragment_id", pa.array([0], type=pa.int64()))
+        .append_column("row_offset", pa.array([0], type=pa.int64())),
         camera_key="front_wide",
         ego_sensor_key="ego",
         max_episode_duration_ns=EGO_CONTEXT_MAX_EPISODE_DURATION_NS,
@@ -423,9 +517,9 @@ def test_ego_projector_accepts_ten_seconds_and_rejects_invalid_spans(
     rejected["exclusive_end_ns"] = EGO_CONTEXT_MAX_EPISODE_DURATION_NS + 1
     with pytest.raises(ValueError, match=r"use multimodal-split clip\.duration_s <= 10\.0"):
         project_episode_camera_and_ego(
-            pa.Table.from_pylist([rejected], schema=EGO_EPISODE_SOURCE_SCHEMA).append_column(
-                "_rowaddr", pa.array([0], type=pa.uint64())
-            ),
+            pa.Table.from_pylist([rejected], schema=EGO_EPISODE_SOURCE_SCHEMA)
+            .append_column("fragment_id", pa.array([0], type=pa.int64()))
+            .append_column("row_offset", pa.array([0], type=pa.int64())),
             camera_key="front_wide",
             ego_sensor_key="ego",
             max_episode_duration_ns=EGO_CONTEXT_MAX_EPISODE_DURATION_NS,
@@ -436,9 +530,9 @@ def test_ego_projector_accepts_ten_seconds_and_rejects_invalid_spans(
         invalid["exclusive_end_ns"] = invalid_end
         with pytest.raises(ValueError, match="must have a positive duration"):
             project_episode_camera_and_ego(
-                pa.Table.from_pylist([invalid], schema=EGO_EPISODE_SOURCE_SCHEMA).append_column(
-                    "_rowaddr", pa.array([0], type=pa.uint64())
-                ),
+                pa.Table.from_pylist([invalid], schema=EGO_EPISODE_SOURCE_SCHEMA)
+                .append_column("fragment_id", pa.array([0], type=pa.int64()))
+                .append_column("row_offset", pa.array([0], type=pa.int64())),
                 camera_key="front_wide",
                 ego_sensor_key="ego",
                 max_episode_duration_ns=EGO_CONTEXT_MAX_EPISODE_DURATION_NS,

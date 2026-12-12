@@ -60,8 +60,8 @@ first: row-level selection (embeddings, robot-action-caption) and several field 
 (multimodal-embedding) each need an explicit extension, not a force-fit. `robot_action_split` also uses append, with
 one work item expanding to many rows. `lance_fragment_recovery` is deprecated; its remaining producers (mp4-index,
 multimodal-split) migrate to shared append publication explicitly. Likewise,
-`legacy/caption_fragment_recovery`, video-caption's former two-phase engine, is deprecated; multimodal-caption and
-multimodal-embedding migrate to shared enrichment explicitly.
+`legacy/caption_fragment_recovery`, video-caption's former two-phase engine, is deprecated;
+multimodal-embedding still needs an explicit migration to shared enrichment.
 
 ## Recipe Contracts
 

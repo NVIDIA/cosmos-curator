@@ -14,6 +14,7 @@ import yaml
 from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.next.core.config import Concurrency, ConfigSection, RecipeConfig
+from cosmos_curator.next.enrichment.config import EnrichmentExecutionConfig
 from cosmos_curator.next.recipes.multimodal_alignment import ToleranceSeconds
 from cosmos_curator.next.recipes.result_keys import RESULT_KEY_PATTERN, is_valid_result_key
 from cosmos_curator.next.utils.uris import normalize_s3_uri
@@ -320,14 +321,27 @@ class MultimodalCaptionOutputConfig(ConfigSection):
         return _normalize_location(location, label="output.staging_root_uri")
 
 
-class MultimodalCaptionExecutionConfig(ConfigSection):
-    """Execution-only tuning excluded from caption identity."""
+class MultimodalCaptionExecutionConfig(EnrichmentExecutionConfig):
+    """Execution-only tuning excluded from caption identity.
 
-    storage_profile: str = Field(
-        default="default",
-        min_length=1,
-        description="Credential profile for the episodes table, the staging root, and the camera and Ego media.",
-    )
+    The None properties satisfy the shared ``CaptionExecution`` protocol while keeping backend defaults.
+    """
+
+    @property
+    def max_model_len(self) -> None:
+        """Keep request length controlled by the model binding in the shared caption plan."""
+        return None
+
+    @property
+    def max_num_batched_tokens(self) -> None:
+        """Preserve the backend's token budget without adding a caption tuning field."""
+        return None
+
+    @property
+    def gpu_memory_utilization(self) -> None:
+        """Preserve the backend's memory budget without adding a caption tuning field."""
+        return None
+
     inference_concurrency: Concurrency = Field(
         default="auto",
         description=(
@@ -363,13 +377,6 @@ class MultimodalCaptionExecutionConfig(ConfigSection):
     lance_read_batch_size: int = Field(
         default=256, ge=1, description="Episodes per Lance scanner batch and per media-fetch task."
     )
-    parquet_rows_per_file: int = Field(
-        default=4_096, ge=1, description="Staged results per Parquet file in the recovery workspace."
-    )
-    commit_attempts: int = Field(
-        default=5, ge=1, description="Attempts for registering the caption fields and for publication."
-    )
-    progress: bool = Field(default=False, description="Show Ray Data progress bars.")
 
 
 class ResolvedMultimodalCaptionConfig(RecipeConfig):

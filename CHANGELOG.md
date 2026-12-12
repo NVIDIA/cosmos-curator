@@ -1,5 +1,19 @@
 # Changelog
 
+## Latest
+
+### Breaking Changes
+
+- Move `multimodal-caption` to shared enrichment recovery. Each nonempty selection publishes in one result commit;
+  no-op reruns make no result commit. Set `execution.max_fragments` to publish sooner and rerun while
+  `remaining_fragments` is nonzero.
+  Replace `execution.parquet_rows_per_file` (default 4096) with `execution.rows_per_checkpoint` (default 1000).
+  JSON and CLI summaries use the shared enrichment fields; legacy per-fragment counters and model/prompt keys
+  are removed. Stop the old writer before upgrading: compatible published captions are reused, while unfinished
+  legacy work restarts. The current caption result-field contract is targeted for retirement in the first release
+  after January 31, 2027; further enrichment will then require fresh caption pairs. Existing columns will remain
+  readable. See the [cutover contract](docs/curator/design/multimodal-av-captioning.md#result-contract).
+
 ## [2.11.0]
 
 ### Released

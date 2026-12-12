@@ -206,7 +206,7 @@ places one replica per live GPU. Currently available GPUs seed the initial actor
 parallel. The plan's shared model-pool autoscaling lets GPUs on later-joining managed Slurm nodes join without changing
 the plan, and keeps their replicas loaded while work is in flight.
 
-Multimodal-caption's two-phase runner reuses this media-fetch and inference plan through `inference.caption_rows`,
+Multimodal-caption reuses this media-fetch and inference plan through `inference.caption_rows`,
 supplying its own media columns, prompt context, and terminal rows.
 
 ### Backpressure and reference tuning
