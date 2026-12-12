@@ -4,7 +4,7 @@
 # Normal full and slim images use the root Pixi lock and conda-forge LGPL media
 # stack. Redistributable builds use distributable/pixi.toml plus a custom
 # FFmpeg/PyAV/OpenCV wheelhouse built in this template.
-# Pixi's CUDA 13.0.3 pins and build-time CONDA_OVERRIDE_CUDA remain aligned with
+# Pixi's CUDA 13.2.1 pins and build-time CONDA_OVERRIDE_CUDA remain aligned with
 # vLLM/PyTorch; they do not need to match the newer system CUDA toolkit.
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -202,7 +202,7 @@ RUN echo "/opt/ffmpeg/lib" > /etc/ld.so.conf.d/ffmpeg.conf && \
 COPY distributable/pixi.toml distributable/pixi.lock /pyav-build/
 
 RUN cd /pyav-build && \
-    export CONDA_OVERRIDE_CUDA=13.0.3 && \
+    export CONDA_OVERRIDE_CUDA=13.2.1 && \
     export CUDA_PATH="/usr/local/cuda" && \
     success=false && \
     for attempt in {1..10}; do \
@@ -272,7 +272,7 @@ COPY distributable/pixi.toml distributable/pixi.lock /opencv-build/
 ENV PIP_BUILD_CONSTRAINT=/opencv-build/build-constraints.txt
 RUN cd /opencv-build && \
     echo 'scikit-build==0.19.1' > "$PIP_BUILD_CONSTRAINT" && \
-    export CONDA_OVERRIDE_CUDA=13.0.3 && \
+    export CONDA_OVERRIDE_CUDA=13.2.1 && \
     export CUDA_PATH="/usr/local/cuda" && \
     success=false && \
     for attempt in {1..10}; do \
@@ -495,7 +495,7 @@ RUN cd {{code_dir_str}} && \
 {%- if verbose %}
     echo "=== pixi version ===" && pixi --version && \
 {%- endif %}
-    export CONDA_OVERRIDE_CUDA=13.0.3 && \
+    export CONDA_OVERRIDE_CUDA=13.2.1 && \
 {%- if verbose %}
     export RUST_LOG=uv=debug && \
     export UV_NO_PROGRESS=1 && \
@@ -565,7 +565,7 @@ RUN cd {{code_dir_str}} && \
 
 {% if 'cuml' in envs %}
 RUN cd {{code_dir_str}} && \
-    export CONDA_OVERRIDE_CUDA=13.0.3 && \
+    export CONDA_OVERRIDE_CUDA=13.2.1 && \
 {%- if verbose %}
     export RUST_LOG=uv=debug && \
     export UV_NO_PROGRESS=1 && \

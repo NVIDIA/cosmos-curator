@@ -62,8 +62,8 @@ had it only in another cluster.
 
 e-means ships in faiss 1.16.0 as `faiss.contrib.e_means`. Its GPU path runs through torch with Triton kernels and never
 calls faiss's GPU code, so the `default` Pixi environment installs the `faiss-cpu` wheel from PyPI: conda-forge stops at
-faiss 1.14.3, the `faiss-gpu` wheel targets CUDA 12, and `faiss-gpu-cuvs` requires a CUDA 13.2 runtime that conflicts
-with torch's `cuda-toolkit==13.0.3`. The default env already provides torch and Triton. The fit requests the Triton
+faiss 1.14.3, the `faiss-gpu` wheel targets CUDA 12, and `faiss-gpu-cuvs` pulls unnecessary cuVS/CUDA dependencies
+alongside torch's `cuda-toolkit==13.2.1`. The default env already provides torch and Triton. The fit requests the Triton
 kernels explicitly: e-means would otherwise pick its CuTe kernels for BF16 on H100/H200, which require
 `nvidia-cutlass-dsl==4.7.1` exactly while vLLM pins 4.8.0 in the same environment, and it raises rather than fall back.
 

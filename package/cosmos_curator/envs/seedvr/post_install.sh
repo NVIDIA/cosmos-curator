@@ -8,11 +8,11 @@ if [[ "${ARCH}" != "x86_64" ]]; then
     exit 0
 fi
 
-# Precompiled flash-attn wheel for CUDA 13.0 + torch 2.14 + Python 3.13 (x86_64 only).
+# Precompiled flash-attn wheel for CUDA 13.2 + torch 2.14 + Python 3.13 (x86_64 only).
 # Update from https://github.com/mjun0812/flash-attention-prebuild-wheels/releases
 # and keep FLASH_ATTN_WHL_SHA256 in sync with the release asset digest.
-FLASH_ATTN_WHL="https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3%2Bcu130torch2.14-cp313-cp313-linux_x86_64.whl"
-FLASH_ATTN_WHL_SHA256="9f4535ae1595445251944bf9836495ae6e92072d47afab36844dbbd8eead673a"
+FLASH_ATTN_WHL="https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3%2Bcu132torch2.14-cp313-cp313-linux_x86_64.whl"
+FLASH_ATTN_WHL_SHA256="ea17e60799f976ae398261073981fe957fe79c525a5ed1ac0af0b57affe2e2a9"
 FLASH_ATTN_REQ="$(mktemp)"
 trap 'rm -f "${FLASH_ATTN_REQ}"' EXIT
 printf '%s --hash=sha256:%s\n' "${FLASH_ATTN_WHL}" "${FLASH_ATTN_WHL_SHA256}" > "${FLASH_ATTN_REQ}"

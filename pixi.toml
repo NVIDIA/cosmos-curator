@@ -6,8 +6,8 @@ platforms = [
     "linux-64",
     "linux-aarch64",
     "osx-arm64",
-    { name = "linux-64-cuda", subdir = "linux-64", cuda = "13.0.3", glibc = "2.35" },
-    { name = "linux-aarch64-cuda", subdir = "linux-aarch64", cuda = "13.0.3", glibc = "2.35" },
+    { name = "linux-64-cuda", subdir = "linux-64", cuda = "13.2.1", glibc = "2.35" },
+    { name = "linux-aarch64-cuda", subdir = "linux-aarch64", cuda = "13.2.1", glibc = "2.35" },
 ]
 version = "1.0.0"
 
@@ -153,8 +153,8 @@ matplotlib = "*"
 mypy = "==2.1.0"
 openai = "*"
 pandas-stubs = "*"
-torch = "==2.14.0" # match the default environment's vLLM-pinned torch
-torchvision = "==0.29.0"
+torch = { version = "==2.14.0+cu132", index = "https://download.pytorch.org/whl/cu132" } # match the default environment's vLLM-pinned torch
+torchvision = { version = "==0.29.0+cu132", index = "https://download.pytorch.org/whl/cu132" }
 twine = "==6.1.0"
 types-aiofiles = "*"
 types-boto3 = "*"
@@ -178,7 +178,7 @@ channels = ["conda-forge", "nvidia"]
 platforms = ["linux-64-cuda", "linux-aarch64-cuda"]
 
 [feature.runtime.dependencies]
-cuda-libraries-dev = "==13.0.3"
+cuda-libraries-dev = "==13.2.1"
 gpustat = "*"
 libgl = "*" # PaddleOCR/OpenCV image paths need libGL.so.1
 pycountry = "*"
@@ -186,11 +186,11 @@ pycountry = "*"
 [feature.runtime.pypi-dependencies]
 cbor2 = ">=5.9" # CVE remediation: cbor2 5.9+ (default env; fixes vs vulnerable 5.8.x)
 cvcuda-cu13 = "*" # not available on conda-forge
-# Keep CUDA Python tooling aligned with torch's cuda-toolkit==13.0.3.
-cuda-bindings = "==13.0.*"
-cuda-python = "==13.0.*"
-nvidia-cuda-cccl = "==13.0.*"
-nvidia-cuda-crt = "==13.0.*"
+# Keep CUDA Python tooling aligned with torch's cuda-toolkit==13.2.1.
+cuda-bindings = "==13.2.*"
+cuda-python = "==13.2.*"
+nvidia-cuda-cccl = "==13.2.*"
+nvidia-cuda-crt = "==13.2.*"
 PyNvVideoCodec = ">=2.0.4" # not available on conda-forge. Floor only: vLLM pins ==2.0.4 (through 0.34.0), so vLLM envs resolve to 2.0.4; no upper bound so anything without that pin, and future vLLM releases, pick up newer versions. NVIDIA versions are not date-ordered (2.1.0 predates 2.0.4).
 timm = "*" # conda-forge package pulls in torchvision, which is behind; torch is pinned by vllm/vllm-omni
 paddlepaddle = { version = "==3.2.*", index = "https://www.paddlepaddle.org.cn/packages/stable/cpu/"} # CPU-only; no CUDA runtime conflict with torch (unlike paddlepaddle-gpu)
@@ -199,14 +199,14 @@ soupsieve = ">=4.0.0" # CVE remediation: 4.0.0 fixes CVE-2026-126190, CVE-2026-1
 
 [feature.runtime.target.linux-aarch64.dependencies]
 # Add CUDA toolchain packages on aarch64 -- these are automatic dependencies on linux-64.
-cuda-nvvm-tools = "13.0.*"
-cuda-nvcc-tools = "13.0.*"
-cuda-nvrtc = "13.0.*"
-cuda-nvrtc-dev = "13.0.*"
-cuda-nvrtc-static = "13.0.*"
-cuda-cupti = "13.0.*"
-cuda-cuobjdump = "13.0.*"
-cuda-nvdisasm = "13.0.*"
+cuda-nvvm-tools = "13.2.*"
+cuda-nvcc-tools = "13.2.*"
+cuda-nvrtc = "13.2.*"
+cuda-nvrtc-dev = "13.2.*"
+cuda-nvrtc-static = "13.2.*"
+cuda-cupti = "13.2.*"
+cuda-cuobjdump = "13.2.*"
+cuda-nvdisasm = "13.2.*"
 
 [feature.runtime.target.linux-aarch64.pypi-dependencies]
 # Add available NVIDIA CUDA runtime wheels for aarch64 to match linux-64 installs.
@@ -237,8 +237,9 @@ setuptools = "<81" # vLLM 0.34.0 requires setuptools<81 on Python 3.12+; keep co
 transformers = ">=5.16.1,<5.23.0" # keep the conda solve within vLLM's supported range
 
 [feature.vllm.pypi-dependencies]
-torch = "==2.14.0" # vLLM 0.34.0 requires torch==2.14.0
-torchvision = "==0.29.0"
+torch = { version = "==2.14.0+cu132", index = "https://download.pytorch.org/whl/cu132" } # vLLM 0.34.0 requires torch==2.14.0; remove cu132 index override once vLLM adopts torch>=2.15.0
+torchaudio = { version = "==2.11.0+cpu", index = "https://download.pytorch.org/whl/cpu" } # PyPI torchaudio==2.11.0 (cu130) fails import-time CUDA version check against torch+cu132, and no 2.11.0+cu132 wheel exists; remove once vLLM bumps torchaudio>=2.11.1
+torchvision = { version = "==0.29.0+cu132", index = "https://download.pytorch.org/whl/cu132" }
 vllm = "==0.34.0" # not available on conda-forge
 
 # Cosmos3 Generator Transfer runs in-process through vLLM-Omni's offline `Omni`
@@ -251,8 +252,9 @@ setuptools = "<81" # vLLM 0.34.0 requires setuptools<81 on Python 3.12+; keep co
 transformers = ">=5.16.1,<5.23.0" # keep the conda solve within Omni's supported range
 
 [feature.vllm-omni.pypi-dependencies]
-torch = "==2.14.0" # vLLM 0.34.0 requires torch==2.14.0
-torchvision = "==0.29.0"
+torch = { version = "==2.14.0+cu132", index = "https://download.pytorch.org/whl/cu132" } # vLLM 0.34.0 requires torch==2.14.0; remove cu132 index override once vLLM adopts torch>=2.15.0
+torchaudio = { version = "==2.11.0+cpu", index = "https://download.pytorch.org/whl/cpu" } # PyPI torchaudio==2.11.0 (cu130) fails import-time CUDA version check against torch+cu132, and no 2.11.0+cu132 wheel exists; remove once vLLM-Omni bumps torchaudio>=2.11.1
+torchvision = { version = "==0.29.0+cu132", index = "https://download.pytorch.org/whl/cu132" }
 vllm = "==0.34.0" # keep paired with the Omni release
 vllm-omni = "==0.34.0" # not available on conda-forge
 
@@ -264,10 +266,10 @@ platforms = ["linux-64-cuda", "linux-aarch64-cuda"]
 azure-identity = "*"
 azure-storage-blob = "*"
 cuml = "==26.04" # Required for pyarrow>=23.0.1; RAPIDS 26.02 constrains pyarrow<22
-# RAPIDS constrains CUDA broadly; keep its CUDA stack on the 13.0 line.
-cuda-bindings = "13.0.*"
-cuda-python = "13.0.*"
-cuda-version = "13.0.*"
+# RAPIDS constrains CUDA broadly; keep its CUDA stack on the 13.2 line.
+cuda-bindings = "13.2.*"
+cuda-python = "13.2.*"
+cuda-version = "13.2.*"
 loguru = "*"
 numpy = ">2,<2.3" # OpenCV requires >=2; numba 0.61.x requires <2.3
 openssl = ">=3.6.5,<4.0a0" # cuml env: bin/openssl; 3.6.5 fixes CVE-2026-84782, CVE-2026-84784, CVE-2026-72897, CVE-2026-54873; stay on 3.x
@@ -285,8 +287,8 @@ pylance = ">=15.0.0,<16.0.0" # conda-forge package is too old
 
 # e-means clustering for video-dedup (faiss.contrib.e_means), first released in faiss 1.16.0.
 # conda-forge stops at 1.14.3, so take the PyPI wheel. On GPUs e-means runs through torch and
-# Triton and never calls faiss's GPU code, so the CPU build is the one to install there too; the
-# faiss-gpu wheels would add a CUDA 12 (or >=13.2) runtime beside torch's 13.0 stack.
+# Triton and never calls faiss's GPU code, so the CPU build is the one to install there too
+# (avoiding faiss-gpu's CUDA 12 runtime or faiss-gpu-cuvs's extra cuVS/CUDA dependencies).
 [feature.faiss.pypi-dependencies]
 faiss-cpu = "==1.16.0"
 
@@ -294,8 +296,8 @@ faiss-cpu = "==1.16.0"
 transformers = ">=5.11.0,<6.0.0" # native Cosmos3 support requires recent Transformers v5
 
 [feature.transformers.pypi-dependencies]
-# sentence-transformers pulls torch; keep torch's CUDA bindings on the 13.0 line.
-cuda-bindings = "==13.0.*"
+# sentence-transformers pulls torch; keep torch's CUDA bindings on the 13.2 line.
+cuda-bindings = "==13.2.*"
 nltk = ">=3.10.4" # CVE remediation: 3.10.4 fixes CVE-2026-81726, GHSA-j456-xh4h-cpf2 (pulled in transitively via cosmos_guardrail; only style-transfer resolves nltk today, but its unconditional deps are already pulled in elsewhere so this adds no real footprint to default/seedvr)
 sentence-transformers = "*" # caption-embedding loader used by split-comparison MetadataStage (BGE small-en-v1.5); installed via PyPI to avoid conda-forge's pytorch downgrade pulling torch back to 2.10.0 and clashing with our pinned torch
 
@@ -304,7 +306,7 @@ sentence-transformers = "*" # caption-embedding loader used by split-comparison 
 # transformers==4.38.2) but the inference code works fine with newer releases.
 # We use unpinned versions to avoid conflicts with other environments.
 [feature.seedvr.dependencies]
-cuda-libraries-dev = "==13.0.3"
+cuda-libraries-dev = "==13.2.1"
 einops = "*"
 omegaconf = "*"
 

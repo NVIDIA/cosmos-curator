@@ -501,7 +501,7 @@ stages:
     command -v pixi
     export PIXI_CACHE_DIR="${PIXI_CACHE_DIR:-${CI_PROJECT_DIR}/.pixi/cache}"
     export PYTHONNOUSERSITE=1
-    export CONDA_OVERRIDE_CUDA="${CONDA_OVERRIDE_CUDA:-13.0.3}"
+    export CONDA_OVERRIDE_CUDA="${CONDA_OVERRIDE_CUDA:-13.2.1}"
     git config --global --add safe.directory "${CI_PROJECT_DIR:-$(pwd)}"
     : "${SETUPTOOLS_SCM_PRETEND_VERSION_FOR_COSMOS_CURATOR:?resolve_version did not provide the package version}"
     pixi install --frozen -e dev
@@ -547,7 +547,7 @@ stages:
   # (e.g. cosmos-xenna) are picked up WITHOUT rebuilding the image.
   setup_ci_builder_env_synced: &setup_ci_builder_env_synced |
     export PYTHONNOUSERSITE=1
-    export CONDA_OVERRIDE_CUDA="${CONDA_OVERRIDE_CUDA:-13.0.3}"
+    export CONDA_OVERRIDE_CUDA="${CONDA_OVERRIDE_CUDA:-13.2.1}"
     export PATH="/opt/cosmos-curator/.pixi/envs/dev/bin:/usr/local/bin:${PATH}"
     cp "${CI_PROJECT_DIR}"/{pixi.toml,pixi.lock,conda-pypi-map.json} /opt/cosmos-curator/
     # Scope the version default to the pixi install invocation only (do NOT export
@@ -691,7 +691,7 @@ resolve_version:
     - pixi --version
     - export PIXI_CACHE_DIR="${PIXI_CACHE_DIR:-${CI_PROJECT_DIR}/.pixi/cache}"
     - export PYTHONNOUSERSITE=1
-    - export CONDA_OVERRIDE_CUDA="${CONDA_OVERRIDE_CUDA:-13.0.3}"
+    - export CONDA_OVERRIDE_CUDA="${CONDA_OVERRIDE_CUDA:-13.2.1}"
     - bash .gitlab/scripts/fetch_git_metadata.sh
     - pixi install --frozen -e dev
     - VERSION="$(pixi run --as-is -e dev python -m setuptools_scm)"
@@ -1146,7 +1146,7 @@ integration_tests:
     KUBERNETES_MEMORY_LIMIT: "32Gi"
   before_script:
     - export PIXI_CACHE_DIR=/cache/pixi
-    - export CONDA_OVERRIDE_CUDA=13.0.3
+    - export CONDA_OVERRIDE_CUDA=13.2.1
     - cd /opt/cosmos-curator
     - pixi install --frozen -e default
     - WHEEL_DIR="${CI_PROJECT_DIR}/cosmos-xenna/target/wheels"
@@ -1213,7 +1213,7 @@ gpu_tests:
     - NODES=1
     - export LOCAL_DOCKER_ENV_VAR_NAME=1
     - export PIXI_CACHE_DIR=/pixi-cache
-    - export CONDA_OVERRIDE_CUDA=13.0.3
+    - export CONDA_OVERRIDE_CUDA=13.2.1
     # Run pytest for each environment; sleep 15 min before retry
     - >
       srun -A ${SLURM_ACCOUNT} \
@@ -1669,7 +1669,7 @@ k8s_gpu_tests:
     # Install pixi environments into /opt/cosmos-curator (where the slim
     # image has the source + lockfile) so Ray workers find them.
     - export PIXI_CACHE_DIR=/cache/pixi
-    - export CONDA_OVERRIDE_CUDA=13.0.3
+    - export CONDA_OVERRIDE_CUDA=13.2.1
     - pushd /opt/cosmos-curator
     - pixi install --frozen -e default -e legacy-transformers -e model-download
     # If build_xenna_wheels uploaded an artifact, override the pixi-installed

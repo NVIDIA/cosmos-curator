@@ -104,8 +104,8 @@ def test_workspace_default_feature_is_cross_platform_minimal() -> None:
         "linux-64",
         "linux-aarch64",
         "osx-arm64",
-        {"name": "linux-64-cuda", "subdir": "linux-64", "cuda": "13.0.3", "glibc": "2.35"},
-        {"name": "linux-aarch64-cuda", "subdir": "linux-aarch64", "cuda": "13.0.3", "glibc": "2.35"},
+        {"name": "linux-64-cuda", "subdir": "linux-64", "cuda": "13.2.1", "glibc": "2.35"},
+        {"name": "linux-aarch64-cuda", "subdir": "linux-aarch64", "cuda": "13.2.1", "glibc": "2.35"},
     ]
     assert pixi_config["dependencies"] == {"python": "==3.13.18", "pip": "*"}
     assert "pypi-dependencies" not in pixi_config
@@ -292,11 +292,19 @@ def test_vllm_and_omni_have_independent_pins() -> None:
         "vllm-omni",
     }
     assert "vllm-omni" not in features["runtime"]["pypi-dependencies"]
-    assert set(features["vllm"]["pypi-dependencies"]) == {"torch", "torchvision", "vllm"}
-    assert set(features["vllm-omni"]["pypi-dependencies"]) == {"torch", "torchvision", "vllm", "vllm-omni"}
+    assert set(features["vllm"]["pypi-dependencies"]) == {"torch", "torchaudio", "torchvision", "vllm"}
+    assert set(features["vllm-omni"]["pypi-dependencies"]) == {
+        "torch",
+        "torchaudio",
+        "torchvision",
+        "vllm",
+        "vllm-omni",
+    }
     for feature_name in ("vllm", "vllm-omni"):
         for constraint in features[feature_name]["pypi-dependencies"].values():
-            assert constraint.startswith("==")
+            version = constraint["version"] if isinstance(constraint, dict) else constraint
+            assert isinstance(version, str)
+            assert version.startswith("==")
     assert pixi_config["environments"]["style-transfer"] == [
         "core",
         "runtime",
