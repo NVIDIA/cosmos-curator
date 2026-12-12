@@ -211,6 +211,24 @@
             "InternVideo2-stage2_1b-224p-f4.pt": "df8cdbe9c3c9f65fbba777afc9ee6fbf58e6d68c4aec2827cac8e2a98d0a8446"
         }
     },
+    "kimi_k3": {
+        "model_id": "moonshotai/Kimi-K3",
+        "version": "0352df43ab9ad7b90c37b473adbcdda2d4a7a66b",
+        "filelist": null,
+        "sha256": {
+            "model-00096-of-000096.safetensors": "9d10c74fc10161bef9463a8541a634a97f521f43c99368ea7243ce0c79cdbf7c"
+        },
+        "precision": "MXFP4"
+    },
+    "kimi_k3_1_pro": {
+        "model_id": "moonshotai/Kimi-K3.1-Pro",
+        "version": "80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
+        "filelist": null,
+        "sha256": {
+            "model-00096-of-000096.safetensors": "1912e9c59d01fe3962cab478be9c7546482b35ce2c19bea63dc990ee0fdcd4c2"
+        },
+        "precision": "MXFP4"
+    },
     "nemotron": {
         "model_id": "nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16",
         "version": "5f7b7fac031d1eb7b8b8f2266c305b3f2fcc6ff4",

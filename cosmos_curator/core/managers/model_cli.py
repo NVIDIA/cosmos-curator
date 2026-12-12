@@ -77,6 +77,9 @@ def _get_default_models() -> list[str]:
         if model == "sam3":
             # gated by Meta approval, opt-in only
             continue
+        if model.startswith("kimi_k3"):
+            # third-party license; user must opt in and obtain from Moonshot AI
+            continue
         default_models_to_download.append(model)
     return default_models_to_download
 

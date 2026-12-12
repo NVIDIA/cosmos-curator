@@ -61,13 +61,30 @@ MOCK_MODELS = {
         "version": "0cfaf48183f594c314753d30a4c4974bc75f3ccb",
         "filelist": None,
     },
+    "kimi_k3": {
+        "model_id": "moonshotai/Kimi-K3",
+        "version": None,
+        "filelist": None,
+    },
+    "kimi_k3_1_pro": {
+        "model_id": "moonshotai/Kimi-K3.1-Pro",
+        "version": None,
+        "filelist": None,
+    },
     "aesthetic_scorer": {
         "model_id": "ttj/sac-logos-ava1-l14-linearMSE",
         "version": "1e77fa05081323d99725fc40a9bf9f88180490e7",
         "filelist": ["model.safetensors"],
     },
 }
-DEFAULT_EXCLUDED_MOCK_MODELS = {"qwen3_8_27b", "qwen3_8_27b_fp8", "qwen3_vl_32b", "sam3"}
+DEFAULT_EXCLUDED_MOCK_MODELS = {
+    "qwen3_8_27b",
+    "qwen3_8_27b_fp8",
+    "qwen3_vl_32b",
+    "sam3",
+    "kimi_k3",
+    "kimi_k3_1_pro",
+}
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -114,6 +131,13 @@ class TestSetupParsers:
 
         assert "sam3" in MOCK_MODELS
         assert "sam3" not in default_models
+
+    def test_default_models_exclude_kimi_models(self) -> None:
+        """Kimi K3 models are opt-in only and never downloaded by default."""
+        default_models = _get_default_models()
+
+        assert "kimi_k3" not in default_models
+        assert "kimi_k3_1_pro" not in default_models
 
     def test_default_models_exclude_large_qwen_models(self) -> None:
         """Verify that large Qwen models require explicit download selection."""

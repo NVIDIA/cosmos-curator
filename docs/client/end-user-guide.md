@@ -241,6 +241,28 @@ At a high level, this pipeline
 
 For more details, please refer to [Split-Annotate Pipeline](../curator/reference/video-pipelines.md#split-annotate-pipeline) section in [Reference Pipelines Guide](../curator/reference/video-pipelines.md).
 
+### Optional Third-Party Models: Kimi K3
+
+Support for Moonshot AI's Kimi K3 models (Kimi K3 and Kimi K3.1-Pro) is optional and off by default. `model-download`
+never fetches them unless you name one:
+
+```bash
+cosmos-curator local launch --image-name cosmos-curator --image-tag 1.0.0 -- pixi run --as-is model-download --models kimi_k3
+# or: --models kimi_k3_1_pro
+```
+
+| Model name | Source | License |
+|---|---|---|
+| `kimi_k3` | [moonshotai/Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3) | [Kimi K3 License](https://huggingface.co/moonshotai/Kimi-K3/blob/main/LICENSE) |
+| `kimi_k3_1_pro` | [moonshotai/Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) | [Kimi K3.1-Pro License](https://huggingface.co/moonshotai/Kimi-K3.1-Pro/blob/main/LICENSE) |
+
+- NVIDIA does not include, host, bundle, redistribute, or provide weights, checkpoints, or model files for these
+  models. The command above downloads them directly from Moonshot AI's Hugging Face repositories to your machine.
+- You must obtain these models separately from Moonshot AI and are responsible for complying with each model's license
+  listed above.
+- NVIDIA does not grant you any rights to these models.
+- Each checkpoint is about 1.6 TB.
+
 ### Use Gemini for Captioning
 
 Cosmos Curator can call the Google Gemini API instead of local captioning models. To enable it:

@@ -122,6 +122,14 @@ damages, liabilities or legal consequences from your use or inability to use
 this software or any retrieved materials. Use this software and the
 retrieved materials at your own risk.
 
+**Kimi K3:** Support for Moonshot AI's Kimi K3 and Kimi K3.1-Pro models is
+optional and off by default. NVIDIA does not include, host, bundle, redistribute,
+or provide weights, checkpoints, or model files for these models. Users must
+obtain them separately from Moonshot AI and are responsible for complying with
+the Kimi K3 License or the Kimi K3.1-Pro License, as applicable. NVIDIA does not
+grant any rights to these models. See
+[Optional Third-Party Models: Kimi K3](docs/client/end-user-guide.md#optional-third-party-models-kimi-k3).
+
 ## License and Contact
 
 This project will download and install additional third-party open source software projects. Review the license terms of these open source projects before use.
