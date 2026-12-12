@@ -660,7 +660,9 @@ module is gone and its callers now use `core/utils/storage_cli.py`, which sits a
 supplies the CLI half — argument flags, actionable errors, and credentials resolved from the standard AWS profile
 namespace rather than Curator's own. `storage_utils.get_lance_storage_options` is still not what the store calls,
 and that is deliberate: it resolves credentials through `get_s3_client_config`, a different namespace, and pulls in
-`ray`. `storage_cli.get_lance_storage_options` builds the same option names from the profile the CLI was given.
+`ray`. `storage_cli.get_lance_storage_options` builds the same option names with credentials from the CLI's AWS profile
+and, for AWS S3, the bucket's own region (`s3_client.resolve_s3_bucket_region`), so Lance can open buckets outside the
+profile's default region.
 Local + S3 today; Azure is still a follow-up, and `get_lance_storage_options` refuses `az://` explicitly rather
 than writing a store it cannot authenticate.
 

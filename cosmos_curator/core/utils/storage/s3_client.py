@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     import numpy as np
     import numpy.typing as npt
 
@@ -36,7 +38,7 @@ import boto3
 from boto3.s3.transfer import TransferConfig
 from botocore.client import BaseClient
 from botocore.config import Config as BotoConfig
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from loguru import logger
 from tqdm import tqdm
 
@@ -139,9 +141,9 @@ def make_s3_session(config: S3ClientConfig) -> boto3.Session:
     """Build the boto3 session ``config`` describes, without an S3 service client.
 
     Split out of :class:`S3Client` for callers that need credential and region
-    resolution but issue no request. ``storage_cli.get_lance_storage_options`` is the
-    one in tree: it freezes the chain's answer into options for Lance's own object
-    store, so a service client built for it is measurable work with no user.
+    resolution without paying for a service client up front. ``storage_cli.get_lance_storage_options``
+    is the one in tree: it freezes the chain's answer into options for Lance's own object
+    store, and only an uncached :func:`resolve_s3_bucket_region` builds a client from it.
 
     Args:
         config: Credentials, profile and region to resolve from. ``endpoint_url`` is
@@ -167,6 +169,41 @@ def make_s3_session(config: S3ClientConfig) -> boto3.Session:
     # (``~/.aws/credentials``, ``AWS_PROFILE``, the environment, SSO, an instance role)
     # resolves it. ``region_name=None`` likewise defers to the profile and environment.
     return boto3.Session(profile_name=config.profile_name, region_name=config.region)
+
+
+_S3_BUCKET_REGIONS: dict[tuple[str, str], str | None] = {}
+
+
+def resolve_s3_bucket_region(session: boto3.Session, bucket: str) -> str | None:
+    """Return the AWS region hosting ``bucket``, or ``None`` with a warning when S3 does not say.
+
+    Each answer, a failed lookup included, is cached per ``(profile_name, bucket)`` for
+    the process, so a bucket is probed, and a failure reported, once.
+    """
+    key = (session.profile_name, bucket)
+    if key in _S3_BUCKET_REGIONS:
+        return _S3_BUCKET_REGIONS[key]
+
+    response: Mapping[str, Any] = {}
+    detail = "the response has no x-amz-bucket-region header"
+    # The client is built inside the try: construction reads the profile's S3 settings
+    # and can raise BotoCoreError (an invalid addressing style, for one), which must
+    # fall back to the profile region like a failed request.
+    try:
+        with contextlib.closing(session.client("s3")) as client:
+            # HeadBucket, not GetBucketLocation: its x-amz-bucket-region header names the
+            # region on success and on wrong-region or access-denied errors alike, with no
+            # GetBucketLocation permission and no legacy LocationConstraint values to map.
+            response = client.head_bucket(Bucket=bucket)
+    except ClientError as e:
+        response, detail = e.response, str(e)
+    except BotoCoreError as e:
+        detail = str(e)
+    region: str | None = response.get("ResponseMetadata", {}).get("HTTPHeaders", {}).get("x-amz-bucket-region")
+    if region is None:
+        logger.warning(f"S3 region lookup failed for bucket {bucket!r}: {detail}; using the profile region.")
+    _S3_BUCKET_REGIONS[key] = region
+    return region
 
 
 class S3Client(StorageClient):

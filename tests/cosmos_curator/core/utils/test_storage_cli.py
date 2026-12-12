@@ -43,8 +43,7 @@ naming what the storage layer does instead:
 * a missing Azure profile arrived without the credentials hint before, and carries it now
 * the URI predicates raised on ``None`` before, and return ``False`` now
 
-There is no cloud-mocking library in any pixi environment (no ``moto``, no
-``botocore.stub``), so the fakes are hand-rolled and the credential tests drive real
+The fakes and mocks stand in for cloud requests. The credential tests drive real
 ``boto3`` against a throwaway shared-credentials file. Nothing here performs network I/O.
 """
 
@@ -56,11 +55,13 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from types import SimpleNamespace
 from typing import Any, BinaryIO
+from unittest.mock import Mock
 
 import boto3
 import pytest
 from botocore.client import BaseClient
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
+from loguru import logger
 
 from cosmos_curator.core.utils import storage_cli
 from cosmos_curator.core.utils.storage import azure_client as azure_client_module
@@ -234,7 +235,7 @@ class _FakeSession:
         return _FakeFrozenCredentials()
 
     def client(self, *_args: object, **_kwargs: object) -> object:
-        """Serve the S3 client ``S3Client`` builds up front but Lance options never use."""
+        """Serve the S3 client ``S3Client`` builds up front."""
         return object()
 
 
@@ -1197,6 +1198,111 @@ def test_listing_a_local_path_is_a_storage_cli_error() -> None:
 # --------------------------------------------------------------------------------------
 
 
+@pytest.fixture
+def bucket_region_client(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Stub S3 operations while leaving boto3 profile and credential resolution in place."""
+    request.getfixturevalue("aws_profile_env")
+    monkeypatch.setattr(s3_client_module, "_S3_BUCKET_REGIONS", {})
+    client = Mock(spec=["head_bucket", "close"])
+    monkeypatch.setattr(boto3.Session, "client", Mock(return_value=client))
+    return client
+
+
+@pytest.fixture
+def skip_bucket_region_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep credential-only tests independent of the bucket lookup."""
+    monkeypatch.setattr(storage_cli, "resolve_s3_bucket_region", lambda *_: None)
+
+
+def _bucket_region_headers(region: str) -> dict[str, Any]:
+    return {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": region}}}
+
+
+def _head_bucket_error(code: str, region: str | None = None) -> ClientError:
+    response: dict[str, Any] = {"Error": {"Code": code}}
+    if region is not None:
+        response.update(_bucket_region_headers(region))
+    return ClientError(response, "HeadBucket")
+
+
+def _lance_region(uri: str, profile: str = "curator-test") -> str:
+    options = storage_cli.get_lance_storage_options(uri, s3_profile_name=profile)
+    assert options is not None
+    return options["aws_region"]
+
+
+_UNREACHABLE = EndpointConnectionError(endpoint_url="https://s3.example.invalid")
+_NO_SUCH_BUCKET = _head_bucket_error("404")
+
+
+@pytest.mark.parametrize(
+    "head_result",
+    [
+        pytest.param(_bucket_region_headers("us-east-2"), id="success"),
+        pytest.param(_head_bucket_error("403", region="us-east-2"), id="error"),
+    ],
+)
+def test_the_lance_options_use_the_head_bucket_region_header(
+    bucket_region_client: Mock, head_result: dict[str, Any] | ClientError
+) -> None:
+    """Use the HeadBucket region header on success or error responses."""
+    bucket_region_client.head_bucket.side_effect = [head_result]
+
+    assert _lance_region("s3://example-bucket/store") == "us-east-2"
+    bucket_region_client.head_bucket.assert_called_once_with(Bucket="example-bucket")
+
+
+@pytest.mark.parametrize(
+    ("head_result", "detail"),
+    [
+        pytest.param(_UNREACHABLE, str(_UNREACHABLE), id="transport-error"),
+        pytest.param(_NO_SUCH_BUCKET, str(_NO_SUCH_BUCKET), id="error-without-header"),
+        pytest.param({"ResponseMetadata": {"HTTPHeaders": {}}}, "x-amz-bucket-region", id="success-without-header"),
+    ],
+)
+def test_the_lance_options_warn_once_and_keep_the_profile_region_when_discovery_fails(
+    bucket_region_client: Mock, head_result: dict[str, Any] | Exception, detail: str
+) -> None:
+    """Keep the profile region, and report why once for the cached bucket."""
+    bucket_region_client.head_bucket.side_effect = [head_result]
+    warnings: list[str] = []
+    sink = logger.add(lambda message: warnings.append(message.record["message"]), level="WARNING")
+    try:
+        regions = [_lance_region(f"s3://example-bucket/{path}") for path in ("store", "another-store")]
+    finally:
+        logger.remove(sink)
+
+    assert regions == ["us-west-1", "us-west-1"]
+    assert len(warnings) == 1
+    assert "example-bucket" in warnings[0]
+    assert detail in warnings[0]
+    bucket_region_client.head_bucket.assert_called_once_with(Bucket="example-bucket")
+
+
+@pytest.mark.parametrize(
+    ("second_bucket", "second_profile"),
+    [("other-example-bucket", "curator-test"), ("example-bucket", "tokened")],
+    ids=["other-bucket", "other-profile"],
+)
+def test_the_lance_options_cache_region_per_profile_and_bucket(
+    bucket_region_client: Mock, second_bucket: str, second_profile: str
+) -> None:
+    """Share one lookup across object paths, without sharing it across cache keys."""
+    bucket_region_client.head_bucket.side_effect = [
+        _bucket_region_headers("us-east-2"),
+        _bucket_region_headers("eu-west-2"),
+    ]
+
+    regions = [
+        _lance_region("s3://example-bucket/store"),
+        _lance_region("s3://example-bucket/another-store"),
+        _lance_region(f"s3://{second_bucket}/store", second_profile),
+    ]
+
+    assert regions == ["us-east-2", "us-east-2", "eu-west-2"]
+    assert bucket_region_client.head_bucket.call_count == 2
+
+
 @pytest.mark.usefixtures("aws_profile_env")
 def test_the_lance_options_carry_the_profile_credentials_region_and_endpoint() -> None:
     """Lance reads these keys verbatim, so both the names and the values are the contract.
@@ -1218,7 +1324,7 @@ def test_the_lance_options_carry_the_profile_credentials_region_and_endpoint() -
     }
 
 
-@pytest.mark.usefixtures("aws_profile_env")
+@pytest.mark.usefixtures("aws_profile_env", "skip_bucket_region_lookup")
 def test_the_lance_options_omit_an_absent_endpoint_and_session_token() -> None:
     """Falsy values are dropped rather than passed as ``None``, which Lance would reject."""
     options = storage_cli.get_lance_storage_options("s3://bucket/store", s3_profile_name="curator-test")
@@ -1231,33 +1337,19 @@ def test_the_lance_options_omit_an_absent_endpoint_and_session_token() -> None:
 
 
 @pytest.mark.usefixtures("aws_profile_env")
-def test_the_lance_options_resolve_credentials_without_building_a_service_client(
+def test_the_lance_options_skip_bucket_region_lookup_with_a_configured_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Nothing here issues a request, so an S3 service client would be pure overhead.
+    """An endpoint override, here from the environment, may not route to AWS, so it is not probed."""
+    client_factory = Mock()
+    monkeypatch.setattr(boto3.Session, "client", client_factory)
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "https://s3.example.invalid")
 
-    Constructing one is roughly an order of magnitude dearer than the session it hangs
-    off, and the store resolves options once per operation rather than threading them
-    through, so the cost is paid several times per invocation. Invisible in behaviour,
-    which is why it needs pinning: building an ``S3Client`` for the session would pass
-    every other test in this section.
-    """
-    services_built: list[object] = []
-
-    class RecordingSession(boto3.Session):
-        def client(self, *args: object, **kwargs: object) -> object:
-            services_built.append(args[0] if args else kwargs.get("service_name"))
-            return super().client(*args, **kwargs)
-
-    monkeypatch.setattr(s3_client_module.boto3, "Session", RecordingSession)
-
-    options = storage_cli.get_lance_storage_options("s3://bucket/store", s3_profile_name="curator-test")
-
-    assert options is not None
-    assert services_built == []
+    assert _lance_region("s3://example-bucket/store") == "us-west-1"
+    client_factory.assert_not_called()
 
 
-@pytest.mark.usefixtures("aws_profile_env")
+@pytest.mark.usefixtures("aws_profile_env", "skip_bucket_region_lookup")
 def test_the_lance_options_for_an_empty_profile_name_come_from_the_default_chain() -> None:
     """The store side has to normalize the empty profile the same way the client side does.
 
@@ -1272,7 +1364,7 @@ def test_the_lance_options_for_an_empty_profile_name_come_from_the_default_chain
     }
 
 
-@pytest.mark.usefixtures("aws_profile_env")
+@pytest.mark.usefixtures("aws_profile_env", "skip_bucket_region_lookup")
 def test_the_lance_options_include_a_session_token_when_the_profile_has_one() -> None:
     """An assumed-role or SSO profile only works if its token is carried through.
 
@@ -1299,7 +1391,7 @@ def test_the_lance_options_take_the_endpoint_from_the_environment(monkeypatch: p
     assert options["aws_endpoint"] == "https://env.invalid"
 
 
-@pytest.mark.usefixtures("aws_profile_env")
+@pytest.mark.usefixtures("aws_profile_env", "skip_bucket_region_lookup")
 def test_the_lance_options_come_from_frozen_credentials_not_the_live_ones(monkeypatch: pytest.MonkeyPatch) -> None:
     """Lance's object store cannot call back into boto3, so the chain has to be resolved here.
 

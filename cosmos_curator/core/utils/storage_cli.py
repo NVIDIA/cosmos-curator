@@ -67,6 +67,7 @@ from cosmos_curator.core.utils.storage.s3_client import (
     S3Prefix,
     is_s3path,
     make_s3_session,
+    resolve_s3_bucket_region,
     resolve_s3_endpoint_url,
 )
 from cosmos_curator.core.utils.storage.storage_client import StorageClient, StoragePrefix
@@ -531,6 +532,9 @@ def get_lance_storage_options(
     boto3, so the credentials the chain produced are frozen into concrete values here;
     falsy entries are dropped rather than passed as ``None``, which Lance rejects.
 
+    For AWS S3, ``aws_region`` is the bucket's own region (:func:`resolve_s3_bucket_region`),
+    or the profile region when that lookup fails or an endpoint override is set.
+
     Azure raises rather than silently writing an unauthenticated store: Lance's Azure
     options are a different set of keys, and a wrong guess would surface as an opaque
     permission error at write time.
@@ -552,10 +556,10 @@ def get_lance_storage_options(
 
     endpoint_url = resolve_s3_endpoint_url(endpoint_url)
     try:
-        # A session, not an ``S3Client``: nothing here issues a request, and building the
-        # service client an ``S3Client`` carries costs an order of magnitude more than
-        # the session itself. The store resolves options once per operation, so that is
-        # paid several times per invocation for a client no one uses.
+        # A session, not an ``S3Client``: Lance makes the dataset requests itself, and a
+        # service client costs far more to build than the session. The store resolves
+        # options once per operation, several times per invocation, so only an uncached
+        # bucket region lookup below builds one.
         session = make_s3_session(S3ClientConfig(profile_name=_aws_profile(s3_profile_name)))
         credentials = session.get_credentials()
     except (BotoCoreError, ProfileNotFound) as e:
@@ -564,11 +568,17 @@ def get_lance_storage_options(
         raise _s3_access_error(uri, NoCredentialsError(), hint=True)
 
     frozen = credentials.get_frozen_credentials()
+    region = session.region_name
+    # Lance's object store fails on S3's cross-region redirect instead of following it,
+    # so it needs the bucket's own region. A custom endpoint may be an S3-compatible
+    # service with no AWS bucket region.
+    if endpoint_url is None and (bucket := uri.removeprefix("s3://").partition("/")[0]):
+        region = resolve_s3_bucket_region(session, bucket) or region
     options = {
         "aws_access_key_id": frozen.access_key,
         "aws_secret_access_key": frozen.secret_key,
         "aws_session_token": frozen.token,
-        "aws_region": session.region_name,
+        "aws_region": region,
         "aws_endpoint": endpoint_url,
     }
     return {key: value for key, value in options.items() if value} or None
