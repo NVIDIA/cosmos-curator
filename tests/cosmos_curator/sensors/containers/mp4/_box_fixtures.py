@@ -326,6 +326,7 @@ def synthetic_moov(
     stsz_sample_count: int | None = None,
     stsc_samples_per_chunk: int | None = None,
     timescale: int = 12288,
+    sample_delta: int = 512,
     tkhd_width: int = 640 << 16,
     tkhd_height: int = 480 << 16,
 ) -> bytes:
@@ -339,7 +340,7 @@ def synthetic_moov(
         else hevc_stsd(width, height)
     )
 
-    stts = pack_full_box("stts", 0, struct.pack(">I", 1) + struct.pack(">II", frame_count, 512))
+    stts = pack_full_box("stts", 0, struct.pack(">I", 1) + struct.pack(">II", frame_count, sample_delta))
     stss = (
         pack_full_box("stss", 0, struct.pack(">I", 1) + struct.pack(">I", keyframe_index + 1))
         if keyframe_index is not None
@@ -372,7 +373,9 @@ def synthetic_moov(
     stbl = pack_box("stbl", stbl_children + stbl_extra_children)
 
     minf = pack_box("minf", stbl + minf_extra_children)
-    mdhd = pack_full_box("mdhd", 0, struct.pack(">III", 0, 0, timescale) + struct.pack(">I", frame_count * 512))
+    mdhd = pack_full_box(
+        "mdhd", 0, struct.pack(">III", 0, 0, timescale) + struct.pack(">I", frame_count * sample_delta)
+    )
     mdia = pack_box("mdia", mdhd + minf + mdia_extra_children)
     tkhd = tkhd_box(version=tkhd_version, width=tkhd_width, height=tkhd_height)
     edts = pack_box("edts", elst_content if elst_content is not None else elst_box()) if include_elst else b""

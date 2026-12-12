@@ -233,7 +233,8 @@ indexer can join different frame columns, so `kind` keeps one from reusing anoth
 manifest's identity columns but not artifacts, and is stamped on every manifest row as run
 provenance. Interpretation-layer behavior (e.g. edit-list application) is deliberately excluded:
 that code runs at read time against already-persisted undecoded fields, so a fix applies to every
-existing artifact on its next read. Placement and execution-only tuning (`chunk_bytes`, actor pool
+existing artifact on its next read. Nanosecond timelines are likewise computed from stored ticks;
+consumers that persist values derived from them version those values in their own contracts. Placement and execution-only tuning (`chunk_bytes`, actor pool
 sizing) are excluded too -- neither changes the content.
 
 Before reconciliation, [`lance_sink.validate_committed_versions`](../../../cosmos_curator/next/recipes/mp4_index/lance_sink.py)

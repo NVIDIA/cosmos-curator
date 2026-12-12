@@ -75,10 +75,17 @@ files still require memory for a complete index.
 information. `Mp4FrameIndex.from_video_track` expands composition-offset runs, treats all samples as
 keyframes when `stss` is absent, and computes:
 
-- Decode and composition-offset timestamps in integer nanoseconds.
+- Decode timestamps (`dts_ns`) in integer nanoseconds.
 - Media presentation timestamps (`pts_ns`) from decode time plus composition offset.
 - Edited presentation timestamps (`edited_pts_ns`) after the supported edit-list shift.
 - Keyframe indexes and a stable presentation-order permutation.
+
+Each timeline sums its ticks, then floors to nanoseconds once. Converting decode time, composition offset,
+and edit shift separately can misplace a frame by a nanosecond on time bases without whole-nanosecond ticks,
+such as 1/90000 s, so a half-open read starting at its exact time could miss it.
+`composition_offset_ns` is therefore `pts_ns - dts_ns`. These values are computed when an index is built or read,
+never stored, so existing index artifacts yield them unchanged. Presentation order sorts the exact PTS ticks, so
+ticks finer than a nanosecond keep their order after flooring; frames with equal presentation ticks keep decode order.
 
 The frame arrays stay in decode order. `pts_sort_order` maps a presentation-order rank to a
 sample index; it does not reorder the arrays.
@@ -87,7 +94,7 @@ The same interpretation is available for stored records through `Mp4Metadata.fro
 `Mp4FrameIndex.from_frame_index_table`. The latter accepts an Arrow table plus the video's time base
 and optional edit list. The index retains its time base and edit-list bytes. Both `pts_ns` and
 `edited_pts_ns` are computed during construction and remain in decode order. Unsupported edits
-raise `UnsupportedEditListError` during construction. `pts_sort_order` is computed from media PTS,
+raise `UnsupportedEditListError` during construction. `pts_sort_order` is computed from media PTS ticks,
 because supported edits shift every presentation timestamp equally and cannot change sample ordering.
 
 The three container timelines expose read-only NumPy views. Absent or all-zero composition offsets

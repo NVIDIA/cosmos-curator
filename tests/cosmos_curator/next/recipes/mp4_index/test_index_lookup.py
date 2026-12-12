@@ -607,7 +607,7 @@ def test_lookup_preserves_edit_list_and_constructs_both_pts_timelines(tmp_path: 
     assert index.elst_bytes == metadata.elst_bytes
     assert index.dts_ns[0] == 0
     assert index.pts_ns[0] == 0
-    assert index.edited_pts_ns[0] == -_expected_ns(FRAME_TICKS)
+    assert index.edited_pts_ns[0] == _expected_ns(-FRAME_TICKS)
 
 
 @pytest.mark.parametrize("required", [False, True])

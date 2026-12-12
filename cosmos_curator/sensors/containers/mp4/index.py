@@ -4,6 +4,7 @@
 
 import struct
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from fractions import Fraction
 from types import MappingProxyType
@@ -109,34 +110,19 @@ def _edit_list_media_time_ticks(elst_bytes: bytes | None) -> int:
     return int(media_time)
 
 
-def _edited_pts_ns(
-    pts_ns: npt.NDArray[np.int64],
-    *,
-    time_base_num: int,
-    time_base_den: int,
-    elst_bytes: bytes | None,
-) -> npt.NDArray[np.int64]:
-    """Apply the supported edit shift, sharing unchanged PTS.
-
-    Raises:
-        UnsupportedEditListError: The edit list cannot be represented as a single shift.
-
-    """
-    media_time_ticks = _edit_list_media_time_ticks(elst_bytes)
-    shift_ns = int(media_time_ticks) * int(time_base_num) * _NS_PER_SECOND // int(time_base_den)
-    return pts_ns if shift_ns == 0 else pts_ns - shift_ns
-
-
 #: Bounds `avg_frame_rate`'s denominator (after `Fraction.limit_denominator`) so its
 #: numerator fits `VIDEO_METADATA_SCHEMA`'s int32 field. Motivated by a real video
 #: (frame_count=31525, timescale=1000000) that overflowed int32 without this bound.
 _AVG_FRAME_RATE_MAX_DENOMINATOR = 100_000
 
 
-def _ticks_to_ns(ticks: npt.NDArray[np.int64], time_base_num: int, time_base_den: int) -> npt.NDArray[np.int64]:
+def _ticks_to_ns(
+    ticks: npt.NDArray[np.int64] | npt.NDArray[np.object_], time_base_num: int, time_base_den: int
+) -> npt.NDArray[np.int64]:
     """Convert a tick array to nanoseconds: ``ticks * time_base_num * 1e9 // time_base_den``.
 
-    Integer arithmetic throughout, never a per-sample Python loop. The
+    *ticks* is ``int64`` or an ``object`` array of Python ints, which can hold tick sums
+    outside ``int64``. Integer arithmetic throughout, never a per-sample Python loop. The
     intermediate product goes through Python's arbitrary-precision ints
     (``object``-dtype array), not straight ``int64``: at a ~1,000,000
     timescale, ``ticks * time_base_num * 1e9`` alone overflows ``int64`` past
@@ -155,12 +141,18 @@ def _ticks_to_ns(ticks: npt.NDArray[np.int64], time_base_num: int, time_base_den
     if time_base_den == 0:
         msg = f"time base denominator is 0 (time_base={time_base_num}/{time_base_den}) -- cannot convert ticks"
         raise InvalidTimeBaseError(msg)
-    wide = ticks.astype(object) * int(time_base_num) * _NS_PER_SECOND // int(time_base_den)
-    result = wide.astype(np.int64)
-    if not np.array_equal(result.astype(object), wide):
-        msg = f"tick-to-nanosecond conversion overflowed int64 (time_base={time_base_num}/{time_base_den})"
-        raise OverflowError(msg)
-    return result
+    wide = ticks.astype(object, copy=False) * int(time_base_num) * _NS_PER_SECOND // int(time_base_den)
+    return _checked_int64(
+        wide, f"tick-to-nanosecond conversion overflowed int64 (time_base={time_base_num}/{time_base_den})"
+    )
+
+
+def _checked_int64(values: npt.NDArray[Any], message: str) -> npt.NDArray[np.int64]:
+    """Cast Python ints to ``int64``, raising ``OverflowError`` with *message* rather than wrapping."""
+    try:
+        return values.astype(np.int64)
+    except OverflowError as exc:
+        raise OverflowError(message) from exc
 
 
 def _stream_rate_stats(
@@ -187,8 +179,10 @@ def _stream_rate_stats(
 class Mp4FrameIndex:
     """Frame index stored in decode order, with int64 nanosecond timestamps.
 
-    ``pts_ns`` is ``dts_ns`` plus composition offset; ``edited_pts_ns`` also applies
-    the supported playback edit shift. ``pts_sort_order[rank]`` gives the decode-order
+    ``pts_ns`` is decode time plus composition offset; ``edited_pts_ns`` also applies
+    the supported playback edit shift. Each timeline sums its ticks before one floored
+    conversion, so ``composition_offset_ns`` is ``pts_ns - dts_ns`` rather than the
+    separately converted offset. ``pts_sort_order[rank]`` gives the decode-order
     sample index for a presentation rank without reordering the arrays. DTS and both
     PTS arrays expose read-only views and may share buffers.
 
@@ -209,7 +203,7 @@ class Mp4FrameIndex:
     time_base_num: int
     time_base_den: int
     elst_bytes: bytes | None
-    pts_sort_order: npt.NDArray[np.int64]  # argsort(pts_ns) -- a decode-order-index permutation
+    pts_sort_order: npt.NDArray[np.int64]  # stable argsort of PTS ticks -- a decode-order-index permutation
     keyframe_indices: npt.NDArray[np.int64]  # flatnonzero(is_keyframe), already sorted
     is_keyframe: npt.NDArray[np.bool_]
     offset: npt.NDArray[np.int64]
@@ -256,23 +250,36 @@ class Mp4FrameIndex:
 
         Raises:
             InvalidTimeBaseError: *time_base_den* is 0.
+            OverflowError: A nanosecond timestamp or composition offset does not fit int64.
             UnsupportedEditListError: The edit list cannot be represented as a single shift.
 
         """
         dts_ns = _ticks_to_ns(dts_ticks, time_base_num, time_base_den)
+        # Combine ticks before one floored conversion; separately floored parts can be a nanosecond off.
+        pts_ticks: npt.NDArray[np.int64] | npt.NDArray[np.object_] = dts_ticks
+        pts_ns = dts_ns
+        if composition_offset_ticks is not None and np.any(composition_offset_ticks):
+            pts_ticks = dts_ticks.astype(object) + composition_offset_ticks
+            pts_ns = _ticks_to_ns(pts_ticks, time_base_num, time_base_den)
+        media_time_ticks = _edit_list_media_time_ticks(elst_bytes)
+        edited_pts_ns = (
+            _ticks_to_ns(pts_ticks.astype(object, copy=False) - media_time_ticks, time_base_num, time_base_den)
+            if media_time_ticks
+            else pts_ns
+        )
         composition_offset_ns = (
             None
             if composition_offset_ticks is None
-            else _ticks_to_ns(composition_offset_ticks, time_base_num, time_base_den)
+            else _checked_int64(
+                pts_ns.astype(object) - dts_ns,
+                f"composition offset in nanoseconds overflowed int64 (time_base={time_base_num}/{time_base_den})",
+            )
         )
-        pts_ns = (
-            dts_ns
-            if composition_offset_ns is None or not np.any(composition_offset_ns)
-            else dts_ns + composition_offset_ns
-        )
-        edited_pts_ns = _edited_pts_ns(
-            pts_ns, time_base_num=time_base_num, time_base_den=time_base_den, elst_bytes=elst_bytes
-        )
+        # Order by exact ticks: distinct ticks finer than a nanosecond can floor to equal nanoseconds.
+        order_ticks = pts_ticks
+        if pts_ticks.dtype == object:
+            with suppress(OverflowError):  # tick sums beyond int64 sort as Python ints
+                order_ticks = pts_ticks.astype(np.int64)
         return cls(
             dts_ticks=dts_ticks,
             composition_offset_ticks=composition_offset_ticks,
@@ -283,7 +290,7 @@ class Mp4FrameIndex:
             time_base_num=time_base_num,
             time_base_den=time_base_den,
             elst_bytes=elst_bytes,
-            pts_sort_order=np.argsort(pts_ns, kind="stable"),
+            pts_sort_order=np.argsort(order_ticks, kind="stable"),
             keyframe_indices=np.flatnonzero(is_keyframe),
             is_keyframe=is_keyframe,
             offset=offset,

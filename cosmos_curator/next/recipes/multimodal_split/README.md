@@ -73,6 +73,13 @@ Media contract version 10 uses strict intervals. Earlier clips could include nei
 cannot be reused as equivalent results. Use a fresh output directory; existing source MP4 and MCAP indexes
 remain compatible and need no rebuild.
 
+Split contract digest version 12 reads `pts_ns` and `edited_pts_ns` camera timelines as single conversions of
+combined MP4 ticks. On time bases without whole-nanosecond ticks, such as 1/90000 s, earlier runs could place
+a frame a nanosecond off, changing episode bounds and identities, boundary frames, and recorded source times.
+A run refuses any output written under version 11; use a fresh output directory. Outputs timed on EOF, SOF, or
+MOE keep their recorder-clock values, but presentation order can change for frames whose PTS tied under either
+rounding. Source MP4 indexes need no rebuild.
+
 Captioning and CoC consume these indexed source-window episodes. See their
 [timestamp tolerance settings](../../../../docs/curator/design/multimodal-av-captioning.md#timestamp-tolerances)
 and [CoC configuration](../../../../docs/curator/design/multimodal-av-alpamayo-coc-labeling.md#configure-and-run-the-recipe).

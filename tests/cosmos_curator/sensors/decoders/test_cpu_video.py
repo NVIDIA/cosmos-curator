@@ -5,7 +5,9 @@
 import io
 from collections.abc import Generator, Iterator
 from contextlib import closing
+from fractions import Fraction
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 
 import attrs
@@ -17,7 +19,7 @@ import pytest
 from cosmos_curator.sensors.calibration.pose import NCoreEdge
 from cosmos_curator.sensors.containers.mcap.container import McapContainer
 from cosmos_curator.sensors.containers.mp4.container import Mp4Container
-from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4Index
+from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4Index, _edit_list_media_time_ticks
 from cosmos_curator.sensors.containers.mp4.indexing import index_video
 from cosmos_curator.sensors.contracts import Packet, TimeAxis
 from cosmos_curator.sensors.data.camera import CameraData
@@ -33,6 +35,7 @@ from cosmos_curator.sensors.sampling.nearest import NearestTimestampSampler
 from cosmos_curator.sensors.sampling.policy import GpsInterpolationPolicy, NearestTimestampPolicy
 from cosmos_curator.sensors.sampling.spec import SamplingSpec
 from cosmos_curator.sensors.sensor import Sensor
+from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as real_mp4
 from tests.cosmos_curator.sensors.helpers import identity_mounting, make_sampling_grid, one_window_spec
 from tests.cosmos_curator.sensors.test_sensor import _SENSORS, _recording
 
@@ -393,6 +396,38 @@ def test_consecutive_windows_allow_empty_intervals(video: tuple[bytes, Mp4Index]
                 with closing(batch.frames()) as frames:
                     assert list(frames) == []
         assert not source.reads
+
+
+@pytest.mark.parametrize("field", ["pts_ns", "edited_pts_ns"])
+def test_windows_starting_at_exact_fractional_frame_times_hold_their_frame(field: str) -> None:
+    """A 29.97 fps B-frame clip on a 90 kHz track puts frames between nanoseconds.
+
+    Each frame time is the floor of its exact presentation time, so a half-open window
+    starting there selects and decodes that frame rather than leaving it to the window before.
+    """
+    timescale = 90_000
+    data = real_mp4.mpeg4_part2_clip(rate=Fraction(30000, 1001), max_b_frames=2, track_timescale=timescale)
+    axis = TimeAxis(field, "media_clock")
+    with _CountingSource(data) as source, Mp4Container(source, time_axes=[axis]) as container:
+        index = container.index
+        frames = index.video.frame_index
+        assert frames.time_base_den == timescale
+        assert frames.composition_offset_ticks is not None
+        ticks = (frames.dts_ticks + frames.composition_offset_ticks)[index.observation_ids]
+        if field == "edited_pts_ns":
+            ticks -= _edit_list_media_time_ticks(frames.elst_bytes)
+        assert np.any(ticks * 1_000_000_000 % timescale)
+        times = [tick * 1_000_000_000 // timescale for tick in ticks.tolist()]
+        camera: Sensor[object, CameraData] = Sensor(
+            packets=container.packets(track_id=index.video.metadata.track_id),
+            decoder=CpuVideoDecoder(CpuVideoDecodeConfig(thread_type="SLICE", thread_count=1)),
+            time_axis=axis,
+        )
+        with closing(read_camera_windows(camera, list(pairwise([*times, times[-1] + 1])))) as windows:
+            for frame_time, window in zip(times, windows, strict=True):
+                assert window.sensor_timestamps_ns.tolist() == [frame_time]
+                with closing(window.frames()) as decoded:
+                    assert [source_ns for _, source_ns, _ in decoded] == [frame_time]
 
 
 @pytest.mark.parametrize("indexed_mcap", [True, False])

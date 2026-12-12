@@ -36,8 +36,14 @@ from cosmos_curator.sensors.containers.mp4.index import (
     UnsupportedEditListError,
     _stream_rate_stats,
     _ticks_to_ns,
+    video_track_sample_arrays,
 )
-from cosmos_curator.sensors.containers.mp4.index_artifact import FRAME_INDEX_SCHEMA
+from cosmos_curator.sensors.containers.mp4.index_artifact import (
+    FRAME_INDEX_SCHEMA,
+    Mp4IndexArtifact,
+    read_index_artifact,
+    write_index_artifact,
+)
 from cosmos_curator.sensors.containers.mp4.moov import parse_video_track
 from cosmos_curator.sensors.containers.mp4.probe import VideoProbe
 from cosmos_curator.sensors.containers.video import make_index_and_metadata
@@ -156,9 +162,11 @@ def test_mp4_frame_index_from_table_matches_the_source_rows() -> None:
     assert frame_index.composition_offset_ticks.tolist() == [
         row["composition_offset_ticks"] for row in _FRAME_ROWS_WITH_CTTS
     ]
+    pts_ns = [_expected_ns(row["dts_ticks"] + row["composition_offset_ticks"]) for row in _FRAME_ROWS_WITH_CTTS]
+    assert frame_index.pts_ns.tolist() == pts_ns
     assert frame_index.composition_offset_ns is not None
     assert frame_index.composition_offset_ns.tolist() == [
-        _expected_ns(row["composition_offset_ticks"]) for row in _FRAME_ROWS_WITH_CTTS
+        pts - _expected_ns(row["dts_ticks"]) for pts, row in zip(pts_ns, _FRAME_ROWS_WITH_CTTS, strict=True)
     ]
 
 
@@ -262,8 +270,7 @@ def test_mp4_frame_index_from_video_track_presents_version_0_ctts_offsets_unsign
 
     assert frame_index.composition_offset_ticks is not None
     assert frame_index.composition_offset_ticks.tolist() == [0x80000000, 0x80000000]
-    offset_ns = (0x80000000 * 1_000_000_000) // 12288
-    assert frame_index.pts_ns.tolist() == [(t * 1_000_000_000) // 12288 + offset_ns for t in [0, 512]]
+    assert frame_index.pts_ns.tolist() == [((t + 0x80000000) * 1_000_000_000) // 12288 for t in [0, 512]]
 
 
 def test_mp4_frame_index_from_video_track_defaults_is_keyframe_when_stss_absent() -> None:
@@ -467,18 +474,19 @@ def test_mp4_frame_index_keyframe_indices_matches_hand_computed_flatnonzero() ->
 
 
 def test_media_and_edited_pts_match_their_distinct_formulas() -> None:
-    """Media PTS retains the composition delay; edited PTS subtracts the real edit-list shift.
+    """Media PTS retains the composition delay; edited PTS subtracts the real edit-list shift in ticks.
 
     This clip's own elst has a single normal-rate entry with media_time=1024 ticks at a
-    12288 timescale -- 83_333_333 ns, hand-verified directly against its own bytes.
+    12288 timescale, hand-verified directly against its own bytes.
     """
     frame_index = _real_bframes_frame_index()
 
-    assert frame_index.composition_offset_ns is not None  # a real B-frame clip has a nonzero ctts
-    edit_list_shift_ns = 1024 * 1_000_000_000 // 12288
-    expected_pts_ns = frame_index.dts_ns + frame_index.composition_offset_ns
-    np.testing.assert_array_equal(frame_index.pts_ns, expected_pts_ns)
-    np.testing.assert_array_equal(frame_index.edited_pts_ns, expected_pts_ns - edit_list_shift_ns)
+    assert frame_index.composition_offset_ticks is not None  # a real B-frame clip has a nonzero ctts
+    pts_ticks = frame_index.dts_ticks + frame_index.composition_offset_ticks
+    np.testing.assert_array_equal(frame_index.pts_ns, _ticks_to_ns(pts_ticks, 1, 12288))
+    np.testing.assert_array_equal(frame_index.edited_pts_ns, _ticks_to_ns(pts_ticks - 1024, 1, 12288))
+    assert frame_index.composition_offset_ns is not None
+    np.testing.assert_array_equal(frame_index.composition_offset_ns, frame_index.pts_ns - frame_index.dts_ns)
     assert frame_index.edited_pts_ns[0] == 0
 
 
@@ -512,8 +520,7 @@ def test_edited_pts_shifts_by_a_single_normal_rate_edit_lists_own_media_time() -
 
     frame_index = Mp4FrameIndex.from_video_track(video_track)
 
-    expected_shift_ns = 256 * 1_000_000_000 // 12288
-    np.testing.assert_array_equal(frame_index.edited_pts_ns, frame_index.pts_ns - expected_shift_ns)
+    np.testing.assert_array_equal(frame_index.edited_pts_ns, _ticks_to_ns(video_track.dts_ticks - 256, 1, 12288))
     np.testing.assert_array_equal(frame_index.pts_ns, frame_index.dts_ns)
     assert np.array_equal(frame_index.dts_ns, _ticks_to_ns(video_track.dts_ticks, 1, 12288))
 
@@ -898,12 +905,147 @@ def test_timestamp_buffers_share_only_for_no_op_transforms(ctts_offset: int | No
     index = Mp4FrameIndex.from_video_track(track)
     assert np.shares_memory(index.pts_ns, index.dts_ns) == (ctts_offset in (None, 0))
     assert np.shares_memory(index.edited_pts_ns, index.pts_ns) == (edit_ticks in (None, 0))
-    np.testing.assert_array_equal(index.pts_ns, index.dts_ns + (ctts_offset or 0) * 1_000_000_000 // track.timescale)
-    np.testing.assert_array_equal(
-        index.edited_pts_ns,
-        index.pts_ns - (edit_ticks or 0) * 1_000_000_000 // track.timescale,
-    )
+    pts_ticks = track.dts_ticks + (ctts_offset or 0)
+    np.testing.assert_array_equal(index.pts_ns, _ticks_to_ns(pts_ticks, 1, track.timescale))
+    np.testing.assert_array_equal(index.edited_pts_ns, _ticks_to_ns(pts_ticks - (edit_ticks or 0), 1, track.timescale))
     for timeline in (index.dts_ns, index.pts_ns, index.edited_pts_ns):
         assert not timeline.flags.writeable
         with pytest.raises(ValueError, match="read-only"):
             timeline[0] = 123
+
+
+#: 29.97 fps on a 90 kHz track: each 3003-tick frame lasts 33_366_666 2/3 ns.
+_NTSC_TIMESCALE, _NTSC_FRAME_TICKS, _NTSC_FRAME_COUNT = 90_000, 3003, 13
+_INDEX_CONSTRUCTORS = ("video_track", "video_probe", "index_artifact")
+
+
+def _floor_ns(ticks: npt.NDArray[np.int64]) -> list[int]:
+    return [tick * 1_000_000_000 // _NTSC_TIMESCALE for tick in ticks.tolist()]
+
+
+def _ntsc_frame_index(constructor: str, *, ctts_offset: int | None, edit_ticks: int | None) -> Mp4FrameIndex:
+    """Index one 29.97 fps track through *constructor*, so every path converts the same ticks."""
+    track = parse_video_track(
+        bf.synthetic_moov(
+            frame_count=_NTSC_FRAME_COUNT,
+            keyframe_index=0,
+            ctts_offset=ctts_offset,
+            timescale=_NTSC_TIMESCALE,
+            sample_delta=_NTSC_FRAME_TICKS,
+            include_elst=edit_ticks is not None,
+            elst_content=None
+            if edit_ticks is None
+            else bf.edit_list_box(entries=[(_NTSC_FRAME_COUNT * _NTSC_FRAME_TICKS, edit_ticks, 1, 0)]),
+        )
+    )
+    if constructor == "video_track":
+        return Mp4FrameIndex.from_video_track(track)
+    dts_ticks, offset_ticks, is_keyframe = video_track_sample_arrays(track)
+    if constructor == "video_probe":
+        probe = attrs.evolve(
+            _video_probe(dts_ticks.tolist(), None),
+            time_base=Fraction(1, _NTSC_TIMESCALE),
+            composition_offset=offset_ticks,
+        )
+        return Mp4FrameIndex.from_video_probe(probe, elst_bytes=track.elst_bytes)
+    offsets = [None] * len(dts_ticks) if offset_ticks is None else offset_ticks.tolist()
+    frames = pa.Table.from_pylist(
+        [
+            {"dts_ticks": dts, "composition_offset_ticks": offset, "is_keyframe": key, "offset": start, "size": size}
+            for dts, offset, key, start, size in zip(
+                dts_ticks.tolist(),
+                offsets,
+                is_keyframe.tolist(),
+                track.offset.tolist(),
+                track.size.tolist(),
+                strict=True,
+            )
+        ],
+        schema=FRAME_INDEX_SCHEMA,
+    )
+    return _read_back(frames, Mp4Metadata.from_video_track(track, ftyp_bytes=None))
+
+
+def _read_back(frames: pa.Table, metadata: Mp4Metadata) -> Mp4FrameIndex:
+    """Write *frames* and *metadata* as an index artifact and read its frame index back."""
+    artifact = Mp4IndexArtifact(
+        metadata=metadata,
+        moov_bytes=b"",
+        moofs=(),
+        frames=frames,
+        media_location="/data/video.mp4",
+        media_size_bytes=int((frames["offset"].to_numpy() + frames["size"].to_numpy()).max()),
+        content_contract={},
+    )
+    sink = io.BytesIO()
+    write_index_artifact(artifact, sink)
+    return read_index_artifact(sink.getvalue()).indexed_video().frame_index
+
+
+def _offset_frame_index(
+    dts_ticks: list[int], offset_ticks: list[int], *, time_base_den: int, via_artifact: bool
+) -> Mp4FrameIndex:
+    """Index decode-order ticks from a stored frame table, directly or through a written artifact."""
+    frames = pa.Table.from_pylist(
+        [
+            {"dts_ticks": dts, "composition_offset_ticks": offset, "is_keyframe": True, "offset": i * 100, "size": 100}
+            for i, (dts, offset) in enumerate(zip(dts_ticks, offset_ticks, strict=True))
+        ],
+        schema=FRAME_INDEX_SCHEMA,
+    )
+    if not via_artifact:
+        return Mp4FrameIndex.from_frame_index_table(frames, time_base_num=1, time_base_den=time_base_den)
+    count = len(dts_ticks)
+    metadata = attrs.evolve(
+        Mp4Metadata.from_row(_METADATA_ROW), time_base_den=time_base_den, frame_count=count, keyframe_count=count
+    )
+    return _read_back(frames, metadata)
+
+
+@pytest.mark.parametrize("constructor", _INDEX_CONSTRUCTORS)
+def test_presentation_times_floor_combined_decode_and_offset_ticks(constructor: str) -> None:
+    """Frame 11 presents at 36036 ticks, exactly 400.4 ms, not the 400399999 ns its floored parts sum to."""
+    frame_index = _ntsc_frame_index(constructor, ctts_offset=_NTSC_FRAME_TICKS, edit_ticks=None)
+
+    assert (int(frame_index.dts_ticks[11]), frame_index.pts_ns[11]) == (33033, 400_400_000)
+    assert frame_index.dts_ns.tolist() == _floor_ns(frame_index.dts_ticks)
+    assert frame_index.pts_ns.tolist() == _floor_ns(frame_index.dts_ticks + _NTSC_FRAME_TICKS)
+    assert np.shares_memory(frame_index.edited_pts_ns, frame_index.pts_ns)
+    assert frame_index.composition_offset_ns is not None
+    np.testing.assert_array_equal(frame_index.composition_offset_ns, frame_index.pts_ns - frame_index.dts_ns)
+
+
+@pytest.mark.parametrize("constructor", _INDEX_CONSTRUCTORS)
+def test_edited_presentation_times_shift_ticks_before_converting(constructor: str) -> None:
+    """Frame 12 at 36036 ticks, shifted by 3003, presents at 367033333 ns, not 400400000 - 33366666."""
+    frame_index = _ntsc_frame_index(constructor, ctts_offset=None, edit_ticks=_NTSC_FRAME_TICKS)
+
+    assert (frame_index.pts_ns[12], frame_index.edited_pts_ns[12]) == (400_400_000, 367_033_333)
+    assert np.shares_memory(frame_index.pts_ns, frame_index.dts_ns)
+    assert frame_index.edited_pts_ns.tolist() == _floor_ns(frame_index.dts_ticks - _NTSC_FRAME_TICKS)
+
+
+@pytest.mark.parametrize("via_artifact", [False, True])
+def test_presentation_order_follows_ticks_finer_than_a_nanosecond(*, via_artifact: bool) -> None:
+    """At 1/2e9 s, PTS ticks 6007 and 6006 both floor to 3003 ns; the earlier tick still presents first."""
+    frame_index = _offset_frame_index([0, 3003], [6007, 3003], time_base_den=2_000_000_000, via_artifact=via_artifact)
+
+    assert frame_index.pts_ns.tolist() == [3003, 3003]
+    assert frame_index.pts_sort_order.tolist() == [1, 0]
+
+
+@pytest.mark.parametrize("via_artifact", [False, True])
+def test_equal_presentation_ticks_keep_decode_order(*, via_artifact: bool) -> None:
+    """Frames presented at the same 90 kHz tick stay in decode order within the presentation order."""
+    frame_index = _offset_frame_index(
+        [0, 3003, 6006, 9009], [9009, 3003, 0, 0], time_base_den=_NTSC_TIMESCALE, via_artifact=via_artifact
+    )
+
+    assert frame_index.pts_sort_order.tolist() == [1, 2, 0, 3]
+
+
+@pytest.mark.parametrize("via_artifact", [False, True])
+def test_composition_offset_outside_int64_nanoseconds_raises(*, via_artifact: bool) -> None:
+    """Decode and presentation times fit int64 nanoseconds, but their 1e19 ns difference does not."""
+    with pytest.raises(OverflowError, match="composition offset"):
+        _offset_frame_index([-5_000_000_000], [10_000_000_000], time_base_den=1, via_artifact=via_artifact)

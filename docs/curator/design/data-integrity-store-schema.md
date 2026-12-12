@@ -591,6 +591,9 @@ Three independent signals, covering the three ways a saved fact can stop being t
 Stale = any one of the three disagrees with what we'd get today. We avoided using a git SHA or package version as a
 signal: any unrelated change in the repo would mark everything stale.
 
+None of the three notices a corrected MP4 reading, such as fixed presentation timestamps or frame ordering. To refresh
+measurements it affects, rerun data integrity on the source; `di-reevaluate` only rejudges stored measurements.
+
 ---
 
 ## 8. Example

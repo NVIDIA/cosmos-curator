@@ -21,6 +21,7 @@ import functools
 import io
 import pathlib
 import struct
+from fractions import Fraction
 
 import av
 import numpy as np
@@ -133,16 +134,30 @@ def audio_then_two_video_tracks_clip() -> bytes:
 
 
 @functools.cache
-def mpeg4_part2_clip(movflags: str = "", *, frame_count: int = 24, gop_size: int = 8) -> bytes:
+def mpeg4_part2_clip(
+    movflags: str = "",
+    *,
+    frame_count: int = 24,
+    gop_size: int = 8,
+    rate: Fraction = Fraction(24),
+    max_b_frames: int = 0,
+    track_timescale: int | None = None,
+) -> bytes:
     """Encode *frame_count* black 64x48 frames as MPEG-4 Part 2 (``mp4v``), muxed with *movflags*.
 
-    A keyframe starts every *gop_size* frames. libav learns an ``mp4v`` frame size only from frame data.
+    A keyframe starts every *gop_size* frames, with up to *max_b_frames* reordered between
+    references. *track_timescale* overrides the muxer's choice of ``mdhd`` timescale. libav
+    learns an ``mp4v`` frame size only from frame data.
     """
+    options = {"movflags": movflags} if movflags else {}
+    if track_timescale is not None:
+        options["video_track_timescale"] = str(track_timescale)
     buffer = io.BytesIO()
-    with av.open(buffer, mode="w", format="mp4", options={"movflags": movflags} if movflags else {}) as sink:
-        stream = sink.add_stream("mpeg4", rate=24)
+    with av.open(buffer, mode="w", format="mp4", options=options) as sink:
+        stream = sink.add_stream("mpeg4", rate=rate)
         stream.width, stream.height, stream.pix_fmt = 64, 48, "yuv420p"
         stream.codec_context.gop_size = gop_size
+        stream.codec_context.max_b_frames = max_b_frames
         black = av.VideoFrame.from_ndarray(np.zeros((48, 64, 3), dtype=np.uint8), format="rgb24")
         for index in range(frame_count):
             frame = black.reformat(format="yuv420p")

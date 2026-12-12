@@ -29,7 +29,7 @@ MEDIA_CONTRACT_VERSION = 10
 EPISODE_IDENTITY_VERSION = 1
 
 # Bump when result-defining inputs or selection rules change.
-SPLIT_CONTRACT_DIGEST_VERSION = 11
+SPLIT_CONTRACT_DIGEST_VERSION = 12
 
 # Bump when materialization digest inputs or rules change, so incompatible fingerprints stay distinct.
 MATERIALIZATION_DIGEST_VERSION = 7
