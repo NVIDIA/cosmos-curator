@@ -620,6 +620,27 @@ ssh my-slurm-login-01.my-cluster.com mkdir -p ${SLURM_WORKSPACE}/models
 rclone copy -P ${COSMOS_CURATOR_LOCAL_WORKSPACE_PREFIX:-$HOME}/cosmos_curator_local_workspace/models/ ${RCLONE_REMOTE}${SLURM_WORKSPACE}/models/
 ```
 
+### Stage the RTMDet-m COCO Checkpoint
+
+`model-download` does not fetch the RTMDet-m COCO checkpoint that [rtmdet.py](../../cosmos_curator/models/rtmdet.py)
+loads, and Cosmos Curator does not distribute it. Download the official file into the `models/rtmdet_m_coco/` folder
+of your local workspace, which the container sees as `/config/models/rtmdet_m_coco/`:
+
+```bash
+mkdir -p ${COSMOS_CURATOR_LOCAL_WORKSPACE_PREFIX:-$HOME}/cosmos_curator_local_workspace/models/rtmdet_m_coco
+curl -fL -o ${COSMOS_CURATOR_LOCAL_WORKSPACE_PREFIX:-$HOME}/cosmos_curator_local_workspace/models/rtmdet_m_coco/rtmdet_m_8xb32-300e_coco_20220719_112220-229f527c.pth \
+  https://download.openmmlab.com/mmdetection/v3.0/rtmdet/rtmdet_m_8xb32-300e_coco/rtmdet_m_8xb32-300e_coco_20220719_112220-229f527c.pth
+```
+
+The models copy in
+[Copy Config File, Cloud Storage Credentials, and Model Files to Cluster](#copy-config-file-cloud-storage-credentials-and-model-files-to-cluster)
+runs before this download, so run `./examples/slurm/sync_config_creds_models.sh` or the `# Copy models` step again
+afterwards to carry the file to `${SLURM_WORKSPACE}/models/rtmdet_m_coco/` on the cluster; if you skipped that step,
+put the file in that folder on the cluster instead. Each time the checkpoint is opened, `open_rtmdet_checkpoint` in
+[rtmdet.py](../../cosmos_curator/models/rtmdet.py) hashes that open file and refuses one whose sha256
+is not `229f527ca88498e8894a778a62a878a322b4a3ea2cae09ea537d34b7e907792b`; the detector then loads through the same
+rewound file handle, so a wrong or partial download fails before deserialization begins.
+
 ### Create sqsh Image and Copy to the Slurm Cluster
 
 If the Docker image is reachable from the Slurm cluster, import it directly on the cluster. The command runs

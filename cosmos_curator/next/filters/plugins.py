@@ -8,6 +8,7 @@ from typing import Any, assert_never
 from cosmos_curator.next.filters.base import FrameFilter
 from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
 from cosmos_curator.next.filters.config import FrameFilterConfig
+from cosmos_curator.next.filters.object_presence.config import ObjectPresenceFilterConfig
 
 
 def build_filter(config: FrameFilterConfig) -> FrameFilter[Any]:
@@ -19,5 +20,9 @@ def build_filter(config: FrameFilterConfig) -> FrameFilter[Any]:
             from cosmos_curator.next.filters.blockiness.plugin import BlockinessFilter  # noqa: PLC0415
 
             return BlockinessFilter(config)
+        case ObjectPresenceFilterConfig():
+            from cosmos_curator.next.filters.object_presence.plugin import ObjectPresenceFilter  # noqa: PLC0415
+
+            return ObjectPresenceFilter(config)
         case _:
             assert_never(config)

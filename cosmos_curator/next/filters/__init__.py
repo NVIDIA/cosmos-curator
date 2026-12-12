@@ -12,10 +12,10 @@ rejection reasons (``GateReason``, ``FilterRejection``) and the
 Frame-filter configurations select structural ``base.FrameFilter`` plugins.
 A host uses ``collector.FilterFrameCollector`` in its existing decode pass,
 then one ``stage.FrameFilterStage`` per GPU plugin, and combines the resulting
-``FilterResult`` values with ``decision.decide``. The built-in plugin provides
-CPU blockiness; video-cut is the reference host and retains the shared GPU
-plugin hosting. The built-in is a package holding its import-light ``config``
-and its runtime ``plugin``; ``config.FilterBlockConfig`` unions plugin configs.
+``FilterResult`` values with ``decision.decide``. Built-ins cover CPU
+blockiness and GPU object presence; video-cut is the reference host. Each
+built-in is a package holding its import-light ``config`` and its runtime
+``plugin``; ``config.FilterBlockConfig`` unions the configs.
 
 ::
 

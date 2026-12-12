@@ -322,6 +322,22 @@ def test_invalid_transnetv2_settings(config: ResolvedVideoCutConfig, override: s
 # Gate and filter config tests below intentionally use resolve_data directly.
 
 
+@pytest.fixture
+def gpu_source_filters() -> dict[str, object]:
+    """Return one valid object-presence filter block."""
+    return {
+        "filters": [
+            {
+                "kind": "object_presence",
+                "name": "people",
+                "classes": ["person"],
+                "sample_fps": 2.0,
+                "min_score": 0.5,
+            }
+        ]
+    }
+
+
 @pytest.mark.parametrize(
     "split",
     [{"method": "fixed-stride"}, {"method": "transnetv2", "decoder": "nvdec"}],
@@ -410,21 +426,66 @@ def test_execution_tuning_accepts_the_configured_gpu_filter_name(gpu_filter_sett
     assert resolved.execution.source_filters["gpu"].gpus == 0.5
 
 
+@pytest.mark.parametrize(
+    ("source_filters", "expected_location"),
+    [
+        (
+            {
+                "filters": [
+                    {
+                        "kind": "object_presence",
+                        "name": "people",
+                        "classes": ["person"],
+                        "sample_fps": 0.0,
+                        "min_score": 0.5,
+                    }
+                ]
+            },
+            ("source_filters", "filters", 0, "object_presence", "sample_fps"),
+        ),
+        (
+            {"filters": [{"kind": "blockiness", "name": "blockiness", "sample_fps": 0.0}]},
+            ("source_filters", "filters", 0, "blockiness", "sample_fps"),
+        ),
+    ],
+    ids=["gpu", "cpu"],
+)
 def test_invalid_source_filter_field_keeps_its_location_without_cascade(
     config: ResolvedVideoCutConfig,
+    source_filters: dict[str, object],
+    expected_location: tuple[str | int, ...],
 ) -> None:
     """Report a malformed filter once at its nested source_filters field."""
     raw = config.model_dump(mode="json") | {
         "split": {"method": "transnetv2", "decoder": "pyav"},
-        "source_filters": {"filters": [{"kind": "blockiness", "name": "blockiness", "sample_fps": 0.0}]},
+        "source_filters": source_filters,
     }
 
     with pytest.raises(ValidationError, match="Input should be greater than 0") as exc_info:
         ResolvedVideoCutConfig.resolve_data(raw)
 
     errors = exc_info.value.errors()
-    assert [error["loc"] for error in errors] == [("source_filters", "filters", 0, "blockiness", "sample_fps")]
+    assert [error["loc"] for error in errors] == [expected_location]
     assert [error["type"] for error in errors] == ["greater_than"]
+
+
+@pytest.mark.parametrize("source_gates", [5, [1]], ids=["integer", "list"])
+def test_invalid_source_gates_type_reports_source_gates(
+    config: ResolvedVideoCutConfig,
+    gpu_source_filters: dict[str, object],
+    source_gates: object,
+) -> None:
+    """Report a malformed gate block as a field validation error."""
+    raw = config.model_dump(mode="json") | {
+        "split": {"method": "transnetv2", "decoder": "pyav"},
+        "source_gates": source_gates,
+        "source_filters": gpu_source_filters,
+    }
+
+    with pytest.raises(ValidationError, match="valid dictionary") as exc_info:
+        ResolvedVideoCutConfig.resolve_data(raw)
+
+    assert [error["loc"] for error in exc_info.value.errors()] == [("source_gates",)]
 
 
 @pytest.mark.parametrize("name", ["missing", "blockiness"])
@@ -440,6 +501,37 @@ def test_execution_tuning_must_name_a_configured_gpu_filter(
     raw["execution"]["source_filters"] = {name: {"gpus": 0.5}}
     with pytest.raises(ValidationError, match=r"execution.source_filters names no GPU filter.*GPU filters: \[\]"):
         ResolvedVideoCutConfig.resolve_data(raw)
+
+
+def test_gpu_filter_execution_tuning_stays_out_of_the_cutting_contract(config: ResolvedVideoCutConfig) -> None:
+    """Actor resources, pool concurrency, and detector batch size can change without rebinding source decisions."""
+    raw = config.model_dump(mode="json") | {
+        "split": {"method": "transnetv2", "decoder": "pyav"},
+        "source_gates": {"max_duration_s": 901.0},
+        "source_filters": {
+            "filters": [
+                {
+                    "kind": "object_presence",
+                    "name": "people",
+                    "classes": ["person"],
+                    "sample_fps": 2.0,
+                    "min_score": 0.5,
+                }
+            ]
+        },
+    }
+    baseline = ResolvedVideoCutConfig.resolve_data(raw)
+    tuned = ResolvedVideoCutConfig.resolve_data(
+        raw,
+        overrides=[
+            "execution.source_filters.people.gpus=0.5",
+            "execution.source_filters.people.concurrency=2",
+            "execution.source_filters.people.batch_size=4",
+        ],
+    )
+    stage = tuned.execution.source_filters["people"]
+    assert (stage.gpus, stage.concurrency, stage.cpus, stage.memory_gib, stage.batch_size) == (0.5, 2, 1.0, 2.0, 4)
+    assert tuned.cutting_contract == baseline.cutting_contract
 
 
 @pytest.mark.parametrize(
@@ -570,7 +662,7 @@ def test_schema_describes_source_gates() -> None:
 
 
 def test_schema_describes_source_filters() -> None:
-    """The public schema exposes blockiness and shared GPU execution settings without loading runtimes."""
+    """The public schema exposes both plugins and the shared GPU execution settings."""
     schema = json.loads(PIPELINE_KIND.schema_json())
     assert "source_filters" in schema["properties"]
     assert set(schema["$defs"]["BlockinessFilterConfig"]["properties"]) == {
@@ -579,6 +671,15 @@ def test_schema_describes_source_filters() -> None:
         "sample_fps",
         "min_samples",
         "max_score",
+    }
+    assert set(schema["$defs"]["ObjectPresenceFilterConfig"]["properties"]) == {
+        "kind",
+        "name",
+        "sample_fps",
+        "min_samples",
+        "classes",
+        "min_score",
+        "min_ratio",
     }
     assert set(schema["$defs"]["FrameFilterStageExecutionConfig"]["properties"]) == {
         "gpus",

@@ -35,7 +35,9 @@ remaining files are small (the largest across every model in ``all_models.json``
 and are fetched and hashed directly.
 
 The same functions serve both callers: the pipeline's own download path verifies what it
-just downloaded, and the standalone CLI verifies what is published in NGC.
+just downloaded, and the standalone CLI verifies what is published in NGC. A model whose
+weights are staged by hand outside the registry hashes its staged copy itself and raises
+``ChecksumVerificationError`` on a mismatch, as the download path does.
 """
 
 import hashlib
@@ -56,12 +58,13 @@ _MAX_INLINE_FETCH_BYTES = 64 * 1024 * 1024
 
 
 class ChecksumVerificationError(RuntimeError):
-    """Raised when downloaded model files do not match their recorded sha256.
+    """Raised when model files on disk, downloaded or staged by hand, do not match their recorded sha256.
 
-    Distinct from a transfer failure: the transfer reported success and produced files of
-    the expected size, but their contents are wrong. Retrying the same download will not
-    help, so callers should treat this as terminal rather than feeding it back into a retry
-    loop. Subclasses RuntimeError so existing broad handlers keep working.
+    Distinct from a transfer failure: the transfer or copy completed (a download reported
+    success and produced files of the expected size), but the contents are wrong. Retrying
+    the same download or copy will not help, so callers should treat this as terminal rather
+    than feeding it back into a retry loop. Subclasses RuntimeError so existing broad
+    handlers keep working.
     """
 
 

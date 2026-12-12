@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dependency-light settings for an ordered block of frame filters and how it decides.
 
-Each filter's own settings live beside its plugin (currently ``blockiness.config``);
-this module unions them into ``FrameFilterConfig`` and owns the rule combining their
-results. A host validates these settings on the driver before media or model dependencies
-load, so every module reachable from here stays import-light: the runtime plugins live
-outside it. ``gates.SourceGatesConfig`` configures the separate metadata gates.
+Each filter's own settings live beside its plugin (``blockiness.config``,
+``object_presence.config``); this module unions them into ``FrameFilterConfig`` and owns
+the rule combining their results. A host validates these settings on the driver before
+media or model dependencies load, so every module reachable from here stays import-light:
+the runtime plugins live outside it. ``gates.SourceGatesConfig`` configures the separate
+metadata gates.
 """
 
 from collections import Counter
@@ -16,10 +17,11 @@ from pydantic import Field, field_validator, model_validator
 
 from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
 from cosmos_curator.next.filters.config_base import FrozenConfig, list_to_tuple
+from cosmos_curator.next.filters.object_presence.config import ObjectPresenceFilterConfig
 
 # Add each built-in plugin's config to this discriminated union when it ships.
 type FrameFilterConfig = Annotated[
-    BlockinessFilterConfig,
+    BlockinessFilterConfig | ObjectPresenceFilterConfig,
     Field(discriminator="kind"),
 ]
 

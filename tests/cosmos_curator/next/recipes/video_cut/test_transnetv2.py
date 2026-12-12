@@ -36,6 +36,7 @@ from cosmos_curator.next.filters.config import FilterBlockConfig
 from cosmos_curator.next.filters.contracts import FILTER_RESULTS_FIELD, FilterResult
 from cosmos_curator.next.filters.frames import GPU_FRAMES_TYPE, GpuFrames, frames_column
 from cosmos_curator.next.filters.gates import SourceGatesConfig
+from cosmos_curator.next.filters.object_presence.config import ObjectPresenceFilterConfig
 from cosmos_curator.next.filters.stage import FrameFilterStage
 from cosmos_curator.next.media.decoded_frames import DECODED_FRAMES_TYPE, DecodedFrames
 from cosmos_curator.next.media.failures import InvalidMediaError, UnsupportedMediaError
@@ -1283,26 +1284,45 @@ def test_decode_tasks_receive_the_configured_gates(
     }
 
 
+@pytest.mark.parametrize(
+    "filters",
+    [
+        [{"kind": "blockiness", "name": "blockiness", "sample_fps": 0.2}],
+        [
+            {
+                "kind": "object_presence",
+                "name": name,
+                "classes": [coco_class],
+                "sample_fps": 2.0,
+                "min_score": 0.5,
+            }
+            for name, coco_class in (("people", "person"), ("vehicles", "car"))
+        ],
+    ],
+    ids=["one-cpu-filter", "two-rtmdet-filters"],
+)
 def test_plan_preflights_configured_source_filters(
-    config: ResolvedVideoCutConfig, monkeypatch: pytest.MonkeyPatch
+    config: ResolvedVideoCutConfig, monkeypatch: pytest.MonkeyPatch, filters: list[dict[str, object]]
 ) -> None:
     """Each configured plugin runs its driver preflight before Ray stages are constructed."""
     raw = config.model_dump(mode="json") | {
         "split": {"method": "transnetv2"},
-        "source_filters": {"filters": [{"kind": "blockiness", "name": "blockiness", "sample_fps": 0.2}]},
+        "source_gates": {"max_duration_s": 10.0},
+        "source_filters": {"filters": filters},
     }
     config = ResolvedVideoCutConfig.resolve_data(raw)
     dataset = Mock()
     dataset.context = DataContext.get_current().copy()
     dataset.map.return_value = dataset
     dataset.map_batches.return_value = dataset
-    plugin = Mock()
-    monkeypatch.setattr(transnetv2, "build_filter", Mock(return_value=plugin))
+    plugins = {settings["name"]: Mock() for settings in filters}
+    monkeypatch.setattr(transnetv2, "build_filter", Mock(side_effect=lambda settings: plugins[settings.name]))
     monkeypatch.setattr(transnetv2, "validate_weights", Mock())
 
     transnetv2.plan(dataset, config, selected_sources=1)
 
-    plugin.preflight.assert_called_once_with()
+    for plugin in plugins.values():
+        plugin.preflight.assert_called_once_with()
 
 
 def test_filter_preflight_failure_prevents_stage_construction(
@@ -1378,6 +1398,28 @@ def test_decode_packs_prepared_gpu_frames(
     )
     np.testing.assert_array_equal(payload.pts_ns, [4_000_000_000, 4_040_000_000, 4_120_000_000, 4_240_000_000])
     np.testing.assert_array_equal(payload.weights, [1, 2, 2, 2])
+
+
+def test_decode_packs_prepared_rtmdet_frames(downloaded_source: dict[str, Any]) -> None:
+    """Prepare real RTMDet-m input in decode without evaluating the GPU filter."""
+    objects = ObjectPresenceFilterConfig(
+        kind="object_presence", name="people", classes=("person",), sample_fps=2.0, min_score=0.5, min_ratio=0.4
+    )
+
+    decoded = transnetv2.decode_sources(
+        pa.Table.from_pylist([downloaded_source]),
+        execution=ExecutionConfig(),
+        gates=SourceGatesConfig(max_duration_s=10.0),
+        block=FilterBlockConfig(filters=(objects,)),
+    )
+
+    column_name = frames_column(objects.name)
+    assert decoded.column_names.count(column_name) == 1
+    (payload,) = GpuFrames.from_arrow(decoded[column_name])
+    assert payload is not None
+    assert payload.frames.dtype == np.uint8
+    assert max(payload.frames.shape[1:3]) == 640
+    assert decoded[FILTER_RESULTS_FIELD.name].to_pylist() == [[]]
 
 
 def test_cpu_rejection_nulls_the_gpu_column(

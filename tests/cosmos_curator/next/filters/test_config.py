@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Source-gate and blockiness settings, refused values, and result contracts."""
+"""Test source gates, filter blocks and their plugins, and refused values.
+
+Cover the contract a host binds its output to.
+"""
 
 import math
 import subprocess
@@ -11,9 +14,15 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from cosmos_curator.models.rtmdet_identity import (
+    RTMDET_CHECKPOINT_SHA256,
+    RTMDET_MODEL_KEY,
+    RTMDET_SCORE_THRESHOLD,
+)
 from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
 from cosmos_curator.next.filters.config import AtLeastRule, FilterBlockConfig
 from cosmos_curator.next.filters.gates import SourceGatesConfig
+from cosmos_curator.next.filters.object_presence.config import ObjectPresenceFilterConfig
 from tests.cosmos_curator.next.gpu_filter_fakes import FakeGpuFilterConfig
 
 
@@ -164,6 +173,117 @@ def test_sample_fps_accepts_the_two_nanosecond_grid_limit() -> None:
     assert config.sample_fps == 500_000_000.0
 
 
+def test_object_presence_contract_records_every_result_defining_setting() -> None:
+    """Bind class selection, detector identity, sampling, counting, and decision settings."""
+    config = ObjectPresenceFilterConfig(
+        kind="object_presence",
+        name="vehicles",
+        classes=("truck", "car"),
+        sample_fps=2.0,
+        min_samples=4,
+        min_score=0.5,
+        min_ratio=0.4,
+    )
+    assert config.contract == {
+        "kind": "object_presence",
+        "name": "vehicles",
+        "version": 1,
+        "model": {"key": RTMDET_MODEL_KEY, "sha256": RTMDET_CHECKPOINT_SHA256},
+        "classes": ["car", "truck"],
+        "sample_fps": 2.0,
+        "min_samples": 4,
+        "min_score": 0.5,
+        "min_ratio": 0.4,
+        "count_rule": "at-least-one-object-v1",
+        "input": "keep-ratio-640-pad-114-bgr-v1",
+        "postprocess": "rtmdet-coco-reference-v1",
+        "sampling": "closest-frame-grid-v2",
+    }
+
+
+def test_object_presence_refuses_unknown_coco_classes() -> None:
+    """A configured class must name an output channel in the pinned COCO checkpoint."""
+    with pytest.raises(ValidationError, match=r"Not COCO classes.*forklift"):
+        ObjectPresenceFilterConfig(
+            kind="object_presence",
+            name="vehicles",
+            classes=("forklift",),
+            sample_fps=2.0,
+            min_score=0.5,
+        )
+
+
+def test_object_presence_refuses_repeated_classes() -> None:
+    """One checkpoint class appears at most once in a filter's canonical identity."""
+    with pytest.raises(ValidationError, match="classes must be distinct"):
+        ObjectPresenceFilterConfig(
+            kind="object_presence",
+            name="people",
+            classes=("person", "person"),
+            sample_fps=2.0,
+            min_score=0.5,
+        )
+
+
+def test_object_presence_refuses_empty_classes() -> None:
+    """Require at least one COCO category to match."""
+    with pytest.raises(ValidationError, match="classes must contain at least one COCO category"):
+        ObjectPresenceFilterConfig(
+            kind="object_presence",
+            name="people",
+            classes=(),
+            sample_fps=2.0,
+            min_score=0.5,
+        )
+
+
+def test_object_presence_accepts_the_detector_score_cutoff() -> None:
+    """The lowest configurable threshold is the score the detector itself retains above."""
+    config = ObjectPresenceFilterConfig(
+        kind="object_presence",
+        name="people",
+        classes=("person",),
+        sample_fps=2.0,
+        min_score=RTMDET_SCORE_THRESHOLD,
+    )
+    assert config.min_score == RTMDET_SCORE_THRESHOLD
+
+
+def test_object_presence_refuses_a_score_just_below_the_detector_cutoff() -> None:
+    """A threshold below the detector cutoff cannot affect which detections count."""
+    with pytest.raises(ValidationError, match=r"greater than or equal to 0\.001"):
+        ObjectPresenceFilterConfig(
+            kind="object_presence",
+            name="people",
+            classes=("person",),
+            sample_fps=2.0,
+            min_score=math.nextafter(RTMDET_SCORE_THRESHOLD, 0.0),
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("min_score", 0.0),
+        ("min_score", 1.0),
+        ("min_ratio", 0.0),
+        ("min_ratio", 1.01),
+    ],
+)
+def test_object_presence_refuses_thresholds_outside_their_probability_ranges(field: str, value: float) -> None:
+    """Detection and source-level ratios stay inside their defined open or half-open ranges."""
+    settings: dict[str, object] = {
+        "kind": "object_presence",
+        "name": "people",
+        "classes": ("person",),
+        "sample_fps": 2.0,
+        "min_score": 0.5,
+    }
+    settings[field] = value
+    with pytest.raises(ValidationError, match=field):
+        ObjectPresenceFilterConfig.model_validate(settings)
+
+
 @pytest.mark.parametrize("name", ["", "Blockiness", "1blockiness", "block-iness", "blockiness score"])
 def test_filter_names_use_the_persisted_reason_grammar(name: str) -> None:
     """A filter name must fit the published ``filter:<name>`` reason format."""
@@ -247,12 +367,12 @@ def test_at_least_cannot_exceed_the_deciding_filter_count() -> None:
 
 
 def test_filter_config_imports_no_runtime_or_model_dependencies() -> None:
-    """Offline config validation does not load the OpenCV or torch runtimes."""
+    """Offline config validation does not load OpenCV, torch, or the RTMDet runtime."""
     script = """
 import sys
 import cosmos_curator.next.filters.config
 import cosmos_curator.next.recipes.video_cut.config
-for name in ("cv2", "torch"):
+for name in ("cv2", "torch", "cosmos_curator.models.rtmdet"):
     assert name not in sys.modules, name
 """
     subprocess.run([sys.executable, "-c", script], check=True)  # noqa: S603 - fixed args, our own interpreter

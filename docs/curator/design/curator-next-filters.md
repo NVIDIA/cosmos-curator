@@ -4,9 +4,9 @@
 shape of their results. Its metadata gates judge a source from the metadata its probe reports, so a host evaluates them
 right after the probe and never decodes a source they reject.
 [Video cut](curator-next-video-cut.md#source-gates-source-filters-and-rejected-sources) is the reference host.
-Frame-filter plugins sample native-resolution decoded frames through a host-owned collector. The built-in
-`blockiness` plugin runs inside video-cut's existing PyAV decode task. Video-cut also retains the shared GPU-filter
-hosting, including frame preparation and dedicated actor stages, for plugins added to the configuration union.
+Frame-filter plugins sample native-resolution decoded frames through a host-owned collector. The first built-in plugin,
+`blockiness`, runs inside video-cut's existing PyAV decode task. The `object_presence` plugin prepares frames in that
+same pass, then evaluates them in a dedicated GPU actor stage. Neither plugin adds a second decode.
 
 ## Decision and rationale
 
@@ -41,9 +41,9 @@ hosting, including frame preparation and dedicated actor stages, for plugins add
 
 ## Built-in filters
 
-Two built-in filtering mechanisms ship: source gates and the blockiness frame filter. Each section below says what the
-mechanism does, how it decides, and what it is for. Configuration and exact semantics follow in the sections the last
-line of each entry links to.
+Three built-in filters ship. Each answers one question about a source, at a different cost. Each section below says
+what the filter does, how it decides, and what it is for. Configuration, exact semantics, and calibration follow in the
+sections the last line of each entry links to.
 
 ### Source gates
 
@@ -69,11 +69,26 @@ line of each entry links to.
   metadata gates do not read. It runs inside the host's decode pass, so it adds no second decode and needs no GPU.
 - **Details.** [Frame-filter configuration](#frame-filter-configuration).
 
+### `object_presence` (GPU, frame filter)
+
+- **What.** Measure how much of a source contains at least one object of the configured COCO categories.
+- **How.** The host prepares each sampled frame during its decode pass, and a dedicated GPU actor runs RTMDet-m on
+  it. A detection of a configured category counts when its score is strictly above `min_score`. The source score is
+  the grid-weighted share of sampled frames with at least one counted detection, and the filter passes when that share
+  reaches `min_ratio`. Without `min_ratio` the score is recorded and decides nothing.
+- **What for.** Keep sources where the target object appears across enough of the footage, rather than in a single
+  frame. `person` is the COCO category and not a hand detector, so it can count a person in a poster and miss a
+  partly occluded hand. The detector's label set is closed, so another category needs new detector weights or a new
+  filter kind.
+- **Details.** [Frame-filter configuration](#frame-filter-configuration),
+  [Object-presence threshold trade-offs](#object-presence-threshold-trade-offs).
+
 Frame filters share one sampling rule and one decision block. CPU filters run first. A filter without a rejection
 threshold is score-only: it records its score, does not participate in the decision rule, and is still evaluated on
 accepted sources after earlier deciding filters have fixed accept. Unless `evaluate_all` is set, deciding filters—CPU or
 GPU—are skipped once the combined outcome is already accept or reject; a fixed reject runs no further filters, and a
-fixed accept runs only the score-only filters that remain. Blockiness is deciding only when `max_score` is set.
+fixed accept runs only the score-only filters that remain. Blockiness (CPU) is deciding only when `max_score` is set,
+and object presence (GPU) only when `min_ratio` is set.
 
 ## Configuration
 
@@ -170,6 +185,70 @@ source_filters:
 above it. Without it, the plugin is score-only: `passed` is null, its result never contributes to the decision rule,
 and it still runs on every source that the deciding filters accept. No blockiness threshold ships as a default.
 
+The GPU object-presence filter is configured in the same ordered list. The two threshold tokens below are
+placeholders, not shipped values; replace them with workload-calibrated numbers before validation:
+
+```yaml
+source_filters:
+  decision: all_pass
+  evaluate_all: false
+  filters:
+    - kind: object_presence
+      name: car_presence
+      sample_fps: 0.2
+      min_samples: 4
+      classes: [car]
+      min_score: <calibrated-detection-score>
+      # Omit min_ratio to record scores without rejecting sources.
+      min_ratio: <calibrated-sample-ratio>
+```
+
+`classes` is a non-empty, distinct set of names from the RTMDet-m COCO label table. Configuration stores it in sorted
+order. RTMDet postprocessing discards scores at or below
+[`RTMDET_SCORE_THRESHOLD`](../../../cosmos_curator/models/rtmdet_identity.py), whose reference value is `0.001`, so
+`min_score` must be at least that cutoff. [`Detections.count`](../../../cosmos_curator/models/rtmdet.py) counts
+retained detections of the configured classes only when their score is strictly greater than `min_score`.
+Each frame's count comes only from the at most 300 highest-scoring detections RTMDet keeps per frame
+across all classes (the detector's reference cap), so a frame counts no target object when at least 300 detections of
+other classes outscore every target detection above `min_score`. For each distinct prepared frame, the plugin records
+whether the detector's count is nonzero. Its source score is the weighted share of the sampling grid whose count is at
+least one. `min_ratio` is optional: without it, `passed` is null; with it, a score equal to or above the ratio
+passes. Neither threshold has a shipped workload default.
+
+### Object-presence threshold trade-offs
+
+`min_score` and `min_ratio` act at different levels. `min_score` is a
+per-detection confidence cutoff: lowering it can recover true objects that the
+model scored weakly, but it can also count more false detections. `min_ratio`
+is a source-level composition rule: lowering it retains sources where the
+target appears in a smaller weighted share of the sampling grid, regardless of
+why the other frames had no counted detection. Neither change is a pure
+accuracy improvement; both favor recall at a precision cost.
+
+For `classes: [person]`, RTMDet uses the COCO `person` class, not a
+hand-specific signal. Examples of the resulting trade-off include:
+
+- An overhead craft demonstration may contain useful hand action throughout,
+  while cropped, rotated, or object-occluded hands are detected
+  inconsistently. Lowering `min_score` or `min_ratio` may retain the source,
+  through different levels of the decision.
+- A product demonstration may show a presenter only at the beginning and then
+  spend most of its duration on object-only close-ups. A lower `min_ratio`
+  retains that source too, changing the admitted content mix rather than only
+  correcting detector misses.
+- A photograph, poster, or title graphic containing a person may count as
+  presence even though no person is acting in the scene. Lowering `min_score`
+  does not remove this kind of false positive and can add weaker ones.
+
+Calibrate the two levels separately. First omit `min_ratio` to record
+score-only results and inspect boundary sources. A candidate `min_ratio` can
+then be applied directly to persisted scores; changing `min_score` requires
+another inference run because the per-frame counts are transient inputs to
+those scores and discarded bounding-box confidences are not stored.
+Choose the final thresholds from the workload's preferred balance between
+retaining marginal action and excluding object-focused or falsely detected
+sources.
+
 ## Gate semantics and reason names
 
 Video-cut runs [`metadata_rejection`](../../../cosmos_curator/next/filters/gates.py) first to check duration, rounded
@@ -226,10 +305,10 @@ subtracts the baseline and floors the result at zero. The metric combines scale 
 then normalizes to a 1280x720 reference pixel count. The source score is the mean of the normalized distinct-frame
 values weighted by their nearest-grid selection counts. It has no model or separately licensed artifact.
 
-A GPU plugin prepares each selected frame according to its plugin contract. Video-cut packs each plugin's distinct
-frames, display `pts_ns`, and `weights` into a separate transient `large_binary`-backed Arrow struct column of
-[`GpuFrames`](../../../cosmos_curator/next/filters/frames.py) values. The frame part of that struct, the pixels with
-their height and width and the `pts_ns`, is the shared
+The `object_presence` plugin prepares each selected frame as keep-ratio BGR with a 640-pixel long side; the detector
+pads it to 640x640 with value 114. Video-cut packs each plugin's distinct frames, display `pts_ns`, and `weights` into
+a separate transient `large_binary`-backed Arrow struct column of [`GpuFrames`](../../../cosmos_curator/next/filters/frames.py)
+values. The frame part of that struct, the pixels with their height and width and the `pts_ns`, is the shared
 [`DecodedFrames`](../../../cosmos_curator/next/media/decoded_frames.py) contract; `weights` and the per-plugin column
 name stay in `next/filters`. `FrameFilterStage` reads its column with `GpuFrames.from_arrow`, which reconstructs each
 frame tensor by slicing the child array's data buffer with its offsets; it does not call `StructScalar.as_buffer()` or
@@ -241,6 +320,12 @@ error for a row whose lengths disagree or whose `pts_ns` or `weights` list holds
 conversion would otherwise turn into an arbitrary number. The collector refuses a prepared GPU
 frame whose dtype is not `uint8` because its frame buffer and Arrow transport carry only `uint8` bytes. The stage drops
 its own frame column after evaluation and nulls later GPU columns for rows whose decision no longer needs them.
+
+The plugin loads the official `rtmdet_m_coco` checkpoint through
+[`open_rtmdet_checkpoint`](../../../cosmos_curator/models/rtmdet.py). The host runs the same verified-open
+operation during driver preflight, and each actor hashes and loads from that verified open handle. The model key,
+checkpoint SHA-256, preprocessing, postprocessing, COCO labels, count rule, and thresholds are part of the plugin
+contract. Configuration and contract rendering import only the identity module, not PyTorch or the detector.
 
 `filter_results` persists one entry per evaluated plugin:
 
@@ -275,10 +360,13 @@ a change to how the packet index measures video bit rate.
 
 `FilterBlockConfig.contract` records the decision rule, `evaluate_all`, and each plugin contract in configured order.
 The blockiness contract includes its result name, algorithm and sampling identities, version, rate, sample floor, and
-threshold. It uses version 2 and sampling identity `closest-frame-grid-v2`. Adding, removing, renaming, reordering, or
-retuning a filter therefore requires a new output location, as does a version change for an algorithm update that
-moves scores or decisions. Execution resources, actor-pool concurrency, and actor batch size do not affect the result
-contract.
+threshold. The blockiness contract uses version 2, the object-presence contract version 1, and both use sampling
+identity `closest-frame-grid-v2`. Adding, removing, renaming, reordering, or retuning a filter therefore requires a
+new output location, as does a version change for an algorithm update that moves scores or decisions.
+
+The object-presence contract additionally includes the RTMDet-m model key and checkpoint SHA-256, sorted COCO classes,
+detection threshold, optional source ratio, preprocessing and postprocessing identities, and count rule. Execution
+resources, actor-pool concurrency, and actor batch size do not affect the result contract.
 
 The transient GPU `weights` field uses Arrow `list<int64>` because its table holds one row per source and exists only
 between filter stages. A table written with a different `filter_results` struct cannot receive appended rows from this

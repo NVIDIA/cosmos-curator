@@ -136,3 +136,37 @@ def test_null_selected_rows_preserves_retained_payload_views_across_chunks() -> 
     for retained, source, pixel in ((second, left, 2), (third, right, 3)):
         assert np.all(retained.frames == pixel)
         assert np.shares_memory(retained.frames, np.frombuffer(source.field("frames").buffers()[2], dtype=np.uint8))
+
+
+def test_rejection_nulls_only_its_own_row_across_chunks(first: FakeGpuFilterConfig, start_stage: StartStage) -> None:
+    """Keep each row's result and preserve the frame buffers of non-rejected rows."""
+    later = FakeGpuFilterConfig(kind="blockiness", name="later", sample_fps=2.0, max_score=0.5)
+    actor, plugin = start_stage(FilterBlockConfig(filters=(first, later)))
+    rejected = FilterResult(name=first.name, kind=first.kind, passed=False, score=1.0)
+    accepted = FilterResult(name=first.name, kind=first.kind, passed=True, score=0.0)
+    # Distinct accepted scores on either side of the chunk boundary expose a row swap.
+    also_accepted = FilterResult(name=first.name, kind=first.kind, passed=True, score=0.25)
+    plugin.evaluate.side_effect = [rejected, accepted, also_accepted]
+    later_left, later_right = pa.concat_arrays([_frames(4), _frames(5)]), _frames(6)
+    later_column = frames_column(later.name)
+    batch = _stage_input(
+        **{
+            frames_column(first.name): pa.chunked_array([pa.concat_arrays([_frames(1), _frames(2)]), _frames(3)]),
+            later_column: pa.chunked_array([later_left, later_right]),
+        }
+    )
+
+    output = actor(batch)
+
+    assert [FilterResult.from_column(row) for row in output[FILTER_RESULTS_FIELD.name].to_pylist()] == [
+        (rejected,),
+        (accepted,),
+        (also_accepted,),
+    ]
+    pruned, second, third = GpuFrames.from_arrow(output[later_column])
+    assert pruned is None
+    assert second is not None
+    assert third is not None
+    for retained, source, pixel in ((second, later_left, 5), (third, later_right, 6)):
+        assert np.all(retained.frames == pixel)
+        assert np.shares_memory(retained.frames, np.frombuffer(source.field("frames").buffers()[2], dtype=np.uint8))

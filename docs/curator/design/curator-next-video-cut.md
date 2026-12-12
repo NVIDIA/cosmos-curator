@@ -110,8 +110,9 @@ evidence of rejection:
   leaving subsequent deciding filters unevaluated without rejecting the source.
 
 Each filter entry stores its configured `name` and `kind`, nullable decision in `passed`, and source-level `score`.
-Blockiness computes that score as the weighted mean of transient per-frame measurements, so each sampled frame keeps
-its nearest-frame share of the probed duration without adding frame-level arrays to the canonical table.
+Blockiness computes that score as the weighted mean of transient per-frame measurements and object presence as the
+weighted share of frames whose transient target count is at least one, so each sampled frame keeps its nearest-frame
+share of the probed duration without adding frame-level arrays to the canonical table.
 
 Use these query boundaries:
 
@@ -128,13 +129,14 @@ per `source_id` before unnesting.
 Representative rows are:
 
 ```json
-{"source_id": "9f..", "span_id": "41..", "start_ns": 0, "end_ns": 4000000000, "rejection_reason": null, "filter_results": [{"name": "blockiness", "kind": "blockiness", "passed": true, "score": 0.118}], "error_stage": null}
+{"source_id": "9f..", "span_id": "41..", "start_ns": 0, "end_ns": 4000000000, "rejection_reason": null, "filter_results": [{"name": "blockiness", "kind": "blockiness", "passed": true, "score": 0.118}, {"name": "human_presence", "kind": "object_presence", "passed": true, "score": 0.75}], "error_stage": null}
 {"source_id": "e7..", "span_id": null, "source_duration_ns": 2100000000, "rejection_reason": "min_duration", "filter_results": null, "error_stage": null}
-{"source_id": "5a..", "span_id": null, "source_duration_ns": 61000000000, "rejection_reason": "filter:blockiness", "filter_results": [{"name": "blockiness", "kind": "blockiness", "passed": false, "score": 0.31}], "error_stage": null}
+{"source_id": "5a..", "span_id": null, "source_duration_ns": 61000000000, "rejection_reason": "filter:human_presence", "filter_results": [{"name": "blockiness", "kind": "blockiness", "passed": true, "score": 0.09}, {"name": "human_presence", "kind": "object_presence", "passed": false, "score": 0.25}], "error_stage": null}
 {"source_id": "0b..", "span_id": null, "source_duration_ns": null, "rejection_reason": null, "filter_results": null, "error_stage": "source-read", "error_message": "S3 source unavailable: NoSuchKey"}
 ```
 
-The example uses the built-in `blockiness` plugin, which evaluates in the CPU decode task.
+The example uses both shipped plugins. `blockiness` evaluates in the CPU decode task. `object_presence` prepares frames
+in that same decode and evaluates them in its own RTMDet-m GPU actor stage.
 
 For an explicit source list, the operator generates a JSON config whose `input.uris` contains the list. When the input
 is Parquet, read its legacy `clip_url` column. Normalize every URI with
@@ -158,18 +160,19 @@ names.
 Frame filters are configured under `source_filters` and have the same PyAV TransNetV2 requirement. Video-cut reuses
 the sensor library's presentation index after a source passes its source gates, then offers selected
 native-resolution frames to the shared collector inside its existing decode loop before resizing those frames for
-TransNetV2. The `blockiness` plugin keeps only a score and dimensions per selected frame, so it adds no transient frame
-column. A configured GPU plugin instead carries its prepared frames through one transient Arrow column to its actor
-stage. Neither path decodes the source twice. After the bit-rate gate passes, collector construction validates the
-display extent before planning any filter samples.
+TransNetV2. The `blockiness` plugin keeps only a score and dimensions per selected frame. The `object_presence` plugin
+prepares its RTMDet-m input there and carries those frames through one transient Arrow column to its GPU stage. Neither
+path decodes the source twice. After any configured bit-rate gate passes, collector construction validates the display
+extent before planning any filter samples.
 
 Filters run in configuration order under `all_pass`, `any_pass`, or `at_least`. A deciding failure can reject early;
 `evaluate_all: true` records every result instead. A filter without its threshold is score-only: it records a null
 `passed` value and cannot reject. Each configured filter and decision setting belongs to the cutting contract, so
-adding, removing, renaming, reordering, or retuning filters requires a new output location. A filter rejection travels
-through the existing inference actor without frames and publishes one rejected outcome with its `filter_results`.
-[Curator Next: Filters](curator-next-filters.md) defines sampling, decision, result, blockiness, and GPU-stage
-semantics.
+adding, removing, renaming, reordering, or retuning filters requires a new output location. On filter rejection,
+the inference actor publishes one rejected outcome with its `filter_results` without running the model; sources
+rejected in the CPU decode task reach it without frames.
+[Curator Next: Filters](curator-next-filters.md) defines sampling, decision, result, blockiness, object-presence, and
+GPU-stage semantics.
 
 ## Execution and recovery
 
@@ -333,7 +336,11 @@ frames and int64 nanosecond timestamps alongside probed media fields and filter 
 the CPU task with an error or rejection has a null payload. Encoded source bytes stop at the decode stage.
 These transient buffers are never part of the durable source-result schema.
 
-GPU-filter model setup, plugin, and GPU failures propagate and do not become rejected or terminal media rows.
+Object presence uses the official RTMDet-m COCO checkpoint staged under
+`/config/models/rtmdet_m_coco/rtmdet_m_8xb32-300e_coco_20220719_112220-229f527c.pth`. The driver verifies the pinned
+SHA-256 before building distributed stages, and each actor verifies and loads through the same open checkpoint handle.
+`model-download` does not fetch this file; the operator stages it explicitly. A missing or wrong checkpoint, model
+setup failure, plugin exception, or GPU failure propagates and does not become a rejected or terminal media row.
 Presentation timestamps are normalized to the first decoded frame,
 so variable-frame-rate input does not rely on average-FPS arithmetic. Missing/non-increasing timestamps or timestamps
 outside the probed duration produce terminal media errors. When filtering, collector construction refuses an empty
@@ -382,8 +389,8 @@ first video stream, the source receives a terminal `source-decode` error. Rerun 
 
 A CPU Ray integration test exercises the separate decode and inference boundary with a deterministic CPU model and
 terminal missing/invalid-source outcomes; the shared fresh-cluster scenario covers source checkpoints across an
-interrupted run and Lance publication. The shared GPU-filter stage remains available, but no built-in plugin currently
-reaches it. The TransNetV2 GPU test
+interrupted run and Lance publication. A focused Ray integration test collects a real shared GPU-filter stage with a
+deterministic plugin runtime. The TransNetV2 GPU test
 [`test_transnetv2_gpu.py`](../../../tests/cosmos_curator/next/recipes/video_cut/test_transnetv2_gpu.py) runs the
 planner's default PyAV path with the staged checkpoint on a synthetic source holding two 3 s scenes and requires a
 scene boundary within 0.2 s of the cut. Stage the checkpoint in the runtime container with
@@ -558,6 +565,12 @@ execution:
     window_batch_size: 16
 ```
 
+To add object presence, append an `object_presence` entry with a unique name, one or more COCO `classes`, and an
+explicit `min_score`. Omit `min_ratio` for a score-only calibration table, normally with `evaluate_all: true`; after
+reviewing persisted scores, create a new output location with the selected `min_ratio`. No object-presence
+threshold ships as a default; `min_score` must still be at least RTMDet's fixed `0.001` postprocessing cutoff, because
+the detector discards scores at or below that value before the filter runs. Override that GPU actor's defaults by adding
+`execution.source_filters.<filter name>.{gpus,concurrency,cpus,memory_gib,batch_size}`.
 A GPU filter requires an explicit
 [`source_gates.max_duration_s`](curator-next-filters.md#configuration); config validation refuses the configuration
 when that gate is unset, and sources longer than the configured maximum are published as `max_duration` rejections.

@@ -20,8 +20,12 @@ from ray.data.context import DataContext
 
 from cosmos_curator.next.append.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.append.execution import checkpointed_processing
-from cosmos_curator.next.filters.config import FilterBlockConfig
+from cosmos_curator.next.filters.base import FrameSample
+from cosmos_curator.next.filters.config import FilterBlockConfig, FrameFilterConfig
+from cosmos_curator.next.filters.contracts import FilterResult
+from cosmos_curator.next.filters.frames import frames_column
 from cosmos_curator.next.filters.gates import SourceGatesConfig
+from cosmos_curator.next.filters.stage import FrameFilterStage
 from cosmos_curator.next.media import fetch
 from cosmos_curator.next.media.ffmpeg import probe_video_path
 from cosmos_curator.next.recipes.video_cut import pipeline, transnetv2
@@ -60,6 +64,33 @@ class _CPUPlanner(transnetv2.TransNetV2Planner):
         assert "media_bytes" not in batch.column_names
         with patch.object(transnetv2, "predict_transitions", partial(transnetv2.predict_transitions, device="cpu")):
             return super().__call__(batch)
+
+
+class _PassingObjectFilter:
+    """Return deterministic passing object-presence results without a GPU model."""
+
+    def __init__(self, config: FrameFilterConfig) -> None:
+        self.config = config
+
+    def evaluate(self, _frames: np.ndarray, sample: FrameSample) -> FilterResult:
+        del sample
+        return FilterResult(
+            name=self.config.name,
+            kind=self.config.kind,
+            passed=True,
+            score=1.0,
+        )
+
+
+class _CPUFilterStage(FrameFilterStage):
+    """Run the production stage transform with a deterministic CPU plugin."""
+
+    def __init__(self, *, filter_config: FrameFilterConfig, block: FilterBlockConfig, batch_size: int) -> None:
+        del batch_size
+        self._plugin = _PassingObjectFilter(filter_config)
+        self._block = block
+        self._column = frames_column(filter_config.name)
+        self._later = ()
 
 
 def _scene_config(config: ResolvedVideoCutConfig, *, uris: list[str] | None = None) -> ResolvedVideoCutConfig:
@@ -167,6 +198,55 @@ def test_separate_decode_transport_and_terminal_errors(
     assert rows[str(invalid)]["error_stage"] == "source-probe"
     assert sum(row["error_stage"] is None for row in rows.values()) == 4
     assert all(len(row["spans"]) == (row["error_stage"] is None) for row in rows.values())
+
+
+@pytest.mark.integration
+def test_object_filter_stage_survives_real_ray_collection(
+    curator_io_cluster: None,
+    config: ResolvedVideoCutConfig,
+    video_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prepared frames cross Ray, the shared stage records a result, and fan-in plans the source."""
+    del curator_io_cluster
+    uri = "s3://test-bucket/object-filter.mp4"
+    raw = _scene_config(config, uris=[uri]).model_dump(mode="json")
+    raw["source_gates"] = {"max_duration_s": 900.0}
+    raw["source_filters"] = {
+        "filters": [
+            {
+                "kind": "object_presence",
+                "name": "people",
+                "classes": ["person"],
+                "sample_fps": 2.0,
+                "min_score": 0.5,
+                "min_ratio": 0.4,
+            }
+        ]
+    }
+    raw["execution"]["source_filters"] = {"people": {"memory_gib": 0.25}}
+    filtered = _without_gpus(ResolvedVideoCutConfig.resolve_data(raw))
+    payload = video_path.read_bytes()
+
+    class LocalDownloader(fetch.FetchMediaBytes):
+        def __call__(self, row: dict[str, Any]) -> dict[str, Any]:
+            return row | {"media_bytes": payload, "media_error": None}
+
+    monkeypatch.setattr(fetch, "FetchMediaBytes", LocalDownloader)
+    monkeypatch.setattr(transnetv2, "FrameFilterStage", _CPUFilterStage)
+    monkeypatch.setattr(transnetv2, "TransNetV2Planner", _CPUPlanner)
+    monkeypatch.setattr(transnetv2, "validate_weights", Mock())
+    monkeypatch.setattr(transnetv2, "ray_data_gpu_runtime_env", lambda _: {})
+    monkeypatch.setattr(transnetv2, "build_filter", Mock(return_value=Mock()))
+    source = {"source_id": "source", "source_uri": uri}
+
+    rows = transnetv2.plan(ray.data.from_items([source]), filtered, selected_sources=1).take_all()
+
+    assert len(rows) == 1
+    assert rows[0]["rejection_reason"] is None
+    assert rows[0]["filter_results"][0]["name"] == "people"
+    assert rows[0]["filter_results"][0]["passed"] is True
+    assert rows[0]["spans"]
 
 
 def assert_transnetv2_resume(config_json: str, log_dir: str, phase: str) -> None:
