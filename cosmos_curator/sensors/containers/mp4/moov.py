@@ -16,6 +16,7 @@ from cosmos_curator.sensors.containers.mp4.box_primitives import (
     read_box_header,
     require_entries_within_box,
     require_header_within_box,
+    walk_child_boxes,
 )
 from cosmos_curator.sensors.containers.mp4.box_traversal import BoxScope, BoxTraversal, UuidHandler
 from cosmos_curator.sensors.containers.mp4.errors import InvalidFrameByteRangeError, UnindexableVideoError
@@ -74,11 +75,26 @@ _CTTS_ENTRY_LAYOUTS = (struct.Struct(">II"), struct.Struct(">Ii"))
 _STSC_ENTRY_BYTES = 3 * _UINT32_BYTES  # first_chunk, samples_per_chunk, sample_description_index
 
 
-# version/flags, sample_size, sample_count. The per-sample table follows.
+# version/flags, sample_size, sample_count. The per-sample table follows. ``stz2`` has the same
+# layout, with reserved bytes and a field size in place of sample_size.
 _STSZ_HEADER_BYTES = FULL_BOX_VERSION_FLAGS_BYTES + 2 * _UINT32_BYTES
 
 
 _STSZ_SAMPLE_COUNT_OFFSET = FULL_BOX_VERSION_FLAGS_BYTES + _UINT32_BYTES
+
+
+_STZ2_FIELD_SIZE_OFFSET = FULL_BOX_VERSION_FLAGS_BYTES + 3  # after 3 reserved bytes
+
+
+#: Entry width of each ``stbl`` table whose entries follow an ``entry_count`` header.
+_ENTRY_COUNT_TABLE_ENTRY_BYTES = {
+    "stts": _STTS_ENTRY_BYTES,
+    "ctts": _CTTS_ENTRY_BYTES,
+    "stss": _UINT32_BYTES,
+    "stsc": _STSC_ENTRY_BYTES,
+    "stco": _UINT32_BYTES,
+    "co64": _UINT64_BYTES,
+}
 
 
 def _entry_count(buf: bytes, start: int, end: int, entry_bytes: int) -> int:
@@ -87,6 +103,52 @@ def _entry_count(buf: bytes, start: int, end: int, entry_bytes: int) -> int:
     entry_count: int = struct.unpack_from(">I", buf, start + FULL_BOX_VERSION_FLAGS_BYTES)[0]
     require_entries_within_box(entry_count, entry_bytes, ENTRY_COUNT_HEADER_BYTES, start, end)
     return entry_count
+
+
+def _stsz_header(buf: bytes, start: int, end: int) -> tuple[int, int]:
+    """Return ``stsz``'s ``(sample_size, sample_count)`` once its header, and any per-sample table, fit within *end*."""
+    require_header_within_box(_STSZ_HEADER_BYTES, start, end)
+    sample_size, sample_count = struct.unpack_from(">II", buf, start + FULL_BOX_VERSION_FLAGS_BYTES)
+    if sample_size == 0:
+        require_entries_within_box(sample_count, _UINT32_BYTES, _STSZ_HEADER_BYTES, start, end)
+    return sample_size, sample_count
+
+
+def _require_stz2_entries_within_box(buf: bytes, start: int, end: int) -> None:
+    """Reject a ``stz2`` whose header or packed per-sample table extends past *end*."""
+    require_header_within_box(_STSZ_HEADER_BYTES, start, end)
+    field_bits = buf[start + _STZ2_FIELD_SIZE_OFFSET]
+    sample_count = struct.unpack_from(">I", buf, start + _STSZ_SAMPLE_COUNT_OFFSET)[0]
+    table_bytes = end - start - _STSZ_HEADER_BYTES
+    # Entries are packed, so the table ends on the byte holding the last entry's final bit.
+    if -(-sample_count * field_bits // 8) > table_bytes:
+        msg = f"box declares {sample_count} {field_bits}-bit entries but holds {table_bytes} byte(s) of them"
+        raise MalformedBoxHeaderError(msg)
+
+
+def require_sample_tables_within_boxes(buf: bytes, stbl_start: int, stbl_end: int) -> None:
+    """Reject a sample table in the ``stbl`` content [*stbl_start*, *stbl_end*) that extends past its box.
+
+    Walks the children one at a time, checking the header and declared entries of every ``stts``,
+    ``ctts``, ``stss``, ``stsc``, ``stco``, ``co64``, ``stsz``, and ``stz2``, duplicates included,
+    up to the first that extends past its box. Entry values are not checked.
+
+    Raises:
+        MalformedBoxHeaderError: a child extends past ``stbl``, or a table's header or declared
+            entries extend past its own box, in which case the message starts with the table's type.
+
+    """
+    for box_type, start, end in walk_child_boxes(buf, stbl_start, stbl_end):
+        try:
+            if (entry_bytes := _ENTRY_COUNT_TABLE_ENTRY_BYTES.get(box_type)) is not None:
+                _entry_count(buf, start, end, entry_bytes)
+            elif box_type == "stsz":
+                _stsz_header(buf, start, end)
+            elif box_type == "stz2":
+                _require_stz2_entries_within_box(buf, start, end)
+        except MalformedBoxHeaderError as exc:
+            msg = f"{box_type} {exc}"
+            raise MalformedBoxHeaderError(msg) from exc
 
 
 def parse_stts(buf: bytes, start: int, end: int) -> list[tuple[int, int]]:
@@ -128,8 +190,7 @@ def parse_stsz(buf: bytes, start: int, end: int, *, file_size: int | None = None
 
     A constant-size table is only a count, so *file_size* is required to bound it before expansion.
     """
-    require_header_within_box(_STSZ_HEADER_BYTES, start, end)
-    sample_size, sample_count = struct.unpack_from(">II", buf, start + FULL_BOX_VERSION_FLAGS_BYTES)
+    sample_size, sample_count = _stsz_header(buf, start, end)
     if sample_size != 0:
         if sample_count:
             if file_size is None:
@@ -139,7 +200,6 @@ def parse_stsz(buf: bytes, start: int, end: int, *, file_size: int | None = None
                 msg = f"stsz claims {sample_count} samples of {sample_size} bytes in a {file_size}-byte file"
                 raise InvalidFrameByteRangeError(msg)
         return [sample_size] * sample_count
-    require_entries_within_box(sample_count, _UINT32_BYTES, _STSZ_HEADER_BYTES, start, end)
     return list(struct.unpack_from(f">{sample_count}I", buf, start + _STSZ_HEADER_BYTES))
 
 

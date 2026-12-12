@@ -219,6 +219,81 @@ def test_table_entries_exactly_filling_their_box_parse(
     assert parse(payload + _NEXT_BOX, 0, len(payload)) == expected
 
 
+_TWO_ENTRY_TABLE = _table_payload(">II", [(3, 512), (8, 1024)], stored=2)
+
+
+_STSC_TABLE = _table_payload(">III", [(1, 2, 1), (3, 1, 1)], stored=2)
+
+
+#: ``(box_type, payload, entry_bytes)``: a well-formed table and the width of its last entry.
+_STBL_TABLE_CASES = [
+    pytest.param("stts", _TWO_ENTRY_TABLE, 8, id="stts"),
+    pytest.param("ctts", _TWO_ENTRY_TABLE, 8, id="ctts"),
+    pytest.param("stss", _table_payload(">I", [(1,), (5,)], stored=2), 4, id="stss"),
+    pytest.param("stsc", _STSC_TABLE, 12, id="stsc"),
+    # libav's own stsc check allows a final entry missing its last 4-byte field.
+    pytest.param("stsc", _STSC_TABLE, 4, id="stsc final field"),
+    pytest.param("stco", _table_payload(">I", [(100,), (200,)], stored=2), 4, id="stco"),
+    pytest.param("co64", _table_payload(">Q", [(1 << 33,), (1 << 34,)], stored=2), 8, id="co64"),
+    pytest.param("stsz", struct.pack(">IIIII", 0, 0, 2, 10, 20), 4, id="stsz"),
+    pytest.param("stz2", struct.pack(">I3xBIHH", 0, 16, 2, 10, 20), 2, id="stz2 16-bit"),
+    # Three 4-bit entries take 12 bits, padded to two bytes.
+    pytest.param("stz2", struct.pack(">I3xBI", 0, 4, 3) + bytes([0x12, 0x30]), 1, id="stz2 4-bit"),
+]
+
+
+def _stbl_content(*tables: tuple[str, bytes]) -> bytes:
+    """Pack ``stbl`` content holding each ``(box_type, payload)`` table, then a box whose bytes could complete them."""
+    return b"".join(bf.pack_box(box_type, payload) for box_type, payload in tables) + _NEXT_BOX
+
+
+@pytest.mark.parametrize("trailing", [b"", bytes(4)], ids=["exact", "trailing bytes"])
+@pytest.mark.parametrize(("box_type", "payload", "entry_bytes"), _STBL_TABLE_CASES)
+def test_stbl_tables_ending_within_their_boxes_pass(
+    box_type: str, payload: bytes, entry_bytes: int, trailing: bytes
+) -> None:
+    """Declared entries ending at or before the box end pass, whatever follows the box."""
+    del entry_bytes
+    stbl = _stbl_content((box_type, payload + trailing))
+
+    moov.require_sample_tables_within_boxes(stbl, 0, len(stbl))
+
+
+@pytest.mark.parametrize(("box_type", "payload", "entry_bytes"), _STBL_TABLE_CASES)
+def test_stbl_tables_cannot_complete_their_entries_from_the_next_box(
+    box_type: str, payload: bytes, entry_bytes: int
+) -> None:
+    """A table storing less of its last entry than it declares is refused, though the next box could supply it."""
+    stbl = _stbl_content((box_type, payload[:-entry_bytes]))
+
+    with pytest.raises(MalformedBoxHeaderError, match=f"^{box_type} box declares"):
+        moov.require_sample_tables_within_boxes(stbl, 0, len(stbl))
+
+
+@pytest.mark.parametrize("box_type", ["stts", "ctts", "stss", "stsc", "stco", "co64", "stsz", "stz2"])
+def test_stbl_table_headers_cannot_borrow_from_the_next_box(box_type: str) -> None:
+    """A table shorter than its header is refused before its count is read from the following box."""
+    stbl = _stbl_content((box_type, bytes(4)))
+
+    with pytest.raises(MalformedBoxHeaderError, match=f"^{box_type} box payload holds 4 byte"):
+        moov.require_sample_tables_within_boxes(stbl, 0, len(stbl))
+
+
+def test_stbl_tables_check_every_duplicate() -> None:
+    """Libav reads each duplicate table, so a short second ``stts`` is refused after a well-formed first."""
+    stbl = _stbl_content(("stts", _TWO_ENTRY_TABLE), ("stts", _TWO_ENTRY_TABLE[:-8]))
+
+    with pytest.raises(MalformedBoxHeaderError, match=r"^stts box declares 2 entries"):
+        moov.require_sample_tables_within_boxes(stbl, 0, len(stbl))
+
+
+def test_constant_size_stsz_has_no_table_to_bound() -> None:
+    """A nonzero sample_size leaves ``stsz`` a 12-byte header, however many samples it counts."""
+    stbl = _stbl_content(("stsz", struct.pack(">III", 0, 20, 0xFFFFFFFF)))
+
+    moov.require_sample_tables_within_boxes(stbl, 0, len(stbl))
+
+
 def test_fragment_runs_cannot_jointly_claim_more_than_the_source() -> None:
     """Each 800-byte run fits alone in the 1100-byte source, but together they claim 1600."""
     rows = [(100, _fragment(40, offset=32)), (200, _fragment(40, offset=32))]

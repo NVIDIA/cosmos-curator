@@ -13,7 +13,9 @@ extracted `ftyp`, `moov`, and `moof` boxes alone. Its synthetic stream
 with `Mp4Metadata` built from it. It indexes the requested video stream, defaulting to libav's
 preferred stream when `stream_idx` is omitted. It keeps libav's timestamps, reads fragment layouts
 this parser refuses, and leaves null the metadata fields libav does not report; it does not run
-UUID handlers.
+UUID handlers. It warns when one of the selected track's `stts`, `ctts`, `stss`, `stsc`, `stco`,
+`co64`, `stsz`, or `stz2` tables declares entries past the end of its box, and still returns
+libav's index, which may hold values read from the bytes that follow.
 
 The box indexer calls `probe_open_video_stream` in `cosmos_curator.core.sensors.utils.video` on
 its already-open container. It reads keyframe flags from the header index and decode times,
@@ -352,7 +354,7 @@ and as its cause. Callers decide whether that exception represents invalid sourc
 | `moof_walk.py` | Sequential fragment extraction |
 | `index_artifact.py` | Single-row Arrow IPC index artifact: frame, metadata, and moof schemas; bytes/stream reader and writer |
 | `moov_track.py` | `VideoTrack`, track headers, sample descriptions, and composition-offset runs |
-| `moov.py` | Nonfragmented sample-table parsing |
+| `moov.py` | Nonfragmented sample-table parsing, and the bounds check behind PyAV's warning for `stts`, `ctts`, `stss`, `stsc`, `stco`, `co64`, `stsz`, and `stz2` |
 | `fragment_table.py` | Fragmented sample-index assembly |
 | `sample_validation.py` | Source-size validation and pre-expansion sample-data bounds |
 | `errors.py` | Source-format error base class and byte-range refusal (`cosmos_curator.sensors.containers.mp4.errors` also defines the shared video-reader stream refusals) |

@@ -16,6 +16,8 @@
 
 import io
 import struct
+import tracemalloc
+from collections.abc import Callable
 from unittest.mock import Mock
 
 import attrs
@@ -31,6 +33,7 @@ from cosmos_curator.sensors.containers.mp4.box_primitives import (
     find_all_boxes,
     find_box,
     find_box_bytes,
+    iter_child_boxes,
 )
 from cosmos_curator.sensors.containers.mp4.box_probe import (
     BoxProbeMismatchError,
@@ -426,6 +429,204 @@ def test_index_from_boxes_reports_a_libav_failure_as_an_unindexable_video(
     with pytest.raises(BoxProbeReadError, match="cannot index the extracted boxes") as caught:
         _probe(*_boxes(real_mp4.CLIP.read_bytes()))
     assert caught.value.__cause__ is error
+
+
+@pytest.fixture
+def logged_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Collect ``box_probe``'s formatted warnings instead of logging them."""
+    messages: list[str] = []
+    monkeypatch.setattr(box_probe.logger, "warning", lambda message, *args: messages.append(message.format(*args)))
+    return messages
+
+
+_FREE = bf.pack_box("free", b"")
+
+
+#: ``ctts`` holds two runs of 8 samples, so dropping the second leaves one stored of two declared.
+_TABLES_MOOV = bf.synthetic_moov(frame_count=16, keyframe_index=0, ctts_offset=None, ctts_entries=[(8, 512), (8, 512)])
+
+
+def _replace_stbl_child(moov: bytes, box_type: str, replace: Callable[[bytes], bytes]) -> bytes:
+    """Return *moov* with its first ``trak``'s first *box_type* ``stbl`` child box passed through *replace*.
+
+    Every enclosing box's size changes by the difference; each must have an 8-byte header.
+    """
+    [(trak_start, trak_end), *_other_traks] = find_all_boxes(moov, "trak", 8, len(moov))
+    header_starts = [0, trak_start - 8]
+    start, end = trak_start, trak_end
+    for container in ("mdia", "minf", "stbl"):
+        start, end = find_box(moov, (container,), start, end)
+        header_starts.append(start - 8)
+    child_start, child_end = next(
+        (content_start - 8, content_end)
+        for child_type, content_start, content_end in iter_child_boxes(moov, start, end)
+        if child_type == box_type
+    )
+    replacement = replace(moov[child_start:child_end])
+    patched = bytearray(moov[:child_start] + replacement + moov[child_end:])
+    for header_start in header_starts:
+        size = struct.unpack_from(">I", patched, header_start)[0]
+        struct.pack_into(">I", patched, header_start, size + len(replacement) - (child_end - child_start))
+    return bytes(patched)
+
+
+def _short_of(missing_bytes: int) -> Callable[[bytes], bytes]:
+    """Drop a table box's last *missing_bytes* of entries, still declaring them, and follow it with ``free``."""
+    return lambda table: bf.pack_box(table[4:8].decode(), table[8:-missing_bytes]) + _FREE
+
+
+def _with_trailing_bytes(table: bytes) -> bytes:
+    """Append 4 unread bytes after a table box's entries."""
+    return bf.pack_box(table[4:8].decode(), table[8:] + bytes(4))
+
+
+def _as_stz2(stsz: bytes) -> bytes:
+    """Repack a per-sample ``stsz`` box as a ``stz2`` with 32-bit fields."""
+    return bf.pack_box("stz2", stsz[8:12] + bytes([0, 0, 0, 32]) + stsz[16:])
+
+
+def _as_co64(stco: bytes) -> bytes:
+    """Repack an ``stco`` box as the equivalent ``co64``."""
+    count = struct.unpack_from(">I", stco, 12)[0]
+    return bf.pack_full_box("co64", 0, struct.pack(f">I{count}Q", count, *struct.unpack_from(f">{count}I", stco, 16)))
+
+
+@pytest.mark.parametrize(
+    ("box_type", "replace"),
+    [
+        pytest.param("stts", _with_trailing_bytes, id="stts trailing bytes"),
+        pytest.param("ctts", _with_trailing_bytes, id="ctts trailing bytes"),
+        pytest.param("stss", _with_trailing_bytes, id="stss trailing bytes"),
+        pytest.param("stsz", _with_trailing_bytes, id="stsz trailing bytes"),
+        pytest.param("stsc", _with_trailing_bytes, id="stsc trailing bytes"),
+        pytest.param("stco", _with_trailing_bytes, id="stco trailing bytes"),
+        pytest.param("stsz", _as_stz2, id="stz2"),
+        pytest.param("stco", _as_co64, id="co64"),
+    ],
+)
+def test_index_from_boxes_indexes_sample_tables_that_fit_their_boxes(
+    box_type: str, replace: Callable[[bytes], bytes], logged_warnings: list[str]
+) -> None:
+    """Bytes after a table's entries are skipped, and ``stz2`` and ``co64`` index as their 32-bit equivalents."""
+    data = bf.synthetic_nonfragmented_mp4(_TABLES_MOOV, frame_count=16)
+
+    probe = _probe(len(data), _replace_stbl_child(_TABLES_MOOV, box_type, replace))
+
+    _assert_same_samples(probe, _probe(len(data), _TABLES_MOOV))
+    assert logged_warnings == []
+
+
+@pytest.mark.parametrize(
+    ("table_type", "box_type", "replace"),
+    [
+        pytest.param("stts", "stts", _short_of(8), id="stts"),
+        pytest.param("ctts", "ctts", _short_of(8), id="ctts"),
+        pytest.param("stss", "stss", _short_of(4), id="stss"),
+        pytest.param("stsz", "stsz", _short_of(4), id="stsz"),
+        pytest.param("stz2", "stsz", lambda stsz: _short_of(4)(_as_stz2(stsz)), id="stz2"),
+    ],
+)
+def test_index_from_boxes_warns_and_returns_libavs_index_for_a_sample_table_short_of_its_entries(
+    table_type: str, box_type: str, replace: Callable[[bytes], bytes], logged_warnings: list[str]
+) -> None:
+    """Libav reads the missing entries from the ``free`` box after the table, as it does in the whole file."""
+    moov = _replace_stbl_child(_TABLES_MOOV, box_type, replace)
+    data = bf.synthetic_nonfragmented_mp4(moov, frame_count=16)
+    from_source = attrs.evolve(
+        video_probe(io.BytesIO(data), index_method=VideoIndexCreationMethod.FULL_DEMUX),
+        is_keyframe=video_probe(io.BytesIO(data), index_method=VideoIndexCreationMethod.FROM_HEADER).is_keyframe,
+    )
+
+    _assert_same_samples(_probe(len(data), moov), from_source)
+    [warning] = logged_warnings
+    assert warning.startswith(f"track 1: {table_type} box declares")
+
+
+def test_index_from_boxes_keeps_the_ctts_offsets_libav_reads_from_the_next_box(logged_warnings: list[str]) -> None:
+    """The ``free`` box header after a short ``ctts`` reads as 8 more samples offset by its type, ``0x66726565``."""
+    moov = _replace_stbl_child(_TABLES_MOOV, "ctts", _short_of(8))
+    data = bf.synthetic_nonfragmented_mp4(moov, frame_count=16)
+
+    probe = _probe(len(data), moov)
+
+    assert probe.composition_offset is not None
+    np.testing.assert_array_equal(probe.composition_offset, [512] * 8 + [0x66726565] * 8)
+    assert len(logged_warnings) == 1
+
+
+@pytest.mark.parametrize(
+    ("table_type", "box_type", "replace"),
+    [
+        pytest.param("stsc", "stsc", _short_of(4), id="stsc final field"),
+        pytest.param("stco", "stco", _short_of(4), id="stco"),
+        pytest.param("co64", "stco", lambda stco: _short_of(8)(_as_co64(stco)), id="co64"),
+    ],
+)
+def test_index_from_boxes_warns_before_libav_reads_no_samples_through_a_short_chunk_table(
+    table_type: str, box_type: str, replace: Callable[[bytes], bytes], logged_warnings: list[str]
+) -> None:
+    """With the only chunk entry short, libav finds no samples, and the check does not change that outcome."""
+    moov = _replace_stbl_child(_TABLES_MOOV, box_type, replace)
+    data = bf.synthetic_nonfragmented_mp4(moov, frame_count=16)
+
+    with pytest.raises(EmptySampleTableError):
+        _probe(len(data), moov)
+    [warning] = logged_warnings
+    assert warning.startswith(f"track 1: {table_type} box declares")
+
+
+def test_index_from_boxes_warns_and_drops_the_samples_of_an_stsc_entry_missing_its_final_field(
+    logged_warnings: list[str],
+) -> None:
+    """Libav reads the last entry's sample description index from the next box, and drops that entry's samples."""
+    data = real_mp4.CLIP.read_bytes()
+    full = _probe(*_boxes(data))
+
+    probe = _probe(len(data), _replace_stbl_child(real_mp4.moov_box(data), "stsc", _short_of(4)))
+
+    assert 0 < len(probe) < len(full)
+    for name in _PER_SAMPLE_FIELDS:
+        full_values = getattr(full, name)
+        expected = None if full_values is None else full_values[: len(probe)]
+        np.testing.assert_array_equal(getattr(probe, name), expected, err_msg=name)
+    [warning] = logged_warnings
+    assert warning.startswith("track 1: stsc box declares 2 entries")
+
+
+@pytest.mark.parametrize(
+    ("last_child", "message"),
+    [
+        pytest.param(struct.pack(">I", 16) + b"free", "declared size 16 extends past parent end", id="past stbl"),
+        pytest.param(struct.pack(">I", 1) + b"free", "unpack_from requires", id="extended size past moov"),
+    ],
+)
+def test_index_from_boxes_warns_on_an_stbl_child_it_cannot_walk(
+    last_child: bytes, message: str, logged_warnings: list[str]
+) -> None:
+    """The check stops with a warning at an ``stbl`` child it cannot walk, and libav's index is returned."""
+    moov = bf.synthetic_moov(frame_count=16, keyframe_index=0, ctts_offset=None, stbl_extra_children=last_child)
+    assert moov.endswith(last_child)
+    data = bf.synthetic_nonfragmented_mp4(moov, frame_count=16)
+
+    assert len(_probe(len(data), moov)) == 16
+    [warning] = logged_warnings
+    assert warning.startswith("track 1: ")
+    assert message in warning
+
+
+def test_sample_table_check_walks_stbl_one_child_at_a_time() -> None:
+    """Listing 100,000 small ``stbl`` children would take about 17 MiB; the check holds one at a time."""
+    moov = bf.synthetic_moov(frame_count=1, keyframe_index=0, ctts_offset=None, stbl_extra_children=_FREE * 100_000)
+    [(trak_start, trak_end)] = find_all_boxes(moov, "trak", 8, len(moov))
+
+    tracemalloc.start()
+    try:
+        box_probe._warn_on_sample_tables_past_their_boxes(moov, trak_start, trak_end, 1)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 1 << 20
 
 
 def test_index_from_boxes_refuses_a_track_with_no_samples() -> None:

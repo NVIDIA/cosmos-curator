@@ -160,7 +160,10 @@ and composition offsets (`pts - dts`) are libav's, and the duration spans the de
 last packet's duration as libav reports it, for fragmented and nonfragmented tracks alike. libav
 substitutes a 1/1 time base for an `mdhd` timescale of 0 or 2^31 and above without rescaling the
 ticks, so such a video fails with `UnsupportedTimescaleError`. A gap of 1-7 bytes between boxes
-cannot hold a filler header and fails with `BoxLayoutUnsupportedError`.
+cannot hold a filler header and fails with `BoxLayoutUnsupportedError`. PyAV warns when one of the
+indexed trak's `stts`, `ctts`, `stss`, `stsc`, `stco`, `co64`, `stsz`, or `stz2` tables declares
+entries past the end of its box, and still returns libav's index, which may hold values read from
+the bytes that follow.
 
 Metadata comes from the same stream: native MP4 `track_id`, codec name, full `extradata` (the `avcC`/`hvcC` record a
 decoder needs), time base, dimensions, frame and keyframe counts, duration, frame rate, and bit

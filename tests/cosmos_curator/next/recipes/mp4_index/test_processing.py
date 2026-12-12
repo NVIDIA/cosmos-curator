@@ -425,6 +425,33 @@ def test_process_one_video_fails_an_mpeg4_part2_sample_entry_too_short_for_its_f
     assert result["error_type"] == "MalformedBoxHeaderError"
 
 
+def test_process_one_video_indexes_a_ctts_completing_its_entries_from_the_next_box(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """PyAV warns on a ``ctts`` storing one of its two runs and keeps the offsets libav reads from the next box."""
+    _capture_warnings(monkeypatch)
+    media_path = tmp_path / "session-a" / "unit-00" / "video-1.mp4"
+    media_path.parent.mkdir(parents=True)
+    moov = bytearray(
+        bf.synthetic_moov(
+            frame_count=16,
+            keyframe_index=0,
+            ctts_offset=None,
+            ctts_entries=[(8, 512)],
+            stbl_extra_children=bf.pack_box("free", b""),
+        )
+    )
+    struct.pack_into(">I", moov, moov.index(b"ctts") + 8, 2)
+    media_path.write_bytes(bf.synthetic_nonfragmented_mp4(bytes(moov), frame_count=16))
+
+    result = _call(tmp_path, media_path, container_kind=CONTAINER_KIND_NONFRAGMENTED)
+
+    assert result["status"] == "success"
+    frame_table, _metadata = artifact_record(result)
+    assert frame_table.column("composition_offset_ticks").to_pylist() == [512] * 8 + [0x66726565] * 8
+    assert "ctts box declares 2 entries" in capfd.readouterr().err
+
+
 @pytest.mark.parametrize("timescale", [0, 0x90000000])
 def test_process_one_video_refuses_a_timescale_libav_replaces(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], timescale: int

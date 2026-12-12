@@ -3,6 +3,7 @@
 """Read bounded integer and table fields from MP4 boxes."""
 
 import struct
+from collections.abc import Iterator
 
 from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
 
@@ -139,16 +140,15 @@ def read_box_header(buf: bytes, offset: int, end: int) -> tuple[str, int, int]:
     return box_type, size32, STANDARD_HEADER_BYTES
 
 
-def iter_child_boxes(buf: bytes, start: int, end: int) -> list[tuple[str, int, int]]:
-    """Return ``[(box_type, content_start, content_end), ...]`` for one level of children.
+def walk_child_boxes(buf: bytes, start: int, end: int) -> Iterator[tuple[str, int, int]]:
+    """Yield ``(box_type, content_start, content_end)`` for one level of children, one at a time.
 
     Raises:
-        MalformedBoxHeaderError: a child's declared size extends past *end* -- downstream
-            parsers trust these bounds, so an unbounded child could read into whatever
-            follows the parent.
+        MalformedBoxHeaderError: on reaching a child whose declared size extends past *end* --
+            downstream parsers trust these bounds, so an unbounded child could read into
+            whatever follows the parent.
 
     """
-    children: list[tuple[str, int, int]] = []
     offset = start
     while offset < end:
         if end - offset < STANDARD_HEADER_BYTES:
@@ -160,9 +160,18 @@ def iter_child_boxes(buf: bytes, start: int, end: int) -> list[tuple[str, int, i
         if content_end > end:
             msg = f"box {box_type!r} at offset {offset}: declared size {box_size} extends past parent end {end}"
             raise MalformedBoxHeaderError(msg)
-        children.append((box_type, offset + header_len, content_end))
+        yield box_type, offset + header_len, content_end
         offset += box_size
-    return children
+
+
+def iter_child_boxes(buf: bytes, start: int, end: int) -> list[tuple[str, int, int]]:
+    """Return ``[(box_type, content_start, content_end), ...]`` for one level of children.
+
+    Raises:
+        MalformedBoxHeaderError: see :func:`walk_child_boxes`.
+
+    """
+    return list(walk_child_boxes(buf, start, end))
 
 
 def find_box(buf: bytes, path: tuple[str, ...], start: int, end: int) -> tuple[int, int]:

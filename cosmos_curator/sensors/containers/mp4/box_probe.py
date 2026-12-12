@@ -9,6 +9,7 @@ import attrs
 import av
 import numpy as np
 from av.container import InputContainer
+from loguru import logger
 
 from cosmos_curator.sensors.containers.mp4.box_layout import boxes_only_stream
 from cosmos_curator.sensors.containers.mp4.box_primitives import (
@@ -18,9 +19,11 @@ from cosmos_curator.sensors.containers.mp4.box_primitives import (
     find_box,
     find_box_bytes,
     read_box_header,
+    walk_child_boxes,
 )
 from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
 from cosmos_curator.sensors.containers.mp4.index import Mp4Metadata
+from cosmos_curator.sensors.containers.mp4.moov import require_sample_tables_within_boxes
 from cosmos_curator.sensors.containers.mp4.moov_track import (
     EmptySampleTableError,
     MediaHeader,
@@ -116,6 +119,25 @@ def _trak_boxes(moov_bytes: bytes, track_id: int) -> _TrakBoxes:
         raise MalformedBoxHeaderError(msg) from exc
 
 
+def _warn_on_sample_tables_past_their_boxes(moov_bytes: bytes, trak_start: int, trak_end: int, track_id: int) -> None:
+    """Log a warning if a sample table in the ``trak``'s ``mdia/minf/stbl`` extends past its box, or cannot be read."""
+    # Walked one child at a time, rather than with find_box, so a moov of many small boxes is never listed.
+    start, end = trak_start, trak_end
+    try:
+        for container in ("mdia", "minf", "stbl"):
+            found = next(((s, e) for t, s, e in walk_child_boxes(moov_bytes, start, end) if t == container), None)
+            if found is None:
+                return
+            start, end = found
+        require_sample_tables_within_boxes(moov_bytes, start, end)
+    except (MalformedBoxHeaderError, struct.error) as exc:
+        logger.warning(
+            "track {}: {}; returning libav's index, which may hold values read from the bytes after the box",
+            track_id,
+            exc,
+        )
+
+
 @attrs.define(frozen=True)
 class BoxIndex:
     """One video's samples and stream metadata, as PyAV reads them from its extracted boxes."""
@@ -138,6 +160,7 @@ def _index_video_stream(
     position = [video.index for video in container.streams.video].index(stream.index)
     track_id = mp4_track_id(stream)
     trak = _trak_boxes(moov_bytes, track_id)
+    _warn_on_sample_tables_past_their_boxes(moov_bytes, trak.trak_start, trak.trak_end, track_id)
     if not 0 < trak.timescale < _LIBAV_TIMESCALE_LIMIT:
         msg = f"mdhd timescale {trak.timescale} is one libav replaces with 1, keeping the ticks counted in it"
         raise UnsupportedTimescaleError(msg)
@@ -197,7 +220,9 @@ def index_from_boxes(
     :meth:`~cosmos_curator.sensors.containers.mp4.index.Mp4Metadata.from_video_probe`'s, apart from the
     stream's ``edts/elst`` box, copied verbatim from its ``trak``: libav is opened without reading
     the edit list, so that decode times are the stored ones. When libav reports a width or height
-    of 0, both come from the first sample entry of that ``trak``'s ``stsd``.
+    of 0, both come from the first sample entry of that ``trak``'s ``stsd``. A warning is logged
+    when one of that ``trak``'s ``stbl`` sample tables declares entries past its box; libav reads
+    them from the bytes that follow, and its index is returned as read.
     ``ftyp_bytes`` is laid out ahead of ``moov`` and recorded in the metadata verbatim.
 
     ``stream_idx`` selects a stream by video-stream position. When omitted, libav's
