@@ -649,9 +649,14 @@ def _resolve_container_image(container_image: str) -> str:
     return container_image
 
 
-def _get_container_entrypoint_command() -> str:
+def _get_container_entrypoint_command(*, activate_default_env: bool = False) -> str:
     code_dir = shlex.quote(str(CONTAINER_PATHS_CODE_DIR))
-    return f'{_get_source_link_command()} && cd {code_dir} && {SLIM_IMAGE_WARMUP_COMMAND} && exec "$@"'
+    commands = [_get_source_link_command(), f"cd {code_dir}", SLIM_IMAGE_WARMUP_COMMAND]
+    if activate_default_env:
+        # Keep the launcher as Slurm's task PID: a `pixi run` parent exits on SIGTERM before worker cleanup.
+        commands.extend(["pixi_hook=$(pixi shell-hook --as-is -e default -s bash)", 'eval "$pixi_hook"'])
+    commands.append('exec "$@"')
+    return " && ".join(commands)
 
 
 def _build_srun_command(

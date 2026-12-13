@@ -765,8 +765,12 @@ On clusters that prohibit job-wide GPU requests, such as those with the NVL72 in
 cosmos-curator slurm submit --nodes 2 --gpus-per-node=4 -- pixi run --as-is hello-world
 ```
 
-This requests four GPUs on each of two nodes. Submit already sets `--ntasks-per-node=1` to run one Ray process
-per node.
+This requests four GPUs on each of two nodes. Submit sets `--ntasks-per-node=1` to run one Ray node per host.
+
+For multi-node jobs, make sure `scontrol` and `scancel` are available on the batch host. Submit runs the head and
+pipeline in one `srun` step and the workers in another. Ray startup retries end when all nodes are ready. If a
+worker exits unexpectedly during the pipeline, the batch script stops the head and fails the job. When the pipeline
+finishes, the batch script stops the worker step before running host cleanup and preserves the pipeline's exit status.
 
 When submitting from outside the Slurm login host, add `--login-node` and `--username` as needed. Container mount paths
 are still validated on the cluster, so pass `--container-image`, `--workspace-path`, `--cache-path`, `--curator-path`,

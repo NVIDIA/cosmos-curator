@@ -12,24 +12,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Test the start_ray module."""
+"""Tests for the per-node Slurm launcher."""
 
-import builtins
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
-from contextlib import AbstractContextManager, nullcontext
-from io import StringIO
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, TextIO, TypedDict
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import Mock, patch
 
 import attrs
 import pytest
-import tenacity
 
+from cosmos_curator.scripts import onto_slurm
 from cosmos_curator.scripts.onto_slurm import (
     _RAY_DASHBOARD_AGENT_GRPC_PORT,
     _RAY_DASHBOARD_HOST,
@@ -49,9 +49,6 @@ from cosmos_curator.scripts.onto_slurm import (
     get_ray_worker_count,
     hostname,
     main,
-    run_subprocess_async,
-    start_ray,
-    stream_output,
     wait_for_workers,
 )
 
@@ -84,6 +81,7 @@ class TestSlurmEnv:
         RAY_STOP_RETRIES_AFTER = 2
         SLURM_PROCID = 1
         # Set environment variables
+        monkeypatch.delenv("SLURM_JOB_NUM_NODES", raising=False)
         monkeypatch.setenv("SLURM_NNODES", str(SLURM_NNODES))
         monkeypatch.setenv("HEAD_NODE_ADDR", "head-node")
         monkeypatch.setenv("SLURMD_NODENAME", "worker1")
@@ -111,6 +109,20 @@ class TestSlurmEnv:
 
         with pytest.raises(ValueError, match=r"Error: environment variable .* is not set"):
             SlurmEnv.from_env()
+
+    def test_from_env_prefers_job_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The one-node head step must wait for all allocated nodes."""
+        monkeypatch.setenv("SLURM_NNODES", "1")
+        monkeypatch.setenv("SLURM_JOB_NUM_NODES", "4")
+        monkeypatch.setenv("HEAD_NODE_ADDR", "head-node")
+        monkeypatch.setenv("SLURMD_NODENAME", "head-node")
+        monkeypatch.setenv("RAY_STOP_RETRIES_AFTER", "600")
+        monkeypatch.setenv("SLURM_PROCID", "0")
+
+        slurm_env = SlurmEnv.from_env()
+
+        assert slurm_env.num_nodes == 4
+        assert slurm_env.is_head_node() is True
 
 
 class TestRayConfig:
@@ -208,6 +220,7 @@ class TestGetRayCommand:
                 None,  # Head node test case
                 [
                     "--head",
+                    "--block",
                     "--node-ip-address",
                     "--port",
                     "--object-manager-port",
@@ -286,183 +299,6 @@ class TestGetRayCommand:
         assert json.loads(command[command.index("--resources") + 1]) == {"curator_io": config.io_slots_per_node}
 
 
-class StreamOutputTestCase(TypedDict):
-    """Defines test case structure for stream output tests with type checking support."""
-
-    name: str
-    input_lines: list[bytes]
-    flush: bool
-    expected_args: list[str]
-    expected_flush: bool
-
-
-class TestStreamOutput:
-    """Test stream_output function."""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "test_case",
-        [
-            {
-                "name": "standard_with_flush",
-                "input_lines": [b"line 1\n", b"line 2\n", b""],
-                "flush": True,
-                "expected_args": ["line 1", "line 2"],
-                "expected_flush": True,
-            },
-            {
-                "name": "standard_without_flush",
-                "input_lines": [b"line 3\n", b"line 4\n", b""],
-                "flush": False,
-                "expected_args": ["line 3", "line 4"],
-                "expected_flush": False,
-            },
-            {
-                "name": "strip_newlines",
-                "input_lines": [b"line with trailing newline\n", b"line without newline", b""],
-                "flush": False,
-                "expected_args": ["line with trailing newline", "line without newline"],
-                "expected_flush": False,
-            },
-            {
-                "name": "empty_input",
-                "input_lines": [b""],
-                "flush": False,
-                "expected_args": [],
-                "expected_flush": False,
-            },
-        ],
-    )
-    async def test_stream_output(self, test_case: StreamOutputTestCase) -> None:
-        """Test stream_output function.
-
-        Args:
-            test_case: The test case.
-
-        """
-        mock_stream = AsyncMock()
-        mock_stream.readline = AsyncMock(side_effect=test_case["input_lines"])
-        output_file = StringIO()
-
-        # Store the original print function
-        original_print = builtins.print
-
-        # Define a side_effect function that writes to the output file using the original print
-        def _custom_print(message: str, file: TextIO | None = None, *, flush: bool = False) -> None:
-            if file is output_file:
-                original_print(message, file=file, flush=flush)
-
-        with patch("builtins.print", side_effect=_custom_print) as mock_print:
-            await stream_output(mock_stream, output_file, flush=test_case["flush"])
-            assert mock_print.call_count == len(test_case["expected_args"])
-
-            # Verify that the input lines are passed to print in the correct order
-            actual_args = [call.args[0] for call in mock_print.call_args_list]
-            for expected, actual in zip(test_case["expected_args"], actual_args, strict=True):
-                assert actual == expected
-
-            # Verify that the flush argument is passed correctly
-            for call in mock_print.call_args_list:
-                assert call.kwargs["flush"] is test_case["expected_flush"]
-
-        # Verify the content of the output file matches expectations
-        if test_case["name"] == "empty_input":
-            assert output_file.getvalue() == "", "Expected empty output file but found content"
-        else:
-            # The print function adds newlines, so we need to account for that in our expectation
-            expected_file_content = "".join(f"{arg}\n" for arg in test_case["expected_args"])
-            actual_content = output_file.getvalue()
-            assert actual_content == expected_file_content, (
-                f"Expected file content '{expected_file_content}' but got '{actual_content}'"
-            )
-
-
-class TestRunSubprocessAsync:
-    """Test run_subprocess_async function."""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("flush", [False, True])
-    async def test_run_subprocess_async(self, *, flush: bool) -> None:
-        """Test run_subprocess with different flush parameter values."""
-        # Setup mocks
-        mock_process = AsyncMock()
-        mock_process.returncode = 0
-        mock_process.stdout = AsyncMock()
-        mock_process.stderr = AsyncMock()
-        mock_process.wait = AsyncMock(return_value=0)
-
-        # Setup the mock for create_subprocess_exec
-        with (
-            patch("asyncio.create_subprocess_exec", return_value=mock_process) as mock_create,
-            patch("cosmos_curator.scripts.onto_slurm.stream_output") as mock_stream,
-            patch("cosmos_curator.scripts.onto_slurm.logger") as mock_logger,
-        ):
-            # Call the function
-            command = ["test", "command"]
-            await run_subprocess_async(command, flush=flush)
-
-            # Verify mocks were called correctly
-            mock_create.assert_called_once_with(*command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-            # Verify stream_output was called twice (once for stdout, once for stderr)
-            EXPECTED_CALL_COUNT = 2
-            assert mock_stream.call_count == EXPECTED_CALL_COUNT
-            mock_stream.assert_any_call(mock_process.stdout, sys.stdout, flush=flush)
-            mock_stream.assert_any_call(mock_process.stderr, sys.stderr, flush=flush)
-
-            # Verify wait was called
-            mock_process.wait.assert_called_once()
-
-            # Verify logging occurred
-            # Check that logger.info was called at least once
-            assert mock_logger.info.call_count >= 1
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("stdout", "stderr", "error_message"),
-        [
-            (None, AsyncMock(), "Unexpected condition: process.stdout is None"),
-            (AsyncMock(), None, "Unexpected condition: process.stderr is None"),
-        ],
-    )
-    async def test_run_subprocess_async_stdout_stderr_none(
-        self, stdout: AsyncMock | None, stderr: AsyncMock | None, error_message: str
-    ) -> None:
-        """Test run_subprocess handling of None for stdout/stderr."""
-        mock_process = AsyncMock()
-        mock_process.returncode = 0
-        mock_process.stdout = stdout
-        mock_process.stderr = stderr
-        mock_process.wait = AsyncMock(return_value=0)
-
-        with (
-            patch("asyncio.create_subprocess_exec", return_value=mock_process),
-            pytest.raises(RuntimeError, match=error_message),
-        ):
-            await run_subprocess_async(["test", "command"])
-
-    @pytest.mark.asyncio
-    async def test_run_subprocess_async_nonzero_exit(self) -> None:
-        """Test run_subprocess with non-zero exit code."""
-        mock_process = AsyncMock()
-        mock_process.returncode = 1
-        mock_process.stdout = AsyncMock()
-        mock_process.stderr = AsyncMock()
-        mock_process.wait = AsyncMock(return_value=1)
-
-        with (
-            patch("asyncio.create_subprocess_exec", return_value=mock_process),
-            patch("cosmos_curator.scripts.onto_slurm.stream_output"),
-        ):
-            command = ["test", "command"]
-
-            with pytest.raises(subprocess.CalledProcessError) as exc_info:
-                await run_subprocess_async(command)
-
-            assert exc_info.value.returncode == 1
-            assert exc_info.value.cmd == "test command"
-
-
 class TestGetRayWorkerCount:
     """Test get_ray_worker_count function."""
 
@@ -493,336 +329,306 @@ Pending:
 """
         mock_result = subprocess.CompletedProcess(args=["ray", "status"], returncode=0, stdout=mock_output, stderr="")
         monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: mock_result)
-        assert get_ray_worker_count() == num_workers
+        assert get_ray_worker_count("head-node:6379") == num_workers
 
 
-class TestDisplayNvidiaSmi:
-    """Test display_nvidia_smi function."""
-
-    def test_display_nvidia_smi(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test that display_nvidia_smi logs correctly and calls run_subprocess with the right command.
-
-        Args:
-            monkeypatch: The monkeypatch object.
-
-        """
-        # Mock hostname
-        test_hostname = "test-gpu-node"
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.hostname", lambda: test_hostname)
-
-        # Mock shutil.which to simulate nvidia-smi being present
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.shutil.which", lambda _: "/usr/bin/nvidia-smi")
-
-        # Mock asyncio.run to avoid actually running the subprocess
-        mock_asyncio_run = MagicMock()
-        mock_asyncio_run.side_effect = lambda _: None  # Just run the coroutine's side effects
-        monkeypatch.setattr("asyncio.run", mock_asyncio_run)
-
-        # Mock run_subprocess to verify it's called with the right command
-        mock_run_subprocess_async = MagicMock()
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.run_subprocess_async", mock_run_subprocess_async)
-
-        # Mock logging.info to verify it's called with the expected message
-        with patch("cosmos_curator.scripts.onto_slurm.logger") as mock_logger:
-            display_nvidia_smi()
-            mock_logger.info.assert_called_once()
-            mock_asyncio_run.assert_called_once()
-            mock_run_subprocess_async.assert_called_once_with(["nvidia-smi"])
-
-    def test_display_nvidia_smi_not_found(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test that display_nvidia_smi logs a warning and skips nvidia-smi when not available (e.g. CPU nodes).
-
-        Args:
-            monkeypatch: The monkeypatch object.
-
-        """
-        test_hostname = "test-cpu-node"
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.hostname", lambda: test_hostname)
-
-        # Mock shutil.which to simulate nvidia-smi not being present
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.shutil.which", lambda _: None)
-
-        mock_asyncio_run = MagicMock()
-        monkeypatch.setattr("asyncio.run", mock_asyncio_run)
-
-        with patch("cosmos_curator.scripts.onto_slurm.logger") as mock_logger:
-            display_nvidia_smi()
-            mock_logger.info.assert_called_once()
-            mock_logger.warning.assert_called_once()
-            mock_asyncio_run.assert_not_called()
+@pytest.mark.parametrize("executable", [None, "/usr/bin/nvidia-smi"])
+def test_display_nvidia_smi(executable: str | None) -> None:
+    """GPU diagnostics are optional on CPU nodes and bounded by a timeout."""
+    with patch("shutil.which", return_value=executable), patch("subprocess.run") as run:
+        display_nvidia_smi()
+    if executable:
+        run.assert_called_once_with([executable], check=True, timeout=onto_slurm._SUBPROCESS_TERMINATE_GRACE_SECONDS)
+    else:
+        run.assert_not_called()
 
 
-class TestStartRay:
-    """Test start_ray function."""
+def test_display_nvidia_smi_timeout_warns_and_continues(caplog: pytest.LogCaptureFixture) -> None:
+    """A hung nvidia-smi diagnostic does not block launcher startup or shutdown."""
+    with (
+        patch("shutil.which", return_value="/usr/bin/nvidia-smi"),
+        patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["/usr/bin/nvidia-smi"], 20)),
+    ):
+        display_nvidia_smi()
+    assert "nvidia-smi timed out" in caplog.text
 
-    @pytest.mark.parametrize(
-        ("head_node", "num_simulated_failures", "always_fail"),
-        [
-            (None, 0, False),
-            ("head-node.example", 0, False),
-            (None, 2, False),
-            ("head-node.example", 2, False),
-            (None, 0, True),
-            ("head-node.example", 0, True),
-        ],
+
+def test_wait_for_all_nodes_during_gcs_startup() -> None:
+    """The status CLI can run before GCS is listening; retry until all nodes join."""
+    head = Mock()
+    head.poll.return_value = None
+    counts = [subprocess.CalledProcessError(1, "ray status"), subprocess.TimeoutExpired("ray status", 10), 1, 2]
+    with patch.object(onto_slurm, "get_ray_worker_count", side_effect=counts) as count:
+        assert wait_for_workers(head, "head-node:6379", 2, Mock())
+        assert count.call_count == len(counts)
+        with pytest.raises(TimeoutError, match="2 Ray nodes"):
+            wait_for_workers(head, "head-node:6379", 2, Mock(), max_wait_seconds=0)
+
+
+@pytest.mark.parametrize("node", ["head", "worker"])
+@pytest.mark.parametrize(("retry_window", "attempts"), [(0, 1), (600, 5)])
+def test_ray_startup_retries(tmp_path: Path, node: str, retry_window: int, attempts: int) -> None:
+    """A failed blocking launch is bounded by both elapsed time and the attempt limit."""
+    slurm = SlurmEnv(2, "head", node, 0, retry_window, ray_ready_file=tmp_path / "ray-ready")
+    ray = Mock(returncode=17)
+    ray.poll.return_value = ray.returncode
+    with patch.object(onto_slurm, "_process_group", return_value=nullcontext(ray)) as start:
+        assert onto_slurm._run_node(slurm, RayConfig(), Mock()) == 17
+        assert start.call_count == attempts
+
+
+@pytest.mark.parametrize("published_during", ["cleanup", "backoff"])
+def test_worker_retry_aborts_if_readiness_published_before_relaunch(tmp_path: Path, published_during: str) -> None:
+    """Readiness published during process cleanup or retry backoff prevents another worker launch."""
+    ready_file = tmp_path / "ray-ready"
+    slurm = SlurmEnv(2, "head", "worker", 0, 600, ray_ready_file=ready_file)
+    ray = Mock(returncode=17)
+    ray.poll.return_value = ray.returncode
+    shutdown = Mock()
+
+    @contextmanager
+    def process_group(*_args: object) -> Iterator[Mock]:
+        try:
+            yield ray
+        finally:
+            if published_during == "cleanup":
+                ready_file.touch()
+
+    def check(delay: float = 0) -> None:
+        if published_during == "backoff" and delay == onto_slurm._RAY_RETRY_SECONDS:
+            ready_file.touch()
+
+    shutdown.check.side_effect = check
+    with patch.object(onto_slurm, "_process_group", side_effect=process_group) as start:
+        assert onto_slurm._run_node(slurm, RayConfig(), shutdown) == 17
+        assert start.call_count == 1
+    if published_during == "cleanup":
+        assert not any(call.args == (onto_slurm._RAY_RETRY_SECONDS,) for call in shutdown.check.call_args_list)
+
+
+def test_retried_head_runs_pipeline_only_once() -> None:
+    """A failed head can restart during startup, but a failed pipeline cannot."""
+    slurm = SlurmEnv(2, "head", "head", 0, 600)
+    with (
+        patch.object(onto_slurm, "_process_group", return_value=nullcontext(Mock(returncode=1))) as start,
+        patch.object(onto_slurm, "wait_for_workers", side_effect=[False, True]),
+        patch.object(onto_slurm, "_run_pipeline", return_value=7) as pipeline,
+    ):
+        assert onto_slurm._run_node(slurm, RayConfig(), Mock()) == 7
+        assert start.call_count == 2
+        pipeline.assert_called_once()
+
+
+@pytest.mark.parametrize(("driver_status", "expected"), [(None, 4), (0, 4), (7, 7)])
+def test_head_loss_fails_a_running_or_successful_pipeline(driver_status: int | None, expected: int) -> None:
+    """A failed head stops the driver but does not mask a driver failure."""
+    head = Mock(returncode=4)
+    head.poll.return_value = head.returncode
+    with patch.object(onto_slurm, "_process_group") as group:
+        group.return_value.__enter__.return_value.poll.return_value = driver_status
+        assert onto_slurm._run_pipeline(head, "head:6379", Mock()) == expected
+        group.return_value.__exit__.assert_called_once()
+
+
+def test_multiple_tasks_on_head_rejected() -> None:
+    """Only one Slurm task may run on the head."""
+    with pytest.raises(RuntimeError, match="Multiple slurm tasks"):
+        onto_slurm._run_node(SlurmEnv(2, "head", "head", 1, 0), RayConfig(), Mock())
+
+
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_timeout_cleans_up_head_token_and_handlers(tmp_path: Path, nodes: int) -> None:
+    """A readiness failure still unwinds the head, auth token, and both signal handlers."""
+    token = tmp_path / "token"
+    token.touch()
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    with (
+        patch.object(SlurmEnv, "from_env", return_value=SlurmEnv(nodes, "head", "head", 0, 600)),
+        patch.object(onto_slurm, "display_nvidia_smi"),
+        patch.object(onto_slurm, "ensure_ray_start_auth", return_value=token) as auth,
+        patch.object(onto_slurm, "_process_group") as group,
+        patch.object(onto_slurm, "wait_for_workers", side_effect=TimeoutError("not ready")),
+        pytest.raises(TimeoutError, match="not ready"),
+    ):
+        main()
+    auth.assert_called_once_with(single_node=nodes == 1)
+    assert not token.exists()
+    group.return_value.__exit__.assert_called_once()
+    assert all(signal.getsignal(sig) == previous for sig, previous in handlers.items())
+
+
+@pytest.fixture
+def launcher_env(tmp_path: Path) -> dict[str, str]:
+    """Run the real launcher with a blocking stand-in as the only ray executable on PATH."""
+    ray = tmp_path / "ray"
+    ray.write_text(
+        f"#!{sys.executable}\n"
+        r"""
+import os, signal, sys, time
+from pathlib import Path
+
+signal.alarm(15)
+ready = Path(__file__).with_name("ready")
+if sys.argv[1] == "status":
+    assert sys.argv[2:] == ["--address", "head:6379"]
+    while not ready.exists():
+        time.sleep(0.01)
+    print("Active:\n * node_head\n * node_worker\nPending:")
+    sys.exit(0)
+
+assert sys.argv[1] == "start" and "--block" in sys.argv
+def stop(*args):
+    print("Ray stopped", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+signal.signal(signal.SIGTERM, stop)
+print("Ray started, drain=" + os.environ["RAY_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_S"], file=sys.stderr, flush=True)
+ready.write_text(str(os.getpid()))
+if "WORKER_EXIT_CODE" in os.environ:
+    Path(os.environ["COSMOS_CURATOR_SLURM_RAY_READY_FILE"]).touch()
+    sys.exit(int(os.environ["WORKER_EXIT_CODE"]))
+signal.pause()
+""",
+        encoding="utf-8",
     )
-    def test_start_ray(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        head_node: str | None,
-        num_simulated_failures: int,
-        *,
-        always_fail: bool,
-    ) -> None:
-        """Test that start_ray correctly calls run_subprocess.
+    ray.chmod(0o700)
+    return {
+        "PATH": str(tmp_path),
+        "PYTHONPATH": str(Path(onto_slurm.__file__).parents[2]),
+        "SLURM_JOB_NUM_NODES": "2",
+        "SLURM_NNODES": "1",
+        "SLURMD_NODENAME": "head",
+        "SLURM_PROCID": "0",
+        "HEAD_NODE_ADDR": "head",
+        "COSMOS_CURATOR_SLURM_RAY_READY_FILE": str(tmp_path / "ray-ready"),
+        "RAY_AUTH_MODE": "disabled",
+        "RAY_STOP_RETRIES_AFTER": "600",
+    }
 
-        Args:
-            monkeypatch: The monkeypatch object.
-            head_node: The head node.
-            num_simulated_failures: The number of simulated failures.
-            always_fail: Whether to always fail.
 
-        """
-        # Mock hostname() so that it isn't called in start_ray
-        test_hostname = "test-ray-node"
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.hostname", lambda: test_hostname)
+@pytest.mark.parametrize(("status", "expected"), [(17, 17), (0, 1)])
+def test_worker_exit_after_readiness_fails_without_retry(
+    launcher_env: dict[str, str], status: int, expected: int
+) -> None:
+    """An unexpected worker exit must fail the step even inside the startup retry window."""
+    launcher_env.update(SLURMD_NODENAME="worker", WORKER_EXIT_CODE=str(status))
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", onto_slurm.__name__],
+        env=launcher_env,
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    assert result.returncode == expected, result.stderr
+    assert result.stderr.count(b"Ray started") == 1
 
-        mock_command = ["ray", "start", "--test-flag"]
-        monkeypatch.setattr(
-            "cosmos_curator.scripts.onto_slurm.get_ray_command", lambda _config, _head_node: mock_command
+
+@pytest.mark.parametrize(
+    ("exit_statement", "status"),
+    [("sys.exit(0)", 0), ("sys.exit(7)", 7), ("signal.raise_signal(signal.SIGKILL)", 137)],
+)
+def test_driver_output_and_exit_code(launcher_env: dict[str, str], exit_statement: str, status: int) -> None:
+    """Large, non-UTF-8 output must not block or alter the driver's exit code."""
+    driver = (
+        "import os, signal, sys; assert os.environ['RAY_ADDRESS'] == 'head:6379'; "
+        "assert os.path.isfile(os.environ['COSMOS_CURATOR_SLURM_RAY_READY_FILE']); "
+        "assert 'RAY_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_S' not in os.environ; "
+        "sys.stdout.buffer.write(b'x' * 1048576 + b'\\xff\\n'); sys.stdout.flush(); "
+        f"{exit_statement}"
+    )
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", onto_slurm.__name__, sys.executable, "-c", driver],
+        env=launcher_env,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == status, result.stderr
+    assert result.stdout == b"x" * 1048576 + b"\xff\n"
+    assert result.stderr.count(b"Ray started, drain=0") == 1
+    assert b"Ray stopped" in result.stderr
+
+
+def _wait_until_ready(ready: Path) -> None:
+    deadline = time.monotonic() + 5
+    while not ready.exists():
+        if time.monotonic() >= deadline:
+            pytest.fail("Child did not become ready")
+        time.sleep(0.01)
+
+
+@pytest.mark.parametrize("node", ["head", "worker"])
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_signal_stops_owned_children_without_retry(
+    launcher_env: dict[str, str], tmp_path: Path, node: str, sig: signal.Signals
+) -> None:
+    """Signal an isolated launcher while its Ray node and, on the head, driver are running."""
+    launcher_env.update(SLURMD_NODENAME=node, RAY_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_S="15")
+    command = [sys.executable, "-m", onto_slurm.__name__]
+    ready = tmp_path / "ready"
+    if node == "head":
+        ready = tmp_path / "driver-ready"
+        driver = (
+            "import pathlib, signal, sys; signal.alarm(10); "
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit('Driver stopped')); "
+            f"pathlib.Path({str(ready)!r}).touch(); signal.pause()"
         )
-
-        mock_run_subprocess_async = MagicMock()
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.run_subprocess_async", mock_run_subprocess_async)
-
-        # Mock asyncio.run to fail N times and then succeed
-        call_count = 0
-
-        def mock_run_and_fail_n_times(*_args: object) -> None:
-            nonlocal call_count
-            call_count += 1
-            if call_count <= num_simulated_failures:  # Fail the first N-1 times
-                raise subprocess.CalledProcessError(1, "ray start")
-            # Success on the Nth attempt
-
-        def mock_run_and_always_fail(*_args: object) -> None:
-            nonlocal call_count
-            call_count += 1
-            raise subprocess.CalledProcessError(1, "ray start")
-
-        mock_asyncio_run = MagicMock(side_effect=mock_run_and_fail_n_times)
-        if always_fail:
-            mock_asyncio_run = MagicMock(side_effect=mock_run_and_always_fail)
-
-        monkeypatch.setattr("asyncio.run", mock_asyncio_run)
-
-        ray_config = RayConfig()
-
-        raises = pytest.raises(tenacity.RetryError) if always_fail else nullcontext()
-
-        with patch("cosmos_curator.scripts.onto_slurm.logger") as mock_logger:
-            # Call with short retry parameters for fast testing
-            retry_attempts = 5
-            with raises:
-                start_ray(
-                    ray_config, head_node, stop_retries_after=2, retry_wait_seconds=0, retry_attempts=retry_attempts
-                )
-
-            expected_call_count = retry_attempts if always_fail else num_simulated_failures + 1
-            assert call_count == expected_call_count
-            assert mock_run_subprocess_async.call_count == call_count
-
-            # Verify expected logging
-            if not always_fail:
-                assert len(mock_logger.info.call_args_list) >= 1
+        command.extend([sys.executable, "-c", driver])
+    with subprocess.Popen(command, env=launcher_env, stderr=subprocess.PIPE) as launcher:  # noqa: S603
+        try:
+            _wait_until_ready(ready)
+            launcher.send_signal(sig)
+            _, stderr = launcher.communicate(timeout=5)
+        finally:
+            launcher.kill()
+    expected = 0 if node == "worker" and sig == signal.SIGTERM else 128 + sig
+    assert launcher.returncode == expected, stderr
+    assert stderr.count(b"Ray started, drain=15") == 1
+    assert b"Ray stopped" in stderr
+    if node == "head":
+        assert b"Driver stopped" in stderr.splitlines()
 
 
-class TestWaitForWorkers:
-    """Test wait_for_workers function."""
-
-    @pytest.mark.parametrize(
-        ("worker_count_values"),
-        [
-            # Normal case: Start with 1 worker, then get 3 workers after one check
-            ([1, 3]),
-            # Case: Already have enough workers at start (immediate return)
-            ([3]),
-            # Case: Cluster not available initially, then has 1 worker, then 3
-            ([-1, 1, 3]),
-            # Case: Multiple status checks before reaching target
-            ([1, 1, 2, 3]),
-        ],
+def test_teardown_escalates_only_for_owned_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stubborn process must be killed and reaped without affecting a co-located run."""
+    monkeypatch.setattr(onto_slurm, "_SUBPROCESS_TERMINATE_GRACE_SECONDS", 0.1)
+    ready = tmp_path / "ready"
+    script = (
+        "import pathlib, signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"signal.alarm(10); pathlib.Path({str(ready)!r}).touch(); signal.pause()"
     )
-    def test_wait_for_workers(self, monkeypatch: pytest.MonkeyPatch, worker_count_values: list[int]) -> None:
-        """Test wait_for_workers with different worker count scenarios.
-
-        Args:
-            monkeypatch: The monkeypatch object.
-            worker_count_values: The worker count values.
-
-        """
-        # Mock get_ray_worker_count to return the sequence of values we want to test
-        mock_get_worker_count = MagicMock(side_effect=worker_count_values)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.get_ray_worker_count", mock_get_worker_count)
-
-        # Mock sleep to avoid actually sleeping
-        mock_sleep = MagicMock()
-        monkeypatch.setattr("time.sleep", mock_sleep)
-
-        num_workers = worker_count_values[-1]
-        expected_sleep_calls = len(worker_count_values) - 1 if worker_count_values else 0
-
-        with patch("cosmos_curator.scripts.onto_slurm.logger") as mock_logger:
-            wait_for_workers(num_workers)
-            # Verify get_ray_worker_count was called the expected number of times
-            assert mock_get_worker_count.call_count == len(worker_count_values)
-
-            # Verify that sleep was called the expected number of times
-            assert mock_sleep.call_count == expected_sleep_calls
-
-            # Verify appropriate log messages based on worker counts
-            log_messages = [args[0][0] for args in mock_logger.info.call_args_list]
-            assert any("Current workers ready" in msg for msg in log_messages)
-            if -1 in worker_count_values:
-                assert any("Ray cluster status not available" in msg for msg in log_messages)
-            if 1 in worker_count_values:
-                assert any("Ray cluster is ready" in msg for msg in log_messages)
-            assert any("Enough workers connected" in msg for msg in log_messages)
-
-    def test_wait_for_workers_never_ready(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test wait_for_workers stopping after max iterations for safety.
-
-        Args:
-            monkeypatch: The monkeypatch object.
-
-        """
-        # Always return 1 worker (never enough)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.get_ray_worker_count", lambda: -1)
-
-        # Mock sleep to avoid actually sleeping
-        mock_sleep = MagicMock()
-        monkeypatch.setattr("time.sleep", mock_sleep)
-
-        with pytest.raises(TimeoutError):
-            wait_for_workers(5, max_wait_seconds=0)
+    other_command = [sys.executable, "-c", "import signal; signal.alarm(10); signal.pause()"]
+    with onto_slurm._process_group(other_command, {}) as other:
+        with onto_slurm._process_group([sys.executable, "-c", script], {}) as stubborn:
+            _wait_until_ready(ready)
+        assert stubborn.returncode == -signal.SIGKILL
+        assert other.poll() is None
 
 
-class TestMain:
-    """Test main function."""
-
-    @pytest.mark.parametrize(
-        ("is_head_node", "slurm_procid", "raises"),
+def test_teardown_waits_for_surviving_descendant_before_sigkill(tmp_path: Path) -> None:
+    """A descendant in the process group gets its SIGTERM grace window after the direct child exits."""
+    child_ready = tmp_path / "descendant-ready"
+    descendant_done = tmp_path / "descendant-done"
+    descendant = "\n".join(
         [
-            (True, 0, nullcontext()),  # Test head node path
-            (False, 1, nullcontext()),  # Test worker node path
-            (True, 1, pytest.raises(RuntimeError)),  # Head node, multiple tasks, should raise
-        ],
+            "import pathlib, signal, sys, time",
+            "signal.alarm(10)",
+            "def stop(*_):",
+            f"    time.sleep(0.1); pathlib.Path({str(descendant_done)!r}).touch(); sys.exit(0)",
+            "signal.signal(signal.SIGTERM, stop)",
+            f"pathlib.Path({str(child_ready)!r}).touch()",
+            "signal.pause()",
+        ]
     )
-    def test_main(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        *,
-        is_head_node: bool,
-        slurm_procid: int,
-        raises: AbstractContextManager[Any],
-    ) -> None:
-        """Test the main function happy path for head node and worker node scenarios.
-
-        Args:
-            monkeypatch: The monkeypatch object.
-            is_head_node: Whether the node is a head node.
-            slurm_procid: The SLURM procid.
-            raises: The expected exception to raise.
-
-        """
-        test_hostname = "test-hostname"
-        test_num_nodes = 3
-
-        mock_slurm_env = MagicMock()
-        mock_slurm_env.num_nodes = test_num_nodes
-        mock_slurm_env.head_node = test_hostname if is_head_node else "head-node"
-        mock_slurm_env.nodename = test_hostname
-        mock_slurm_env.stop_retries_after = 2
-        mock_slurm_env.is_head_node.return_value = is_head_node
-        mock_slurm_env.procid = slurm_procid
-
-        mock_ray_config = MagicMock()
-        mock_ray_config.gcs_server_port = _RAY_GCS_SERVER_PORT
-
-        mock_run_subprocess_async = MagicMock()
-        mock_display_nvidia_smi = MagicMock()
-        mock_start_ray = MagicMock()
-        mock_wait_for_workers = MagicMock()
-        mock_asyncio_run = MagicMock()
-        mock_sleep = MagicMock()
-
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.hostname", lambda: test_hostname)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.SlurmEnv.from_env", lambda: mock_slurm_env)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.RayConfig.from_env", lambda: mock_ray_config)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.ensure_ray_start_auth", lambda **_kwargs: None)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.run_subprocess_async", mock_run_subprocess_async)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.display_nvidia_smi", mock_display_nvidia_smi)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.start_ray", mock_start_ray)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.wait_for_workers", mock_wait_for_workers)
-        monkeypatch.setattr("asyncio.run", mock_asyncio_run)
-        monkeypatch.setattr("time.sleep", mock_sleep)
-
-        with patch("logging.basicConfig"), patch("cosmos_curator.scripts.onto_slurm.logger"), raises:
-            main()
-            mock_display_nvidia_smi.assert_called_once()
-            mock_start_ray.assert_called_once()
-
-            if is_head_node:
-                mock_wait_for_workers.assert_called_once_with(test_num_nodes)
-                MIN_EXPECTED_CALL_COUNT = 2
-                assert mock_asyncio_run.call_count >= MIN_EXPECTED_CALL_COUNT  # conda config, command, and ray stop
-                mock_sleep.assert_called_once_with(30)
-                mock_start_ray.assert_called_once_with(
-                    mock_ray_config, stop_retries_after=mock_slurm_env.stop_retries_after
-                )
-            else:
-                mock_wait_for_workers.assert_not_called()
-                mock_start_ray.assert_called_once_with(
-                    mock_ray_config, mock_slurm_env.head_node, stop_retries_after=mock_slurm_env.stop_retries_after
-                )
-                mock_sleep.assert_not_called()
-
-    @pytest.mark.parametrize(("num_nodes", "expected_single_node"), [(1, True), (2, False)])
-    def test_main_configures_ray_auth_and_cleans_up_temp_token(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        num_nodes: int,
-        *,
-        expected_single_node: bool,
-    ) -> None:
-        """onto_slurm delegates auth setup with single_node=(num_nodes == 1) and cleans up generated tokens."""
-        token_file = tmp_path / "temp-token"
-        token_file.write_text("tok", encoding="utf-8")
-        seen_single_node: list[bool] = []
-
-        def fake_ensure_auth(*, single_node: bool) -> Path | None:
-            seen_single_node.append(single_node)
-            return token_file if single_node else None
-
-        mock_slurm_env = MagicMock(
-            num_nodes=num_nodes,
-            head_node="head-node",
-            nodename="worker-node",
-            stop_retries_after=2,
-            procid=1,
-        )
-        mock_slurm_env.is_head_node.return_value = False
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.hostname", lambda: "worker-node")
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.SlurmEnv.from_env", lambda: mock_slurm_env)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.RayConfig.from_env", MagicMock)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.ensure_ray_start_auth", fake_ensure_auth)
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.display_nvidia_smi", MagicMock())
-        monkeypatch.setattr("cosmos_curator.scripts.onto_slurm.start_ray", MagicMock())
-
-        with patch("logging.basicConfig"), patch("cosmos_curator.scripts.onto_slurm.logger"):
-            main()
-
-        assert seen_single_node == [expected_single_node]
-        if expected_single_node:
-            assert not token_file.exists()
+    wrapper = "\n".join(
+        [
+            "import pathlib, subprocess, sys, time",
+            f"subprocess.Popen([sys.executable, '-c', {descendant!r}])",
+            f"while not pathlib.Path({str(child_ready)!r}).exists():",
+            "    time.sleep(0.01)",
+        ]
+    )
+    with onto_slurm._process_group([sys.executable, "-c", wrapper], {}) as process:
+        _wait_until_ready(child_ready)
+        process.wait(timeout=5)
+    assert descendant_done.exists()

@@ -16,8 +16,10 @@
 
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
+import sys
 import unittest
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any
@@ -28,6 +30,7 @@ import pytest
 from typer.testing import CliRunner
 
 from cosmos_curator.client.cli import cosmos_curator
+from cosmos_curator.client.slurm_cli import slurm_common
 from cosmos_curator.client.slurm_cli.slurm_common import _SLURM_ACCOUNT_ENV_VAR, MountSpec, _get_username
 from cosmos_curator.client.slurm_cli.slurm_submit import (
     _START_RAY,
@@ -94,7 +97,7 @@ def _assert_launcher_env_scrubbed_from_submit(env_vars: dict[str, str], sbatch_s
     assert sbatch_script.index("unset PIXI_ENVIRONMENT_NAME") < sbatch_script.index(
         "# Export container environment variables"
     )
-    assert sbatch_script.index("unset PIXI_ENVIRONMENT_NAME") < sbatch_script.index("srun \\")
+    assert sbatch_script.index("unset PIXI_ENVIRONMENT_NAME") < sbatch_script.index("--container-env")
 
 
 def _seed_launcher_activation_env(monkeypatch: pytest.MonkeyPatch, repo: pathlib.Path) -> None:
@@ -282,7 +285,9 @@ def test_render_sbatch_script_sources_environment_file_before_srun() -> None:
     assert sbatch_script.index('export COSMOS_S3_PROFILE_PATH="/creds/s3_creds"') < sbatch_script.index(
         'source "/remote/files/test_job.20260611/secrets.env"'
     )
-    assert sbatch_script.index('source "/remote/files/test_job.20260611/secrets.env"') < sbatch_script.index("srun \\")
+    assert sbatch_script.index('source "/remote/files/test_job.20260611/secrets.env"') < sbatch_script.index(
+        "--container-env"
+    )
     container_env_line = next(line for line in sbatch_script.splitlines() if line.strip().startswith("--container-env"))
     assert "NGC_NVCF_API_KEY" in container_env_line
 
@@ -441,9 +446,6 @@ def test_submit_uses_shared_defaults_for_container_runtime(
         pathlib.Path("~/container_images/cosmos-curator+1.0.0.sqsh").expanduser()
     )
     assert job_spec.container.command == [
-        "pixi",
-        "run",
-        "--as-is",
         str(_START_RAY),
         "pixi",
         "run",
@@ -478,10 +480,47 @@ def test_submit_uses_shared_defaults_for_container_runtime(
     assert "#SBATCH -A" not in sbatch_script
     assert "#SBATCH -p" not in sbatch_script
     assert "bash -c" in sbatch_script
+    assert sbatch_script.index("pixi install --frozen") < sbatch_script.index("pixi shell-hook --as-is")
     assert 'exec "$@"' in sbatch_script
     assert "SLURM_PROCID" in sbatch_script
     assert "SLURM_JOB_ID" in sbatch_script
     _assert_launcher_env_scrubbed_from_submit(env_vars, sbatch_script)
+
+
+@pytest.mark.parametrize("hook_status", [0, 7])
+def test_submit_execs_launcher_as_slurm_task(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, hook_status: int
+) -> None:
+    """Slurm must track the launcher's PID and an activation failure must prevent launch."""
+    monkeypatch.setattr(slurm_common, "CONTAINER_PATHS_CODE_DIR", tmp_path)
+    monkeypatch.setattr(slurm_common, "_CONTAINER_SOURCE_DIR", tmp_path / "src")
+    monkeypatch.setattr(f"{MODULE_NAME}._START_RAY", pathlib.Path(sys.executable))
+    pixi = tmp_path / "pixi"
+    pixi.write_text(
+        "#!/bin/bash\n"
+        '[[ "$*" == "shell-hook --as-is -e default -s bash" ]] || exit 2\n'
+        'echo "export PIXI_ENVIRONMENT_NAME=default"\n'
+        f"exit {hook_status}\n",
+        encoding="utf-8",
+    )
+    pixi.chmod(0o700)
+    launcher = "import os, sys; print(os.getpid(), os.environ['PIXI_ENVIRONMENT_NAME'], sys.argv[1])"
+    spec = build_slurm_submit_job_spec(
+        ["-c", launcher, "arg with spaces"],
+        SlurmSubmitOptions(num_nodes=3, workspace_path=tmp_path / "workspace", cache_path=tmp_path / "cache"),
+    )
+    script = _render_sbatch_script(spec)
+    entrypoint = next(line for line in script.splitlines() if line.strip().startswith("bash -c "))
+    with subprocess.Popen(  # noqa: S603
+        shlex.split(entrypoint),
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as task:
+        stdout, stderr = task.communicate(timeout=5)
+    assert task.returncode == hook_status, stderr
+    assert stdout == (f"{task.pid} default arg with spaces\n" if hook_status == 0 else "")
 
 
 def test_submit_container_mounts_override_default_targets(tmp_path: pathlib.Path) -> None:
@@ -1736,7 +1775,7 @@ def test_head_node_is_head_node(
 
 
 def test_render_sbatch_script_provisions_and_cleans_up_per_job_ray_auth_token(tmp_path: pathlib.Path) -> None:
-    """Rendered sbatch.sh creates a 0600 per-job token, passes RAY_AUTH_* into srun, and cleans it up."""
+    """A single-node job calls srun once with a 0600 token and removes it on exit."""
     job_dir = tmp_path / "job_artifacts"
     job_dir.mkdir()
     job_spec = SlurmJobSpec(
@@ -1748,7 +1787,7 @@ def test_render_sbatch_script_provisions_and_cleans_up_per_job_ray_auth_token(tm
         account="test_account",
         partition="test_partition",
         username="test_user",
-        num_nodes=2,
+        num_nodes=1,
         gres=GRES,
         exclusive=False,
         remote_job_path=job_dir,
@@ -1761,6 +1800,8 @@ def test_render_sbatch_script_provisions_and_cleans_up_per_job_ray_auth_token(tm
     assert "RAY_AUTH_MODE" in container_env_line
     assert "RAY_AUTH_TOKEN_PATH" in container_env_line
     assert "RAY_AUTH_SKIP_METRICS" not in container_env_line
+    assert "scancel" not in sbatch_script
+    assert "--nodelist=" not in sbatch_script
 
     script_path = tmp_path / "sbatch.sh"
     script_path.write_text(sbatch_script, encoding="utf-8")
@@ -1770,14 +1811,14 @@ def test_render_sbatch_script_provisions_and_cleans_up_per_job_ray_auth_token(tm
     stub_bin.mkdir()
     observed = tmp_path / "observed.txt"
     expected_host_token = job_dir / "tmp" / "ray_auth_token_4242"
-    (stub_bin / "scontrol").write_text("#!/bin/bash\nprintf 'node-0\\nnode-1\\n'\n", encoding="utf-8")
+    (stub_bin / "scontrol").write_text("#!/bin/bash\nprintf 'node-0\\n'\n", encoding="utf-8")
     (stub_bin / "scontrol").chmod(0o700)
     (stub_bin / "srun").write_text(
         "#!/bin/bash\n"
         f'token_host="{expected_host_token}"\n'
         'mode=$(stat -c "%a" "$token_host")\n'
         'token=$(cat "$token_host")\n'
-        f'printf "%s|%s|%s|%s\\n" "$RAY_AUTH_MODE" "$RAY_AUTH_TOKEN_PATH" "$mode" "${{#token}}" > "{observed}"\n',
+        f'printf "%s|%s|%s|%s\\n" "$RAY_AUTH_MODE" "$RAY_AUTH_TOKEN_PATH" "$mode" "${{#token}}" >> "{observed}"\n',
         encoding="utf-8",
     )
     (stub_bin / "srun").chmod(0o700)
@@ -1790,10 +1831,11 @@ def test_render_sbatch_script_provisions_and_cleans_up_per_job_ray_auth_token(tm
     env.update(
         {
             "PATH": f"{stub_bin}:{os.environ['PATH']}",
-            "SLURM_JOB_NODELIST": "node-[0-1]",
+            "SLURM_JOB_NODELIST": "node-0",
             "SLURM_JOBID": "4242",
             "SLURM_JOB_ID": "4242",
-            "SLURM_NNODES": "2",
+            "SLURM_JOB_NUM_NODES": "1",
+            "SLURM_NNODES": "1",
             "SLURM_NTASKS_PER_NODE": "1",
         }
     )
@@ -1827,3 +1869,258 @@ def test_render_sbatch_script_sets_ray_auth_skip_metrics_for_prometheus_sd(tmp_p
     container_env_line = next(line for line in sbatch_script.splitlines() if line.strip().startswith("--container-env"))
     assert "RAY_AUTH_SKIP_METRICS" in container_env_line
     assert 'export RAY_AUTH_SKIP_METRICS="1"' in sbatch_script
+
+
+@pytest.fixture
+def slurm_stubs(tmp_path: pathlib.Path) -> pathlib.Path:
+    """Model separately signalable Slurm steps, including unrelated setup steps."""
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    stub = (
+        f"#!{sys.executable}\n"
+        r"""
+import os, signal, sys, time
+from pathlib import Path
+
+signal.alarm(10)
+command = Path(sys.argv[0]).name
+job = os.environ["SLURM_JOB_ID"]
+steps = {"worker": f"{job}.5", "head": f"{job}.3"}
+ready_file = Path(f".ray_ready_{job}_{os.environ['SLURM_RESTART_COUNT']}")
+
+def event(text):
+    with open("events", "a") as log:
+        print(text, file=log)
+
+if command == "scontrol":
+    assert sys.argv[1:] == ["-o", "show", "step", job]
+    print(f"StepId={job}.batch State=RUNNING Name=batch")
+    print(f"StepId={job}.0 State=RUNNING Name=setup")
+    for role, step in steps.items():
+        print(f"StepId={step} UserId=1000 State=RUNNING Name={Path(role + '.name').read_text()} Nodes=1")
+    sys.exit(0)
+
+if command == "scancel":
+    option, step = sys.argv[1:]
+    role = next(role for role, step_id in steps.items() if step == step_id)
+    sig = option.removeprefix("--signal=")
+    event(f"{role} {sig}")
+    Path(f"{role}.{sig}").touch()
+    sys.exit(0)
+
+if "--container-image" not in sys.argv:
+    assert not ready_file.exists()
+    for role in steps:
+        try:
+            os.kill(int(Path(role + ".pid").read_text()), 0)
+        except ProcessLookupError:
+            continue
+        event(role + " still alive")
+    event("host cleanup")
+    sys.exit(0)
+
+role = "head" if "--nodelist=node-1" in sys.argv else "worker"
+name = next(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--job-name="))
+assert os.environ["RAY_AUTH_TOKEN_PATH"] == f"/remote_files/tmp/ray_auth_token_{job}"
+assert Path(f"tmp/ray_auth_token_{job}").is_file()
+assert os.environ["COSMOS_CURATOR_SLURM_RAY_READY_FILE"] == f"/remote_files/{ready_file}"
+if role == "head":
+    ready_file.touch()
+assert "SLURM_GPUS" not in os.environ
+assert not any(arg.startswith("--gpus=") for arg in sys.argv)
+if "SLURM_GPUS_PER_NODE" in os.environ:
+    assert os.environ["SLURM_GPUS_PER_NODE"] == os.environ["SLURM_GPUS_ON_NODE"]
+Path(role + ".name").write_text(name)
+Path(role + ".args").write_text("\n".join(sys.argv[1:]))
+Path(role + ".pid").write_text(str(os.getpid()))
+while not all(Path(r + ".pid").exists() for r in steps):
+    time.sleep(0.01)
+if role == os.environ["FIRST_EXIT"]:
+    event(role + " exited")
+    sys.exit(int(os.environ["EXIT_CODE"]))
+if os.environ["FIRST_EXIT"] == "batch" and role == "head":
+    batch_pid = os.getppid()
+    assert name == f"curator-head-{batch_pid}"
+    os.kill(batch_pid, signal.SIGTERM)
+
+# Only scancel delivers a catchable TERM to the task. Killing this srun
+# client directly skips the marker, just as Slurm would skip task cleanup.
+while not Path(role + ".TERM").exists():
+    time.sleep(0.01)
+if os.environ["STUCK"] == "yes":
+    while not Path(role + ".KILL").exists():
+        time.sleep(0.01)
+    sys.exit(137)
+event(role + " stopping")
+time.sleep(0.1)
+sys.exit(143)
+"""
+    )
+    for name in ("srun", "scontrol", "scancel"):
+        (stub_bin / name).write_text(stub, encoding="utf-8")
+        (stub_bin / name).chmod(0o700)
+    return stub_bin
+
+
+def _run_split_job(
+    slurm_stubs: pathlib.Path,
+    *,
+    nodes: int = 2,
+    total: str | None = None,
+    on_node: str = "4",
+    first_exit: str = "head",
+    status: int = 0,
+    stuck: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    tmp_path = slurm_stubs.parent
+    job_spec = SlurmJobSpec(
+        login_node="login_node",
+        container=ContainerSpec(
+            squashfs_path="test_path", command=[str(_START_RAY), "arg with spaces"], mounts=[], environment=[]
+        ),
+        job_name="test_job",
+        account="test_account",
+        partition="test_partition",
+        username="test_user",
+        num_nodes=nodes,
+        gpus=total,
+        gpus_per_node=on_node if total is None else None,
+        exclusive=False,
+        remote_job_path=tmp_path,
+        log_dir=tmp_path / "logs",
+        host_cleanup_script=tmp_path / "cleanup.sh",
+    )
+    if stuck:
+        timer = slurm_stubs / "sleep"
+        timer.write_text(
+            "#!/bin/bash\n"
+            "if [ -e head.KILL ] || [ -e worker.KILL ]; then exec /bin/sleep 0.02; fi\n"
+            'echo "$1" >> timeouts\n',
+            encoding="utf-8",
+        )
+        timer.chmod(0o700)
+    script_path = tmp_path / "sbatch.sh"
+    script_path.write_text(_render_sbatch_script(job_spec), encoding="utf-8")
+    return subprocess.run(  # noqa: S603
+        ["/bin/bash", str(script_path)],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{slurm_stubs}:{os.environ['PATH']}",
+            "SLURM_JOB_NODELIST": f"node-[0-{nodes - 1}]",
+            "SLURMD_NODENAME": "node-1",
+            "SLURM_JOBID": "4242",
+            "SLURM_JOB_ID": "4242",
+            "SLURM_JOB_NUM_NODES": str(nodes),
+            "SLURM_RESTART_COUNT": "1",
+            "SLURM_NNODES": str(nodes),
+            "SLURM_NTASKS_PER_NODE": "1",
+            **({"SLURM_GPUS": total} if total is not None else {"SLURM_GPUS_PER_NODE": on_node}),
+            "SLURM_GPUS_ON_NODE": on_node,
+            "FIRST_EXIT": first_exit,
+            "EXIT_CODE": str(status),
+            "STUCK": "yes" if stuck else "no",
+        },
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("first_exit", "status", "stuck", "expected_events"),
+    [
+        ("head", 0, False, ["head exited", "worker TERM", "worker stopping"]),
+        ("head", 7, False, ["head exited", "worker TERM", "worker stopping"]),
+        ("head", 7, True, ["head exited", "worker TERM", "worker KILL"]),
+        ("worker", 9, False, ["worker exited", "head TERM", "head stopping"]),
+        ("worker", 9, True, ["worker exited", "head TERM", "head KILL"]),
+        ("batch", 143, False, ["head TERM", "head stopping", "worker TERM", "worker stopping"]),
+    ],
+)
+def test_split_step_teardown(
+    tmp_path: pathlib.Path,
+    slurm_stubs: pathlib.Path,
+    first_exit: str,
+    status: int,
+    *,
+    stuck: bool,
+    expected_events: list[str],
+) -> None:
+    """The first exit stops the other step and both must be gone before host cleanup."""
+    result = _run_split_job(slurm_stubs, first_exit=first_exit, status=status, stuck=stuck)
+    assert result.returncode == status, result.stderr
+    assert (tmp_path / "events").read_text().splitlines() == [*expected_events, "host cleanup"]
+    assert not (tmp_path / "tmp" / "ray_auth_token_4242").exists()
+    if stuck:
+        grace_seconds = sum(int(line) for line in (tmp_path / "timeouts").read_text().splitlines())
+        assert grace_seconds == (60 if first_exit == "worker" else 30)
+
+
+@pytest.mark.parametrize(("nodes", "total"), [(2, "8"), (3, "h100:8"), (2, None)])
+def test_split_step_args_and_gpu_env(
+    tmp_path: pathlib.Path,
+    slurm_stubs: pathlib.Path,
+    nodes: int,
+    total: str | None,
+) -> None:
+    """Split steps run on disjoint nodes and never inherit a job-wide SLURM_GPUS total."""
+    result = _run_split_job(slurm_stubs, nodes=nodes, total=total)
+    assert result.returncode == 0, result.stderr
+    head = (tmp_path / "head.args").read_text().splitlines()
+    worker = (tmp_path / "worker.args").read_text().splitlines()
+    assert {"--nodes=1", "--ntasks=1", "--nodelist=node-1"} <= set(head)
+    assert {f"--nodes={nodes - 1}", f"--ntasks={nodes - 1}", "--exclude=node-1", "--kill-on-bad-exit=1"} <= set(worker)
+    for args in (head, worker):
+        assert "--ntasks-per-node=1" in args
+        container_env = args[args.index("--container-env") + 1].split(",")
+        assert {"SLURM_JOB_NUM_NODES", "COSMOS_CURATOR_SLURM_RAY_READY_FILE"} <= set(container_env)
+        assert args[-1] == "arg with spaces"
+
+
+def test_split_step_fast_worker_exit_stops_head_without_waiting(tmp_path: pathlib.Path) -> None:
+    """An immediate worker exit before supervision starts must not block on the head step."""
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    (stub_bin / "scontrol").write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+    (stub_bin / "srun").write_text(
+        '#!/bin/bash\ncase "$*" in\n  *curator-worker-*) exit 9 ;;\n  *curator-head-*) exec /bin/sleep 10 ;;\nesac\n',
+        encoding="utf-8",
+    )
+    for name in ("scontrol", "srun"):
+        (stub_bin / name).chmod(0o700)
+    job_spec = SlurmJobSpec(
+        login_node="login_node",
+        container=ContainerSpec(squashfs_path="test_path", command=[str(_START_RAY)], mounts=[], environment=[]),
+        job_name="test_job",
+        account="test_account",
+        partition="test_partition",
+        username="test_user",
+        num_nodes=2,
+        exclusive=False,
+        remote_job_path=tmp_path,
+        log_dir=tmp_path / "logs",
+    )
+    script_path = tmp_path / "sbatch.sh"
+    script_path.write_text(_render_sbatch_script(job_spec), encoding="utf-8")
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", str(script_path)],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "SLURM_JOB_NODELIST": "node-[0-1]",
+            "SLURMD_NODENAME": "node-1",
+            "SLURM_JOBID": "4242",
+            "SLURM_JOB_ID": "4242",
+            "SLURM_JOB_NUM_NODES": "2",
+            "SLURM_NNODES": "2",
+            "SLURM_NTASKS_PER_NODE": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=False,
+    )
+    assert result.returncode == 9, result.stderr
+    assert "Ray worker step exited before teardown with status 9." in result.stderr
+    assert "Unable to signal Ray head step; aborting its srun." in result.stderr

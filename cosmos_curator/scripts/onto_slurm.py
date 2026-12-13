@@ -13,54 +13,29 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Start either a Ray head node or worker node.
+"""Supervise one Slurm task's Ray node and, on the head, its pipeline.
 
-The head node is started if the hostname matches the head node hostname,
-otherwise a worker node is started.
-
-# Using the CLI instead of `ray.init()`
-
-It is preferable to call `ray.init()` to start the head and worker nodes.
-However, we need control over the Ray configuration that is not offered by the
-public `ray.init()` API.
-
-Those parameters are available via the Ray CLI, so that is used instead.
-
-There are two challenges with using the Ray CLI:
-
-1. Streaming the output from the Ray CLI as it arrives.
-2. Handling the case where the Ray CLI exits with a non-zero exit code in
-   spite of success.
-
-To handle the first challenge, `run_subprocess` uses `asyncio` to stream the
-output as it arrives.
-
-To handle the second challenge, the `start_ray` function catches the
-exception, and if fewer seconds have elapsed than specified by the
-`RAY_STOP_RETRIES_AFTER`, then the exception will be re-raised. Otherwise, the
-exception is suppressed.
-
-Without this, the retry decorator would interpret the bogus non-zero exit code
-as a failure, and would attempt to restart the Ray worker after the Ray head
-node has requested a shutdown. In practice, this can take 20-30 minutes to
-complete.
+The Ray CLI exposes configuration not available through ``ray.init()``.
+Keep it in the foreground with ``--block`` so teardown can target this
+launch's process group, even when multiple jobs share a node.
 """
 
-import asyncio
+import contextlib
 import json
 import logging
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Self, TextIO
+from typing import Self
 
 import attrs
-import tenacity
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.infra.ray_auth import ensure_ray_start_auth
@@ -81,6 +56,35 @@ _RAY_OBJECT_SPILL_PATH = Path(tempfile.gettempdir()) / "ray_spill"
 _RAY_OBJECT_SPILL_BUFFER_SIZE = 1_000_000
 _RAY_LOCAL_FS_CAPACITY_THRESHOLD = 0.90
 
+_RAY_START_ATTEMPTS = 5
+_RAY_RETRY_SECONDS = 2
+_POLL_SECONDS = 0.2
+_SUBPROCESS_TERMINATE_GRACE_SECONDS = 20.0
+_SIGNAL_EXIT_CODE_BASE = 128
+
+
+@attrs.define
+class _Shutdown:
+    """Record signals without taking locks or unwinding in the middle of Popen."""
+
+    exit_zero_on_sigterm: bool = False
+    _signum: int = 0
+
+    def request(self, signum: int, _frame: object) -> None:
+        if not self._signum:
+            self._signum = signum
+
+    def check(self, delay: float = 0) -> None:
+        if delay and not self._signum:
+            time.sleep(delay)
+        if self._signum:
+            status = (
+                0
+                if self.exit_zero_on_sigterm and self._signum == signal.SIGTERM
+                else _SIGNAL_EXIT_CODE_BASE + self._signum
+            )
+            raise SystemExit(status)
+
 
 @attrs.define
 class SlurmEnv:
@@ -91,6 +95,7 @@ class SlurmEnv:
     nodename: str
     procid: int
     stop_retries_after: int
+    ray_ready_file: Path | None = None
 
     def is_head_node(self) -> bool:
         """Check if the current node is the head node."""
@@ -98,27 +103,21 @@ class SlurmEnv:
 
     @classmethod
     def from_env(cls) -> Self:
-        """Extract the environment variables SLURM_NNODES, HEAD_NODE_ADDR, and SLURMD_NODENAME.
-
-        Returns:
-            A dictionary containing the environment variables.
-
-        Raises:
-            ValueError: If any of the environment variables are not set.
-
-        """
-        REQUIRED_VARS = ["SLURM_NNODES", "HEAD_NODE_ADDR", "SLURMD_NODENAME", "RAY_STOP_RETRIES_AFTER", "SLURM_PROCID"]
-        for var in REQUIRED_VARS:
+        """Read the allocation size, not just the size of this srun step."""
+        nodes_var = "SLURM_JOB_NUM_NODES" if os.getenv("SLURM_JOB_NUM_NODES") else "SLURM_NNODES"
+        for var in (nodes_var, "HEAD_NODE_ADDR", "SLURMD_NODENAME", "RAY_STOP_RETRIES_AFTER", "SLURM_PROCID"):
             if var not in os.environ:
                 error_message = f"Error: environment variable {var} is not set."
                 raise ValueError(error_message)
 
+        ray_ready_file = os.getenv("COSMOS_CURATOR_SLURM_RAY_READY_FILE")
         return cls(
-            num_nodes=int(os.environ["SLURM_NNODES"]),
+            num_nodes=int(os.environ[nodes_var]),
             head_node=os.environ["HEAD_NODE_ADDR"],
             nodename=os.environ["SLURMD_NODENAME"],
             procid=int(os.environ["SLURM_PROCID"]),
             stop_retries_after=int(os.environ["RAY_STOP_RETRIES_AFTER"]),
+            ray_ready_file=Path(ray_ready_file) if ray_ready_file else None,
         )
 
 
@@ -242,6 +241,7 @@ def get_ray_command(config: RayConfig, head_node: str | None = None) -> list[str
             "ray",
             "start",
             "--head",
+            "--block",
             "--node-ip-address",
             hostname(),
             "--port",
@@ -291,74 +291,50 @@ def get_ray_command(config: RayConfig, head_node: str | None = None) -> list[str
     ]
 
 
-async def stream_output(pipe: asyncio.StreamReader, file: TextIO = sys.stdout, *, flush: bool = False) -> None:
-    """Stream output from a subprocess pipe and write it to the specified file.
+def _wait_for_process_group(process: subprocess.Popen[bytes], deadline: float) -> bool:
+    """Reap ``process`` and wait until no process remains in its group, or ``deadline`` passes."""
+    try:
+        process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return False
 
-    Args:
-        pipe: The pipe to read from
-        file: The file object to write to (default: sys.stdout)
-        flush: If True, flush the file object whenever new data appears
-
-    """
     while True:
-        line = await pipe.readline()
-        if not line:
-            break
-        print(line.decode("utf-8").strip(), file=file, flush=flush)
-    file.flush()
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_POLL_SECONDS, remaining))
 
 
-async def run_subprocess_async(command: list[str], *, flush: bool = True) -> None:
-    """Run a subprocess asynchronously, logs its output in real-time, and raise an exception if it fails.
-
-    Args:
-        command (list[str]): The command to run as a subprocess.
-        flush (bool, optional): If True, flush stdout and stderr whenever new data appears
-
-    Raises:
-        SubprocessError: If the subprocess exits with a non-zero exit code.
-        asyncio.TimeoutError: If the subprocess takes longer than the specified timeout.
-
-    """
-    cmd_str = " ".join(command)
-
-    logger.info("Starting `%s`", cmd_str)
-    process = await asyncio.create_subprocess_exec(*command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-    if process.stdout is None:
-        error_message = "Unexpected condition: process.stdout is None, this should never happen."
-        raise RuntimeError(error_message)
-
-    if process.stderr is None:
-        error_message = "Unexpected condition: process.stderr is None, this should never happen."
-        raise RuntimeError(error_message)
-
-    # Run stream_output for both stdout and stderr concurrently.
-    await asyncio.gather(
-        stream_output(process.stdout, sys.stdout, flush=flush),
-        stream_output(process.stderr, sys.stderr, flush=flush),
-    )
-
-    await asyncio.wait_for(process.wait(), timeout=None)
-
-    if process.returncode != 0:
-        returncode = -1 if process.returncode is None else process.returncode
-        raise subprocess.CalledProcessError(returncode, cmd_str)
+@contextlib.contextmanager
+def _process_group(command: list[str], env: dict[str, str]) -> Iterator[subprocess.Popen[bytes]]:
+    """Inherit Slurm's output descriptors and stop only processes started by this launch."""
+    logger.info("Starting %s", " ".join(command))
+    process = subprocess.Popen(command, env=env, start_new_session=True)  # noqa: S603
+    try:
+        yield process
+    finally:
+        # start_new_session makes the PID the group ID. A wrapper can exit first,
+        # leaving descendants behind even after wait() succeeds.
+        try:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            if not _wait_for_process_group(process, time.monotonic() + _SUBPROCESS_TERMINATE_GRACE_SECONDS):
+                logger.warning("Process group %s did not stop after SIGTERM; sending SIGKILL", process.pid)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Failed to stop process group %s: %s", process.pid, exc)
 
 
-@tenacity.retry(wait=tenacity.wait_fixed(2), stop=tenacity.stop_after_attempt(5))
-def get_ray_worker_count() -> int:
-    """Return the number of Ray workers currently running in the cluster.
-
-    Returns:
-        int: The number of active Ray workers.
-
-    """
-    # Ruff complains that subprocess.run is being called without shell=True,
-    # but if shell=True is added, Ruff complains that subprocess.run is being
-    # called with shell=True.
-    command = ["ray", "status"]
-    result = subprocess.run(command, check=True, text=True, capture_output=True)  # noqa: S603
+def get_ray_worker_count(address: str) -> int:
+    """Count active nodes on this job's head, including the head itself."""
+    command = ["ray", "status", "--address", address]
+    result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=10)  # noqa: S603
 
     count_nodes = False
     worker_count = 0
@@ -375,144 +351,116 @@ def get_ray_worker_count() -> int:
 
 
 def display_nvidia_smi() -> None:
-    """Display the NVIDIA SMI output for the current host directly to stdout.
-
-    Returns:
-        None
-
-    """
+    """Display the NVIDIA SMI output for the current host directly to stdout."""
     logger.info("NVIDIA SMI for %s", hostname())
-    if shutil.which("nvidia-smi") is not None:
-        asyncio.run(run_subprocess_async(["nvidia-smi"]))
+    if nvidia_smi := shutil.which("nvidia-smi"):
+        try:
+            subprocess.run([nvidia_smi], check=True, timeout=_SUBPROCESS_TERMINATE_GRACE_SECONDS)  # noqa: S603
+        except subprocess.TimeoutExpired:
+            logger.warning("nvidia-smi timed out after %ss, skipping", _SUBPROCESS_TERMINATE_GRACE_SECONDS)
     else:
         logger.warning("nvidia-smi not found, skipping")
 
 
-def start_ray(
-    config: RayConfig,
-    head_node: str | None = None,
-    stop_retries_after: int = 600,
-    retry_wait_seconds: int = 2,
-    retry_attempts: int = 5,
-) -> None:
-    """Start the Ray head node with retries.
-
-    Args:
-        config (RayConfig): The Ray configuration.
-        head_node (str | None): The address of the head node. If None, then
-            start the head node, otherwise, start a worker node and connect
-            to the specified head node.
-        stop_retries_after (int): The number of seconds after which to stop retrying.
-        retry_wait_seconds (int): The number of seconds to wait between retry attempts.
-        retry_attempts (int): The maximum number of retry attempts.
-
-    Returns:
-        None
-
-    """
-    no_retries_after = time.time() + stop_retries_after
-
-    @tenacity.retry(wait=tenacity.wait_fixed(retry_wait_seconds), stop=tenacity.stop_after_attempt(retry_attempts))
-    def _start_ray_with_retry(command: list[str]) -> None:
+def wait_for_workers(
+    head: subprocess.Popen[bytes], address: str, num_nodes: int, shutdown: _Shutdown, max_wait_seconds: int = 600
+) -> bool:
+    """Wait for the full allocation to join, returning False if the head exits during startup."""
+    deadline = time.monotonic() + max_wait_seconds
+    while head.poll() is None:
+        shutdown.check()
+        if time.monotonic() >= deadline:
+            msg = f"Timed out waiting for {num_nodes} Ray nodes at {address}"
+            raise TimeoutError(msg)
         try:
-            asyncio.run(run_subprocess_async(command))
-        except Exception:
-            # This suppresses the exception in this case, which is by design.
-            # See implementation notes above.
-            if no_retries_after >= time.time():
-                raise
-
-    command = get_ray_command(config, head_node)
-    _start_ray_with_retry(command)
-
-    if head_node is None:
-        logger.info("Ray head node started at %s:%s", hostname(), config.gcs_server_port)
-    else:
-        logger.info("Ray worker node started successfully.")
+            count = get_ray_worker_count(address)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            # With --block the first status request can precede GCS startup.
+            logger.info("Ray status not available yet: %s", exc)
+        else:
+            logger.info("Ray nodes ready: %s/%s", count, num_nodes)
+            if count >= num_nodes:
+                return head.poll() is None
+        shutdown.check(_RAY_RETRY_SECONDS)
+    return False
 
 
-def wait_for_workers(num_workers: int, max_wait_seconds: int = 600) -> None:
-    """Wait for worker nodes to connect.
-
-    Args:
-        num_workers (int): The number of workers to wait for
-        max_wait_seconds (int): The maximum number of seconds to wait for workers to connect
-
-    Returns:
-        None
-
-    """
-    waiting = True
-    ready_set = False
-    end_time = time.time() + max_wait_seconds
-
-    while waiting:
-        worker_count = get_ray_worker_count()
-        logger.info("Current workers ready: %s", worker_count)
-        if worker_count == -1:
-            logger.info("Ray cluster status not available. Waiting for cluster.")
-        elif worker_count == 1 and not ready_set:
-            logger.info("Ray cluster is ready. Setting head node status to ready.")
-            ready_set = True
-        elif worker_count >= num_workers:
-            logger.info("Enough workers connected. Proceeding to start the Cosmos Curator server.")
-            waiting = False
-
-        if time.time() >= end_time:
-            error_message = f"Waited maximum time of {max_wait_seconds} seconds for {num_workers} workers to connect"
-            raise TimeoutError(error_message)
-
-        if waiting:
-            logger.info("Waiting for workers to connect...")
-            time.sleep(10)
+def _run_pipeline(head: subprocess.Popen[bytes], address: str, shutdown: _Shutdown) -> int:
+    shutdown.check()
+    with _process_group(sys.argv[1:], {**os.environ, "RAY_ADDRESS": address}) as driver:
+        while True:
+            status = driver.poll()
+            if status:
+                logger.error("Pipeline exited with status %s", status)
+                return status
+            if head.poll() is not None:
+                logger.error("Ray head exited during the pipeline with status %s", head.returncode)
+                return head.returncode or 1
+            if status == 0:
+                logger.info("Pipeline finished; stopping Ray")
+                return status
+            shutdown.check(_POLL_SECONDS)
 
 
-def main() -> None:
-    """Run the main entry point for the Ray on SLURM application.
+def _run_node(slurm_env: SlurmEnv, config: RayConfig, shutdown: _Shutdown) -> int:
+    is_head = slurm_env.is_head_node()
+    if is_head and slurm_env.procid != 0:
+        msg = "Multiple slurm tasks per node detected. This is not supported."
+        raise RuntimeError(msg)
 
-    Returns:
-        None
+    address = f"{slurm_env.head_node}:{config.gcs_server_port}"
+    command = get_ray_command(config, None if is_head else slurm_env.head_node)
+    # Batch jobs have no Serve requests to drain, and the GCS may already be gone.
+    ray_env = {"RAY_GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_S": "0", **os.environ}
+    ready_file = slurm_env.ray_ready_file if slurm_env.num_nodes > 1 else None
+    retry_deadline = time.monotonic() + slurm_env.stop_retries_after
+    attempt = 1
+    while True:
+        shutdown.check()
+        with _process_group(command, ray_env) as ray:
+            if is_head:
+                if wait_for_workers(ray, address, slurm_env.num_nodes, shutdown):
+                    # Close the worker retry window before the driver can run.
+                    if ready_file is not None:
+                        ready_file.touch()
+                    return _run_pipeline(ray, address, shutdown)
+            else:
+                while ray.poll() is None:
+                    shutdown.check(_POLL_SECONDS)
 
-    """
+        shutdown.check()
+        logger.error("Ray exited unexpectedly with status %s (attempt %s)", ray.returncode, attempt)
+        # Older batch scripts provide no marker, so a worker cannot safely assume it is still starting.
+        if not is_head and (ready_file is None or ready_file.exists()):
+            return ray.returncode or 1
+        if attempt >= _RAY_START_ATTEMPTS or time.monotonic() + _RAY_RETRY_SECONDS >= retry_deadline:
+            return ray.returncode or 1
+        attempt += 1
+        shutdown.check(_RAY_RETRY_SECONDS)
+        if not is_head and ready_file is not None and ready_file.exists():
+            return ray.returncode or 1
+
+
+def main() -> int:
+    """Run the local Ray node and return a shell-compatible exit status."""
     host = hostname()
     configure_stdlib_logging(text_format=f"%(asctime)s - {host} - %(levelname)s - %(message)s")
     slurm_env = SlurmEnv.from_env()
-    ray_config = RayConfig.from_env()
-    display_nvidia_smi()
-
     logger.info("slurm_env: %s", slurm_env)
 
-    generated_token_path = ensure_ray_start_auth(single_node=slurm_env.num_nodes == 1)
-    try:
-        if slurm_env.is_head_node():
-            if slurm_env.procid == 0:
-                start_ray(ray_config, stop_retries_after=slurm_env.stop_retries_after)
-                wait_for_workers(slurm_env.num_nodes)
-
-                # Run the user supplied command with pixi
-                cmd = sys.argv[1:]
-                logger.info("Running: %s", " ".join(cmd))
-                asyncio.run(run_subprocess_async(cmd))
-
-                # It's not clear why this is needed. If we get to this point, ray is stopping on its own.
-                logger.info("Stopping Ray")
-                asyncio.run(run_subprocess_async(["ray", "stop"]))
-                logger.info("Sleeping for 30 seconds")
-                time.sleep(30)
-            else:
-                # This is a sanity check to ensure that only one task is scheduled on each node.
-                # It's possible to run multiple tasks per node with slurm. This is not expected
-                # to work correctly with Ray.
-                msg = "Multiple slurm tasks per node detected. This is not supported."
-                raise RuntimeError(msg)
-        else:
-            start_ray(ray_config, slurm_env.head_node, stop_retries_after=slurm_env.stop_retries_after)
-    finally:
+    with contextlib.ExitStack() as cleanup:
+        # Workers exit 0 on planned SIGTERM so srun --kill-on-bad-exit=1 does not abort sibling workers.
+        shutdown = _Shutdown(exit_zero_on_sigterm=not slurm_env.is_head_node())
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(sig, shutdown.request)
+            cleanup.callback(signal.signal, sig, previous or signal.SIG_DFL)
+        display_nvidia_smi()
+        generated_token_path = ensure_ray_start_auth(single_node=slurm_env.num_nodes == 1)
         if generated_token_path is not None:
-            generated_token_path.unlink(missing_ok=True)
-
-    logger.info("Done")
+            cleanup.callback(generated_token_path.unlink, missing_ok=True)
+        status = _run_node(slurm_env, RayConfig.from_env(), shutdown)
+        return _SIGNAL_EXIT_CODE_BASE - status if status < 0 else status
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

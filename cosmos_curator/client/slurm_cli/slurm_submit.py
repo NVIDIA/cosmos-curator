@@ -71,6 +71,7 @@ _MAX_FILE_MODE = 0o7777
 _HOME_DIR = Path(os.getenv("REMOTE_HOME_DIR", Path.home()))
 _SBATCH_DYNAMIC_CONTAINER_ENV_KEYS = (
     core_environment.CURATOR_IO_SLOTS_PER_NODE_ENV_VAR,
+    "COSMOS_CURATOR_SLURM_RAY_READY_FILE",
     "HEAD_NODE_ADDR",
     "HEAD_NODE_PORT",
     "PRIMARY_NODE_HOSTNAME",
@@ -340,7 +341,7 @@ def _render_sbatch_script(spec: SlurmJobSpec) -> str:
     """
     container_mounts = ",".join(str(x) for x in spec.container.mounts) if spec.container.mounts is not None else None
     command = shlex.join(spec.container.command)
-    container_command = shlex.quote(_get_container_entrypoint_command())
+    container_command = shlex.quote(_get_container_entrypoint_command(activate_default_env=True))
     template_dir = Path(__file__).parent
     sbatch_template = template_dir / _SBATCH_TEMPLATE_PATH
 
@@ -812,7 +813,7 @@ def build_slurm_submit_job_spec(command: list[str], options: SlurmSubmitOptions 
     exclude_nodes_list = opts.exclude_nodes.split(",") if opts.exclude_nodes is not None else None
 
     container_spec = ContainerSpec(
-        command=["pixi", "run", "--as-is", str(_START_RAY), *command],
+        command=[str(_START_RAY), *command],
         squashfs_path=_resolve_container_image(opts.container_image),
         environment=env_list,
         mounts=container_mount_specs,
@@ -1101,7 +1102,7 @@ def submit_cli(  # noqa: PLR0913
     stop_retries_after: Annotated[
         int,
         Option(
-            help="Maximum time in seconds to wait before `ray start` retries end",
+            help="Maximum time in seconds to retry `ray start` before the cluster is ready",
             rich_help_panel="cluster",
         ),
     ] = 600,

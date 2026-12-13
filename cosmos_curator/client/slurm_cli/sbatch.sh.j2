@@ -60,18 +60,15 @@ echo "Number of nodes:= " $SLURM_JOB_NUM_NODES
 echo "Ntasks per node:= " $SLURM_NTASKS_PER_NODE
 echo "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX "
 
-# ******************* These are read internally it seems ***********************************
-# ******** Master port, address and world size MUST be passed as variables for DDP to work
-job_nodes=$(scontrol show hostnames "$SLURM_JOB_NODELIST")
-job_nodes_status=$?
-head_node=${job_nodes%%$'\n'*}
-if [ "${job_nodes_status}" -ne 0 ]; then
-  echo "Failed to resolve the Slurm head node (scontrol status ${job_nodes_status})." >&2
-  exit "${job_nodes_status}"
-fi
-if [ -z "${head_node}" ]; then
-  echo "Failed to resolve the Slurm head node: scontrol returned no nodes." >&2
-  exit 1
+# The batch node owns the local setup hook.
+head_node=${SLURMD_NODENAME:-}
+if [ -z "$head_node" ]; then
+  job_nodes=$(scontrol show hostnames "$SLURM_JOB_NODELIST") || exit $?
+  head_node=${job_nodes%%$'\n'*}
+  if [ -z "$head_node" ]; then
+    echo "Failed to resolve the Slurm head node: scontrol returned no nodes." >&2
+    exit 1
+  fi
 fi
 
 export COSMOS_S3_PROFILE_PATH="/creds/s3_creds"
@@ -139,9 +136,65 @@ if [ "{{enable_metrics_scraping}}" == "yes" ]; then
 fi
 
 _SLURM_RAY_AUTH_TOKEN_HOST_FILE=""
+{% if num_nodes > 1 %}
+head_pid=""
+worker_pid=""
+ray_ready_file=".ray_ready_${SLURM_JOB_ID}_${SLURM_RESTART_COUNT:-0}"
+export COSMOS_CURATOR_SLURM_RAY_READY_FILE="/remote_files/$ray_ready_file"
+
+wait_for_srun() {
+  local pid=$1 remaining=$2
+  while kill -0 "$pid" 2>/dev/null; do
+    ((remaining-- > 0)) || return 1
+    sleep 1
+  done
+}
+
+stop_step() {
+  local role=$1 pid=$2 grace_seconds=$3 step
+  [ -n "$pid" ] || return 0
+  if ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid" 2>/dev/null || true
+    return 0
+  fi
+
+  # Step numbers depend on setup hooks and launch order, and enable_stepmgr
+  # clusters omit steps from squeue. TERM sent to srun itself becomes KILL on
+  # the nodes, so look up the named step via scontrol and signal it via Slurm.
+  step=$(scontrol -o show step "$SLURM_JOB_ID" 2>/dev/null |
+    awk -v name="Name=curator-${role}-$$" '
+      {
+        step = ""; matched = 0
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^StepId=/) step = substr($i, 8)
+          if ($i == name) matched = 1
+        }
+        if (matched && step != "") { print step; exit }
+      }') || step=""
+  if [[ "$step" =~ ^[0-9]+([_+][0-9]+)?\.[0-9]+$ ]] && scancel --signal=TERM "$step"; then
+    if ! wait_for_srun "$pid" "$grace_seconds"; then
+      echo "Ray ${role} step ${step} did not stop after SIGTERM; forcing cancellation." >&2
+      scancel --signal=KILL "$step" || true
+    fi
+  elif kill -0 "$pid" 2>/dev/null; then
+    # A launch cancelled before step creation may not have an ID yet.
+    echo "Unable to signal Ray ${role} step; aborting its srun." >&2
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+  wait_for_srun "$pid" 5 || kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+{% endif %}
 cleanup_on_exit() {
   local exit_status=$?
-  echo "Cleaning up any mess ..."
+  trap '' SIGTERM SIGINT
+{% if num_nodes > 1 %}
+  # Allow 30s per process group (20s for TERM, 5s to reap, plus Slurm overhead).
+  # The head stops the driver before Ray; workers only stop Ray.
+  stop_step head "$head_pid" 60
+  stop_step worker "$worker_pid" 30
+  rm -f "{{job_artifact_path}}/$ray_ready_file"
+{% endif %}
   if [ -n "${_SLURM_RAY_AUTH_TOKEN_HOST_FILE:-}" ]; then
     rm -f "$_SLURM_RAY_AUTH_TOKEN_HOST_FILE"
   fi
@@ -188,6 +241,15 @@ if [ "${node_local_mount_status}" -ne 0 ]; then
 fi
 {% endif %}
 
+{% if num_nodes > 1 %}
+head_args=(--nodes=1 --ntasks=1 --ntasks-per-node=1 --nodelist="$head_node")
+worker_args=(--nodes={{num_nodes - 1}} --ntasks={{num_nodes - 1}} --ntasks-per-node=1 --exclude="$head_node")
+# Without unsetting SLURM_GPUS, srun inherits the job-wide --gpus total onto
+# each disjoint-node step; without a step GPU flag, each step uses the GPUs
+# allocated to the job on its nodes.
+unset SLURM_GPUS
+{% endif %}
+
 {% if host_setup_script %}
 source {{host_setup_script}}
 host_setup_status=$?
@@ -195,7 +257,7 @@ if [ "${host_setup_status}" -ne 0 ]; then
   exit "${host_setup_status}"
 fi
 {% if num_nodes > 1 %}
-srun --mpi=none --nodes={{num_nodes - 1}} --ntasks={{num_nodes - 1}} --ntasks-per-node=1 --exclude="$SLURMD_NODENAME" bash {{host_setup_script}}
+srun --mpi=none "${worker_args[@]}" bash {{host_setup_script}}
 host_setup_status=$?
 if [ "${host_setup_status}" -ne 0 ]; then
   exit "${host_setup_status}"
@@ -203,19 +265,43 @@ fi
 {% endif %}
 {% endif %}
 
-# Actual run command
-echo "$(date) - Calling srun..."
-
-srun \
-  --mpi=none \
-  --container-writable \
-  --no-container-mount-home \
-  --no-container-remap-root \
-  --container-image {{container_image}} \
-  --container-mounts {{container_mounts}} \
-  --container-env {{ container_env_keys | join(',') }} \
+container_args=(
+  --mpi=none
+  --container-writable
+  --no-container-mount-home
+  --no-container-remap-root
+  --container-image "{{container_image}}"
+  --container-mounts "{{container_mounts}}"
+  --container-env "{{ container_env_keys | join(',') }}"
   bash -c {{container_command}} _ {{command}}
+)
+
+{% if num_nodes > 1 %}
+srun --job-name="curator-worker-$$" --kill-on-bad-exit=1 "${worker_args[@]}" "${container_args[@]}" </dev/null &
+worker_pid=$!
+srun --job-name="curator-head-$$" "${head_args[@]}" "${container_args[@]}" <&0 &
+head_pid=$!
+
+# An early worker failure must also stop a head waiting for resources. If both
+# steps already finished, preserve a nonzero pipeline status in preference.
+while kill -0 "$head_pid" 2>/dev/null && kill -0 "$worker_pid" 2>/dev/null; do
+  wait -n 2>/dev/null || true
+done
+srun_status=0
+if ! kill -0 "$worker_pid" 2>/dev/null; then
+  wait "$worker_pid" || srun_status=$?
+  worker_pid=""
+  echo "Ray worker step exited before teardown with status ${srun_status}." >&2
+  if ((srun_status == 0)); then srun_status=1; fi
+fi
+if ! kill -0 "$head_pid" 2>/dev/null; then
+  wait "$head_pid" || srun_status=$?
+  head_pid=""
+fi
+{% else %}
+srun "${container_args[@]}"
 srun_status=$?
+{% endif %}
 
 echo "$(date) - Srun exited with status ${srun_status}."
 exit "${srun_status}"
