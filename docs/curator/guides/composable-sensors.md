@@ -160,6 +160,47 @@ Every per-point time must be within mapping support, even when all row timestamp
 For a motion-compensated batch, the mapped alignment times must still refer to the instants used to position its points.
 Clock arithmetic in `clocks.py` remains independent of measurement batch types.
 
+### Sweep sampling and point selection
+
+Attach `sampling.lidar.LidarSweepSampler()` to a LiDAR `Sensor` to associate one whole sweep with each
+requested reference using `NearestTimestampPolicy`. Selection uses the source `sensor_timestamps_ns`;
+the producer defines what instant that sweep time represents. Midpoint ties choose the earlier sweep,
+and `max_delta_ns` bounds its distance from the reference. Output `align_timestamps_ns` contains the
+requested references, while point times, coordinates, optional point columns and extrinsics are retained.
+The references and source times must use the same clock, either already shared or explicitly mapped by `Sensor`.
+
+```python
+from cosmos_curator.sensors.sampling.lidar import LidarSweepSampler
+from cosmos_curator.sensors.sampling.policy import NearestTimestampPolicy
+from cosmos_curator.sensors.sensor import Sensor
+
+lidar = Sensor(
+    packets=producer,
+    decoder=decoder,
+    time_axis=axis,
+    sampler=LidarSweepSampler(),
+)
+for batch in lidar.sample(sampling_spec, policy=NearestTimestampPolicy(max_delta_ns=50_000_000)):
+    consume(batch)
+```
+
+Each input row must represent a complete sweep. Reusing a sweep for multiple references duplicates its
+point set, so choose sampling-window sizes with that memory cost in mind. `points_align_index` identifies
+which output row owns each copy; source point order and optional `points_sweep_index` values are preserved.
+An existing empty sweep remains empty; missing source sweeps or exceeded tolerances raise `AlignmentError`.
+Association does not transform coordinates or compensate motion. The sampler rejects already-compensated
+input because changing its alignment time would relabel the coordinate reference pose.
+
+For a point-time window instead, call `sampling.lidar.select_lidar_points(batch, start_ns, exclusive_end_ns)`.
+It selects `[start_ns, exclusive_end_ns)` using `points_timestamps_ns` on the batch clock, keeps all point
+columns together, and removes rows without selected points. Multi-row batches require `points_align_index`;
+a single-row batch may omit it. Empty output preserves optional-column presence and dtypes.
+Original row timestamps and `points_sweep_index` values are retained; only `points_align_index` is compacted.
+This also preserves the coordinate reference times of already-compensated points.
+
+Scan the source sweeps before applying point selection: filtering sweep reference times with `Sensor.read()`
+first can exclude sweeps whose later points fall inside the desired point window.
+
 ## Camera frames
 
 ```python
@@ -368,7 +409,7 @@ grid and tolerances for the intended overlap.
 
 Grouping does not itself build indexes or inspect source bounds. Unindexed MCAP sampling currently
 scans and materializes observations before alignment. IMU supports source reads but has no sampler
-for reference-grid alignment; GPS, egotrajectory, and cameras have supported sampling policies.
+for reference-grid alignment; GPS, egotrajectory, cameras and LiDAR sweeps have supported sampling policies.
 
 ## Ownership, indexes, and output
 
