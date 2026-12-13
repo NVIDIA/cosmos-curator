@@ -1694,7 +1694,6 @@ k8s_gpu_tests:
 #                            basic/k8s_helm_test do not cover)
 #   - split_transnetv2_full: comprehensive run (motion + VLM + aesthetic +
 #                            previews + cosmos-predict dataset)
-#   - split_openai:          fixed-stride splitting + OpenAI-compatible captions
 #   - split_super_resolution: SeedVR2 super-resolution coverage. Provisions the
 #                            seedvr env + SeedVR source at runtime (the slim image
 #                            omits both), runs the torchvision.io video I/O import
@@ -1708,20 +1707,33 @@ k8s_gpu_tests:
 k8s_gpu_extended:
   extends: k8s_gpu_tests
   rules: *e2e_rules
-  tags:
-    - ${RUNNER_TAG}
   parallel:
     matrix:
-      - SCENARIO: split_fixed_stride
-        RUNNER_TAG: k8s-gpu
-      - SCENARIO: split_transnetv2_full
-        RUNNER_TAG: k8s-gpu
-      - SCENARIO: split_openai
-        RUNNER_TAG: k8s-cpu
-      - SCENARIO: split_super_resolution
-        RUNNER_TAG: k8s-gpu
-      - SCENARIO: vnext_fixed_stride_caption
-        RUNNER_TAG: k8s-gpu
+      - SCENARIO:
+          - split_fixed_stride
+          - split_transnetv2_full
+          - split_super_resolution
+          - vnext_fixed_stride_caption
+  script:
+    - .gitlab/scripts/k8s_gpu_extended.sh
+
+# Fixed-stride splitting + OpenAI-compatible captions against the external
+# inference endpoint. Kept separate from k8s_gpu_extended and non-blocking so
+# external endpoint outages do not fail merge trains or run-e2e-tests MRs.
+k8s_split_openai:
+  extends: k8s_gpu_tests
+  tags:
+    - k8s-cpu
+  variables:
+    SCENARIO: split_openai
+  allow_failure: true
+  rules:
+    - *skip_single_purpose_web_rule
+    - *e2e_merge_train_optional_entry
+    - *e2e_label_entry
+    - *e2e_mr_manual_entry
+    - *e2e_web_entry
+    - when: never
   script:
     - .gitlab/scripts/k8s_gpu_extended.sh
 
