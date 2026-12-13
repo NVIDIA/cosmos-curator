@@ -307,10 +307,11 @@ def test_interrupted_publication_resumes_without_media_work_and_matches_a_clean_
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("retry", [False, True], ids=["first-write", "interrupted-retry"])
 def test_native_pending_write_is_replayed_within_the_saved_selection(
-    config: ResolvedVideoCutConfig, tmp_path: Path
+    config: ResolvedVideoCutConfig, tmp_path: Path, *, retry: bool
 ) -> None:
-    """An interrupted file write is discarded and its selected source is recomputed."""
+    """A pending write invalidates the file even when a previous attempt committed the same task."""
     workspace = _workspace_root(config)
     uri = "s3://test-bucket/long.mp4"
     writer = CheckpointWriter.create(
@@ -319,12 +320,17 @@ def test_native_pending_write_is_replayed_within_the_saved_selection(
         )
     )
     row = plan_outcome(uri, config)
-    writer.write_pending_checkpoint(pa.array([row["source_id"]]), "interrupted")
+    ids = pa.array([row["source_id"]])
+    pending = writer.write_pending_checkpoint(ids, "interrupted_000000")
+    assert pending is not None
     Path(workspace, "results").mkdir(parents=True)
     write_staged_table(
         pa.Table.from_pylist([row], schema=resolve_bindings(config).spec.result_fields),
         str(workspace / "results" / f"interrupted_000000.{STAGED_FILE_EXTENSION}"),
     )
+    if retry:
+        writer.commit_checkpoint(pending)
+        writer.write_pending_checkpoint(ids, "interrupted_000000")
     _attempt(config, tmp_path, "pending", config.input.uris or ())
     assert not workspace.exists()
     assert lance.dataset(config.output.spans_lance_uri).count_rows() == 11

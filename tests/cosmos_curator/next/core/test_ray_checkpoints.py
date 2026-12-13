@@ -3,6 +3,7 @@
 
 """Checkpoint ownership and context isolation without executing Ray."""
 
+import copy
 import io
 import pathlib
 import subprocess
@@ -11,6 +12,7 @@ import textwrap
 import threading
 from collections.abc import Iterator
 from contextlib import suppress
+from unittest.mock import Mock
 
 import numpy as np
 import pyarrow as pa
@@ -18,7 +20,7 @@ import pyarrow.fs as pafs
 import pytest
 import ray
 from ray.data.block import BlockAccessor
-from ray.data.checkpoint import CheckpointConfig
+from ray.data.checkpoint import CheckpointConfig, CheckpointFilter, CheckpointManager
 from ray.data.datasource import WriteResult
 
 from cosmos_curator.next.core import ray_checkpoints
@@ -67,6 +69,81 @@ def test_the_checkpoint_uses_the_configured_filesystem(tmp_path: pathlib.Path) -
         # Ray takes this as ``override_filesystem`` and stores it as ``filesystem``;
         # the rename is why this is asserted rather than assumed to pass through.
         assert active.filesystem is filesystem
+
+
+@pytest.mark.usefixtures("_no_installed_checkpoint")
+def test_interrupted_retry_invalidates_every_commit_matching_rays_cleanup_prefix(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Invalidate all affected commits first, keeping pending markers intact if Ray's cleanup is interrupted."""
+    checkpoints = tmp_path / "checkpoints"
+    checkpoints.mkdir()
+    pending = {"run_100000.pending.parquet", "first_write.pending.parquet"}
+    affected = {"run_100000.parquet", "run_1000000.parquet"}
+    untouched = {"run_100001.parquet", "other_100000.parquet", "run_100000.txt"}
+    for name in pending | affected | untouched:
+        (checkpoints / name).touch()
+
+    cleanup = Mock(side_effect=OSError("interrupted native cleanup"))
+    monkeypatch.setattr(CheckpointManager, "_clean_pending_checkpoints", cleanup)
+    with ray_checkpoints.installed_checkpoint(id_column="id", checkpoint_path=str(checkpoints)):
+        context = ray.data.DataContext.get_current()
+        config = context.checkpoint_config
+        assert config is not None
+        assert config.checkpoint_manager_cls is not None
+        manager = config.checkpoint_manager_cls(checkpoint_config=config, data_context=context)
+        for _ in range(2):
+            with pytest.raises(OSError, match="interrupted native cleanup"):
+                manager._clean_pending_checkpoints(str(tmp_path / "results"), config.filesystem)
+            assert {path.name for path in checkpoints.iterdir()} == pending | untouched
+    assert cleanup.call_count == 2
+
+
+@pytest.mark.usefixtures("_no_installed_checkpoint")
+def test_pending_commit_invalidation_retries_transient_os_errors(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    loguru_records: list[dict[str, object]],
+) -> None:
+    """Transient storage errors during pre-cleanup commit invalidation retry before delegating to Ray."""
+    checkpoints = tmp_path / "checkpoints"
+    checkpoints.mkdir()
+    (checkpoints / "run_100000.pending.parquet").touch()
+    (checkpoints / "run_100000.parquet").touch()
+
+    real_fs = pafs.LocalFileSystem()
+    delete_attempts = 0
+
+    class _FlakyDeleteFS:
+        def get_file_info(self, selector: pafs.FileSelector) -> list[pafs.FileInfo]:
+            return real_fs.get_file_info(selector)
+
+        def delete_file(self, path: str) -> None:
+            nonlocal delete_attempts
+            delete_attempts += 1
+            if delete_attempts == 1:
+                msg = "transient storage error"
+                raise OSError(msg)
+            real_fs.delete_file(path)
+
+    cleanup = Mock()
+    monkeypatch.setattr(CheckpointManager, "_clean_pending_checkpoints", cleanup)
+    monkeypatch.setattr("cosmos_curator.core.utils.misc.retry_utils.time.sleep", lambda _seconds: None)
+    with ray_checkpoints.installed_checkpoint(id_column="id", checkpoint_path=str(checkpoints)):
+        context = ray.data.DataContext.get_current()
+        config = context.checkpoint_config
+        assert config is not None
+        assert config.checkpoint_manager_cls is not None
+        manager = config.checkpoint_manager_cls(checkpoint_config=config, data_context=context)
+        manager.filesystem = _FlakyDeleteFS()  # type: ignore[assignment]
+        manager._clean_pending_checkpoints(str(tmp_path / "results"), real_fs)
+
+    assert delete_attempts == 2
+    assert {path.name for path in checkpoints.iterdir()} == {"run_100000.pending.parquet"}
+    cleanup.assert_called_once_with(str(tmp_path / "results"), real_fs)
+    assert any("transient storage error" in str(record["message"]) for record in loguru_records)
+    capfd.readouterr()
 
 
 @pytest.mark.usefixtures("_no_installed_checkpoint")
@@ -205,48 +282,6 @@ def test_a_checkpoint_that_does_not_become_active_refuses_to_run_the_phase(
 
 
 @pytest.mark.usefixtures("_no_installed_checkpoint")
-def test_a_checkpoint_with_a_different_filesystem_refuses_to_run_the_phase(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-) -> None:
-    """Matching path text cannot make a differently credentialed filesystem safe."""
-    expected_filesystem = pafs.LocalFileSystem()
-    unexpected_filesystem = pafs.LocalFileSystem()
-
-    class _RebindsTheFilesystem:
-        """Replace an installed config with matching fields on another filesystem."""
-
-        checkpoint_config: CheckpointConfig | None = None
-
-        def __setattr__(self, name: str, value: object) -> None:
-            """Substitute a differently bound config while preserving its path fields."""
-            if name == "checkpoint_config" and value is not None:
-                assert isinstance(value, CheckpointConfig)
-                value = CheckpointConfig(
-                    id_column=value.id_column,
-                    checkpoint_path=value.checkpoint_path,
-                    delete_checkpoint_on_success=value.delete_checkpoint_on_success,
-                    override_filesystem=unexpected_filesystem,
-                )
-            object.__setattr__(self, name, value)
-
-    context = _RebindsTheFilesystem()
-    monkeypatch.setattr(ray_checkpoints.ray.data.DataContext, "get_current", lambda: context)
-
-    with (
-        pytest.raises(RuntimeError, match="not the one just installed"),
-        ray_checkpoints.installed_checkpoint(
-            id_column="row_id",
-            checkpoint_path=str(tmp_path),
-            filesystem=expected_filesystem,
-        ),
-    ):
-        pytest.fail("the body must not run when the active filesystem differs")
-
-    assert context.checkpoint_config is None
-
-
-@pytest.mark.usefixtures("_no_installed_checkpoint")
 def test_the_checkpoint_is_cleared_when_the_enclosed_plan_raises(tmp_path: pathlib.Path) -> None:
     """A leaked config would checkpoint the next plan in this process under this id column."""
 
@@ -321,10 +356,11 @@ def test_staged_tables_read_back_with_their_canonical_types(tmp_path: pathlib.Pa
     assert restored.equals(table)
 
 
-def test_an_open_staged_file_is_fetched_with_one_read(tmp_path: pathlib.Path) -> None:
-    """Object storage charges a round trip per read, so a staged file is fetched whole rather than by section."""
+@pytest.mark.parametrize("columns", [None, ("id",), ("value", "id")])
+def test_an_open_staged_file_is_fetched_with_one_read(tmp_path: pathlib.Path, columns: tuple[str, ...] | None) -> None:
+    """Full reads and projections in caller order each cost one object-storage read."""
     path = tmp_path / f"staged.{ray_checkpoints.STAGED_FILE_EXTENSION}"
-    table = pa.table({"id": ["a", "b"], "value": [1, 2]})
+    table = pa.table({"id": ["a", "b"], "payload": [[1, 2], None], "value": [1, 2]})
     ray_checkpoints.write_staged_table(table, str(path))
     reads: list[int | None] = []
 
@@ -334,17 +370,20 @@ def test_an_open_staged_file_is_fetched_with_one_read(tmp_path: pathlib.Path) ->
             return super().read(size)
 
     with CountingFile(path) as file:
-        assert ray_checkpoints.read_staged_table(pa.PythonFile(file, mode="r")).equals(table)
+        restored = ray_checkpoints.read_staged_table(pa.PythonFile(file, mode="r"), columns=columns)
+    assert restored.equals(table if columns is None else table.select(columns), check_metadata=True)
     assert reads == [path.stat().st_size]
 
 
 def test_the_staged_datasink_writes_a_checkpoint_group_as_one_file(tmp_path: pathlib.Path) -> None:
     """A write task's chunks may carry different dictionaries; its one staged file holds one batch sharing one."""
-    datasink = ray_checkpoints.StagedResultsDatasink(str(tmp_path), filesystem=pafs.LocalFileSystem(), rows_per_file=5)
-    assert datasink.min_rows_per_write == 5
-    assert datasink.file_format == ray_checkpoints.STAGED_FILE_EXTENSION
     labels = pa.dictionary(pa.int32(), pa.string())
     block = pa.table({"label": pa.chunked_array([pa.array(["x", "y"]).cast(labels), pa.array(["z"]).cast(labels)])})
+    datasink = ray_checkpoints.StagedResultsDatasink(
+        str(tmp_path), filesystem=pafs.LocalFileSystem(), rows_per_file=5, result_schema=block.schema
+    )
+    assert datasink.min_rows_per_write == 5
+    assert datasink.file_format == ray_checkpoints.STAGED_FILE_EXTENSION
     path = tmp_path / f"group.{ray_checkpoints.STAGED_FILE_EXTENSION}"
     with pa.OSFile(str(path), "wb") as file:
         datasink.write_block_to_file(BlockAccessor.for_block(block), file)
@@ -355,10 +394,105 @@ def test_the_staged_datasink_writes_a_checkpoint_group_as_one_file(tmp_path: pat
 
 def test_the_staged_datasink_counts_the_rows_its_write_staged(tmp_path: pathlib.Path) -> None:
     """Ray reports every write task's rows once on the driver; a sink that never completes counts none."""
-    datasink = ray_checkpoints.StagedResultsDatasink(str(tmp_path), filesystem=pafs.LocalFileSystem(), rows_per_file=5)
+    datasink = ray_checkpoints.StagedResultsDatasink(
+        str(tmp_path),
+        filesystem=pafs.LocalFileSystem(),
+        rows_per_file=5,
+        result_schema=pa.schema([("id", pa.string())]),
+    )
     assert datasink.staged_rows == 0
     # Ray sums each task's count with pandas, so the total arrives as a NumPy integer.
     datasink.on_write_complete(WriteResult(num_rows=np.int64(12), size_bytes=96, write_returns=[None, None, None]))
     assert datasink.staged_rows == 12
     assert type(datasink.staged_rows) is int
     assert tmp_path.exists()
+
+
+@pytest.mark.usefixtures("_no_installed_checkpoint")
+def test_installed_checkpoint_wires_custom_manager_and_filter_classes(tmp_path: pathlib.Path) -> None:
+    """Custom manager and filter hooks pass through to Ray's CheckpointConfig and are verified on install."""
+
+    class _Manager(CheckpointManager):
+        pass
+
+    class _Filter(CheckpointFilter):
+        def filter_rows_for_block(self, block: object) -> object:
+            return block
+
+    with ray_checkpoints.installed_checkpoint(
+        id_column="row_id",
+        checkpoint_path=str(tmp_path),
+        checkpoint_manager_cls=_Manager,
+        checkpoint_filter_cls=_Filter,
+    ):
+        active = ray.data.DataContext.get_current().checkpoint_config
+        assert active is not None
+        assert active.checkpoint_manager_cls is _Manager
+        assert active.checkpoint_filter_cls is _Filter
+
+
+@pytest.mark.usefixtures("_no_installed_checkpoint")
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({}, id="identical-copy"),
+        pytest.param({"filesystem": pafs.LocalFileSystem()}, id="different-filesystem"),
+        pytest.param({"checkpoint_manager_cls": None, "checkpoint_filter_cls": None}, id="missing-hooks"),
+        pytest.param({"delete_checkpoint_on_success": True}, id="auto-delete"),
+    ],
+)
+def test_installed_checkpoint_rejects_replacement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, overrides: dict[str, object]
+) -> None:
+    """The active context must retain the installed object even when a substitute has matching settings."""
+
+    class _Manager(CheckpointManager):
+        pass
+
+    class _Filter(CheckpointFilter):
+        def filter_rows_for_block(self, block: object) -> object:
+            return block
+
+    class _ReplacingContext:
+        checkpoint_config: CheckpointConfig | None = None
+
+        def __setattr__(self, name: str, value: object) -> None:
+            if isinstance(value, CheckpointConfig):
+                value = copy.copy(value)
+                for field, replacement in overrides.items():
+                    setattr(value, field, replacement)
+            object.__setattr__(self, name, value)
+
+    context = _ReplacingContext()
+    monkeypatch.setattr(ray_checkpoints.ray.data.DataContext, "get_current", lambda: context)
+
+    with (
+        pytest.raises(RuntimeError, match="not the one just installed"),
+        ray_checkpoints.installed_checkpoint(
+            id_column="row_id",
+            checkpoint_path=str(tmp_path),
+            filesystem=pafs.LocalFileSystem(),
+            checkpoint_manager_cls=_Manager,
+            checkpoint_filter_cls=_Filter,
+        ),
+    ):
+        pytest.fail("the body must not run with a replacement checkpoint")
+
+    assert context.checkpoint_config is None
+
+
+def test_the_staged_datasink_projects_only_canonical_result_columns(tmp_path: pathlib.Path) -> None:
+    """The result schema controls order and excludes checkpoint-only columns without naming them."""
+    results = pa.table({"id": ["a", "b"], "value": [1, 2]}, metadata={b"table": b"binding"})
+    datasink = ray_checkpoints.StagedResultsDatasink(
+        str(tmp_path),
+        filesystem=pafs.LocalFileSystem(),
+        rows_per_file=5,
+        result_schema=results.schema,
+    )
+    block = results.select(["value", "id"]).append_column("__internal_key", pa.array(["k1", "k2"]))
+    path = tmp_path / f"group.{ray_checkpoints.STAGED_FILE_EXTENSION}"
+    with pa.OSFile(str(path), "wb") as file:
+        datasink.write_block_to_file(BlockAccessor.for_block(block), file)
+
+    assert ray_checkpoints.read_staged_table(str(path)).equals(results, check_metadata=True)

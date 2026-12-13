@@ -7,12 +7,13 @@ The conformance suite checks shared recovery without Ray; this scenario checks t
 recipe's actual Ray Data plan is checkpointable. An ``@pytest.mark.integration`` test
 calls ``run_in_fresh_driver`` from ``tests/cosmos_curator/next/fresh_driver.py`` twice
 with a module-level function of its test module and a phase argument. That function
-installs stand-ins for the recipe's expensive stages, each recording the item IDs it
+installs stand-ins for the recipe's expensive stages, each recording the logical IDs it
 processes, then calls ``checkpoint_first_item`` in the first driver and
 ``assert_fresh_cluster_resume`` in the second, with the recipe's ``RecipeUnderTest``.
 The recipe's ``retune`` must stay schedulable on the scenario's small local cluster.
 """
 
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -80,6 +81,24 @@ def checkpoint_first_item(
     Path(workspace.completion).unlink()
 
 
+def _assert_staged_items(attempt: AppendAttempt, expected: Sequence[str]) -> int:
+    """Check complete staged items, returning the number of checkpointed rows."""
+    assert attempt.workspace is not None
+    staged = staged_results(attempt.workspace.results)
+    spec = attempt.bindings.spec
+    ids = staged[spec.id_column].to_pylist()
+    if spec.fan_out is None:
+        assert sorted(ids) == list(expected)
+    else:
+        counts = Counter(ids)
+        assert set(counts) == set(expected)
+        subitems = staged[spec.fan_out.subitem_id_column].to_pylist()
+        assert len(set(zip(ids, subitems, strict=True))) == staged.num_rows
+        for item_id, total in zip(ids, staged[spec.fan_out.subitem_count_column].to_pylist(), strict=True):
+            assert counts[item_id] == max(1, total)
+    return int(staged.num_rows)
+
+
 def assert_fresh_cluster_resume(
     recipe: RecipeUnderTest,
     config: Any,  # noqa: ANN401 -- each recipe's resolved config
@@ -87,29 +106,29 @@ def assert_fresh_cluster_resume(
     process: Callable[[ProcessingScope, Any], None],
     work_logs: Callable[[], Mapping[str, Sequence[str]]],
     num_cpus: int,
+    expected_work: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Resume what ``checkpoint_first_item`` left in another driver, and publish through ``run_config``.
 
     1. Only the first selected item's result is durable, and nothing is published in Lance.
     2. After a disjoint column write and ``recipe.retune``, recovery keeps the saved
        selection and workspace without discovery.
-    3. A fresh cluster finishes the selection, and each expensive step ran exactly once per item.
+    3. A fresh cluster finishes the selection, and each expensive step ran exactly once per logical ID.
     4. With the processing marker removed, the recipe's own ``run_config`` reprocesses
        nothing, appends once, keeps the disjoint column, and removes the workspace.
     5. A clean run over the same selection publishes the same rows and payload references.
 
-    ``process`` runs the recipe's plan for a scope and config; ``work_logs`` returns the
-    item IDs each expensive step has processed so far. Returns the run summary for recipe checks.
+    ``work_logs`` returns the IDs each expensive step has processed across both drivers.
+    Each step owes the selected item IDs by default. Fan-out recipes can supply
+    ``expected_work`` to distinguish item-level steps from subitem-level ones.
     """
     bindings = recipe.resolve_bindings(config)
-    id_column = bindings.spec.id_column
     discover = Mock(side_effect=AssertionError("A saved selection must resume without discovery"))
     attempt = reconcile_and_select_attempt(bindings, discover)
     workspace = attempt.workspace
     assert workspace is not None
     try:
-        staged = staged_results(workspace.results)[id_column].to_pylist()
-        assert staged == list(attempt.selected[:1])
+        checkpointed_rows = _assert_staged_items(attempt, attempt.selected[:1])
         assert inputs.published_item_ids(lance.dataset(bindings.uri), bindings, attempt.selected).isdisjoint(
             attempt.selected
         )
@@ -122,22 +141,22 @@ def assert_fresh_cluster_resume(
         with checkpointed_processing(resumed) as processing:
             process(processing, tuned)
         assert DataContext.get_current().checkpoint_config is None
-        staged = staged_results(workspace.results)[id_column].to_pylist()
-        assert sorted(staged) == list(attempt.selected)
+        total_rows = _assert_staged_items(resumed, attempt.selected)
         work = {step: sorted(ids) for step, ids in work_logs().items()}
-        assert work, "Stand-ins must record the item IDs each expensive step processes"
-        assert all(ids == list(attempt.selected) for ids in work.values()), work
+        assert work, "Stand-ins must record the IDs each expensive step processes"
+        if expected_work is None:
+            expected_work = dict.fromkeys(work, attempt.selected)
+        assert work == {step: sorted(ids) for step, ids in expected_work.items()}
         assert resumed.processing_complete()
-        # The resumed plan stages only the items the checkpoint left.
-        assert _staged_rows(processing) == len(attempt.selected) - 1
+        assert _staged_rows(processing) == total_rows - checkpointed_rows
 
         Path(workspace.completion).unlink()
         summary = recipe.pipeline.run_config(tuned)
         assert {step: sorted(ids) for step, ids in work_logs().items()} == work
         published = lance.dataset(bindings.uri)
         assert published.version == resumed.dataset.version + 1
-        # Everything was checkpointed, so the summary reports no newly processed items.
-        assert (summary["selected_items"], summary["remaining_items"], summary["processed_items"]) == (
+        processed_key = "processed_rows" if bindings.spec.fan_out is not None else "processed_items"
+        assert (summary["selected_items"], summary["remaining_items"], summary[processed_key]) == (
             len(attempt.selected),
             None,
             0,

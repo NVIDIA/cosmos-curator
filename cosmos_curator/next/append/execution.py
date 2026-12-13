@@ -5,19 +5,21 @@
 
 ``run_append`` is the shared run sequence. It creates or validates the target
 table, resumes an attempt or discovers and selects new work, starts the recipe's
-Ray runtime when items are selected, runs the
-recipe's plan inside ``checkpointed_processing`` unless processing already
-completed, and publishes. The processing scope owns both ends of that
-checkpointed plan: it reads the frozen selection and stages validated item
-results inside one native Ray checkpoint. ``publish_append`` expands those
-results into packed fragments with Ray Data, appends successful, empty, and
-error outcomes together, then removes the verified workspace.
+Ray runtime when items are selected, runs the recipe's plan inside
+``checkpointed_processing`` unless processing already completed, and publishes.
+The processing scope owns both ends of that checkpointed plan: it reads the
+frozen selection and stages validated results inside one native Ray checkpoint
+(either one result per item, or 1-to-N flat rows when ``AppendSpec.fan_out`` is
+configured). ``publish_append`` proves coverage, expands or projects staged rows
+into packed fragments with Ray Data, appends successful, empty, and error
+outcomes together, then removes the verified workspace.
 """
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from functools import partial, update_wrapper
+from itertools import islice
 from typing import cast
 
 import attrs
@@ -32,6 +34,11 @@ from ray.data.datasource import Datasource, ReadTask
 
 from cosmos_curator.next.append import commit, contracts
 from cosmos_curator.next.append.attempts import AppendAttempt, reconcile_and_select_attempt
+from cosmos_curator.next.core.fanout_checkpoints import (
+    FanOutItemProgress,
+    attach_default_resume_column,
+    fanout_checkpoint_plan,
+)
 from cosmos_curator.next.core.ray_checkpoints import STAGED_FILE_EXTENSION, read_staged_results, read_staged_table
 from cosmos_curator.next.core.recovery_workspace import CheckpointWriter, RecoveryWorkspace, checkpoint_writer
 from cosmos_curator.next.core.run_report import ProcessingReport, RunTimer, empty_phase_seconds
@@ -136,6 +143,10 @@ class ProcessingScope:
         bounds how many run at once. Unbounded, they claim every free CPU at
         startup, ahead of the stages that do the plan's work.
 
+        In fan-out mode, pass each row's ``fanout_resume`` to
+        ``filter_uncheckpointed_subitems``. It is null for untouched items
+        and holds the count and committed IDs for partially completed items.
+
         ``largest_first`` names a numeric input field estimating each item's
         work. Ray Data starts items in read order, so reading the largest first
         keeps long items from trailing at the end of a run; items without an
@@ -144,6 +155,9 @@ class ProcessingScope:
         selection = self._attempt.selection
         if largest_first is not None:
             selection = selection.sort_by([(largest_first, "descending")])
+        if self._attempt.bindings.spec.fan_out is not None:
+            # Ray omits the checkpoint filter on a fresh run. Both plans need the same read schema.
+            selection = attach_default_resume_column(selection)
         return cast(
             "ray.data.Dataset",
             ray.data.read_datasource(
@@ -155,10 +169,11 @@ class ProcessingScope:
         )
 
     def write(self, results: ray.data.Dataset) -> None:
-        """Validate and stage canonical item results, checkpoint them, then record processing completion.
+        """Validate and stage canonical results, checkpoint them, then record processing completion.
 
-        Rows must match ``result_schema``, one per item; a checkpointed result can
-        always be published.
+        Rows must match ``result_schema`` (one per item in 1-to-1 mode, or flat
+        subitem/outcome rows in fan-out mode); a checkpointed result can always be
+        published.
         """
         self._writer.write(results)
 
@@ -172,8 +187,10 @@ class ProcessingScope:
 def checkpointed_processing(attempt: AppendAttempt) -> Iterator[ProcessingScope]:
     """Construct and execute one plan from ``scope.read`` to ``scope.write`` inside a Ray checkpoint.
 
-    The checkpoint keys on the spec's item ID and is retained until the attempt's
-    publication is verified.
+    In 1-to-1 mode the checkpoint keys on ``spec.id_column``. In fan-out mode it
+    uses ``FanOutCheckpointManager`` and ``FanOutCheckpointFilter`` over a
+    synthetic struct checkpoint column stripped before writing staged Arrow IPC
+    files. The checkpoint is retained until publication is verified.
     """
     workspace = attempt.workspace
     if workspace is None or not attempt.selection.num_rows:
@@ -181,12 +198,21 @@ def checkpointed_processing(attempt: AppendAttempt) -> Iterator[ProcessingScope]
         raise ValueError(msg)
     bindings = attempt.bindings
     spec = bindings.spec
+    checkpoint_column = spec.id_column
+    hooks = None
+    if spec.fan_out is not None:
+        checkpoint_column, hooks = fanout_checkpoint_plan(
+            item_id_column=spec.id_column,
+            subitem_id_column=spec.fan_out.subitem_id_column,
+            subitem_count_column=spec.fan_out.subitem_count_column,
+        )
     with checkpoint_writer(
         workspace,
-        id_column=spec.id_column,
+        id_column=checkpoint_column,
         result_schema=spec.result_fields,
         validate=partial(contracts.canonical_results, spec=spec),
         execution=bindings.execution,
+        hooks=hooks,
     ) as writer:
         yield ProcessingScope(attempt, writer)
 
@@ -207,10 +233,10 @@ def staged_result_files(workspace: RecoveryWorkspace, *, filesystem: pafs.FileSy
 class AppendOutcome:
     """The table after an attempt, what it appended, and whether its recovery workspace was removed.
 
-    ``errors`` counts this selection's terminal errors. Their diagnostics remain
-    in the canonical rows after cleanup and history pruning. ``run_append`` adds
-    each run phase's wall seconds and, when this invocation executed the
-    processing plan, what the plan staged.
+    ``errors`` counts this selection's items with terminal errors. Their
+    diagnostics remain in the canonical rows after cleanup and history pruning.
+    ``run_append`` adds each run phase's wall seconds and, when this invocation
+    executed the processing plan, what the plan staged.
     """
 
     attempt: AppendAttempt
@@ -223,9 +249,10 @@ class AppendOutcome:
 
     def summary(self) -> dict[str, object]:
         """Report the shared run-summary vocabulary; recipes add their own fields."""
+        processed_key = "processed_rows" if self.attempt.bindings.spec.fan_out is not None else "processed_items"
         return {
             **self.attempt.counts(),
-            "processed_items": 0 if self.processing is None else self.processing.rows,
+            processed_key: 0 if self.processing is None else self.processing.rows,
             "appended_rows": self.appended_rows,
             "errors": self.errors,
             "cleanup_complete": self.cleanup_complete,
@@ -249,7 +276,74 @@ def summary_message(kind: str, summary: Mapping[str, object]) -> str:
 
 def _staged_columns(path: str, *, filesystem: pafs.FileSystem, columns: Sequence[str]) -> pa.Table:
     with filesystem.open_input_file(path) as file:
-        return read_staged_table(file).select(columns)
+        return read_staged_table(file, columns=columns)
+
+
+def _iter_staged_columns(
+    files: Sequence[str], *, filesystem: pafs.FileSystem, columns: Sequence[str]
+) -> Iterator[pa.Table]:
+    """Read staged files concurrently with a bounded window of in-flight tables."""
+    if not files:
+        return
+    read = partial(_staged_columns, filesystem=filesystem, columns=columns)
+    pending_files = iter(files)
+    with ThreadPoolExecutor(max_workers=_COVERAGE_READ_CONCURRENCY, thread_name_prefix="staged-coverage") as pool:
+        in_flight: set[Future[pa.Table]] = {
+            pool.submit(read, path) for path in islice(pending_files, _COVERAGE_READ_CONCURRENCY)
+        }
+        try:
+            while in_flight:
+                done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                # Pop each future so its table can be released before the window refills.
+                while done:
+                    yield done.pop().result()
+                    next_path = next(pending_files, None)
+                    if next_path is not None:
+                        in_flight.add(pool.submit(read, next_path))
+        finally:
+            for future in in_flight:
+                future.cancel()
+
+
+def _require_fanout_coverage(
+    files: Sequence[str], *, filesystem: pafs.FileSystem, spec: contracts.AppendSpec, selected: tuple[str, ...]
+) -> int:
+    """Prove every selected item has one empty/error outcome or exact unique subitems matching its count."""
+    fan_out = spec.fan_out
+    assert fan_out is not None
+    columns = [spec.id_column, fan_out.subitem_id_column, fan_out.subitem_count_column]
+    if spec.error_column is not None:
+        columns.append(spec.error_column)
+    progress = {
+        item_id: FanOutItemProgress(item_id, spec.id_column, fan_out.subitem_id_column, fan_out.subitem_count_column)
+        for item_id in selected
+    }
+    error_items: set[str] = set()
+    mismatch = f"Staged {spec.id_column} results do not exactly cover the selected items"
+    for staged in _iter_staged_columns(files, filesystem=filesystem, columns=columns):
+        ids = staged[spec.id_column]
+        subitem_ids = staged[fan_out.subitem_id_column].to_pylist()
+        counts = staged[fan_out.subitem_count_column].to_pylist()
+        for item_id, subitem_id, count in zip(ids.to_pylist(), subitem_ids, counts, strict=True):
+            if item_id not in progress:
+                msg = f"{mismatch}: unexpected {item_id!r}"
+                raise ValueError(msg)
+            progress[item_id].record(subitem_id, count)
+        if spec.error_column is not None:
+            error_items.update(ids.filter(staged[spec.error_column].is_valid()).to_pylist())
+
+    missing = sum(item.expected_count is None for item in progress.values())
+    if missing:
+        msg = f"{mismatch}: missing {missing} item(s)"
+        raise ValueError(msg)
+    for item in progress.values():
+        if item.subitem_ids is not None:
+            msg = (
+                f"{mismatch}: {item.item_id!r} has {len(item.subitem_ids)} of {item.expected_count} "
+                f"{fan_out.subitem_id_column} row(s)"
+            )
+            raise ValueError(msg)
+    return len(error_items)
 
 
 def _require_coverage(
@@ -257,21 +351,22 @@ def _require_coverage(
 ) -> int:
     """Check exact staged item coverage file by file and count terminal errors without retaining messages.
 
-    Files are read whole and concurrently; only their ID and error columns are kept.
+    Files are read whole and concurrently; only their ID, fan-out coverage, and
+    error columns are kept.
     """
+    if spec.fan_out is not None:
+        return _require_fanout_coverage(files, filesystem=filesystem, spec=spec, selected=selected)
     columns = [spec.id_column, *([spec.error_column] if spec.error_column is not None else [])]
-    read = partial(_staged_columns, filesystem=filesystem, columns=columns)
     remaining = set(selected)
     errors = 0
-    with ThreadPoolExecutor(max_workers=_COVERAGE_READ_CONCURRENCY, thread_name_prefix="staged-coverage") as pool:
-        for staged in pool.map(read, files):
-            ids = staged[spec.id_column].to_pylist()
-            if None in ids or len(ids) != len(set(ids)) or not set(ids) <= remaining:
-                msg = f"Staged {spec.id_column} results do not exactly cover the selected items"
-                raise ValueError(msg)
-            remaining.difference_update(ids)
-            if spec.error_column is not None:
-                errors += staged.num_rows - staged[spec.error_column].null_count
+    for staged in _iter_staged_columns(files, filesystem=filesystem, columns=columns):
+        ids = staged[spec.id_column].to_pylist()
+        if None in ids or len(ids) != len(set(ids)) or not set(ids) <= remaining:
+            msg = f"Staged {spec.id_column} results do not exactly cover the selected items"
+            raise ValueError(msg)
+        remaining.difference_update(ids)
+        if spec.error_column is not None:
+            errors += staged.num_rows - staged[spec.error_column].null_count
     if remaining:
         msg = f"Staged {spec.id_column} results do not exactly cover the selected items"
         raise ValueError(msg)
@@ -279,7 +374,7 @@ def _require_coverage(
 
 
 def _appended_rows(staged: pa.Table, *, spec: contracts.AppendSpec) -> Iterator[pa.Table]:
-    """Validate a block of staged item results on a worker and expand it into appended rows."""
+    """Validate a block of staged results on a worker and turn it into appended rows."""
     yield from contracts.expanded_rows(contracts.canonical_results(staged, spec), spec)
 
 
@@ -289,11 +384,11 @@ def stage_append_fragments(
     filesystem: pafs.FileSystem,
     bindings: contracts.AppendBindings,
 ) -> list[FragmentMetadata]:
-    """Expand staged item results, pack rows across items into fragments, and collect only their descriptors.
+    """Validate staged results, expand or project them, pack rows into fragments, and collect only descriptors.
 
-    The bindings supply validation, expansion, the target, and fragment sizing.
-    Rows from different items share fragments; only the last fragment may hold
-    fewer than ``rows_per_fragment`` rows.
+    The bindings supply validation, expansion (or flat fan-out projection), the
+    target, and fragment sizing. Rows from different items share fragments; only
+    the last fragment may hold fewer than ``rows_per_fragment`` rows.
     """
     if not ray.is_initialized():
         # Ray Data would otherwise start a default local runtime without the
@@ -359,12 +454,12 @@ def run_append(
     input and remaining counts.
     ``start_ray`` initializes the recipe's Ray runtime whenever items are
     selected, even when a valid processing marker skips ``process``: publication
-    expands and stages fragments with Ray Data. It receives the bindings, whose
+    prepares and stages fragments with Ray Data. It receives the bindings, whose
     ``storage_env_vars`` cover the table and staging root. ``process`` builds and
     executes the recipe's plan from ``scope.read`` to ``scope.write``. An attempt
     without selected items starts no Ray. ``execution.max_items`` bounds only a
     new selection. The outcome reports each run phase's wall seconds and, when
-    this invocation executed the plan, the item results it staged and Ray's
+    this invocation executed the plan, the results it staged and Ray's
     per-operator statistics.
     """
     timer = RunTimer()

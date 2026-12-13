@@ -8,10 +8,10 @@ in its ``test_conformance.py``. Its conftest supplies the ``config`` and ``resul
 and a ``recipe`` fixture returning the recipe's module-level ``RecipeUnderTest``, which the
 fresh-cluster scenario in ``fresh_cluster.py`` reuses. ``config`` is the recipe's resolved
 config, whose ``kind`` the spec's owner must name; ``recipe.discover`` finds its work items
-without external services. ``results`` must hold one valid canonical result in the spec's
-``result_fields`` for each of at least three discovered items: at least two that append
-rows, and one empty outcome when the recipe can produce one (a recipe whose every item
-owes rows, such as robot-action-split, cannot).
+without external services. ``results`` must hold complete canonical results in the spec's
+``result_fields`` for at least three discovered items, including two with derived rows and
+an empty outcome when the recipe can produce one. Supply one result per item by default,
+or all of each item's flat rows for fan-out.
 When the spec declares an ``error_column``, at least one result must be a terminal error.
 Recipe-specific summary keys are unrestricted. The recipe's ``run_config`` must run through
 its pipeline module's ``run_append``; the suite replaces the ``start_ray`` and ``process``
@@ -106,7 +106,8 @@ def _error_items(spec: contracts.AppendSpec, results: pa.Table, item_ids: list[s
     if spec.error_column is None:
         return 0
     selected = results.filter(pc.is_in(results[spec.id_column], value_set=pa.array(item_ids, type=pa.string())))
-    return selected.num_rows - selected[spec.error_column].null_count
+    failed = selected.filter(pc.is_valid(selected[spec.error_column]))
+    return int(pc.count_distinct(failed[spec.id_column]).as_py())
 
 
 def _failed_items(spec: contracts.AppendSpec, results: pa.Table, item_ids: list[str]) -> list[dict[str, Any]]:
@@ -174,12 +175,13 @@ class AppendConformance:
         expected = _expected_rows(spec, results, item_ids)
         assert _appended_rows(published, spec) == expected
         errors = _error_items(spec, results, item_ids)
+        processed_key = "processed_rows" if spec.fan_out is not None else "processed_items"
         assert {name: summary[name] for name in outcome.summary()} == {
             "input_items": len(item_ids),
             "selected_items": len(item_ids),
             "remaining_items": 0,
             # The suite stages results without the shared writer, so no executed plan is reported.
-            "processed_items": 0,
+            processed_key: 0,
             "appended_rows": len(expected),
             "errors": errors,
             "cleanup_complete": True,

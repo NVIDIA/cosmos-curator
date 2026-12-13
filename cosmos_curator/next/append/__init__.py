@@ -5,14 +5,18 @@
 
 Recipes use this API, imported from its defining modules:
 
-- ``contracts``: ``AppendSpec`` declares the work items, staged item results,
-  appended rows, result contract, terminal validation, expansion, and the
-  optional terminal error column; ``AppendBindings`` binds the spec to one
-  invocation's table, staging root, and execution settings
+- ``contracts``: ``AppendSpec`` declares the work items, staged results,
+  appended rows, result contract, terminal validation, expansion (or opt-in
+  1-to-N ``FanOutSpec`` flat staging), and the optional terminal error column;
+  ``AppendBindings`` binds the spec to one invocation's table, staging root, and
+  execution settings
 - ``execution``: ``run_append``, whose ``discover`` callback runs only for a new
   selection and whose ``process`` callback receives a ``ProcessingScope``
   that exposes the selected count, reads those items, and writes canonical rows
   in its ``result_schema``, and ``summary_message``
+- ``cosmos_curator.next.core.fanout_checkpoints``: fan-out recipes pass
+  ``resume=row["fanout_resume"]`` to ``filter_uncheckpointed_subitems`` when
+  planning each item's subitems, including empty outcomes
 - ``config``: ``AppendExecutionConfig``, the base of a recipe's ``execution`` settings
 
 Everything else is internal to ``run_append``, which runs these steps in order:

@@ -64,7 +64,8 @@ Both kinds build on these recipe-agnostic pieces in `cosmos_curator.next.core`:
 | Component | Responsibility |
 | --- | --- |
 | [`RecoveryWorkspace`, `RecoveryStateError`, `checkpoint_writer`](../../../cosmos_curator/next/core/recovery_workspace.py) | Durable recovery state: the manifest, staged results, native checkpoints, and processing marker of one selection; `load_or_clear`, which loads the saved manifest or removes files no manifest owns; `resume_or_clear`, which resumes the saved selection or clears it once fully published; best-effort cleanup. `checkpoint_writer` installs one plan's Ray checkpoint and yields the writer that validates, stages, and checkpoints its results, then records the marker. |
-| [`installed_checkpoint`, `StagedResultsDatasink`, `read_staged_results`, `VALIDATION_BATCH_SIZE`](../../../cosmos_curator/next/core/ray_checkpoints.py) | Own Ray Data's ambient checkpoint configuration for one plan, write and read staged Arrow IPC files with Ray Data or plain Arrow, and bound terminal-validation batches. |
+| [`installed_checkpoint`, `FileCheckpointManager`, `StagedResultsDatasink`, `read_staged_results`, `VALIDATION_BATCH_SIZE`](../../../cosmos_curator/next/core/ray_checkpoints.py) | Own Ray Data's checkpoint configuration for one plan, reconcile interrupted writes, stage only canonical result columns in Arrow IPC, read them with Ray Data or plain Arrow, and bound terminal-validation batches. |
+| [`FanOutCheckpointManager`, `FanOutCheckpointFilter`, `filter_uncheckpointed_subitems`](../../../cosmos_curator/next/core/fanout_checkpoints.py) | Reusable 1-to-N fan-out checkpoint compaction, completed-item filtering, partial-item resume annotation, and downstream subitem-drift detection on Ray Data's two-phase file-sink checkpoints. |
 | [`find_transaction`, `iter_transactions`, `KIND_KEY`, `CONTRACT_DIGEST_KEY`](../../../cosmos_curator/next/core/lance_transactions.py) | Find publication evidence in the retained history of a pinned Lance snapshot; name the provenance every shared publication records. |
 | [`RecoveryBindings`](../../../cosmos_curator/next/core/recovery_bindings.py) | Resolve a binding's storage credentials and Ray worker storage environment at runtime. |
 | [`CheckpointedExecutionConfig`](../../../cosmos_curator/next/core/config.py) | Execution settings both kinds share: storage profile, checkpoint group size (`rows_per_checkpoint`), commit attempts, and progress reporting. |
@@ -108,15 +109,18 @@ skipped before expensive work. Recipes keep the ID through the plan and emit can
 groups of `execution.rows_per_checkpoint` rows, validates every row as publication would, writes each group as one
 staged file through the checkpoint's filesystem, and records the processing marker. Validation runs after the
 repartition with default remote args, so Ray fuses it into each group's write task rather than adding a task per plan
-block. A row that publication would reject fails processing before Ray checkpoints its ID. The scope keys the
-checkpoint on the spec's ID column, retains checkpoints, and clears the ambient configuration on every exit.
-Publication runs outside this scope so it can read all staged results.
+block. A row that publication would reject fails processing before Ray checkpoints its ID. The default key is the
+spec's ID column; [fan-out append](#1-to-n-fan-out-checkpointing-and-flat-staging) uses a composite key instead.
+The scope retains checkpoints and clears the ambient configuration on every exit. Publication runs outside this
+scope so it can read all staged results.
 
 Staged files are zstd-compressed Arrow IPC files. IPC is Arrow's own serialization, so staged rows keep their canonical
 schema exactly: nested and fixed-size lists with null rows or elements, list child names, `date64`, and all metadata
-read back unchanged, and publication needs no storage conversion. Ray applies its two-phase checkpointed write to file
-sinks, recording a pending checkpoint before each file and committing it afterward, so a staged file and its
-checkpointed IDs stay consistent. Ray's own checkpoint ID files remain Parquet.
+read back unchanged, and publication needs no storage conversion. Ray writes a pending Parquet checkpoint before
+each staged file and commits it afterward. A retried task reuses its filename, so an interruption can leave both a
+pending and a committed checkpoint for the same file. Ray removes staged files by pending task prefix, which can
+match more than one task. `FileCheckpointManager` invalidates all matching commits before Ray removes any data or
+pending markers, so every affected group can replay even if cleanup is interrupted.
 
 `validate_batch` always receives the ID and result columns in their canonical types, in batches of at most
 `VALIDATION_BATCH_SIZE` (1,024) rows that claim to be terminal. Processing applies it to every staged row before Ray
@@ -198,12 +202,12 @@ their own fields, such as the published table as `<table>_lance_uri` and `<table
 | `processing_stats` | Both | Ray Data's per-operator statistics for the plan this invocation executed; see [reading execution statistics](ray-data.md#reading-execution-statistics). Null when processing did not run here or Ray's statistics were unavailable. |
 | `input_rows` | Enrichment | All rows in the invocation's pinned input. |
 | `selected_rows`, `selected_fragments` | Enrichment | Rows and fragments in the frozen selection this invocation published, including results recovered from checkpoints. |
-| `processed_rows` | Enrichment | Results this invocation's plan staged. Results recovered from checkpoints, and a run whose processing an earlier invocation completed, count zero. |
+| `processed_rows` | Enrichment, Fan-out Append | Results this invocation's plan staged. Results recovered from checkpoints, and a run whose processing an earlier invocation completed, count zero. |
 | `remaining_rows`, `remaining_fragments` | Enrichment | Rows and fragments still pending from the pinned input after publication. |
 | `field_set` | Enrichment | The output field set, also recorded as the publication's `field`. |
 | `input_items` | Append | The work items this invocation discovered, or null when resuming without discovery. |
 | `selected_items` | Append | Items in the frozen selection this invocation published, including recovered results, empty outcomes, and terminal errors. |
-| `processed_items` | Append | Item results this invocation's plan staged, counted like `processed_rows`. |
+| `processed_items` | Append (1-to-1) | Item results this invocation's plan staged, counted like `processed_rows`. Fan-out append reports `processed_rows` instead. |
 | `remaining_items` | Append | Discovered items still pending, or null when resuming without discovery. Rerun to discover new work. |
 | `appended_rows` | Append | Rows the selection appended, including empty/error outcomes. |
 
@@ -482,8 +486,8 @@ containing only source outcomes require no processing or completion commit once 
 
 ## Append publication
 
-Append publication adds rows to a producer-owned Lance table. The producer discovers work items, checkpoints one
-complete result per item, and expands all selected results into one atomic append. Every item contributes at least
+Append publication adds rows to a producer-owned Lance table. The producer discovers work items, checkpoints
+terminal results, and publishes the whole selection in one atomic append. Every item contributes at least
 one canonical row: derived records for a successful result, or a placeholder outcome for an empty result, rejection,
 or terminal error. Current row presence is the completion record, so pruning history cannot make finished items pending
 again. [Video-cut](curator-next-video-cut.md) is the reference: successful sources produce flat span rows; empty,
@@ -513,17 +517,15 @@ checkpoint, atomic append, and cleanup remain owned by `run_append`; see the
   saves them in an immutable Arrow IPC snapshot, preserving their values under the declared schema and its metadata.
   Discovery may read items from a table, such as another append's output, whose metadata is not compared. Required
   fields, including nested struct fields and list elements, must be non-null wherever their parent is present.
-- `result_fields` holds one complete terminal result per item and is exposed as `ProcessingScope.result_schema`.
+- `result_fields` describes the terminal rows exposed as `ProcessingScope.result_schema`.
 - `output_fields` describes the producer's canonical rows, which lead the table. Enrichments may add nullable fields.
 - `owner` names the recipe. `result_contract` holds result-defining settings, excluding execution tuning.
-- `validate_batch` validates terminal results. `expand` sees all results, including errors, and must produce at least
-  one row per item. It may yield several Arrow tables to bound expansion memory.
+- `validate_batch` validates terminal results. By default, each item stages one complete result. `expand` turns it
+  into at least one row at publication, including for empty results, rejections, and errors. It may yield several
+  Arrow tables to bound expansion memory. Use `fan_out` instead for independently checkpointed flat rows.
 - Optional `error_column` is a nullable string field in both results and output. Publication counts items whose
   result has a non-null error; the recipe's expansion preserves the error and diagnostic fields in the canonical
   table, on one outcome row or on each of several rows a failed item expands to.
-
-One staged result per item prevents a checkpoint from advancing after only part of its output is durable. Expansion
-happens during publication. Empty results, rejected results, and terminal errors must never disappear during expansion.
 
 `ProcessingScope.read()` produces one block per item, allowing workers that arrive later to contribute. If the first
 task stage sets only `num_cpus`, pass the same value to `read` so Ray can fuse the read and processing task. Packing
@@ -535,6 +537,49 @@ do the plan's work. Ray Data starts items in read order, so a recipe whose items
 `largest_first`, a numeric input field that estimates each item's work, to start the largest first and keep long items
 from trailing at the end of a run. Items without an estimate start last. Selection, `max_items`, and recovery keep
 item-ID order.
+
+### 1-to-N fan-out checkpointing and flat staging
+
+Single-pass streaming recipes (such as cutting, transcoding, embedding, and captioning in one Ray Data plan) fan out
+one discovered work item (`id_column`, e.g., `source_id`) into many subitem rows (`subitem_id_column`, e.g., `span_id`
+or `episode_id`) that flow independently through downstream GPU stages. Opt into fan-out mode by passing
+`fan_out=FanOutSpec(subitem_id_column=..., subitem_count_column=...)` on `AppendSpec` and omitting `expand`, removing
+the need for an end-of-plan `groupby(id_column)` barrier.
+
+- **Staged schema and per-row invariants.** `result_fields` holds already-flat rows matching `output_fields` exactly,
+  plus a non-null `int64` `subitem_count_column` (dropped at publication unless it also belongs to `output_fields`).
+  `subitem_id_column` is a nullable string shared by `result_fields` and `output_fields`. Before Ray checkpoints any
+  staged file, `canonical_results` requires `subitem_count >= 0`, `subitem_id IS NULL` when `subitem_count == 0`
+  (empty, rejected, or terminal-error item outcomes), and `subitem_id IS NOT NULL` when `subitem_count > 0`.
+  It checks all required payload fields, including children of present structs and lists, before running `validate_batch`.
+- **Two-phase checkpoint key.** Before `StagedResultsDatasink` writes a staged file, the writer appends an internal
+  Arrow struct column (`__curator_fanout_checkpoint_id__<id_column>`) with fields
+  `(item_id, subitem_id, subitem_count)`. Ray's file-sink two-phase commit writes that struct into
+  `.pending.parquet` / `.parquet` checkpoints. The sink then writes only `result_fields`, in schema order, to
+  Arrow IPC. A struct avoids delimiter collisions on arbitrary string IDs and preserves nullable `subitem_id` and
+  `int64` `subitem_count`. The column name carries `<id_column>` without repeating it on every checkpoint row.
+- **Resume at `Read`.** `FanOutCheckpointManager` runs Ray's pending-checkpoint cleanup, compacts committed rows per
+  item in distributed Ray tasks (retaining only item IDs for completed items and failing fast on contradictory
+  checkpoints), and passes the compact summary to `FanOutCheckpointFilter`. Completed items (`subitem_count == 0`, or
+  all `subitem_count` unique subitems committed) are dropped before media download. `ProcessingScope.read()` adds
+  one reserved column, `fanout_resume`, even when Ray omits the filter on a fresh run. It is null for untouched
+  items. For a partial item it is a struct containing `expected_subitem_count` and `completed_subitem_ids`.
+- **Downstream subitem skipping and determinism.** Call
+  [`filter_uncheckpointed_subitems`](../../../cosmos_curator/next/core/fanout_checkpoints.py) for every surviving
+  item with `resume=row["fanout_resume"]` from an Arrow row or `resume=batch["fanout_resume"][i]` from a NumPy
+  batch. Pass `subitem_ids=()` for empty, rejected, or error outcomes. Process only the returned indices, but keep
+  the full planned count on each result. The helper rejects changes in count or missing **checkpointed** IDs.
+  It cannot detect changes to IDs that were never checkpointed, so plan subitems deterministically across retries.
+- **Publication coverage and flat packing.** `_require_coverage` reads `id_column`, `subitem_id_column`,
+  `subitem_count_column`, and any `error_column` concurrently across staged files and requires every selected item to
+  have either `subitem_count == 0` with one null-subitem outcome row, or an exact set of `subitem_count` distinct
+  non-null subitem rows agreeing on `subitem_count`. `errors` counts distinct selected items with a non-null
+  `error_column`, and `summary()` reports `processed_rows` rather than `processed_items`. Resume and publication
+  apply the same completeness rules independently to checkpoints and staged files. The driver retains subitem IDs
+  only for partial items; after completion any further row fails. Many items can be partial at once, so bound large
+  selections with `execution.max_items`. Workers re-validate each staged block, drop a staging-only count, and pack
+  rows directly into Lance fragments. Workspace namespaces include `fan_out` settings so 1-to-1 and fan-out workspaces
+  never collide.
 
 ### Table binding and pending items
 
@@ -553,7 +598,7 @@ it, in item-ID order. Rerun while `remaining_items` is nonzero or null.
 
 ### Append selection and recovery identity
 
-The namespace binds table URI, owner, result contract, ID and error columns, and input, result, and output schemas.
+The namespace binds the table URI, owner, result contract, ID and error columns, fan-out settings, and all three schemas.
 Workspace format 6 isolates earlier layouts, including selections embedded in JSON manifests; no conversion of
 unfinished older workspaces is supported. One fixed workspace at `<staging-prefix>/<contract-namespace>/` stores the
 selected items in `selection.arrow`. Its small JSON manifest records the namespace, including the serialized schemas,
@@ -585,10 +630,9 @@ interrupted cleanup never leaves a manifest whose snapshot is gone. Cleanup fail
 
 ### Append commits and concurrent writers
 
-The driver reads staged files concurrently, each whole in one request, and keeps only staged IDs and the error column
-to require exactly one result per selected item and count errors, without retaining diagnostic messages. A staged file
-holds one checkpoint group of item outcomes, so a whole-file read costs less than the round trips of a column-projected
-one. Workers validate and expand the full results, pack rows across items with strict `rows_per_fragment`
+The driver fetches staged files concurrently, each whole in one request, and decodes only the columns needed for
+coverage and error counting. This avoids extra object-storage round trips and decompressing unrelated payloads.
+Workers validate the full results, expand or project them, pack rows across items with strict `rows_per_fragment`
 repartitioning, and write uncommitted Lance fragments. Only descriptors reach the driver; media processing, expansion,
 and writes remain distributed.
 
@@ -739,8 +783,8 @@ Record these decisions in the recipe's contract before replacing its existing re
 
 | Decision | What the shared mechanism requires |
 | --- | --- |
-| Work item and identity | One stable ID exists at the read boundary and in its complete staged result. Output rows also carry it, but can have a separate row identity: a source produces many spans, or an item produces words distinguished by `word_index`. Do not checkpoint an item after emitting only some of its results. |
-| Durable result and payloads | Emit one complete canonical result per item in `scope.result_schema`; the shared writer stages it unchanged. Large payloads belong in durable, replay-safe external storage before checkpointing; return their references. Discovery records must conform to the declared Arrow input schema; shared recovery persists their complete nested values in the selection snapshot. |
+| Work item and identity | One stable item ID exists at the read boundary and in every staged and published row. For [fan-out](#1-to-n-fan-out-checkpointing-and-flat-staging), also define deterministic subitem IDs and counts. |
+| Durable result and payloads | Emit one complete result per item or flat fan-out rows in `scope.result_schema`; the shared writer stages them unchanged. Large payloads belong in durable, replay-safe external storage before checkpointing; return their references. Discovery records must conform to the declared Arrow input schema; shared recovery persists their complete nested values in the selection snapshot. |
 | Publication and visibility | One frozen selection becomes visible atomically. By default it holds every pending item, so nothing is visible until the run publishes; set `execution.max_items` to publish in smaller selections, and arrange later invocations for `remaining_items`. Migrating incremental producers changes when downstream consumers can see results. |
 | Failure policy | Every item has a canonical row, including empty outcomes, rejected results, and terminal errors with diagnostic fields. Retryable failures must propagate without a terminal result. Retrying a published rejection or terminal failure needs a deliberate contract extension or a fresh output, not deletion of checkpoints. |
 | Compatibility and ownership | One producer and result contract own the table. Version changes to validation, expansion, or processing semantics; keep execution tuning outside the contract. Preserve immutable source content and table files, and retain required history. |
@@ -804,6 +848,7 @@ incubation.
 ## Validation and adoption criteria
 
 Shared tests cover [checkpoint isolation](../../../tests/cosmos_curator/next/core/test_ray_checkpoints.py),
+[fan-out checkpoints](../../../tests/cosmos_curator/next/core/test_fanout_checkpoints.py),
 [workspaces](../../../tests/cosmos_curator/next/core/test_recovery_workspace.py),
 [receipt lookup](../../../tests/cosmos_curator/next/core/test_lance_transactions.py), enrichment's
 [pending selection and publication evidence](../../../tests/cosmos_curator/next/enrichment/test_inputs.py),
@@ -811,8 +856,9 @@ Shared tests cover [checkpoint isolation](../../../tests/cosmos_curator/next/cor
 [publication invariants](../../../tests/cosmos_curator/next/enrichment/test_commit.py), and append's
 [table binding and published items](../../../tests/cosmos_curator/next/append/test_inputs.py),
 [attempt selection](../../../tests/cosmos_curator/next/append/test_attempts.py),
-[commits](../../../tests/cosmos_curator/next/append/test_commit.py), and
-[outcome publication](../../../tests/cosmos_curator/next/append/test_execution.py).
+[commits](../../../tests/cosmos_curator/next/append/test_commit.py),
+[outcome publication](../../../tests/cosmos_curator/next/append/test_execution.py), and
+[fresh-cluster fan-out recovery](../../../tests/cosmos_curator/next/append/test_ray_fanout_recovery.py).
 
 Each adopting recipe runs its kind's conformance suite against its own data,
 [enrichment](../../../tests/cosmos_curator/next/enrichment/conformance.py) or
@@ -830,8 +876,9 @@ Each adopting recipe also runs the matching fresh-cluster scenario, for
 its expensive stages that record the IDs they process. A recipe with several processing plans, such as video-cut's two
 cutting methods, runs it for each. On real Ray, the scenario interrupts processing after the first selected fragment or
 item, then resumes on a fresh cluster after a disjoint column write and execution retuning, and requires each expensive
-step to run exactly once per ID. Finally, it runs the recipe's own `run_config`, which must reprocess nothing, publish
-once, and remove the workspace. The
+step to run exactly once per ID. Fan-out recipes can pass `expected_work` to `assert_fresh_cluster_resume` to specify
+the expected item or subitem IDs for each step. Finally, the scenario runs the recipe's own `run_config`, which must
+reprocess nothing, publish once, and remove the workspace. The
 [transcode](../../../tests/cosmos_curator/next/recipes/video_transcode/test_ray_checkpoint.py),
 [embedding](../../../tests/cosmos_curator/next/recipes/video_embed/test_ray_pipeline.py),
 [caption](../../../tests/cosmos_curator/next/recipes/video_caption/test_ray_pipeline.py), cut

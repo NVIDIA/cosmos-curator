@@ -12,14 +12,14 @@ reading history. Recovery identity binds the selected items and result contract,
 never the Lance version or execution tuning.
 """
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 
 import lance
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from cosmos_curator.core.utils.misc.retry_utils import do_with_retries
-from cosmos_curator.next.append.contracts import AppendBindings, AppendSpec
+from cosmos_curator.next.append.contracts import AppendBindings, AppendSpec, validate_required_fields
 from cosmos_curator.next.append.selection import SelectionSnapshot
 from cosmos_curator.next.core.lance_transactions import CONTRACT_DIGEST_KEY, KIND_KEY
 from cosmos_curator.next.core.recovery_workspace import RecoveryWorkspace
@@ -101,17 +101,6 @@ def open_target(bindings: AppendBindings) -> lance.LanceDataset:
     )
 
 
-def _required_nulls(field: pa.Field, values: pa.ChunkedArray, path: str) -> Iterator[str]:
-    if not field.nullable and values.null_count:
-        yield path
-    if pa.types.is_struct(field.type):
-        present = values.drop_null()
-        for index, child in enumerate(field.type):
-            yield from _required_nulls(child, pc.struct_field(present, index), f"{path}.{child.name}")
-    elif pa.types.is_list(field.type) or pa.types.is_large_list(field.type) or pa.types.is_fixed_size_list(field.type):
-        yield from _required_nulls(field.type.value_field, pc.list_flatten(values), f"{path}[]")
-
-
 def validate_items(items: pa.Table, spec: AppendSpec) -> pa.Table:
     """Require the declared fields, non-null required fields, and unique IDs; return the items in ID order.
 
@@ -122,12 +111,7 @@ def validate_items(items: pa.Table, spec: AppendSpec) -> pa.Table:
     if not items.schema.equals(spec.input_fields):
         msg = "Work items do not match the append's input fields"
         raise ValueError(msg)
-    null_fields = [
-        path for field in spec.input_fields for path in _required_nulls(field, items[field.name], field.name)
-    ]
-    if null_fields:
-        msg = f"Work item fields must be non-null: {null_fields}"
-        raise ValueError(msg)
+    validate_required_fields(items, subject="Work item")
     ids = items[spec.id_column]
     if pc.count_distinct(ids).as_py() != items.num_rows:
         msg = f"Work item {spec.id_column} values must be unique"
@@ -157,7 +141,7 @@ def published_item_ids(dataset: lance.LanceDataset, bindings: AppendBindings, it
 
 def _namespace_manifest(dataset: lance.LanceDataset, spec: AppendSpec) -> dict[str, object]:
     # Persisted manifest keys: renaming one changes every namespace and orphans saved work.
-    return {
+    manifest: dict[str, object] = {
         "workspace_version": 6,
         "output_uri": dataset.uri,
         "owner": spec.owner,
@@ -168,6 +152,12 @@ def _namespace_manifest(dataset: lance.LanceDataset, spec: AppendSpec) -> dict[s
         "output_schema": spec.output_fields.serialize().to_pybytes().hex(),
         "error_column": spec.error_column,
     }
+    if spec.fan_out is not None:
+        manifest["fan_out"] = {
+            "subitem_id_column": spec.fan_out.subitem_id_column,
+            "subitem_count_column": spec.fan_out.subitem_count_column,
+        }
+    return manifest
 
 
 def workspace_root(dataset: lance.LanceDataset, bindings: AppendBindings) -> str:

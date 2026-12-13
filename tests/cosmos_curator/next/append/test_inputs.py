@@ -212,3 +212,36 @@ def test_published_ids_support_later_nested_extensions(
     dataset.add_columns(pa.schema([pa.field("nested", pa.large_list(pa.struct([pa.field("value", pa.int64())])))]))
     dataset = publish_attempt(select(bindings, make_items(["d"])), make_results(bindings.spec, {"d": [4]})).dataset
     assert inputs.published_item_ids(dataset, bindings, ["a", "b", "c", "d", "missing"]) == {"a", "b", "c", "d"}
+
+
+def test_fanout_settings_isolate_workspace_namespaces(bindings: contracts.AppendBindings) -> None:
+    """Changing fan-out column settings or enabling fan-out isolates the workspace root."""
+    output_fields = pa.schema(
+        [
+            pa.field("item_id", pa.string(), nullable=False),
+            pa.field("span_id", pa.string(), nullable=True),
+            pa.field("other_span", pa.string(), nullable=True),
+            pa.field("error", pa.string()),
+        ]
+    )
+    result_fields = output_fields.append(pa.field("total_spans", pa.int64(), nullable=False))
+    fanout_spec = contracts.AppendSpec(
+        owner="item-recipe",
+        id_column="item_id",
+        input_fields=bindings.spec.input_fields,
+        result_fields=result_fields,
+        output_fields=output_fields,
+        result_contract={"version": 1},
+        validate_batch=lambda _batch: None,
+        error_column="error",
+        fan_out=contracts.FanOutSpec(subitem_id_column="span_id", subitem_count_column="total_spans"),
+    )
+    alt_spec = attrs.evolve(
+        fanout_spec,
+        fan_out=contracts.FanOutSpec(subitem_id_column="other_span", subitem_count_column="total_spans"),
+    )
+    fanout_bindings = attrs.evolve(bindings, spec=fanout_spec)
+    dataset = inputs.open_target(fanout_bindings)
+    alt_bindings = attrs.evolve(bindings, spec=alt_spec)
+    assert inputs.workspace_root(dataset, fanout_bindings) != inputs.workspace_root(dataset, alt_bindings)
+    assert inputs.workspace_root(dataset, fanout_bindings) != inputs.workspace_root(dataset, bindings)

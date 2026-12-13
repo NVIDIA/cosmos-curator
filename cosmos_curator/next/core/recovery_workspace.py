@@ -23,6 +23,7 @@ import pyarrow as pa
 import pyarrow.fs as pafs
 import ray
 from loguru import logger
+from ray.data.checkpoint import CheckpointFilter, CheckpointManager
 
 from cosmos_curator.next.core.config import CheckpointedExecutionConfig
 from cosmos_curator.next.core.ray_checkpoints import StagedResultsDatasink, installed_checkpoint
@@ -188,6 +189,7 @@ def _stage_results(
     *,
     result_schema: pa.Schema,
     validate: Callable[[pa.Table], pa.Table],
+    prepare_checkpoint_block: Callable[[pa.Table], pa.Table] | None = None,
 ) -> pa.Table:
     """Prove that publication can accept canonical recipe results before they are staged."""
     if not results.schema.equals(result_schema, check_metadata=True):
@@ -195,7 +197,18 @@ def _stage_results(
         raise ValueError(msg)
     if results.num_rows:
         validate(results)
+    if prepare_checkpoint_block is not None:
+        return prepare_checkpoint_block(results)
     return results
+
+
+@attrs.frozen(kw_only=True)
+class CheckpointHooks:
+    """Optional Ray checkpoint overrides and a transform to add the write-time key."""
+
+    checkpoint_manager_cls: type[CheckpointManager] | None = None
+    checkpoint_filter_cls: type[CheckpointFilter] | None = None
+    prepare_block: Callable[[pa.Table], pa.Table] | None = None
 
 
 @attrs.define(eq=False)
@@ -212,6 +225,7 @@ class CheckpointWriter:
     validate: Callable[[pa.Table], pa.Table] = attrs.field(repr=False)
     execution: CheckpointedExecutionConfig = attrs.field(repr=False)
     filesystem: pafs.FileSystem = attrs.field(repr=False)
+    hooks: CheckpointHooks = attrs.field(factory=CheckpointHooks, repr=False)
     report: ProcessingReport | None = attrs.field(default=None, init=False, repr=False)
 
     def write(self, results: ray.data.Dataset) -> None:
@@ -226,11 +240,19 @@ class CheckpointWriter:
         completion, ``report`` takes the rows Ray staged and the plan's statistics.
         """
         rows_per_checkpoint = self.execution.rows_per_checkpoint
-        stage = partial(_stage_results, result_schema=self.result_schema, validate=self.validate)
+        stage = partial(
+            _stage_results,
+            result_schema=self.result_schema,
+            validate=self.validate,
+            prepare_checkpoint_block=self.hooks.prepare_block,
+        )
         groups = results.repartition(target_num_rows_per_block=rows_per_checkpoint, strict=True)
         publishable = groups.map_batches(stage, batch_format="pyarrow", batch_size=None, zero_copy_batch=True)
         datasink = StagedResultsDatasink(
-            self.workspace.results, filesystem=self.filesystem, rows_per_file=rows_per_checkpoint
+            self.workspace.results,
+            filesystem=self.filesystem,
+            rows_per_file=rows_per_checkpoint,
+            result_schema=self.result_schema,
         )
         publishable.write_datasink(datasink)
         self.workspace.record_completion(storage_profile=self.execution.storage_profile)
@@ -238,21 +260,30 @@ class CheckpointWriter:
 
 
 @contextmanager
-def checkpoint_writer(
+def checkpoint_writer(  # noqa: PLR0913 -- optional hooks extend the shared plan without changing ordinary callers
     workspace: RecoveryWorkspace,
     *,
     id_column: str,
     result_schema: pa.Schema,
     validate: Callable[[pa.Table], pa.Table],
     execution: CheckpointedExecutionConfig,
+    hooks: CheckpointHooks | None = None,
 ) -> Iterator[CheckpointWriter]:
     """Install one plan's Ray checkpoint on ``id_column`` and yield a writer sharing its filesystem.
 
-    The writer stages ``result_schema`` rows that ``validate`` accepts. Construct
-    and execute the plan inside this context. The checkpoint stays in the
-    workspace until publication is verified; the ambient configuration is
+    The writer stages ``result_schema`` rows that ``validate`` accepts. Optional
+    hooks can prepare a separate checkpoint key and customize how Ray resumes.
+    Construct and execute the plan inside this context. The checkpoint stays in
+    the workspace until publication is verified; the ambient configuration is
     cleared on every exit.
     """
+    hooks = hooks or CheckpointHooks()
     filesystem = arrow_filesystem(workspace.root, storage_profile=execution.storage_profile)
-    with installed_checkpoint(id_column=id_column, checkpoint_path=workspace.checkpoints, filesystem=filesystem):
-        yield CheckpointWriter(workspace, result_schema, validate, execution, filesystem)
+    with installed_checkpoint(
+        id_column=id_column,
+        checkpoint_path=workspace.checkpoints,
+        filesystem=filesystem,
+        checkpoint_manager_cls=hooks.checkpoint_manager_cls,
+        checkpoint_filter_cls=hooks.checkpoint_filter_cls,
+    ):
+        yield CheckpointWriter(workspace, result_schema, validate, execution, filesystem, hooks)

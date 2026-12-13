@@ -10,7 +10,7 @@ file sinks, so a staged file and its checkpointed IDs stay consistent.
 """
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import cast
 
@@ -19,8 +19,12 @@ import pyarrow.fs as pafs
 import ray
 from loguru import logger
 from ray.data.block import BlockAccessor
-from ray.data.checkpoint import CheckpointConfig
+from ray.data.checkpoint import CheckpointConfig, CheckpointFilter, CheckpointManager, IdColumnCheckpointManager
+from ray.data.checkpoint.checkpoint_writer import PENDING_CHECKPOINT_SUFFIX
+from ray.data.checkpoint.util import build_pending_checkpoint_trie
 from ray.data.datasource import BlockBasedFileDatasink, FileBasedDatasource, WriteResult
+
+from cosmos_curator.core.utils.misc.retry_utils import do_with_retries
 
 _CHECKPOINT_CONFIG_LOCK = threading.Lock()
 # Terminal-value validation reads staged or published results in Arrow batches of at most this many rows.
@@ -30,12 +34,56 @@ STAGED_FILE_EXTENSION = "arrow"
 _STAGED_WRITE_OPTIONS = pa.ipc.IpcWriteOptions(compression="zstd")
 
 
+class FileCheckpointManager(IdColumnCheckpointManager):
+    """Roll back interrupted file-write retries before Ray loads committed IDs."""
+
+    def _clean_pending_checkpoints(
+        self, data_file_dir: str | None, data_file_filesystem: pafs.FileSystem | None = None
+    ) -> None:
+        if not data_file_dir:
+            return
+        pending_suffix = f"{PENDING_CHECKPOINT_SUFFIX}.parquet"
+        selector = pafs.FileSelector(self.checkpoint_path_unwrapped, allow_not_found=True)
+
+        def invalidate_matching_commits() -> bool:
+            files = [
+                entry
+                for entry in self.filesystem.get_file_info(selector)
+                if entry.type == pafs.FileType.File and entry.path.endswith(".parquet")
+            ]
+            pending = [entry for entry in files if entry.path.endswith(pending_suffix)]
+            if not pending:
+                return False
+            # Ray deletes by prefix: task 100000 can also match 1000000. Invalidate every
+            # affected commit before Ray removes data or markers, even if cleanup is interrupted.
+            prefixes = build_pending_checkpoint_trie(pending, pending_suffix)
+            for entry in files:
+                if entry.path.endswith(pending_suffix):
+                    continue
+                if prefixes.has_prefix_of(entry.base_name.removesuffix(".parquet")):
+                    self.filesystem.delete_file(entry.path)
+            return True
+
+        has_pending = do_with_retries(
+            invalidate_matching_commits,
+            exceptions_to_retry=(OSError,),
+            max_attempts=3,
+            max_wait_time_s=8.0,
+            name="invalidate_pending_checkpoint_commits",
+        )
+        if not has_pending:
+            return
+        super()._clean_pending_checkpoints(data_file_dir, data_file_filesystem)
+
+
 @contextmanager
 def installed_checkpoint(
     *,
     id_column: str,
     checkpoint_path: str,
     filesystem: pafs.FileSystem | None = None,
+    checkpoint_manager_cls: type[CheckpointManager] | None = None,
+    checkpoint_filter_cls: type[CheckpointFilter] | None = None,
 ) -> Iterator[None]:
     """Install one Ray Data job checkpoint for the enclosed plan and always clear it.
 
@@ -44,33 +92,28 @@ def installed_checkpoint(
     an active owner; it does not support concurrent plans within one driver.
     Ray workers within a single plan may still execute in parallel.
 
-    Two properties of the id column decide whether a resume works at all, and both
-    are the CALLER's responsibility - this function only names the column::
+    On resume, the default filter matches ``id_column`` on the output of
+    ``Read``. A custom filter can match a different column, as fan-out does
+    with the original item ID.
 
-        Read --> ... --> terminal write
-          ^                    ^
-          |                    +-- the id column must SURVIVE into the written
-          |                        output; Ray marks a row complete by reading
-          |                        the column back off the sink
-          +-- the id column must be present on the FIRST operator; the checkpoint
-              filter reads it off the Read output, so a column added later in the
-              plan is invisible to the skip
-
-    A plan that drops the column anywhere between those two points records no
-    progress at all while appearing to work. Ray also plans job checkpointing only
-    for a logical DAG that ends in a write, so a ``materialize()`` terminal
-    disables the mechanism with nothing but a Python warning.
+    End the plan with a write. Ray reads ``id_column`` from each block before
+    the file sink writes it. Fan-out builds its composite key just before the
+    write and omits it from staged results. Ending with ``materialize()``
+    disables checkpointing.
 
     Args:
-        id_column: Column holding one completed row's checkpoint id. Values are
-            the caller's; only its own datasource knows the snapshot they are
-            drawn from.
+        id_column: Column holding each result row's checkpoint key at write time.
         checkpoint_path: Cluster-accessible directory - object storage or a
             network-mounted path. A node-local path gives each worker a
             checkpoint no other worker can read.
         filesystem: Filesystem the checkpoint is read and written through. Pass
             the same one the sink uses, or a run under a non-ambient credential
             profile writes results it cannot read back.
+        checkpoint_manager_cls: Optional Ray Data ``CheckpointManager`` subclass
+            used to load and reconcile committed checkpoints on resume. Defaults
+            to ``FileCheckpointManager`` for interrupted file-write retries.
+        checkpoint_filter_cls: Optional Ray Data ``CheckpointFilter`` subclass
+            used to skip or annotate rows at the ``Read`` boundary on resume.
 
     Yields:
         Nothing; the context is the installation.
@@ -83,13 +126,11 @@ def installed_checkpoint(
     installed = CheckpointConfig(
         id_column=id_column,
         checkpoint_path=checkpoint_path,
-        # The most dangerous default in this design. Ray's default is True, and it
-        # deletes the checkpoint when the DATASET EXECUTION succeeds - which is the
-        # end of the inference phase, before anything has been published. Accepting
-        # the default would destroy the progress record inside exactly the window
-        # this configuration exists to protect.
+        # Ray finishes the write before publication, which may still need a retry.
         delete_checkpoint_on_success=False,
         override_filesystem=filesystem,
+        checkpoint_manager_cls=checkpoint_manager_cls or FileCheckpointManager,
+        checkpoint_filter_cls=checkpoint_filter_cls,
     )
     with _CHECKPOINT_CONFIG_LOCK:
         context = ray.data.DataContext.get_current()
@@ -103,24 +144,12 @@ def installed_checkpoint(
             )
             raise RuntimeError(msg)
         context.checkpoint_config = installed
-        # ASSERTED rather than assumed: setting the config on a context the
-        # execution does not use is a silent no-op that costs a full re-run of a
-        # GPU phase to discover.
-        active = ray.data.DataContext.get_current().checkpoint_config
-        if (
-            active is None
-            or active.id_column != id_column
-            or active.checkpoint_path != checkpoint_path
-            or active.filesystem is not installed.filesystem
-        ):
+        # Ray stores the config by reference. Verify it on the context the plan will use.
+        if ray.data.DataContext.get_current().checkpoint_config is not installed:
             context.checkpoint_config = None
             msg = (
-                f"the active Ray Data checkpoint configuration is not the one just installed "
-                f"(expected id column {id_column!r} at {checkpoint_path!r}, found "
-                f"{active and active.id_column!r} at {active and active.checkpoint_path!r}; "
-                f"expected filesystem type {type(installed.filesystem).__name__!r}, found "
-                f"{active and type(active.filesystem).__name__!r}); "
-                f"refusing to run a phase that would record no progress"
+                "the active Ray Data checkpoint configuration is not the one just installed "
+                f"for ID column {id_column!r} at {checkpoint_path!r}"
             )
             raise RuntimeError(msg)
     try:
@@ -141,16 +170,28 @@ def write_staged_table(table: pa.Table, sink: str | pa.NativeFile) -> None:
         writer.write_table(table)
 
 
-def read_staged_table(source: str | pa.NativeFile) -> pa.Table:
+def read_staged_table(source: str | pa.NativeFile, *, columns: Sequence[str] | None = None) -> pa.Table:
     """Read one file written by ``write_staged_table``.
 
     An open file must be random access; it is fetched whole with one read. A
     staged file holds one checkpoint group, and object storage charges a round
     trip for each of the footer, metadata, and body reads the IPC reader issues.
+    Requesting only coverage columns avoids decompressing the remaining payload.
     """
     if isinstance(source, pa.NativeFile):
         source = pa.BufferReader(source.read_buffer())
-    return pa.ipc.open_file(source).read_all()
+    reader = pa.ipc.open_file(source)
+    if columns is None:
+        return reader.read_all()
+    # IPC takes field indices, not names. Resolve them from the file's own schema
+    # before reopening the same buffer, so a malformed file cannot shift the projection.
+    indices = [reader.schema.get_field_index(name) for name in columns]
+    if -1 in indices:
+        missing = [name for name, index in zip(columns, indices, strict=True) if index == -1]
+        msg = f"Staged results do not match the result schema (missing or ambiguous columns: {missing})"
+        raise ValueError(msg)
+    options = pa.ipc.IpcReadOptions(included_fields=indices)
+    return pa.ipc.open_file(source, options=options).read_all().select(columns)
 
 
 class StagedResultsDatasink(BlockBasedFileDatasink):
@@ -160,18 +201,29 @@ class StagedResultsDatasink(BlockBasedFileDatasink):
     the file before it is written, and recovery deletes files whose checkpoints
     never committed. After the write completes, ``staged_rows`` counts the rows
     it staged; rows that earlier runs checkpointed never reach it.
+
+    Ray consumes the checkpoint key before the sink projects the canonical result
+    columns, so checkpoint-only columns never enter staged IPC files.
     """
 
-    def __init__(self, path: str, *, filesystem: pafs.FileSystem, rows_per_file: int) -> None:
+    def __init__(
+        self,
+        path: str,
+        *,
+        filesystem: pafs.FileSystem,
+        rows_per_file: int,
+        result_schema: pa.Schema,
+    ) -> None:
         """Stage at least ``rows_per_file`` rows per file; a strict upstream repartition makes it exact."""
         super().__init__(
             path, filesystem=filesystem, min_rows_per_file=rows_per_file, file_format=STAGED_FILE_EXTENSION
         )
+        self._result_columns = result_schema.names
         self.staged_rows = 0
 
     def write_block_to_file(self, block: BlockAccessor, file: pa.NativeFile) -> None:
-        """Write the task's combined block."""
-        write_staged_table(block.to_arrow(), file)
+        """Write the task's combined block in result-schema order."""
+        write_staged_table(block.to_arrow().select(self._result_columns), file)
 
     def on_write_complete(self, write_result: WriteResult[None]) -> None:
         """Record the rows every write task staged; Ray calls this once on the driver."""

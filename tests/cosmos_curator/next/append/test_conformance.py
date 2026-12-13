@@ -75,3 +75,56 @@ def recipe() -> RecipeUnderTest:
 
 class TestItemConformance(AppendConformance):
     """The suite supports terminal errors and arbitrary discovery order."""
+
+
+FANOUT_OUTPUT_FIELDS = pa.schema(
+    [
+        pa.field("item_id", pa.string(), nullable=False),
+        pa.field("span_id", pa.string(), nullable=True),
+        pa.field("value", pa.int64()),
+        pa.field("error", pa.string()),
+    ]
+)
+FANOUT_RESULT_FIELDS = FANOUT_OUTPUT_FIELDS.append(pa.field("total_spans", pa.int64(), nullable=False))
+
+
+def _validate_fanout(batch: pa.RecordBatch) -> None:
+    for row in batch.to_pylist():
+        if row["error"] is not None and row["total_spans"] != 0:
+            msg = f"Invalid fan-out result for {row['item_id']}"
+            raise ValueError(msg)
+
+
+class TestFanOutItemConformance(AppendConformance):
+    """Fan-out append specs pass the shared conformance suite with flat staged rows."""
+
+    @pytest.fixture
+    def spec(self) -> contracts.AppendSpec:
+        """Declare a fan-out append spec with staging-only total_spans."""
+        return contracts.AppendSpec(
+            owner="item-recipe",
+            id_column="item_id",
+            input_fields=make_items([]).schema,
+            result_fields=FANOUT_RESULT_FIELDS,
+            output_fields=FANOUT_OUTPUT_FIELDS,
+            result_contract={"version": 1},
+            validate_batch=_validate_fanout,
+            error_column="error",
+            fan_out=contracts.FanOutSpec(subitem_id_column="span_id", subitem_count_column="total_spans"),
+        )
+
+    @pytest.fixture
+    def results(self, spec: contracts.AppendSpec) -> pa.Table:
+        """Provide flat spans, an empty outcome, and a terminal error outcome."""
+        return pa.Table.from_pylist(
+            [
+                {"item_id": "a", "span_id": "a:0", "value": 1, "error": None, "total_spans": 2},
+                {"item_id": "a", "span_id": "a:1", "value": 2, "error": None, "total_spans": 2},
+                {"item_id": "b", "span_id": None, "value": None, "error": None, "total_spans": 0},
+                {"item_id": "c", "span_id": None, "value": None, "error": "unreadable c", "total_spans": 0},
+                {"item_id": "d", "span_id": "d:0", "value": 3, "error": None, "total_spans": 3},
+                {"item_id": "d", "span_id": "d:1", "value": 4, "error": None, "total_spans": 3},
+                {"item_id": "d", "span_id": "d:2", "value": 5, "error": None, "total_spans": 3},
+            ],
+            schema=spec.result_fields,
+        )

@@ -153,3 +153,187 @@ def test_empty_and_error_results_must_leave_durable_rows(spec: contracts.AppendS
     assert rows["error"].to_pylist() == [None, "unreadable b"]
     with pytest.raises(ValueError, match="Every selected item must expand"):
         list(contracts.expanded_rows(results, attrs.evolve(spec, expand=_expansion(ROW_FIELDS.empty_table()))))
+
+
+def _make_fanout_spec(
+    *,
+    include_total_in_output: bool = False,
+    **overrides: object,
+) -> contracts.AppendSpec:
+    output_fields = pa.schema(
+        [
+            pa.field("item_id", pa.string(), nullable=False),
+            pa.field("span_id", pa.string(), nullable=True, metadata={b"role": b"span"}),
+            pa.field("value", pa.int64()),
+            pa.field("error", pa.string()),
+            *([pa.field("total_spans", pa.int64(), nullable=False)] if include_total_in_output else []),
+        ]
+    )
+    result_fields = (
+        output_fields
+        if include_total_in_output
+        else output_fields.append(pa.field("total_spans", pa.int64(), nullable=False))
+    )
+    kwargs: dict[str, object] = {
+        "owner": "fanout-recipe",
+        "id_column": "item_id",
+        "input_fields": ITEM_FIELDS,
+        "result_fields": result_fields,
+        "output_fields": output_fields,
+        "result_contract": {"version": 1},
+        "validate_batch": lambda _batch: None,
+        "error_column": "error",
+        "fan_out": contracts.FanOutSpec(subitem_id_column="span_id", subitem_count_column="total_spans"),
+    }
+    kwargs.update(overrides)
+    return contracts.AppendSpec(**kwargs)  # type: ignore[arg-type]
+
+
+def test_fanout_spec_validates_flat_results_and_drops_staging_only_total_spans() -> None:
+    """Fan-out results validate per-row invariants and project flat rows directly to output_fields."""
+    spec = _make_fanout_spec()
+    rows = pa.Table.from_pylist(
+        [
+            {"item_id": "a", "span_id": "a:0", "value": 1, "error": None, "total_spans": 2},
+            {"item_id": "b", "span_id": None, "value": None, "error": "bad", "total_spans": 0},
+        ],
+        schema=spec.result_fields,
+    )
+    validated = contracts.canonical_results(rows, spec)
+    assert validated.equals(rows, check_metadata=True)
+    (projected,) = list(contracts.expanded_rows(validated, spec))
+    assert projected.schema.equals(spec.output_fields, check_metadata=True)
+    assert "total_spans" not in projected.schema.names
+    assert projected.num_rows == 2
+
+    # When total_spans is also part of output_fields, it is kept unchanged.
+    kept_spec = _make_fanout_spec(include_total_in_output=True)
+    kept_rows = pa.Table.from_pylist(
+        [{"item_id": "a", "span_id": "a:0", "value": 1, "error": None, "total_spans": 1}],
+        schema=kept_spec.result_fields,
+    )
+    (kept_out,) = list(contracts.expanded_rows(contracts.canonical_results(kept_rows, kept_spec), kept_spec))
+    assert kept_out.schema.equals(kept_spec.output_fields, check_metadata=True)
+    assert kept_out["total_spans"].to_pylist() == [1]
+
+
+def test_fanout_canonical_results_reject_invalid_span_total_combinations() -> None:
+    """Per-row fan-out invariants fail before Ray checkpoints a row."""
+    spec = _make_fanout_spec()
+    bad_outcome = pa.Table.from_pylist(
+        [{"item_id": "a", "span_id": "a:0", "value": 1, "error": None, "total_spans": 0}],
+        schema=spec.result_fields,
+    )
+    with pytest.raises(ValueError, match="total_spans == 0 must have null span_id"):
+        contracts.canonical_results(bad_outcome, spec)
+
+    bad_span = pa.Table.from_pylist(
+        [{"item_id": "a", "span_id": None, "value": 1, "error": None, "total_spans": 2}],
+        schema=spec.result_fields,
+    )
+    with pytest.raises(ValueError, match="total_spans > 0 must have non-null span_id"):
+        contracts.canonical_results(bad_span, spec)
+
+
+def test_fanout_requires_publishable_payloads_before_checkpointing() -> None:
+    """Arrow accepts nulls under a non-nullable schema, even for an empty outcome that Lance must store."""
+    spec = _make_fanout_spec()
+    uri = ITEM_FIELDS.field("uri")
+    output_fields = spec.output_fields.append(uri).append(pa.field("alternates", pa.list_(pa.struct([uri]))))
+    result_fields = output_fields.append(spec.result_fields.field("total_spans"))
+    spec = attrs.evolve(spec, output_fields=output_fields, result_fields=result_fields)
+
+    def outcome(**payload: object) -> pa.Table:
+        return pa.Table.from_pylist([{"item_id": "a", "total_spans": 0, **payload}], schema=result_fields)
+
+    with pytest.raises(ValueError, match=r"must be non-null.*uri"):
+        contracts.canonical_results(outcome(), spec)
+    with pytest.raises(ValueError, match=r"alternates\[\]\.uri"):
+        contracts.canonical_results(outcome(uri="a.bin", alternates=[{}]), spec)
+
+    # A required child is only required when its parent is present.
+    valid = outcome(uri="a.bin", alternates=[None, {"uri": "b.bin"}])
+    assert contracts.canonical_results(valid, spec).equals(valid)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"fan_out": None, "expand": None}, "requires expand unless fan_out"),
+        ({"expand": lambda rows: [rows]}, "must not specify expand"),
+        ({"fan_out": contracts.FanOutSpec(subitem_id_column="dup", subitem_count_column="dup")}, "distinct non-empty"),
+        (
+            {"fan_out": contracts.FanOutSpec(subitem_id_column="item_id", subitem_count_column="total_spans")},
+            "distinct from item ID",
+        ),
+        (
+            {"input_fields": ITEM_FIELDS.append(pa.field("fanout_resume", pa.string()))},
+            "reserved resume column 'fanout_resume'",
+        ),
+        (
+            {
+                "output_fields": pa.schema(
+                    [
+                        pa.field("item_id", pa.string(), nullable=False),
+                        pa.field("span_id", pa.string(), nullable=False),
+                        pa.field("value", pa.int64()),
+                        pa.field("error", pa.string()),
+                    ]
+                ),
+                "result_fields": pa.schema(
+                    [
+                        pa.field("item_id", pa.string(), nullable=False),
+                        pa.field("span_id", pa.string(), nullable=False),
+                        pa.field("value", pa.int64()),
+                        pa.field("error", pa.string()),
+                        pa.field("total_spans", pa.int64(), nullable=False),
+                    ]
+                ),
+            },
+            "nullable string field",
+        ),
+        (
+            {
+                "result_fields": pa.schema(
+                    [
+                        pa.field("item_id", pa.string(), nullable=False),
+                        pa.field("span_id", pa.string(), nullable=True, metadata={b"role": b"span"}),
+                        pa.field("value", pa.int64()),
+                        pa.field("error", pa.string()),
+                        pa.field("total_spans", pa.int64(), nullable=True),
+                    ]
+                ),
+            },
+            "non-null int64 field",
+        ),
+        (
+            {
+                "result_fields": pa.schema(
+                    [
+                        pa.field("item_id", pa.string(), nullable=False),
+                        pa.field("span_id", pa.string(), nullable=True, metadata={b"role": b"span"}),
+                        pa.field("value", pa.int64()),
+                        pa.field("error", pa.string()),
+                        pa.field("extra", pa.string()),
+                        pa.field("total_spans", pa.int64(), nullable=False),
+                    ]
+                ),
+            },
+            "must match output_fields exactly",
+        ),
+    ],
+    ids=[
+        "missing-expand-without-fanout",
+        "expand-with-fanout",
+        "same-span-and-total-col",
+        "span-equals-item-id",
+        "reserved-input-col",
+        "non-nullable-span-id",
+        "nullable-total-spans",
+        "extra-result-col",
+    ],
+)
+def test_malformed_fanout_specs_fail_before_processing(overrides: dict[str, object], message: str) -> None:
+    """Invalid fan-out contracts fail eagerly at spec construction."""
+    with pytest.raises(ValueError, match=message):
+        _make_fanout_spec(**overrides)
