@@ -21,6 +21,7 @@ import numpy.typing as npt
 from cosmos_curator.sensors.data._validation import require_1d, require_strictly_increasing
 from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.exceptions import AlignmentError, AlignmentFailureReason
+from cosmos_curator.sensors.geodesy import ecef_to_wgs84, wgs84_to_ecef
 from cosmos_curator.sensors.sampling.nearest import nearest_timestamp_indices, timestamp_distance_ns
 from cosmos_curator.sensors.sampling.policy import (
     GpsInterpolationPolicy,
@@ -29,62 +30,8 @@ from cosmos_curator.sensors.sampling.policy import (
     require_gps_sampling_policy,
 )
 
-_WGS84_SEMI_MAJOR_AXIS_M = np.float64(6_378_137.0)
-_WGS84_FLATTENING = np.float64(1.0 / 298.257_223_563)
-_WGS84_SEMI_MINOR_AXIS_M = _WGS84_SEMI_MAJOR_AXIS_M * (1.0 - _WGS84_FLATTENING)
-_WGS84_ECCENTRICITY_SQUARED = _WGS84_FLATTENING * (2.0 - _WGS84_FLATTENING)
-_WGS84_SECOND_ECCENTRICITY_SQUARED = (
-    _WGS84_SEMI_MAJOR_AXIS_M**2 - _WGS84_SEMI_MINOR_AXIS_M**2
-) / _WGS84_SEMI_MINOR_AXIS_M**2
-_POLE_ECEF_RADIUS_M = np.float64(1e-9)
-
-
 _MAX_ABS_LATITUDE_DEG = 90.0
 _MAX_ABS_LONGITUDE_DEG = 180.0
-
-
-def _wgs84_to_ecef(
-    longitude_deg: npt.NDArray[np.float64],
-    latitude_deg: npt.NDArray[np.float64],
-    altitude_m: npt.NDArray[np.float64],
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-    """Convert WGS-84 geodetic coordinates to Earth-centered, Earth-fixed coordinates."""
-    longitude_rad = np.deg2rad(longitude_deg)
-    latitude_rad = np.deg2rad(latitude_deg)
-    sin_latitude = np.sin(latitude_rad)
-    normal_radius_m = _WGS84_SEMI_MAJOR_AXIS_M / np.sqrt(1.0 - _WGS84_ECCENTRICITY_SQUARED * sin_latitude**2)
-    ecef_x_m = (normal_radius_m + altitude_m) * np.cos(latitude_rad) * np.cos(longitude_rad)
-    ecef_y_m = (normal_radius_m + altitude_m) * np.cos(latitude_rad) * np.sin(longitude_rad)
-    ecef_z_m = (normal_radius_m * (1.0 - _WGS84_ECCENTRICITY_SQUARED) + altitude_m) * sin_latitude
-    return ecef_x_m, ecef_y_m, ecef_z_m
-
-
-def _ecef_to_wgs84(
-    ecef_x_m: npt.NDArray[np.float64],
-    ecef_y_m: npt.NDArray[np.float64],
-    ecef_z_m: npt.NDArray[np.float64],
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-    """Convert Earth-centered, Earth-fixed coordinates to WGS-84 geodetic coordinates."""
-    horizontal_radius_m = np.hypot(ecef_x_m, ecef_y_m)
-    auxiliary_angle = np.arctan2(
-        _WGS84_SEMI_MAJOR_AXIS_M * ecef_z_m,
-        _WGS84_SEMI_MINOR_AXIS_M * horizontal_radius_m,
-    )
-    latitude_rad = np.arctan2(
-        ecef_z_m + _WGS84_SECOND_ECCENTRICITY_SQUARED * _WGS84_SEMI_MINOR_AXIS_M * np.sin(auxiliary_angle) ** 3,
-        horizontal_radius_m - _WGS84_ECCENTRICITY_SQUARED * _WGS84_SEMI_MAJOR_AXIS_M * np.cos(auxiliary_angle) ** 3,
-    )
-    longitude_rad = np.arctan2(ecef_y_m, ecef_x_m)
-    polar = horizontal_radius_m <= _POLE_ECEF_RADIUS_M
-    latitude_rad[polar] = np.copysign(np.pi / 2.0, ecef_z_m[polar])
-    longitude_rad[polar] = 0.0
-    sin_latitude = np.sin(latitude_rad)
-    altitude_m = (
-        horizontal_radius_m * np.cos(latitude_rad)
-        + ecef_z_m * sin_latitude
-        - _WGS84_SEMI_MAJOR_AXIS_M * np.sqrt(1.0 - _WGS84_ECCENTRICITY_SQUARED * sin_latitude**2)
-    )
-    return np.rad2deg(longitude_rad), np.rad2deg(latitude_rad), altitude_m
 
 
 def _select(
@@ -337,12 +284,12 @@ def align_gps_interpolated(
             ],
         )
 
-    lower_x_m, lower_y_m, lower_z_m = _wgs84_to_ecef(
+    lower_x_m, lower_y_m, lower_z_m = wgs84_to_ecef(
         source.longitude_deg[lower_indices],
         source.latitude_deg[lower_indices],
         source.altitude_m[lower_indices],
     )
-    upper_x_m, upper_y_m, upper_z_m = _wgs84_to_ecef(
+    upper_x_m, upper_y_m, upper_z_m = wgs84_to_ecef(
         source.longitude_deg[upper_indices],
         source.latitude_deg[upper_indices],
         source.altitude_m[upper_indices],
@@ -352,7 +299,7 @@ def align_gps_interpolated(
     fractions[interpolated] = timestamp_distance_ns(
         requested_timestamps_ns[interpolated], source_timestamps_ns[lower_indices[interpolated]]
     ).astype(np.float64) / bracket_durations_ns[interpolated].astype(np.float64)
-    longitude_deg, latitude_deg, altitude_m = _ecef_to_wgs84(
+    longitude_deg, latitude_deg, altitude_m = ecef_to_wgs84(
         lower_x_m + fractions * (upper_x_m - lower_x_m),
         lower_y_m + fractions * (upper_y_m - lower_y_m),
         lower_z_m + fractions * (upper_z_m - lower_z_m),

@@ -17,3 +17,4 @@ python -m venv "$tmpdir/venv"
 "$tmpdir/venv/bin/python" -m pip check
 cd "$tmpdir"
 "$tmpdir/venv/bin/python" -I "$repository/tests/packaging/sensors_wheel_smoke.py" "$wheel"
+"$tmpdir/venv/bin/python" -I "$repository/tests/packaging/novatel_edie_smoke.py"

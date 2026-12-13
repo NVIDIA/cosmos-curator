@@ -624,5 +624,9 @@ EXPOSE 8000 6379
 WORKDIR {{code_dir_str}}
 ENV PYTHONPATH={{code_dir_str}}
 
+{% if not slim and 'default' in envs %}
+RUN pixi run --as-is -e default python tests/packaging/novatel_edie_smoke.py
+{% endif %}
+
 ENTRYPOINT ["/usr/local/bin/cosmos-curator-entrypoint"]
 CMD ["pixi", "run", "--as-is", "python", "cosmos_curator/scripts/onto_nvcf.py", "--helm", "True"]

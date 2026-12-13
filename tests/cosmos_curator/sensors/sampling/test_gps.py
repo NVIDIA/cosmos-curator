@@ -22,8 +22,6 @@ import pytest
 from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.exceptions import AlignmentError, AlignmentFailureReason
 from cosmos_curator.sensors.sampling.gps import (
-    _ecef_to_wgs84,
-    _wgs84_to_ecef,
     align_gps,
     align_gps_interpolated,
     align_gps_nearest,
@@ -270,24 +268,6 @@ def test_interpolation_handles_wgs84_poles_without_a_projection_library() -> Non
     np.testing.assert_allclose(result.latitude_deg, [90.0], atol=1e-10)
     np.testing.assert_allclose(result.longitude_deg, [0.0], atol=1e-10)
     np.testing.assert_allclose(result.altitude_m, [0.0], atol=1e-6)
-
-
-def test_ecef_inverse_recovers_altitude_near_but_not_on_the_polar_axis() -> None:
-    """The inverse conversion avoids a near-axis altitude cancellation error."""
-    latitude_deg = np.array([90.0 - np.rad2deg(1e-10)], dtype=np.float64)
-    longitude_deg = np.array([0.0], dtype=np.float64)
-    altitude_m = np.array([123.0], dtype=np.float64)
-    ecef_x_m, ecef_y_m, ecef_z_m = _wgs84_to_ecef(longitude_deg, latitude_deg, altitude_m)
-
-    recovered_longitude_deg, recovered_latitude_deg, recovered_altitude_m = _ecef_to_wgs84(
-        ecef_x_m,
-        ecef_y_m,
-        ecef_z_m,
-    )
-
-    np.testing.assert_allclose(recovered_longitude_deg, longitude_deg, atol=1e-10)
-    np.testing.assert_allclose(recovered_latitude_deg, latitude_deg, atol=1e-10)
-    np.testing.assert_allclose(recovered_altitude_m, altitude_m, atol=1e-6)
 
 
 def test_interpolation_exact_valid_fix_uses_degenerate_bracket() -> None:

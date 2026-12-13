@@ -86,6 +86,21 @@ def _render_dockerfile(
     ).read_text()
 
 
+@pytest.mark.parametrize(
+    ("slim", "envs", "expected"),
+    [(False, ["default"], True), (True, ["default"], False), (False, ["seedvr"], False)],
+)
+def test_edie_smoke_runs_in_installed_sensor_environment(
+    tmp_path: Path, *, slim: bool, envs: list[str], expected: bool
+) -> None:
+    """Run the decoder in full images; slim images have no installed environment yet."""
+    contents = _render_dockerfile(tmp_path, slim=slim, redistributable=False, conda_env_names=envs)
+    command = "RUN pixi run --as-is -e default python tests/packaging/novatel_edie_smoke.py"
+    assert (command in contents) == expected
+    if expected:
+        assert contents.index("COPY --chown=1000:1000 tests") < contents.index(command)
+
+
 def _write_buildx_parse_check_dockerfile(source_path: Path, output_path: Path) -> None:
     """Write a BuildKit-checkable Dockerfile that avoids external image pulls."""
     lines = source_path.read_text().splitlines()

@@ -441,6 +441,7 @@ numcodecs = ">=0.14,<0.16"
 coc-autolabeling = "==2.0.0" # NVIDIA Alpamayo Chain-of-Causation planning API
 
 [feature.sensors.pypi-dependencies]
+novatel-edie = "==2.11.2"
 nvidia-ncore = "==19.9.0" # Native static calibration and geometry
 hydra4 = "==0.2.0" # Hesai Pandar UDP decoder; alpha upstream, pin exactly
 pypcd4 = "*" # direct import in hesai_lidar_parser; declare, don't inherit

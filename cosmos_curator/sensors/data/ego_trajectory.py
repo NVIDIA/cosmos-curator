@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pose observations in a declared coordinate frame."""
 
+from dataclasses import dataclass
 from typing import Protocol
 
 import attrs
@@ -19,6 +20,8 @@ from cosmos_curator.sensors.data._validation import (
     unit_quaternion_batch,
 )
 
+_MAX_LATITUDE_DEG = 90
+_MAX_LONGITUDE_DEG = 180
 _POSITION_TAIL_SHAPE = (3,)
 
 
@@ -171,3 +174,22 @@ class EgoTrajectory:
         matrices[:, :3, 3] = self.positions_m
         matrices[:, 3, 3] = 1.0
         return as_readonly_view(matrices)
+
+
+@dataclass(frozen=True)
+class EnuOrigin:
+    """Caller-selected WGS-84 origin; height is ellipsoidal metres, not MSL."""
+
+    latitude_deg: float
+    longitude_deg: float
+    ellipsoidal_height_m: float
+
+    def __post_init__(self) -> None:
+        """Require a finite in-range WGS-84 reference."""
+        if (
+            not np.all(np.isfinite([self.latitude_deg, self.longitude_deg, self.ellipsoidal_height_m]))
+            or not -_MAX_LATITUDE_DEG <= self.latitude_deg <= _MAX_LATITUDE_DEG
+            or not -_MAX_LONGITUDE_DEG <= self.longitude_deg <= _MAX_LONGITUDE_DEG
+        ):
+            msg = "ENU origin must be a finite in-range WGS-84 geodetic position"
+            raise ValueError(msg)

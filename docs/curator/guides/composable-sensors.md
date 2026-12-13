@@ -402,3 +402,10 @@ Shared MP4 parsers and indexes, sensor data and validation, alignment policies a
 field mapping, and the data-integrity kernel live in `cosmos_curator.sensors`. Remaining legacy readers
 retain their existing implementations while their workflows migrate to the composable API.
 Keyed protobuf field selectors remain supported; the legacy library keeps its existing timestamp fields.
+
+## NovAtel packet measurements
+
+Use `decoders.novatel.NovatelEdieDecoder` with an OEM7 packet producer for BESTPOS,
+RAWIMUSX, INSPVAX and TIME measurements. See the [NovAtel decoder guide](../design/novatel-edie-decoder.md)
+for composition, timestamp semantics, strict failure behavior and explicit GPS,
+IMU, trajectory and clock-evidence views.
