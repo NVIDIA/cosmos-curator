@@ -15,6 +15,10 @@ class InvalidFrameByteRangeError(UnindexableVideoError):
     """An indexed frame or sample run's byte range lies outside the source media."""
 
 
+class NoVideoStreamError(UnindexableVideoError):
+    """The container holds no video stream."""
+
+
 class MissingTimeBaseError(UnindexableVideoError):
     """The video stream declares no time base."""
 

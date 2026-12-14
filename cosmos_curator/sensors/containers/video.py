@@ -45,6 +45,7 @@ from cosmos_curator.sensors.containers.mp4.errors import (
     MissingTimeBaseError,
     NoKeyframeError,
     NoValidPtsError,
+    NoVideoStreamError,
 )
 from cosmos_curator.sensors.containers.mp4.probe import VideoProbe
 from cosmos_curator.sensors.containers.mp4.probing import (
@@ -135,8 +136,10 @@ def open_video_container(
         Tuple of ``(container, video_stream)``.
 
     Raises:
+        NoVideoStreamError: The container holds no video stream.
         InvalidFrameByteRangeError: The selected MOV/MP4 video stream has an indexed byte range outside the source,
             checked at open and again when the block exits without an exception.
+        IndexError: ``stream_idx`` is past the last video stream of a container that holds one.
         ValueError: The stream is not readable and seekable, or ``track_id`` is not found.
 
     Example:
@@ -154,6 +157,9 @@ def open_video_container(
     stream.seek(0)
     with av.open(stream, format=video_format, options=options) as container:
         container = cast("InputContainer", container)
+        if not container.streams.video:
+            msg = "container has no video stream"
+            raise NoVideoStreamError(msg)
         video_stream: av.video.stream.VideoStream | None
         if track_id is None:
             video_stream = container.streams.video[stream_idx]

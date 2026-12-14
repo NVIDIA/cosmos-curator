@@ -149,7 +149,7 @@ because, in a fragmented MP4 with a `sidx`, libav lists a fragment's samples onl
 An entry that names bytes past the source
 end is invalid media under `FROM_HEADER`, `FULL_DEMUX`, and `AUTO`; the library refuses it rather than salvaging the
 packets a full demux can still read. In that package, `make_index_and_metadata` refuses media it cannot index with
-`UnindexableVideoError` subclasses (`InvalidFrameByteRangeError`, `MissingTimeBaseError`,
+`UnindexableVideoError` subclasses (`NoVideoStreamError`, `InvalidFrameByteRangeError`, `MissingTimeBaseError`,
 `InvalidVideoDimensionsError`, `NoValidPtsError`, `NoKeyframeError`, and `DuplicatePtsError`), and media libav cannot
 open or demux raises libav's own `av.FFmpegError`, whose `InvalidDataError` is also a `ValueError`.
 `HeaderIndexUnavailableError` is a `ValueError` as well, yet neither a caller fault nor unindexable media: `AUTO`

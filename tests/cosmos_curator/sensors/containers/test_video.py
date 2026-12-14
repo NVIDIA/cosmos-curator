@@ -23,6 +23,7 @@ from cosmos_curator.sensors.containers.mp4.errors import (
     MissingTimeBaseError,
     NoKeyframeError,
     NoValidPtsError,
+    NoVideoStreamError,
     UnindexableVideoError,
 )
 from cosmos_curator.sensors.containers.mp4.indexing import index_video
@@ -630,11 +631,29 @@ def test_indexed_bit_rate_uses_the_final_variable_frame_period() -> None:
         NoValidPtsError,
         NoKeyframeError,
         DuplicatePtsError,
+        NoVideoStreamError,
     ],
 )
 def test_video_index_errors_subclass_unindexable_video_error(error_cls: type[Exception]) -> None:
     """Each media refusal raised while indexing subclasses UnindexableVideoError."""
     assert issubclass(error_cls, UnindexableVideoError)
+
+
+@pytest.mark.parametrize("selection", [{}, {"track_id": 1}], ids=["stream-position", "track-id"])
+def test_open_video_container_refuses_a_source_without_video(selection: dict[str, int]) -> None:
+    """A container holding only audio is refused as unindexable media, however the stream is selected."""
+    buffer = io.BytesIO()
+    with av.open(buffer, mode="w", format="mp4") as sink:
+        audio = sink.add_stream("aac", rate=48_000)
+        audio.layout = "mono"
+        silence = av.AudioFrame.from_ndarray(np.zeros((1, 48_000), dtype=np.float32), format="fltp", layout="mono")
+        silence.sample_rate = 48_000
+        sink.mux(audio.encode(silence))
+        sink.mux(audio.encode(None))
+    buffer.seek(0)
+
+    with pytest.raises(NoVideoStreamError, match="no video stream"), video.open_video_container(buffer, **selection):
+        pytest.fail("a container without video was yielded")
 
 
 class _NoDemuxContainer:
