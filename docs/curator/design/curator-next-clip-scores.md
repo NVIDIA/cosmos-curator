@@ -17,6 +17,8 @@ scorers:
   - kind: blockiness
     name: blockiness
     sample_fps: 2.0
+  - kind: aesthetic
+    name: aesthetic
 execution:
   progress: false
 ```
@@ -24,7 +26,9 @@ execution:
 `input.media_root` is the video-transcode media root. `input.clips_lance_uri` defaults to `<media_root>/lance` and
 `output.staging_root_uri` to `<media_root>/staging/clip-scores`; set either to override it.
 Run `pixi run --as-is run-pipeline clip-scores.yaml --json` in the runtime environment. The table and staging root
-must be accessible to the Ray workers. Only CPU blockiness is available in this slice. Leave `max_score` unset.
+must be accessible to the Ray workers. For blockiness, leave `max_score` unset. Aesthetic samples at 1 fps and
+records the minimum frame score. It requires CUDA actors in the `default` runtime with the `clip_vit` and
+`aesthetic_scorer` model weights staged. A CPU-only configuration does not allocate GPU actors.
 
 ## Read the result
 
@@ -46,8 +50,13 @@ digests:
 ```
 
 - **Successful transcode:** The worker stages or borrows the clip, indexes packets without decoding, and decodes video
-  once per processing attempt. The collector shares sampled frames with all configured scorers and the host writes their
-  raw measurements. This is a separate decode from the upstream transcode.
+  once per processing attempt. One decode task computes CPU scores and prepares frames for the shared GPU filter
+  stage. Transient frame and result columns never become Lance fields. With GPU scoring enabled, each CPU decode task
+  requests 2 GiB of Ray worker memory plus the GPU scorers' prepared-frame payload bounds for one clip, sized from
+  `execution.decode_memory_max_duration_s` (a reservation cap, not a scan of the table and not a rejection gate).
+  Earlier clips' prepared frames wait in the
+  task's output buffer only up to Ray's target block size, which the 2 GiB covers.
+  This is a separate decode from the upstream transcode.
 - **Terminal transcode failure:** A span whose transcode recorded a terminal error has no clip, so its `clip_id` is
   null and it is outside the recipe's work set: its score groups stay null and no media is opened. Read
   `transcode_error_type` to tell it from an unscored clip. Only a transcode that records a span it cannot encode as a
@@ -68,12 +77,16 @@ invocation, not physical source outcomes, failed transcodes, or previous results
 
 `execution.rows_per_media_task` sets the number of clips per decode task, with a final task that may contain fewer.
 Size it by the [media task rule](curator-next-checkpoint-recovery.md#enrichment-contract).
+On the GPU path, each decode task still prepares one clip at a time.
 The plan sets the [operator resource reservation ratio](ray-data.md#operator-resource-reservations) to zero on its own
 context so decoding can use the CPUs the light checkpoint steps would otherwise hold.
-Each worker process logs a cumulative INFO summary at most once per minute of scoring work: scoring calls, rows, wall
-time, delivered MiB, transport time, delivered reads, read attempts, and time spent on attempts and backoff that
-delivered no bytes. A worker that has made no remote reads, as with local clips, logs only calls, rows, and wall time.
-The figures help distinguish remote storage time from the rest of scoring; the worker's last partial minute is not
+The GPU scoring actor requests a quarter CPU because Ray defaults to one OpenMP thread for requests below two CPUs,
+so the fraction leaves the actor's thread count unchanged and frees scheduler CPUs for decoding.
+Each worker process that reads clips logs a cumulative INFO summary at most once per minute of recorded work: calls,
+rows, wall time, delivered MiB, transport time, delivered reads, read attempts, and time spent on attempts and backoff
+that delivered no bytes. A worker that has made no remote reads, as with local clips, logs only calls, rows, and wall
+time. A call is one CPU scoring batch or, on the GPU path, one clip's preparation, whose wall time excludes GPU scoring.
+The figures help distinguish remote storage time from the rest of the call; the worker's last partial minute is not
 logged.
 
 ## Rerun and add scorers
@@ -98,5 +111,5 @@ config refuses a table, staging root or `<media_root>/clips` that is, lies insid
 The placement of the plugin determines its inputs. `source_filters` runs only in the PyAV TransNetV2 cutting path.
 It evaluates the source and can reject it; in score-only mode the source measurement is copied to its span rows.
 It forms part of the cut contract, so a change requires another cut. `clip-scores` evaluates the encoded clip and
-requires no re-cut. There is no pre-transcode per-span host in this slice. Thresholds and the ordering of more
-expensive scorers are downstream decisions. GPU scorers and cluster qualification are outside this slice.
+requires no re-cut. There is no pre-transcode per-span host. Thresholds and the ordering of more expensive scorers
+are downstream decisions. Cluster qualification is separate from this scoring contract.

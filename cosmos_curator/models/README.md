@@ -1,6 +1,17 @@
 # Models
 
-Each model file implements [ModelInterface](../core/interfaces/model_interface.py) to support the setup and inference of a model.
+Model modules come in two shapes. A plain model module holds the architecture, the model's own preprocessing constants,
+and a loader that takes a local directory or file and a device; it loads only local files, imports neither
+`ModelInterface` nor `core/utils/model/model_utils`, and checks no environment. `clip_vision.py` and `aesthetic_head.py`
+are plain modules. A Xenna adapter implements [ModelInterface](../core/interfaces/model_interface.py) to support the
+setup and inference of a model in the Xenna pipelines: it declares the environment and the weights to stage and resolves
+their paths in `setup()`. `transnetv2.py` keeps its adapter beside `load_transnetv2_model`, which Curator Next calls
+directly; other adapters, such as `clip.py` and `aesthetics.py`, load their weights themselves.
+
+Curator Next code never calls a `ModelInterface` adapter. A new Next consumer resolves its registry keys with
+[`resolve_registered_model`](registry.py), builds the paths that its driver preflight checks and its actor load opens in
+one helper, loads them through a plain module, and keeps key choice, its result-contract digest, batching and input
+conversion to itself. The `next/embeddings` models instead load `<cache>/<registry key>` staged by `download_models`.
 
 ## PaddleOCR
 

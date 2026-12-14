@@ -2,12 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dependency-light settings for an ordered block of frame filters and how it decides.
 
-Each filter's own settings live beside its plugin (``blockiness.config``,
-``object_presence.config``); this module unions them into ``FrameFilterConfig`` and owns
-the rule combining their results. A host validates these settings on the driver before
-media or model dependencies load, so every module reachable from here stays import-light:
-the runtime plugins live outside it. ``gates.SourceGatesConfig`` configures the separate
-metadata gates.
+Each filter's own settings live beside its plugin;
+this module unions them into ``FrameFilterConfig`` and owns the rule combining their
+results. A host validates these settings on the driver before media or model dependencies
+load, so every module reachable from here stays import-light: the runtime plugins live
+outside it. ``gates.SourceGatesConfig`` configures the separate metadata gates.
 """
 
 from collections import Counter
@@ -15,13 +14,14 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 
+from cosmos_curator.next.filters.aesthetic.config import AestheticFilterConfig
 from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
 from cosmos_curator.next.filters.config_base import FrozenConfig, list_to_tuple
 from cosmos_curator.next.filters.object_presence.config import ObjectPresenceFilterConfig
 
 # Add each built-in plugin's config to this discriminated union when it ships.
 type FrameFilterConfig = Annotated[
-    BlockinessFilterConfig | ObjectPresenceFilterConfig,
+    AestheticFilterConfig | BlockinessFilterConfig | ObjectPresenceFilterConfig,
     Field(discriminator="kind"),
 ]
 
@@ -114,6 +114,19 @@ class FilterBlockConfig(FrozenConfig):
     def gpu_filters(self) -> tuple[FrameFilterConfig, ...]:
         """Return GPU filters in configured order."""
         return tuple(config for config in self.filters if config.device == "gpu")
+
+    def max_gpu_prepared_bytes(self, max_duration_ns: int) -> int:
+        """Return the GPU prepared-frame payload bound for a duration cap.
+
+        ``next.media.spans.validate_display_extent`` establishes the timeline
+        precondition before filter sampling. A decode task that prepares GPU-filter
+        frames adds this sum to its Ray ``memory=`` reservation, a scheduling hint
+        rather than a hard cap.
+        """
+        return sum(
+            config.distinct_frame_ceiling(max_duration_ns) * config.max_prepared_bytes_per_sample
+            for config in self.gpu_filters()
+        )
 
 
 def gpu_filter_names(block: FilterBlockConfig | None) -> tuple[str, ...]:

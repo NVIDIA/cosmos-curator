@@ -35,7 +35,14 @@ def _retune(config: ResolvedClipScoresConfig) -> ResolvedClipScoresConfig:
 
 def _recontract(config: ResolvedClipScoresConfig) -> ResolvedClipScoresConfig:
     data = config.model_dump(mode="json")
-    data["scorers"][0]["sample_fps"] = 4.0
+    blockiness = [scorer for scorer in data["scorers"] if scorer["kind"] == "blockiness"]
+    if blockiness:
+        for scorer in blockiness:
+            scorer["sample_fps"] = 4.0
+    else:
+        # A scorer name changes the result contract without changing a fixed sampling rate.
+        for scorer in data["scorers"]:
+            scorer["name"] += "_recontracted"
     return ResolvedClipScoresConfig.resolve_data(data)
 
 
@@ -43,6 +50,23 @@ def _recontract(config: ResolvedClipScoresConfig) -> ResolvedClipScoresConfig:
 def recipe() -> RecipeUnderTest:
     """Drive the recipe through its public binding and run entry points."""
     return RecipeUnderTest(pipeline, resolve_bindings, _retune, _recontract)
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["aesthetic-only", "aesthetic-first"])
+def test_recontract_preserves_aesthetic_sampling(
+    config: ResolvedClipScoresConfig, recipe: RecipeUnderTest, *, mixed: bool
+) -> None:
+    """Change the score contract without changing the fixed aesthetic sampling rate."""
+    data = config.model_dump(mode="json")
+    aesthetic = {"kind": "aesthetic", "name": "aesthetic", "sample_fps": 1.0}
+    data["scorers"] = [aesthetic, *data["scorers"]] if mixed else [aesthetic]
+    original = ResolvedClipScoresConfig.resolve_data(data)
+
+    changed = recipe.recontract(original)
+
+    expected_fps = {"aesthetic": 1.0, "blockiness": 4.0} if mixed else {"aesthetic": 1.0}
+    assert {scorer.kind: scorer.sample_fps for scorer in changed.scorers} == expected_fps
+    assert resolve_bindings(changed).spec.result_contract != resolve_bindings(original).spec.result_contract
 
 
 @pytest.fixture

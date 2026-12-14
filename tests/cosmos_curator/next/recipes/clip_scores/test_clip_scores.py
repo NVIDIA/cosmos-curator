@@ -9,23 +9,34 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import av
 import lance
 import numpy as np
 import pyarrow as pa
 import pytest
+import ray
+import torch
 from pydantic import ValidationError
 
+from cosmos_curator.models.clip_aesthetics import CLIPAestheticScorer
+from cosmos_curator.next.enrichment.execution import ProcessingScope
+from cosmos_curator.next.filters.aesthetic import plugin as aesthetic_plugin
+from cosmos_curator.next.filters.aesthetic.config import AestheticFilterConfig
+from cosmos_curator.next.filters.aesthetic.plugin import AestheticFilter
 from cosmos_curator.next.filters.config import FilterBlockConfig
+from cosmos_curator.next.filters.frames import GpuFrames, frames_column
+from cosmos_curator.next.filters.stage import FrameFilterStage
 from cosmos_curator.next.recipes.clip_scores import processing
 from cosmos_curator.next.recipes.clip_scores.bindings import resolve_bindings, scorer_contract_ids
 from cosmos_curator.next.recipes.clip_scores.config import ResolvedClipScoresConfig
 from cosmos_curator.next.recipes.clip_scores.contracts import READ_COLUMNS
-from cosmos_curator.next.recipes.clip_scores.pipeline import run_config
+from cosmos_curator.next.recipes.clip_scores.pipeline import run_config, score_clips
 from cosmos_curator.next.recipes.video_transcode.contracts import CLIP_SCHEMA
 from cosmos_curator.next.utils.media_reader import MediaSystemicError
 from cosmos_curator.pipelines.builtin_pipeline_kinds import BUILTIN_PIPELINE_KINDS
+from tests.cosmos_curator.next.aesthetic_video import write_aesthetic_video
 
 type ScoreConfigData = Callable[..., dict[str, Any]]
 
@@ -158,6 +169,210 @@ def test_config_accepts_sibling_staging_sharing_the_table_name_prefix(
     data["output"] = {"staging_root_uri": str(tmp_path / "spans.lance-staging")}
     config = ResolvedClipScoresConfig.resolve_data(data)
     assert config.output.staging_root_uri.endswith("spans.lance-staging")
+
+
+def test_aesthetic_resolves_with_cpu_blockiness(config_data: ScoreConfigData) -> None:
+    """Select the one-fps score-only GPU plugin alongside a CPU scorer."""
+    data = config_data("blockiness")
+    data["scorers"].insert(0, {"kind": "aesthetic", "name": "aesthetic"})
+    config = ResolvedClipScoresConfig.resolve_data(data)
+    aesthetic, blockiness = config.scorers
+    assert isinstance(aesthetic, AestheticFilterConfig)
+    assert blockiness.device == "cpu"
+    assert aesthetic.sample_fps == 1.0
+    assert aesthetic.min_samples is None
+    assert not aesthetic.deciding
+
+
+@pytest.fixture
+def aesthetic_clip(tmp_path: Path, clip_row: dict[str, Any]) -> dict[str, Any]:
+    """Build a span row for the aesthetic sample clip."""
+    path = tmp_path / "aesthetic.mp4"
+    write_aesthetic_video(path)
+    return clip_row | {
+        "end_ns": 3_000_000_000,
+        "clip_uri": str(path),
+        "clip_size_bytes": path.stat().st_size,
+        "clip_duration_ns": 3_000_000_000,
+        "clip_width": 320,
+        "clip_height": 240,
+        "clip_frame_rate": 2.0,
+        "clip_frame_count": 6,
+    }
+
+
+@pytest.fixture
+def mixed_scorers(config_data: ScoreConfigData) -> ResolvedClipScoresConfig:
+    """Configure CPU and GPU scores together, with aesthetic first by name."""
+    data = config_data("blockiness")
+    data["scorers"].append({"kind": "aesthetic", "name": "aesthetic"})
+    return ResolvedClipScoresConfig.resolve_data(data)
+
+
+@pytest.mark.parametrize(
+    ("decode_memory_max_duration_s", "frame_bytes"),
+    [(1.0, 301_056), (10.0, 1_655_808)],
+    ids=["1s", "10s"],
+)
+def test_gpu_frame_preparation_reserves_cpu_memory_plus_payload(
+    config_data: ScoreConfigData,
+    monkeypatch: pytest.MonkeyPatch,
+    decode_memory_max_duration_s: float,
+    frame_bytes: int,
+) -> None:
+    """Reserve memory for the decode worker from execution cap plus prepared GPU frames."""
+    monkeypatch.setattr(AestheticFilter, "preflight", lambda _plugin: None)
+    data = config_data("blockiness")
+    data["scorers"].append({"kind": "aesthetic", "name": "aesthetic"})
+    data["execution"]["decode_memory_max_duration_s"] = decode_memory_max_duration_s
+    config = ResolvedClipScoresConfig.resolve_data(data)
+    rows = Mock(spec=ray.data.Dataset)
+    repartitioned = Mock(spec=ray.data.Dataset, context=ray.data.DataContext())
+    rows.repartition.return_value = repartitioned
+    result_schema = resolve_bindings(config).spec.result_schema
+    scope = Mock(spec=ProcessingScope, selected_rows=1, result_schema=result_schema)
+    scope.read.return_value = rows
+
+    score_clips(scope, config)
+
+    (prepare,) = repartitioned.map_batches.call_args_list
+    assert prepare.args == (processing.prepare_gpu_batch,)
+    assert prepare.kwargs["memory"] == 2 * 1024**3 + frame_bytes
+
+
+def test_prepare_gpu_batch_records_each_batch_on_the_worker_report(
+    aesthetic_clip: dict[str, Any],
+    mixed_scorers: ResolvedClipScoresConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Count the output rows of each GPU preparation call, including terminal media failures."""
+    unreadable = tmp_path / "unreadable.mp4"
+    unreadable.write_bytes(b"not an MP4 container")
+    reported_rows: list[int] = []
+
+    @contextmanager
+    def record_call(*, rows: int) -> Iterator[None]:
+        yield
+        reported_rows.append(rows)
+
+    reader = processing.MediaObjectReader(
+        storage_profile=mixed_scorers.execution.storage_profile, max_attempts=mixed_scorers.execution.media_attempts
+    )
+    report = SimpleNamespace(reader=reader, record_call=record_call)
+    monkeypatch.setattr(processing, "_clip_reader_report", lambda *_: report)
+    aesthetic, blockiness = mixed_scorers.scorers
+    block = FilterBlockConfig(filters=(blockiness, aesthetic), evaluate_all=True)
+    spec = resolve_bindings(mixed_scorers).spec
+    ready = aesthetic_clip | {"fragment_id": 0, "row_offset": 0}
+    failure = ready | {"clip_id": "clip-unreadable", "clip_uri": str(unreadable), "row_offset": 1}
+    batch = pa.Table.from_pylist([ready, failure], schema=spec.read_schema(READ_COLUMNS))
+
+    processing.prepare_gpu_batch(batch.slice(0, 1), block=block, execution=mixed_scorers.execution)
+    processing.prepare_gpu_batch(batch, block=block, execution=mixed_scorers.execution)
+
+    assert reported_rows == [1, 2]
+
+
+@pytest.mark.parametrize("frame_scores", [(9.0, 2.0, 5.0), (9.0, 5.0, 2.0)], ids=["min-in-first", "min-in-last"])
+def test_cpu_and_aesthetic_share_decode_and_keep_the_minimum(
+    aesthetic_clip: dict[str, Any],
+    mixed_scorers: ResolvedClipScoresConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    frame_scores: tuple[float, float, float],
+) -> None:
+    """Run clip preparation and the shared actor stage, substituting only model calls."""
+    aesthetic, blockiness = mixed_scorers.scorers
+    block = FilterBlockConfig(filters=(blockiness, aesthetic), evaluate_all=True)
+    spec = resolve_bindings(mixed_scorers).spec
+    unreadable = tmp_path / "unreadable.mp4"
+    unreadable.write_bytes(b"not an MP4 container")
+    ready = aesthetic_clip | {"fragment_id": 0, "row_offset": 0}
+    failure = ready | {"clip_id": "clip-unreadable", "clip_uri": str(unreadable), "row_offset": 1}
+    decoded = []
+    decode = processing.decode_clip
+
+    def observe_decode(path: Path, collector: processing.FilterFrameCollector) -> None:
+        decoded.append(path)
+        decode(path, collector)
+
+    calls: list[int] = []
+
+    def embed(crops: torch.Tensor) -> torch.Tensor:
+        calls.append(len(crops))
+        assert crops.shape[1:] == (3, 224, 224)
+        return crops
+
+    def score(_embeds: torch.Tensor) -> torch.Tensor:
+        return torch.tensor(frame_scores[:2] if len(calls) == 1 else frame_scores[2:])
+
+    embedder = Mock(side_effect=embed, device=torch.device("cpu"))
+    monkeypatch.setattr(processing, "decode_clip", observe_decode)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(aesthetic_plugin, "CLIPVisionEmbedder", lambda _dir, **_kwargs: embedder)
+    monkeypatch.setattr(aesthetic_plugin, "load_aesthetic_head", lambda _path, **_kwargs: score)
+
+    batch = pa.Table.from_pylist([ready, failure], schema=spec.read_schema(READ_COLUMNS))
+    prepared = processing.prepare_gpu_batch(batch, block=block, execution=mixed_scorers.execution)
+    assert decoded == [Path(aesthetic_clip["clip_uri"])]
+    frame_column = frames_column(aesthetic.name)
+    frames, skipped = GpuFrames.from_arrow(prepared[frame_column])
+    assert frames is not None
+    assert frames.pts_ns.tolist() == [0, 1_000_000_000, 2_000_000_000]
+    assert skipped is None
+
+    scored = FrameFilterStage(filter_config=aesthetic, block=block, batch_size=2)(prepared)
+    assert calls == [2, 1]
+    assert frame_column not in scored.column_names
+    contracts = scorer_contract_ids(mixed_scorers)
+    good, failed = processing.finish_gpu_batch(
+        scored, contracts=contracts, result_schema=spec.result_schema
+    ).to_pylist()
+    assert good["clip_score_aesthetic"] == {
+        "score": 2.0,
+        "status": "ok",
+        "contract_id": contracts["clip_score_aesthetic"],
+        "error_type": None,
+    }
+    assert good["clip_score_blockiness"]["score"] > 0
+    for name in contracts:
+        assert failed[name]["status"] == "media_error"
+        assert failed[name]["error_type"] == "invalid_media"
+        assert failed[name]["score"] is None
+
+
+@pytest.mark.env("default")
+def test_real_aesthetic_minimum_published_to_lance(
+    mixed_scorers: ResolvedClipScoresConfig, aesthetic_clip: dict[str, Any]
+) -> None:
+    """Compare the published minimum with reference scores that also resize and crop the clip frames."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA and staged clip_vit and aesthetic_scorer weights in the default runtime")
+    uri = mixed_scorers.input.clips_lance_uri
+    lance.write_dataset(pa.Table.from_pylist([aesthetic_clip], schema=CLIP_SCHEMA), uri, data_storage_version="2.2")
+    owns_ray = not ray.is_initialized()
+    try:
+        assert run_config(mixed_scorers)["processed_rows"] == 1
+    finally:
+        if owns_ray:
+            ray.shutdown()
+
+    with av.open(aesthetic_clip["clip_uri"]) as container:
+        sampled = np.stack(
+            [frame.to_ndarray(format="rgb24") for i, frame in enumerate(container.decode(video=0)) if i % 2 == 0]
+        )
+    assert sampled.shape == (3, 240, 320, 3)
+    model = CLIPAestheticScorer()
+    model.setup()
+    frame_scores = model(sampled).cpu().numpy()
+    expected = float(frame_scores.min())
+    assert float(frame_scores.max()) > expected + 1e-3
+    (row,) = lance.dataset(uri).to_table().to_pylist()
+    assert row["clip_score_aesthetic"]["status"] == "ok"
+    assert row["clip_score_aesthetic"]["score"] == pytest.approx(expected, abs=1e-4)
+    assert row["clip_score_blockiness"]["status"] == "ok"
+    assert row["filter_results"] == aesthetic_clip["filter_results"]
 
 
 @pytest.fixture

@@ -8,6 +8,7 @@ running them in a child process keeps those restarts from replacing the suite's
 shared cluster.
 """
 
+import os
 import subprocess
 import sys
 
@@ -53,12 +54,15 @@ def run_in_fresh_driver(target: str, *args: str, timeout: float = 240) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def start_local_cluster(num_cpus: int, *, io_slots: int = 1) -> None:
-    """Start a small local cluster, optionally without IO slots to prove a plan needs none."""
+def start_local_cluster(num_cpus: int, *, io_slots: int = 1, num_gpus: int = 0) -> None:
+    """Start a local cluster with optional IO slots and logical GPUs for scheduling without devices."""
+    if num_gpus > 0:
+        # Ray refuses logical GPUs if the CPU job advertises an empty device list.
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
     ray.init(
         address="local",
         num_cpus=num_cpus,
-        num_gpus=0,
+        num_gpus=num_gpus,
         resources={environment.CURATOR_IO_RESOURCE_NAME: io_slots} if io_slots else None,
         include_dashboard=False,
         log_to_driver=False,

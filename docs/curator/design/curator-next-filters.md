@@ -4,9 +4,10 @@
 persisted shape of filter results. Its metadata gates judge a source from probed metadata, so a host evaluates them
 right after the probe and never decodes a source they reject.
 [Video cut](curator-next-video-cut.md#source-gates-source-filters-and-rejected-sources) is the reference host.
-Frame-filter plugins sample native-resolution decoded frames through a host-owned collector. The first built-in plugin,
-`blockiness`, runs inside video-cut's existing PyAV decode task. The `object_presence` plugin prepares frames in that
-same pass, then evaluates them in a dedicated GPU actor stage. Neither plugin adds a second decode.
+Frame-filter plugins sample native-resolution decoded frames through a host-owned collector. The built-in
+`blockiness` plugin runs inside the host's existing PyAV decode task. The `aesthetic` and `object_presence` plugins
+prepare frames in that same pass and evaluate them in dedicated GPU actors. Video-cut and clip-scores use the same
+actor stage implementation. None of these plugins adds a second decode.
 
 ## Decision and rationale
 
@@ -41,9 +42,9 @@ same pass, then evaluates them in a dedicated GPU actor stage. Neither plugin ad
 
 ## Built-in filters
 
-Three built-in filters ship. Each answers one question about a source, at a different cost. Each section below says
-what the filter does, how it decides, and what it is for. Configuration, exact semantics, and calibration follow in the
-sections the last line of each entry links to.
+Source gates, blockiness, aesthetic scoring, and object presence answer different questions at different costs.
+The sections below explain what each mechanism does and what it is for, with links to configuration, exact semantics,
+and calibration where applicable.
 
 ### Source gates
 
@@ -68,6 +69,20 @@ sections the last line of each entry links to.
 - **What for.** Reject, or at least measure, heavily compressed footage, a pixel-level quality property that the
   metadata gates do not read. It runs inside the host's decode pass, so it adds no second decode and needs no GPU.
 - **Details.** [Frame-filter configuration](#frame-filter-configuration).
+
+### `aesthetic` (CUDA, score-only)
+
+Use `kind: aesthetic` and a result `name`. The plugin samples at a fixed 1 fps with no sample floor and records
+the minimum per-frame prediction, independent of grid weights. Preparation uses CLIP's antialiased bicubic resize
+and center crop to transport 224 × 224 RGB frames. The actor loads the registered CLIP vision tower with its projection
+(not the text tower) and the aesthetic head through
+[plain model modules](../../../cosmos_curator/models/README.md), and applies CLIP normalization on the GPU. The legacy
+CLIP and aesthetic adapters keep their own copies of the resize and center crop, the normalization constants and the
+head. A CPU test checks the resize and crop against the legacy transforms, a second CPU test checks the vision tower
+and its normalization against the full CLIP model's image features, and a GPU test checks the head on real weights end
+to end. Preflight requires `model.safetensors` at the root of the staged `aesthetic_scorer`
+directory, the file the head loader opens. The score is bound to both checkpoint revisions. The Next frame grid defines
+which frames are scored; it need not pick the same frames as the legacy pipeline.
 
 ### `object_presence` (GPU, frame filter)
 
@@ -306,9 +321,13 @@ then normalizes to a 1280x720 reference pixel count. The item score is the mean 
 values weighted by their nearest-grid selection counts. It has no model or separately licensed artifact.
 
 The `object_presence` plugin prepares each selected frame as keep-ratio BGR with a 640-pixel long side; the detector
-pads it to 640x640 with value 114. Video-cut packs each plugin's distinct frames, display `pts_ns`, and `weights` into
-a separate transient `large_binary`-backed Arrow struct column of [`GpuFrames`](../../../cosmos_curator/next/filters/frames.py)
-values. The frame part of that struct, the pixels with their height and width and the `pts_ns`, is the shared
+pads it to 640x640 with value 114.
+
+A GPU plugin prepares each selected frame according to its plugin contract. Video cut and clip-scores pack each
+plugin's distinct frames, display `pts_ns`, and `weights` into a separate transient `large_binary`-backed Arrow
+struct column of
+[`GpuFrames`](../../../cosmos_curator/next/filters/frames.py) values. The frame part of that struct, the pixels with
+their height and width and the `pts_ns`, is the shared
 [`DecodedFrames`](../../../cosmos_curator/next/media/decoded_frames.py) contract; `weights` and the per-plugin column
 name stay in `next/filters`. `FrameFilterStage` reads its column with `GpuFrames.from_arrow`, which reconstructs each
 frame tensor by slicing the child array's data buffer with its offsets; it does not call `StructScalar.as_buffer()` or
@@ -360,13 +379,16 @@ a change to how the packet index measures video bit rate.
 
 `FilterBlockConfig.contract` records the decision rule, `evaluate_all`, and each plugin contract in configured order.
 The blockiness contract includes its result name, algorithm and sampling identities, version, rate, sample floor, and
-threshold. The blockiness contract uses version 2, the object-presence contract version 1, and both use sampling
-identity `closest-frame-grid-v2`. Adding, removing, renaming, reordering, or retuning a filter therefore requires a
-new output location, as does a version change for an algorithm update that moves scores or decisions.
+threshold. It uses version 2 and sampling identity `closest-frame-grid-v2`.
+The aesthetic contract includes its result name, sampling identity, version, rate, and sample floor, the `min`
+reduction, and each scorer model's registry key, model ID, revision, and precision. It uses version 1.
+The object-presence contract uses version 1 and sampling identity `closest-frame-grid-v2`. It also includes the
+RTMDet-m model key and checkpoint SHA-256, sorted COCO classes, detection threshold, optional source ratio,
+preprocessing and postprocessing identities, and count rule.
 
-The object-presence contract additionally includes the RTMDet-m model key and checkpoint SHA-256, sorted COCO classes,
-detection threshold, optional source ratio, preprocessing and postprocessing identities, and count rule. Execution
-resources, actor-pool concurrency, and actor batch size do not affect the result contract.
+Adding, removing, renaming, reordering, or retuning a filter therefore requires a new output location, as does a
+version change for an algorithm update that moves scores or decisions. Execution resources, actor-pool concurrency,
+and actor batch size do not affect the result contract.
 
 The transient GPU `weights` field uses Arrow `list<int64>` because its table holds one row per source and exists only
 between filter stages. A table written with a different `filter_results` struct cannot receive appended rows from this
@@ -405,9 +427,9 @@ Video-cut supports this only for PyAV TransNetV2 cutting. Fixed-stride has no fr
 full-resolution frames on the GPU, so configuration validation refuses `source_filters` on both paths.
 
 The [clip-scores recipe](curator-next-clip-scores.md) is a second host for the same plugins. It evaluates encoded
-clips after transcode, shares one decode across the configured CPU scorers, and writes raw per-clip scores into
-separate fields. It accepts only score-only settings. Placement determines the scope; plugins have no
-file-versus-clip switch.
+clips after transcode, shares one decode across CPU and GPU scorers, and writes raw per-clip scores into separate
+fields. It accepts only score-only settings. Placement determines the scope; plugins have no file-versus-clip
+switch.
 
 To add a plugin:
 
@@ -419,7 +441,10 @@ To add a plugin:
    of the plugin;
 3. add the exhaustive `build_filter` registry case, importing the plugin inside that case so the registry stays
    import-light;
-4. for a GPU plugin, host it with the shared `FrameFilterStage` and keep its model in the model-owning package;
+4. for a GPU plugin, host it with the shared `FrameFilterStage`, keep its model in a
+   [plain model module](../../../cosmos_curator/models/README.md) under `cosmos_curator/models` rather than a
+   `ModelInterface` adapter, and build its weight paths from registry keys in one helper that `preflight` and `load`
+   both call;
 5. add focused tests for preparation, evaluation, lifecycle, decision boundaries, sampling, transport, and contract
    changes;
 6. record any model or checkpoint licence in the repository attribution documentation before shipping the plugin.
@@ -444,10 +469,11 @@ show that model copies, operator boundaries, or idle pools bind, or if multiple 
 and resource lifecycle.
 
 Prepared frame bytes remain object-store-backed views in GPU stages. A host accounts for their bounded in-flight
-payload where it creates them rather than adding the bytes to each consumer's actor base-memory reservation. Video-cut
-derives that bound by multiplying each GPU filter's `distinct_frame_ceiling(max_duration_ns)` by its
-`max_prepared_bytes_per_sample`, then summing the products. The duration is the same maximum source duration used for
-gate checks and memory accounting.
+payload where it creates them rather than adding the bytes to each consumer's actor base-memory reservation. Each host
+passes its own duration bound to `FilterBlockConfig.max_gpu_prepared_bytes`, which sums each GPU filter's
+`distinct_frame_ceiling(max_duration_ns)` times its `max_prepared_bytes_per_sample`. Video-cut passes the maximum
+source duration it uses for gate checks and memory accounting; clip-scores passes
+`execution.decode_memory_max_duration_s`, a scheduling estimate that does not reject longer clips.
 
 When a GPU frame filter is configured, video cut requires an explicit `source_gates.max_duration_s` and refuses the
 configuration when it is unset. The maximum-duration gate rejects sources longer than that value, the value is

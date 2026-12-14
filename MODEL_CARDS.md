@@ -2,6 +2,10 @@
 
 ## [Aesthetic score](https://huggingface.co/ttj/sac-logos-ava1-l14-linearMSE)
 
+The aesthetic head's model card declares Apache-2.0. Its image encoder uses the
+[CLIP ViT-L/14 checkpoint](https://huggingface.co/openai/clip-vit-large-patch14)
+from OpenAI's [MIT-licensed CLIP project](https://github.com/openai/CLIP/blob/main/LICENSE).
+
 ## [GPT2](https://huggingface.co/openai-community/gpt2)
 
 ## [InternVideo2](https://huggingface.co/OpenGVLab/InternVideo2-Stage2_1B-224p-f4)

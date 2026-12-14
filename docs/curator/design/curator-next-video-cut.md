@@ -111,8 +111,9 @@ evidence of rejection:
 
 Each filter entry stores its configured `name` and `kind`, nullable decision in `passed`, and source-level `score`.
 Blockiness computes that score as the weighted mean of transient per-frame measurements and object presence as the
-weighted share of frames whose transient target count is at least one, so each sampled frame keeps its nearest-frame
-share of the probed duration without adding frame-level arrays to the canonical table.
+weighted share of frames whose transient target count is at least one, so each sampled frame has its nearest-grid
+weight. Aesthetic instead records the minimum per-frame score, independent of those weights. None of the filters
+adds frame-level arrays to the canonical table.
 
 Use these query boundaries:
 
@@ -135,7 +136,7 @@ Representative rows are:
 {"source_id": "0b..", "span_id": null, "source_duration_ns": null, "rejection_reason": null, "filter_results": null, "error_stage": "source-read", "error_message": "S3 source unavailable: NoSuchKey"}
 ```
 
-The example uses both shipped plugins. `blockiness` evaluates in the CPU decode task. `object_presence` prepares frames
+The example uses `blockiness` and `object_presence`. `blockiness` evaluates in the CPU decode task. `object_presence` prepares frames
 in that same decode and evaluates them in its own RTMDet-m GPU actor stage.
 
 For an explicit source list, the operator generates a JSON config whose `input.uris` contains the list. When the input
@@ -281,7 +282,7 @@ settings and do not enter the cutting contract. Each actor admits a second sourc
 prefetch that source's prepared payload; model calls remain serial within the actor. Video-cut adds the worst-case
 prepared-frame payload to the
 decode task's memory request; it does not repeat that charge in the GPU actor's base-memory reservation.
-`filter_payload_bytes` takes the maximum duration in integer nanoseconds; see
+`FilterBlockConfig.max_gpu_prepared_bytes` takes the maximum duration in integer nanoseconds; see
 [Stage topology](curator-next-filters.md#stage-topology) for the reservation formula. Ray's `memory=` request is a
 scheduling hint, not a hard cap.
 
@@ -392,7 +393,8 @@ first video stream, the source receives a terminal `source-decode` error. Rerun 
 A CPU Ray integration test exercises the separate decode and inference boundary with a deterministic CPU model and
 terminal missing/invalid-source outcomes; the shared fresh-cluster scenario covers source checkpoints across an
 interrupted run and Lance publication. A focused Ray integration test collects a real shared GPU-filter stage with a
-deterministic plugin runtime. The TransNetV2 GPU test
+deterministic object-presence runtime. A unit test sends a PyAV-decoded source through the same stage with a stub
+aesthetic model. The TransNetV2 GPU test
 [`test_transnetv2_gpu.py`](../../../tests/cosmos_curator/next/recipes/video_cut/test_transnetv2_gpu.py) runs the
 planner's default PyAV path with the staged checkpoint on a synthetic source holding two 3 s scenes and requires a
 scene boundary within 0.2 s of the cut. Stage the checkpoint in the runtime container with

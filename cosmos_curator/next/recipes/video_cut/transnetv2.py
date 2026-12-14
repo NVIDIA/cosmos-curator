@@ -81,7 +81,6 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
     rejected_result,
     source_result,
 )
-from cosmos_curator.next.recipes.video_cut.filter_resources import filter_payload_bytes
 
 _HEIGHT = 27
 _WIDTH = 48
@@ -514,7 +513,7 @@ def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig, *, selected_
             # ResolvedVideoCutConfig._decode_features_fit_the_split guarantees both values.
             assert config.source_gates is not None
             assert config.source_gates.max_duration_ns is not None
-            decode_memory += filter_payload_bytes(block, config.source_gates.max_duration_ns)
+            decode_memory += block.max_gpu_prepared_bytes(config.source_gates.max_duration_ns)
         decoded = downloaded.map_batches(
             cast("Any", decode_sources),
             fn_kwargs={

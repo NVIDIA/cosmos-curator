@@ -5,6 +5,7 @@
 
 from typing import Any, assert_never
 
+from cosmos_curator.next.filters.aesthetic.config import AestheticFilterConfig
 from cosmos_curator.next.filters.base import FrameFilter
 from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
 from cosmos_curator.next.filters.config import FrameFilterConfig
@@ -20,6 +21,10 @@ def build_filter(config: FrameFilterConfig) -> FrameFilter[Any]:
             from cosmos_curator.next.filters.blockiness.plugin import BlockinessFilter  # noqa: PLC0415
 
             return BlockinessFilter(config)
+        case AestheticFilterConfig():
+            from cosmos_curator.next.filters.aesthetic.plugin import AestheticFilter  # noqa: PLC0415
+
+            return AestheticFilter(config)
         case ObjectPresenceFilterConfig():
             from cosmos_curator.next.filters.object_presence.plugin import ObjectPresenceFilter  # noqa: PLC0415
 

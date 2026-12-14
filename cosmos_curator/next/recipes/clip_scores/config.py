@@ -57,10 +57,19 @@ class ClipScoresExecutionConfig(EnrichmentExecutionConfig):
         ),
     )
     media_attempts: int = Field(default=3, ge=1, description="Attempts per clip read for transient storage faults.")
+    decode_memory_max_duration_s: float = Field(
+        default=60.0,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "Upper bound on clip duration used only to size decode memory= when GPU scorers prepare frames; "
+            "does not reject longer clips. Set to the longest clip duration the run is expected to score."
+        ),
+    )
 
 
 class ResolvedClipScoresConfig(RecipeConfig):
-    """Configure CPU clip scoring without thresholds or source-level decisions."""
+    """Configure clip scoring without thresholds or source-level decisions."""
 
     schema_version: Literal[1]
     kind: Literal["clip-scores"]
@@ -68,7 +77,7 @@ class ResolvedClipScoresConfig(RecipeConfig):
     output: OutputConfig = Field(default=OutputConfig())
     scorers: Annotated[tuple[FrameFilterConfig, ...], BeforeValidator(list_to_tuple)] = Field(
         json_schema_extra={"minItems": 1},
-        description="CPU score-only plugins with unique names and no thresholds; "
+        description="Score-only frame plugins with unique names and no thresholds; "
         "each name owns one clip_score_<name> column.",
     )
     execution: ClipScoresExecutionConfig = Field(default=ClipScoresExecutionConfig())
@@ -86,9 +95,6 @@ class ResolvedClipScoresConfig(RecipeConfig):
             raise ValueError(msg)
         if any(scorer.deciding for scorer in scorers):
             msg = "Clip scorers must be score-only; leave thresholds unset"
-            raise ValueError(msg)
-        if any(scorer.device != "cpu" for scorer in scorers):
-            msg = "Clip scores currently supports only CPU scorers"
             raise ValueError(msg)
         return tuple(sorted(scorers, key=lambda scorer: scorer.name))
 

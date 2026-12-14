@@ -45,6 +45,7 @@ def assert_fresh_cluster_resume(
     process: Callable[[ProcessingScope, Any], None],
     work_logs: Callable[[], Mapping[str, Sequence[str]]],
     num_cpus: int,
+    num_gpus: int = 0,
     before_resume: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
     """Interrupt a recipe's Ray plan, resume it on a fresh cluster, and publish through ``run_config``.
@@ -60,6 +61,7 @@ def assert_fresh_cluster_resume(
 
     ``process`` runs the recipe's plan for a scope and config; ``work_logs`` returns the IDs
     each expensive step has processed so far. Returns the run summary for recipe checks.
+    ``num_gpus`` advertises logical GPUs on both local clusters.
     """
     bindings = recipe.resolve_bindings(config)
     id_column = bindings.spec.id_column
@@ -70,7 +72,7 @@ def assert_fresh_cluster_resume(
     dataset = attempt.input.dataset
     selected_ids = _selected_ids(dataset, id_column, attempt.selected)
     try:
-        start_local_cluster(num_cpus)
+        start_local_cluster(num_cpus, num_gpus=num_gpus)
         with checkpointed_processing(attrs.evolve(attempt, selected=attempt.selected[:1])) as processing:
             process(processing, config)
         assert DataContext.get_current().checkpoint_config is None
@@ -87,7 +89,7 @@ def assert_fresh_cluster_resume(
         resumed = reconcile_and_select_attempt(inputs.open_enrichment_input(recipe.resolve_bindings(tuned)))
         assert (resumed.selected, resumed.workspace) == (attempt.selected, workspace)
         before_resume()
-        start_local_cluster(num_cpus)
+        start_local_cluster(num_cpus, num_gpus=num_gpus)
         with checkpointed_processing(resumed) as processing:
             process(processing, tuned)
         assert DataContext.get_current().checkpoint_config is None
