@@ -249,8 +249,8 @@ def test_an_empty_recording_is_an_error_rather_than_a_pass(tmp_path: pathlib.Pat
     assert "holds no GPS fixes" in result.error
 
 
-def test_a_truncated_recording_errors_with_a_named_reason(tmp_path: pathlib.Path) -> None:
-    """The MCAP reader's EndOfFile has no message, so the row would otherwise read blank."""
+def test_a_truncated_recording_reports_the_short_trailer(tmp_path: pathlib.Path) -> None:
+    """Surface the malformed trailer and byte count in the stream error."""
     path = write_location_fix_mcap(tmp_path / "gps.mcap", _fixes())
     path.write_bytes(path.read_bytes()[:-1])
 
@@ -266,7 +266,7 @@ def test_a_truncated_recording_errors_with_a_named_reason(tmp_path: pathlib.Path
     )
 
     assert result.status is OverallStatus.ERROR
-    assert result.error == "EndOfFile"
+    assert result.error == "Truncated MCAP trailer: expected 8 closing bytes after the footer, got 7"
 
 
 def _timestamps_only_batch(timestamps_ns: list[int]) -> GpsData:

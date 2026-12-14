@@ -13,10 +13,11 @@ from typing import BinaryIO, Self, cast
 import numpy as np
 import numpy.typing as npt
 from mcap.data_stream import ReadDataStream
+from mcap.exceptions import McapError
 from mcap.opcode import Opcode
-from mcap.reader import NonSeekingReader, make_reader
-from mcap.records import Channel, Chunk, DataEnd, McapRecord, Message, Schema, Statistics
-from mcap.stream_reader import StreamReader, get_chunk_data_stream, read_magic
+from mcap.reader import FOOTER_SIZE, make_reader
+from mcap.records import Channel, Chunk, DataEnd, Footer, McapRecord, Message, Schema, Statistics
+from mcap.stream_reader import MAGIC_SIZE, StreamReader, get_chunk_data_stream, read_magic
 
 from cosmos_curator.sensors.containers.mcap.index import (
     _RECORD_HEADER,
@@ -62,7 +63,8 @@ def _record_at(source: BinaryIO, source_size: int) -> McapRecord | None:
         raise EOFError(msg)
     stream = ReadDataStream(io.BytesIO(payload))
     record: McapRecord = Message.read(stream, length) if opcode == Opcode.MESSAGE else _RECORD_PARSERS[opcode](stream)
-    if stream.count != length:
+    # A Chunk may carry extension fields after its length-prefixed data.
+    if opcode != Opcode.CHUNK and stream.count != length:
         msg = f"MCAP record at {offset} has inconsistent length"
         raise ValueError(msg)
     return record
@@ -98,10 +100,42 @@ def _chunk_records(chunk: Chunk) -> Iterator[tuple[int, int, McapRecord]]:
         else:
             stream.read(length)
             continue
-        if stream.count != end:
+        if stream.count > end:
             msg = "MCAP chunk record has inconsistent length"
             raise ValueError(msg)
+        if stream.count < end:
+            stream.read(end - stream.count)
         yield offset, end - offset, record
+
+
+def _data_records(source: BinaryIO) -> Iterator[McapRecord]:
+    """Read records in physical order, including messages stored outside chunks."""
+    records = StreamReader(source, validate_crcs=True, emit_chunks=True).records
+    for record in records:
+        if isinstance(record, DataEnd):
+            break
+        if isinstance(record, Chunk):
+            for _, _, nested in _chunk_records(record):
+                yield nested
+        else:
+            yield record
+    else:
+        msg = "MCAP data section has no DataEnd record"
+        raise ValueError(msg)
+
+    # The footer gives the trailer's start even if the file is missing some closing bytes.
+    for record in records:
+        if isinstance(record, Footer):
+            trailer = source.read(MAGIC_SIZE)
+            if len(trailer) != MAGIC_SIZE:
+                msg = (
+                    f"Truncated MCAP trailer: expected {MAGIC_SIZE} closing bytes after the footer, got {len(trailer)}"
+                )
+                raise EOFError(msg)
+            read_magic(ReadDataStream(io.BytesIO(trailer)))
+            return
+    msg = "MCAP file has no footer after DataEnd"
+    raise EOFError(msg)
 
 
 def _packet(metadata: StreamMetadata, message: Message, identity: int | None = None) -> Packet:
@@ -179,8 +213,12 @@ def _metadata(channel: Channel, schemas: Mapping[int, Schema]) -> StreamMetadata
     )
 
 
-def _remember[RecordT: (Schema, Channel)](definitions: dict[int, RecordT], record: RecordT) -> None:
-    if record.id in definitions and definitions[record.id] != record:
+def _remember[RecordT: (Schema, Channel)](
+    definitions: dict[int, RecordT], record: RecordT, expected: Mapping[int, RecordT] | None = None
+) -> None:
+    if definitions.get(record.id, record) != record or (
+        expected is not None and expected.get(record.id, record) != record
+    ):
         msg = f"{type(record).__name__} definition changed for ID {record.id}"
         raise ValueError(msg)
     definitions[record.id] = record
@@ -189,8 +227,13 @@ def _remember[RecordT: (Schema, Channel)](definitions: dict[int, RecordT], recor
 class McapContainer:
     """Discover MCAP streams and provide channel-bound packet producers."""
 
-    def __init__(self, source: BinaryIO, *, index: McapIndex | None = None) -> None:
-        """Borrow a readable, seekable source; retain its ownership with the caller."""
+    def __init__(self, source: BinaryIO, *, index: McapIndex | None = None, topic: str | None = None) -> None:
+        """Borrow a readable, seekable source and optionally expose only channels on a topic.
+
+        With a supplied index or complete summary, expose every matching channel.
+        When discovering definitions in the data section, stop at the first matching
+        channel and reject a second channel on that topic during a sequential scan.
+        """
         if not source.readable() or not source.seekable():
             msg = "MCAP source must be readable and seekable"
             raise ValueError(msg)
@@ -199,25 +242,42 @@ class McapContainer:
         self._lock = RLock()
         self._closed = False
         self._index = index
+        self._selected_topic = topic
         self._chunks: dict[int, McapChunk] = {}
         if index is not None:
             if index.source_size != self._size:
                 msg = "MCAP index source size does not match the supplied source"
                 raise ValueError(msg)
-            self._streams = index.streams
             self._channels = dict(index.channels)
-            return
-        channels, schemas, self._statistics = self._discover_definitions()
-        self._channels, self._schemas = dict(channels), dict(schemas)
-        self._streams = MappingProxyType({key: _metadata(channel, schemas) for key, channel in channels.items()})
+            self._schemas = dict(index.schemas)
+            streams = {key: stream for key, stream in index.streams.items() if topic is None or stream.name == topic}
+        else:
+            channels, schemas, self._statistics = self._discover_definitions(topic=topic)
+            self._channels, self._schemas = dict(channels), dict(schemas)
+            streams = {
+                key: _metadata(channel, schemas)
+                for key, channel in channels.items()
+                if topic is None or channel.topic == topic
+            }
+        self._streams = MappingProxyType(streams)
+        if topic is not None and not self._streams:
+            msg = f"no MCAP channel found for topic {topic!r}"
+            raise ValueError(msg)
 
     def _discover_definitions(
-        self, *, channel_id: int | None = None
+        self, *, channel_id: int | None = None, topic: str | None = None
     ) -> tuple[dict[int, Channel], dict[int, Schema], Statistics | None]:
         """Read channel and schema definitions from the summary or data section."""
         with cast("BinaryIO", _Cursor(self)) as cursor:
             reader = make_reader(cursor)
-            summary = reader.get_summary()
+            summary = None
+            # SeekingReader assumes a full trailer. Fall back to a sequential read if the footer is misplaced.
+            footer_offset = self._size - FOOTER_SIZE - MAGIC_SIZE
+            if footer_offset >= MAGIC_SIZE:
+                cursor.seek(footer_offset)
+                footer_header = _RECORD_HEADER.pack(Opcode.FOOTER, FOOTER_SIZE - _RECORD_HEADER.size)
+                if cursor.read(_RECORD_HEADER.size) == footer_header:
+                    summary = reader.get_summary()
             statistics = summary.statistics if summary else None
             if (
                 summary is not None
@@ -232,18 +292,18 @@ class McapContainer:
             else:
                 cursor.seek(0)
                 channels, schemas = {}, {}
-                for record in StreamReader(cursor, validate_crcs=True).records:
+                for record in _data_records(cursor):
                     if isinstance(record, Channel):
-                        channels[record.id] = record
-                        if record.id == channel_id:
+                        _remember(channels, record)
+                        if record.id == channel_id or (topic is not None and record.topic == topic):
                             break
                     elif isinstance(record, Schema):
-                        schemas[record.id] = record
+                        _remember(schemas, record)
         return channels, schemas, statistics
 
     @property
     def streams(self) -> Mapping[int, StreamMetadata]:
-        """Channel metadata keyed by MCAP channel ID."""
+        """Discovered or selected channel metadata keyed by MCAP channel ID."""
         return self._streams
 
     def packets(self, *, channel_id: int) -> "McapPacketProducer":
@@ -264,8 +324,11 @@ class McapContainer:
             return make_reader(cursor).get_header().profile
 
     def channel_metadata(self, channel_id: int) -> Mapping[str, str]:
-        """Expose the channel's original metadata fields."""
+        """Expose original channel metadata, limited to the selected topic when set."""
         self._require_open()
+        if self._selected_topic is not None and channel_id not in self._streams:
+            msg = f"unknown MCAP channel ID: {channel_id}"
+            raise ValueError(msg)
         with self._lock:
             if channel_id not in self._channels and channel_id in self._streams:
                 channels, schemas, _ = self._discover_definitions(channel_id=channel_id)
@@ -277,20 +340,37 @@ class McapContainer:
             return MappingProxyType(dict(self._channels[channel_id].metadata))
 
     def scan(self, *, topic: str) -> Generator[Packet]:
-        """Stream a topic in physical recording order, one chunk at a time, across all its channels.
-
-        This sequential pass visits unrelated topics too. Use ``packets(channel_id=...).scan()``
-        when summary-based chunk selection is preferable to a full recording scan.
-        """
+        """Stream a topic in physical recording order, one chunk at a time, across all its channels."""
         self._require_open()
         if not any(stream.name == topic for stream in self._streams.values()):
             msg = f"no MCAP channel found for topic {topic!r}"
             raise ValueError(msg)
         with cast("BinaryIO", _Cursor(self)) as cursor:
-            cursor.seek(0)
-            reader = NonSeekingReader(cursor, validate_crcs=True)
-            for schema, channel, message in reader.iter_messages(topics=topic, log_time_order=False):
+            for schema, channel, message in self._scan_topic(cursor, topic):
                 yield self._checked_packet(schema, channel, message)
+
+    def _scan_topic(self, cursor: BinaryIO, topic: str) -> Iterator[tuple[Schema | None, Channel, Message]]:
+        cursor.seek(0)
+        schemas: dict[int, Schema] = {}
+        channels: dict[int, Channel] = {}
+        for record in _data_records(cursor):
+            if isinstance(record, Schema):
+                _remember(schemas, record, self._schemas)
+            elif isinstance(record, Channel):
+                if record.schema_id and record.schema_id not in schemas:
+                    msg = f"no schema record found with id {record.schema_id}"
+                    raise McapError(msg)
+                if self._selected_topic is not None and record.topic == topic and record.id not in self._streams:
+                    msg = f"additional MCAP channel {record.id} on selected topic {topic!r}"
+                    raise ValueError(msg)
+                _remember(channels, record, self._channels)
+            elif isinstance(record, Message):
+                channel = channels.get(record.channel_id)
+                if channel is None:
+                    msg = f"no channel record found with id {record.channel_id}"
+                    raise McapError(msg)
+                if channel.topic == topic:
+                    yield schemas[channel.schema_id] if channel.schema_id else None, channel, record
 
     def _checked_packet(self, schema: Schema | None, channel: Channel, message: Message) -> Packet:
         self._require_open()
@@ -375,10 +455,9 @@ class McapPacketProducer:
     metadata: StreamMetadata
 
     def scan(self) -> Generator[Packet]:
-        """Yield this channel's packets, using summary indexes to skip unrelated chunks when available."""
+        """Yield this channel's packets in physical order, one chunk at a time."""
         with cast("BinaryIO", _Cursor(self._container)) as cursor:
-            reader = make_reader(cursor, validate_crcs=True)
-            for schema, channel, message in reader.iter_messages(topics=self.metadata.name, log_time_order=False):
+            for schema, channel, message in self._container._scan_topic(cursor, self.metadata.name):
                 if channel.id == self.metadata.stream_id:
                     yield self._container._checked_packet(schema, channel, message)
 
