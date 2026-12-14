@@ -34,7 +34,6 @@ class DecodedGpsSample:
     longitude_deg: float
     altitude_m: float
     position_valid: tuple[bool, bool, bool] = (True, True, True)
-    host_timestamp_ns: int | None = None
     hdop: float = 0.0
     vdop: float = 0.0
     pdop: float = 0.0

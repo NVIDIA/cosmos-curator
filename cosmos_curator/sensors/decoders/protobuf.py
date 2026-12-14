@@ -137,8 +137,6 @@ class ProtobufDecoder[DataT: GpsData | ImuData | EgoTrajectory]:
                 "sensor_timestamp_ns": sample.sensor_timestamp_ns,
                 "align_timestamp_ns": sample.align_timestamp_ns,
             }
-            if sample.host_timestamp_ns is not None:
-                timestamps["host_timestamp_ns"] = sample.host_timestamp_ns
             yield Observation(sample, MappingProxyType(timestamps))
 
     def batch(self, observations: Sequence[Observation[_DecodedSample]], *, time_axis: TimeAxis) -> DataT:

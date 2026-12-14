@@ -31,14 +31,7 @@ fields:
     type: timestamp
     unit: ns
 
-  # Optional at the mapping level. Remove these entries when a source does not
-  # provide the metadata. Mapped proto3 scalars produce arrays for every row;
-  # an omitted wire value decodes as 0.
-  host_timestamp_ns:
-    from: host_timestamp_ns
-    type: timestamp
-    unit: ns
-
+  # Omit this mapping if the source does not provide a sequence counter.
   sequence_counter:
     from: sequence_counter
     type: int

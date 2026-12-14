@@ -37,7 +37,6 @@ class DecodedEgoTrajectorySample:
     position_m: PositionVector
     orientation_xyzw: QuaternionXyzw
     pose_valid: bool = True
-    host_timestamp_ns: int | None = None
     sequence_counter: int | None = None
 
 

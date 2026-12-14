@@ -23,10 +23,8 @@ package cosmos_curator.sensors.egotrajectory.v1;
 message EgotrajectorySample {
   // Source-measurement time in Unix nanoseconds.
   uint64 sensor_timestamp_ns = 1;
-  // Recorder/host clock time in Unix nanoseconds. This is optional at the
-  // mapping level: omit its mapping when a source does not provide host time.
-  // A mapped but omitted proto3 scalar decodes as 0.
-  uint64 host_timestamp_ns = 2;
+  reserved 2;
+  reserved "host_timestamp_ns";
   // Monotonically increasing source sequence number. This is optional at the
   // mapping level: omit its mapping when a source does not provide a sequence.
   // A mapped but omitted proto3 scalar decodes as 0.

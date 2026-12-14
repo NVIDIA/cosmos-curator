@@ -18,7 +18,7 @@ from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.data.imu import ImuData
 from cosmos_curator.sensors.decoders.protobuf import ProtobufDecoder
 from tests.cosmos_curator.sensors.helpers import protobuf_message_class
-from tests.cosmos_curator.sensors.test_sensor import _AXIS, _SENSORS, _TIME_AXES, _recording
+from tests.cosmos_curator.sensors.test_sensor import _AXIS, _EPOCH, _SENSORS, _TIME_AXES, _recording
 
 
 @pytest.mark.parametrize(("name", "data_type"), [("gps", GpsData), ("imu", ImuData), ("egotrajectory", EgoTrajectory)])
@@ -42,12 +42,13 @@ def test_empty_batches_keep_optional_fields(name: str, data_type: type) -> None:
 
 
 @pytest.mark.parametrize(("name", "data_type"), [("gps", GpsData), ("imu", ImuData), ("egotrajectory", EgoTrajectory)])
-def test_measurement_batches_reject_recorder_alignment(name: str, data_type: type) -> None:
-    """Selecting a recorder clock cannot relabel device-reported measurement times."""
+@pytest.mark.parametrize("legacy_host_field", [False, True])
+def test_measurement_batches_reject_recorder_alignment(name: str, data_type: type, *, legacy_host_field: bool) -> None:
+    """Read both schema generations and keep recorder times separate from the batch clock."""
     decoder = ProtobufDecoder(
         _SENSORS / f"examples/{name}_protobuf_mapping.yaml", data_type=data_type, time_axes=_TIME_AXES
     )
-    source, channels = _recording(indexed=False)
+    source, channels = _recording(indexed=False, legacy_host_field=legacy_host_field)
     with (
         source,
         McapContainer(source) as container,
@@ -57,7 +58,11 @@ def test_measurement_batches_reject_recorder_alignment(name: str, data_type: typ
     batch = decoder.batch(observations, time_axis=_AXIS)
     assert batch.clock == _AXIS.clock
     np.testing.assert_array_equal(batch.align_timestamps_ns, batch.sensor_timestamps_ns)
-    assert observations[0].value.host_timestamp_ns is not None
+    np.testing.assert_array_equal(batch.sensor_timestamps_ns, _EPOCH + np.array([10, 20, 30, 40]))
+    assert not hasattr(observations[0].value, "host_timestamp_ns")
+    assert "host_timestamp_ns" not in observations[0].timestamps_ns
+    assert observations[0].timestamps_ns["log_time_ns"] == _EPOCH + 1000
+    assert observations[0].timestamps_ns["publish_time_ns"] == _EPOCH + 900
     assert not hasattr(batch, "host_timestamps_ns")
     with pytest.raises(ValueError, match="share one clock"):
         decoder.batch(observations, time_axis=TimeAxis("log_time_ns", "recorder"))

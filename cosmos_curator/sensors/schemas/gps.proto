@@ -21,7 +21,8 @@ package cosmos_curator.sensors.gps.v1;
 
 message GpsSample {
   uint64 sensor_timestamp_ns = 1;
-  uint64 host_timestamp_ns = 2;
+  reserved 2;
+  reserved "host_timestamp_ns";
 
   double latitude_deg = 3;
   double longitude_deg = 4;

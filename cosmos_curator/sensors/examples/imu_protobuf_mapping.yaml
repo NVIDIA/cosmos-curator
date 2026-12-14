@@ -62,10 +62,6 @@ fields:
     type: bool
 
   # Optional source metadata.
-  host_timestamp_ns:
-    from: host_timestamp_ns
-    type: timestamp
-    unit: ns
   sequence_counter:
     from: sequence_counter
     type: int

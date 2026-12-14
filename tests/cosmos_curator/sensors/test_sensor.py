@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from google.protobuf import descriptor_pb2
 from mcap.reader import make_reader
 from mcap.writer import CompressionType, IndexType, Writer
 
@@ -37,7 +38,7 @@ from tests.cosmos_curator.sensors.helpers import (
 _SENSORS = Path(__file__).parents[3] / "cosmos_curator/sensors"
 _EPOCH = 1_700_000_000_123_456_789
 _AXIS = TimeAxis("sensor_timestamp_ns", "session")
-_CLOCKS = {"sensor_timestamp_ns": "session", "host_timestamp_ns": "recorder", "log_time_ns": "recorder"}
+_CLOCKS = {"sensor_timestamp_ns": "session", "log_time_ns": "recorder"}
 _TIME_AXES = tuple(TimeAxis(field, clock) for field, clock in _CLOCKS.items())
 _SCHEMAS = {
     "gps": "cosmos_curator.sensors.gps.v1.GpsSample",
@@ -54,6 +55,7 @@ def _recording(
     compression: CompressionType = CompressionType.ZSTD,
     chunk_size: int = 256,
     repeat_metadata: bool = True,
+    legacy_host_field: bool = False,
 ) -> tuple[io.BytesIO, dict[str, int]]:
     source = io.BytesIO()
     writer = Writer(
@@ -72,6 +74,14 @@ def _recording(
     classes = {}
     for modality, name in _SCHEMAS.items():
         descriptor_set = protobuf_descriptor_set_from_proto(_SENSORS / "schemas" / f"{modality}.proto")
+        if legacy_host_field:
+            # Recreate the old wire layout. The fixture parser reads field declarations only.
+            descriptor_set.file[0].message_type[0].field.add(
+                name="host_timestamp_ns",
+                number=2,
+                type=descriptor_pb2.FieldDescriptorProto.TYPE_UINT64,
+                label=descriptor_pb2.FieldDescriptorProto.LABEL_OPTIONAL,
+            )
         classes[modality] = protobuf_message_class(descriptor_set, name)
         schema_id = writer.register_schema(name, "protobuf", descriptor_set.SerializeToString())
         # Channel IDs, rather than topic names, must distinguish these streams.
@@ -80,7 +90,8 @@ def _recording(
         for modality in _SCHEMAS:
             message = classes[modality]()
             message.sensor_timestamp_ns = _EPOCH + timestamp
-            message.host_timestamp_ns = _EPOCH + 500 + sequence
+            if legacy_host_field:
+                message.host_timestamp_ns = _EPOCH + 500 + sequence
             if modality == "gps":
                 message.latitude_deg = 37.0
                 message.longitude_deg = -122.0

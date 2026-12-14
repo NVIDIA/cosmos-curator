@@ -29,7 +29,6 @@ class DecodedImuSample:
     linear_acceleration_bias_m_s2: tuple[float, float, float] | None = None
     angular_velocity_bias_valid: tuple[bool, bool, bool] | None = None
     linear_acceleration_bias_valid: tuple[bool, bool, bool] | None = None
-    host_timestamp_ns: int | None = None
     sequence_counter: int | None = None
     temperature_c: float | None = None
     temperature_valid: bool | None = None

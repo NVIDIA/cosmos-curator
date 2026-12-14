@@ -257,7 +257,18 @@ Reference protobuf definitions live in [schemas/](../../../cosmos_curator/sensor
 YAML mappings for those schemas, Foxglove messages, and minimal IMU payloads.
 The decoder builds message classes from each stream's embedded protobuf descriptor set. The YAML
 mapper validates fields against that message's descriptor before constructing typed observations.
-MCAP log and publish times stay distinct from payload measurement and host times.
+Packets and decoded observations expose the MCAP envelope fields `log_time` and
+`publish_time` in `timestamps_ns` under the keys `log_time_ns` and
+`publish_time_ns`, respectively. The recording's clock contract defines what
+each timestamp represents.
+
+The composable GPS, IMU, and ego-trajectory schemas reserve the former payload field
+`host_timestamp_ns` (field 2). Remove `fields.host_timestamp_ns` from saved YAML mappings and
+remove any corresponding time-axis declarations. Existing MCAPs can be read with the updated
+mappings. If a recording stored an arrival timestamp only in that payload field, read the value
+using the recording's embedded protobuf descriptor.
+If `mcap-index` rejects a cached index after you update its mapping or time axes,
+regenerate the index at a new output location.
 
 Mapped optional scalars and scalar `oneof` members must be present in each decoded message;
 absence raises a mapping error, as it does for absent mapped message fields. Explicit zero and
