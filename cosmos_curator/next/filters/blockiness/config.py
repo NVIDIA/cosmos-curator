@@ -14,7 +14,7 @@ class BlockinessFilterConfig(FilterConfigBase):
 
     For each sampled native-resolution frame, the metric compares luminance differences on 4-, 8-, and 16-pixel
     block boundaries against one shared baseline of adjacent differences, then scales the score to a 1280x720
-    reference size. The source score is the sample-weighted mean; higher scores indicate more visible blocking,
+    reference size. The media item's score is the sample-weighted mean; higher scores indicate more visible blocking,
     as in heavily compressed footage. The filter passes at or below ``max_score``; with ``max_score`` unset it
     records the score without deciding. It runs on the CPU inside the host's decode pass.
     """

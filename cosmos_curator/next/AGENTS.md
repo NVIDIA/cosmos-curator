@@ -176,6 +176,8 @@ every actor pool. Size a model pool with
 `configure_model_actor_autoscaling` on the plan's context unless the plan also holds a `MediaFetch` pool. See
 [actor pools](../../docs/curator/design/ray-data.md#actor-pools) for the reasons.
 
+For serial per-row media work, size tasks with a recipe-owned `execution.rows_per_media_task`, not the [scanner batch](../../docs/curator/design/curator-next-checkpoint-recovery.md#enrichment-contract) `lance_read_batch_size`, so the slowest task and its retry finish well inside Ray Data's no-progress timeout.
+
 To tune a checkpointed recipe, bound new work with `--set execution.max_fragments=K` or `execution.max_items=K`, run
 with `--json`, and read `phase_seconds`, the processed count, `errors`, and `processing_stats` in the
 [run summary](../../docs/curator/design/curator-next-checkpoint-recovery.md#run-summaries). Each rerun takes the next

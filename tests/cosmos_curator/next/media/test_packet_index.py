@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Packet-index measurements used by video cutting."""
+"""Test shared packet indexing for video cutting and clip scoring."""
 
 import shutil
 import subprocess
@@ -10,12 +10,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import av
 import numpy as np
 import pytest
 
+from cosmos_curator.next.media import packet_index
 from cosmos_curator.next.media.failures import InvalidMediaError
 from cosmos_curator.next.media.spans import last_frame_end_ns, round_pts_to_ns
-from cosmos_curator.next.recipes.video_cut import packet_index
 from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
 from cosmos_curator.sensors.containers.video import make_index_and_metadata
 from cosmos_curator.sensors.contracts import VideoIndexCreationMethod
@@ -61,6 +62,82 @@ def test_unindexable_video_refusal_becomes_invalid_media_error(
 
     with pytest.raises(InvalidMediaError, match="Source cannot be packet-indexed"):
         packet_index.filter_index(path)
+
+
+def test_invalid_data_refusal_becomes_invalid_media_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An invalid-data error during indexing becomes terminal invalid media."""
+    error = av.error.InvalidDataError(0, "invalid data")
+    monkeypatch.setattr(packet_index, "make_index_and_metadata", Mock(side_effect=error))
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"")
+    with pytest.raises(InvalidMediaError, match="cannot be packet-indexed"):
+        packet_index.filter_index(source, 1_000_000_000)
+
+
+def test_filter_index_refuses_index_with_no_displayable_frames(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A source whose packets are all flagged discard is refused as invalid media for filter sampling."""
+    count = 2
+    pts_ns = np.array([0, 1_000_000_000], dtype=np.int64)
+    is_keyframe = np.zeros(count, dtype=bool)
+    is_keyframe[0] = True
+    is_discard = np.ones(count, dtype=bool)
+    index = VideoIndex(
+        offset=np.arange(count, dtype=np.int64),
+        size=np.ones(count, dtype=np.int64),
+        pts_ns=pts_ns,
+        pts_stream=np.arange(count, dtype=np.int64),
+        is_keyframe=is_keyframe,
+        is_discard=is_discard,
+        kf_pts_ns=pts_ns[:1],
+        kf_pts_stream=np.array([0], dtype=np.int64),
+        time_base=Fraction(1, 1_000_000_000),
+    )
+    metadata = SimpleNamespace(bit_rate_bps=2000)
+    monkeypatch.setattr(packet_index, "make_index_and_metadata", Mock(return_value=(index, metadata)))
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"")
+    with pytest.raises(InvalidMediaError, match="no displayable frames in its packet index"):
+        packet_index.filter_index(source, 1_000_000_000)
+
+
+def test_filter_index_refuses_last_frame_past_probed_duration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Apply the duration bound for the fixed-stride call form, and accept equality there."""
+    count = 3
+    pts_ns = np.array([0, 1_000_000_000, 2_000_000_000], dtype=np.int64)
+    is_keyframe = np.zeros(count, dtype=bool)
+    is_keyframe[0] = True
+    index = VideoIndex(
+        offset=np.arange(count, dtype=np.int64),
+        size=np.ones(count, dtype=np.int64),
+        pts_ns=pts_ns,
+        pts_stream=np.arange(count, dtype=np.int64),
+        is_keyframe=is_keyframe,
+        is_discard=np.zeros(count, dtype=bool),
+        kf_pts_ns=pts_ns[:1],
+        kf_pts_stream=np.array([0], dtype=np.int64),
+        time_base=Fraction(1, 1_000_000_000),
+    )
+    metadata = SimpleNamespace(bit_rate_bps=2000)
+    monkeypatch.setattr(packet_index, "make_index_and_metadata", Mock(return_value=(index, metadata)))
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"")
+    unbounded_index, unbounded_bit_rate_bps = packet_index.filter_index(source)
+    assert unbounded_index is index
+    assert unbounded_bit_rate_bps == 2000
+    actual_index, bit_rate_bps = packet_index.filter_index(source, 2_000_000_000)
+    assert actual_index is index
+    assert bit_rate_bps == 2000
+    with pytest.raises(InvalidMediaError, match="past the probed duration"):
+        packet_index.filter_index(source, 1_999_999_999)
 
 
 def test_plain_value_error_propagates_unwrapped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

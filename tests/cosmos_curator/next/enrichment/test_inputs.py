@@ -231,6 +231,58 @@ def test_missing_field_message_names_every_remedy(dataset: lance.LanceDataset, s
     )
 
 
+def test_partial_output_set_names_present_and_missing_fields(
+    dataset: lance.LanceDataset, spec: contracts.EnrichmentSpec
+) -> None:
+    """Identify both sides of the overlap in spec order and explain how to add fields."""
+    fields = contracts.owned_fields(
+        pa.schema([*spec.output_fields, ("z_extra", pa.int64()), ("a_extra", pa.int64())]),
+        owner=spec.owner,
+        field_set=spec.field_set,
+    )
+    bindings = make_bindings(dataset.uri, attrs.evolve(spec, output_fields=fields))
+
+    with pytest.raises(ValueError, match="Output fields are registered as one set") as excinfo:
+        inputs.register_fields(bindings)
+
+    assert "Present: result, metadata. Missing: z_extra, a_extra." in str(excinfo.value)
+    assert "run the new fields as their own set" in str(excinfo.value)
+    assert "in a new output location" in str(excinfo.value)
+
+
+def test_subset_of_registered_set_names_the_registered_fields(
+    dataset: lance.LanceDataset, spec: contracts.EnrichmentSpec
+) -> None:
+    """Running part of a registered set names that set instead of the generic missing-field refusal."""
+    subset = contracts.owned_fields(
+        pa.schema([spec.output_fields.field("result")]), owner=spec.owner, field_set="result_only"
+    )
+    bindings = make_bindings(dataset.uri, attrs.evolve(spec, output_fields=subset, error_column=None))
+
+    with pytest.raises(ValueError, match="Output fields are registered as one set") as excinfo:
+        inputs.register_fields(bindings)
+
+    assert "Registered together: result, metadata. Requested: result." in str(excinfo.value)
+
+
+def test_fields_from_two_registered_sets_name_each_set(
+    dataset: lance.LanceDataset, spec: contracts.EnrichmentSpec
+) -> None:
+    """Requesting fields registered as two sets names each set instead of one registered-together group."""
+    extra = contracts.owned_fields(pa.schema([("score", pa.int64())]), owner=spec.owner, field_set="extra")
+    inputs.register_fields(make_bindings(dataset.uri, attrs.evolve(spec, output_fields=extra, error_column=None)))
+    combined = contracts.owned_fields(
+        pa.schema([*spec.output_fields, ("score", pa.int64())]), owner=spec.owner, field_set="combined"
+    )
+    bindings = make_bindings(dataset.uri, attrs.evolve(spec, output_fields=combined))
+
+    with pytest.raises(ValueError, match="Output fields are registered as separate sets") as excinfo:
+        inputs.register_fields(bindings)
+
+    assert "Set result: result, metadata. Set extra: score. Requested: result, metadata, score." in str(excinfo.value)
+    assert "Registered together" not in str(excinfo.value)
+
+
 def test_mixed_pending_and_terminal_rows_are_rejected(
     dataset: lance.LanceDataset, spec: contracts.EnrichmentSpec
 ) -> None:

@@ -27,10 +27,10 @@ class FrameSample:
 
 
 class FrameFilter[PreparedT](Protocol):
-    """Prepare sampled frames in a host and evaluate one source's result.
+    """Prepare sampled frames in a host and evaluate one media item's result.
 
     A host calls ``preflight`` on the driver, ``prepare`` once per selected
-    frame inside its decode, and ``evaluate`` once per source. A GPU plugin
+    frame inside its decode, and ``evaluate`` once per media item. A GPU plugin
     ``load``s inside its actor before the first batch. ``prepare`` does not
     decide; ``evaluate`` returns the one ``FilterResult``, with ``passed``
     null when the plugin is score-only.

@@ -18,11 +18,11 @@ import pyarrow as pa
 import pytest
 from botocore.exceptions import ClientError
 
-from cosmos_curator.next.media import ffmpeg
+from cosmos_curator.next.media import ffmpeg, packet_index
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError, ProbeError, UnsupportedMediaError
 from cosmos_curator.next.media.ffmpeg import VideoMetadata
 from cosmos_curator.next.media.spans import last_frame_end_ns
-from cosmos_curator.next.recipes.video_cut import fixed_stride, packet_index, pipeline
+from cosmos_curator.next.recipes.video_cut import fixed_stride, pipeline
 from cosmos_curator.next.recipes.video_cut.config import ExecutionConfig, ResolvedVideoCutConfig
 from cosmos_curator.next.recipes.video_cut.contracts import INPUT_SCHEMA, make_source_id
 from cosmos_curator.next.recipes.video_cut.transnetv2 import decode_source_frames

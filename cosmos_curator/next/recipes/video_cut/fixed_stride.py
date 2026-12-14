@@ -31,6 +31,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from cosmos_curator.core.utils.storage.s3_client import S3Prefix
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError, ProbeError
 from cosmos_curator.next.media.ffmpeg import VideoMetadata, probe_video_path, probe_video_source
+from cosmos_curator.next.media.packet_index import filter_index
 from cosmos_curator.next.media.spans import (
     fixed_stride_spans,
     last_frame_end_ns,
@@ -44,7 +45,6 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
     media_fields,
     source_result,
 )
-from cosmos_curator.next.recipes.video_cut.packet_index import filter_index
 from cosmos_curator.next.utils.local_uri import uri_scheme
 from cosmos_curator.next.utils.media_reader import (
     MediaObjectError,

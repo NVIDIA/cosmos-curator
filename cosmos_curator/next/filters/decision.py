@@ -81,7 +81,7 @@ def should_evaluate(
     results: Sequence[FilterResult],
     block: FilterBlockConfig,
 ) -> bool:
-    """Return whether a filter still owes a result for this source.
+    """Return whether a filter still owes a result for this media item.
 
     Deciding filters run until the rule is fixed. Score-only filters also run on
     accepted sources so their measurement is recorded. Nothing runs after a

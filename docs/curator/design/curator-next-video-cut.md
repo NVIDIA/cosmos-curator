@@ -204,7 +204,8 @@ TransNetV2 runs the full packet index after probe-metadata gates only when a bit
 NVDEC accepts neither, so it never indexes. Without the index, the decoder alone decides whether a source is usable:
 a source this index would refuse can yield spans if the decoder can read it. With a bit-rate gate or source filters,
 the same index refusal is a terminal `source-decode` error.
-Indexing the staged local file adds no remote read or pixel decode.
+The [shared packet indexer](../../../cosmos_curator/next/media/packet_index.py) reads the staged local file, adding no
+remote read or pixel decode.
 
 Fixed-stride probes local inputs in place, while S3 inputs normally finish through remote probing. An inconclusive
 remote probe, or a null `source_frame_count` that needs a packet scan, streams the source to a temporary file in the same task.
@@ -234,9 +235,10 @@ earlier format with a missing binding, missing required fields, or the former bi
 rejected at open; cut into a new output location. The checkpoint workspace also includes the input, staged result,
 and output schemas in its identity, so a new cut cannot resume an earlier schema's staged plans.
 
-Transcode requires the current span fields by name; caption and embedding require `CLIP_SCHEMA`, and `video-decide`
-requires that schema plus the caption fields. An extra bit-rate column alone does not prevent these recipes from using
-an earlier table if the required fields and other input checks pass. Input validation does not backfill missing fields.
+Transcode requires the current span fields by name; caption, embedding, and clip scores require `CLIP_SCHEMA`, and
+`video-decide` requires that schema plus the caption fields. An extra bit-rate column alone does not prevent these
+recipes from using an earlier table if the required fields and other input checks pass. Input validation does not
+backfill missing fields.
 Publishing a new cut table leaves the original table unchanged and does not carry over enrichments, so rerun the
 downstream recipes the new table needs.
 

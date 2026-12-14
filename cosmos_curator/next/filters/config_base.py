@@ -61,7 +61,7 @@ class FilterConfigBase(FrozenConfig):
         allow_inf_nan=False,
         description=(
             "Base uniform sample rate in frames per second, at most 500 MHz (one sample per 2 ns). "
-            "min_samples can raise the effective rate for a source."
+            "min_samples can raise the effective rate for a media item."
         ),
     )
     min_samples: int | None = Field(
@@ -76,7 +76,7 @@ class FilterConfigBase(FrozenConfig):
     def distinct_frame_ceiling(self, max_duration_ns: int) -> int:
         """Return the maximum number of distinct frames this filter can plan.
 
-        The bound applies to a source with a non-empty display timeline whose
+        The bound applies to a media item with a non-empty display timeline whose
         first-to-last display span is at most its probed duration, including
         equality, and whose probed duration is at most ``max_duration_ns``.
         """

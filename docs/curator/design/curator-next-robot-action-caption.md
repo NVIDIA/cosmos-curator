@@ -2797,9 +2797,10 @@ meaningful over many samples anyway.
   nothing at all — it is a shared utility under
   [`next/utils`](../../../cosmos_curator/next/utils/), and a cadence that suits a
   100-clip batch suits neither a single-object read nor a per-row one, so the
-  interval is the caller's decision. This recipe is its only caller today; a
-  second one gets the same figures by asking for a snapshot, with no change
-  there.
+  interval is the caller's decision. Other callers can use the same totals,
+  without the per-read durations, through the shared
+  [`MediaObjectReaderReport`](../../../cosmos_curator/next/utils/media_reader.py)
+  for time-based cumulative logging.
 
   The snapshot keeps one float per delivered read for the actor's whole life,
   uncapped, and **this stage is the layer that bounds it** — only here is the

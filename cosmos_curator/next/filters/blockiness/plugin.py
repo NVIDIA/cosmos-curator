@@ -10,9 +10,9 @@ boundary excess was scored. It is a classical signal-processing metric: no model
 
 ::
 
-    decode pass ----> prepare(frame)   -> (raw score, width, height)   per selected frame
-    end of source --> evaluate(all)    -> normalize each to 1280x720, weighted mean -> score
-                                          passed = score <= max_score  (None when max_score is unset)
+    decode pass --------> prepare(frame)   -> (raw score, width, height)   per selected frame
+    end of media item --> evaluate(all)    -> normalize each to 1280x720, weighted mean -> score
+                                              passed = score <= max_score  (None when max_score is unset)
 
 ``prepare`` runs inside the host's decode pass on the full-resolution RGB frame and keeps only three numbers, so
 no frame is retained. The metric compares luminance differences at each block scale with one shared baseline
@@ -21,7 +21,7 @@ the first block size scores 0.
 The pure metric (``frame_blockiness``, ``normalized_blockiness``) is defined here and applies no filter policy.
 
 ``evaluate`` rescales each raw score to a 1280x720 pixel count, so one ``max_score`` means the same thing at any
-source resolution, then averages the values by ``sample.weights``, the nearest-grid selection counts that keep
+native resolution, then averages the values by ``sample.weights``, the nearest-grid selection counts that keep
 a repeated frame counted as many times as the sampling grid selected it. With ``max_score`` unset the filter
 only records the score and never counts toward the decision.
 """

@@ -383,7 +383,7 @@ def test_partial_caption_pair_keeps_registration_error(
     fields = bindings.resolve_bindings(config).spec.output_fields
     dataset.add_columns(pa.schema([fields[field_index]]))
     version = lance.dataset(uri).version
-    with pytest.raises(ValueError, match="Missing or incompatible Lance field") as caught:
+    with pytest.raises(ValueError, match=r"^Output fields are registered as one set\. Present:") as caught:
         pipeline.run_config(config)
     assert "Choose a new" not in str(caught.value)
     assert lance.dataset(uri).version == version

@@ -56,6 +56,7 @@ from cosmos_curator.next.media.decoded_frames import DECODED_FRAMES_TYPE, Decode
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError
 from cosmos_curator.next.media.fetch import MediaFetch
 from cosmos_curator.next.media.ffmpeg import probe_video_path
+from cosmos_curator.next.media.packet_index import filter_index
 from cosmos_curator.next.media.spans import (
     Span,
     fixed_stride_spans,
@@ -81,7 +82,6 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
     source_result,
 )
 from cosmos_curator.next.recipes.video_cut.filter_resources import filter_payload_bytes
-from cosmos_curator.next.recipes.video_cut.packet_index import filter_index
 
 _HEIGHT = 27
 _WIDTH = 48

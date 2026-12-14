@@ -1,7 +1,7 @@
 # Curator Next: Filters
 
-[`next.filters`](../../../cosmos_curator/next/filters/) owns the shared rules that reject a source and the persisted
-shape of their results. Its metadata gates judge a source from the metadata its probe reports, so a host evaluates them
+[`next.filters`](../../../cosmos_curator/next/filters/) owns shared frame scoring, source rejection rules, and the
+persisted shape of filter results. Its metadata gates judge a source from probed metadata, so a host evaluates them
 right after the probe and never decodes a source they reject.
 [Video cut](curator-next-video-cut.md#source-gates-source-filters-and-rejected-sources) is the reference host.
 Frame-filter plugins sample native-resolution decoded frames through a host-owned collector. The first built-in plugin,
@@ -59,10 +59,10 @@ sections the last line of each entry links to.
 
 ### `blockiness` (CPU, frame filter)
 
-- **What.** Score how visible block-compression artifacts are in a source's sampled frames.
+- **What.** Score how visible block-compression artifacts are in a media item's sampled frames.
 - **How.** For each sampled frame at native resolution, compare luminance edge strength on 4-, 8-, and 16-pixel block
   boundaries with edge strength inside the blocks, then scale the result to a 1280x720 reference size so frame size
-  does not move the score. The source score is the mean of the frame scores weighted by the sampling grid; higher
+  does not move the score. The media item's score is the mean of the frame scores weighted by the sampling grid; higher
   means more blocking. With `max_score` set, the filter passes at or below it. Without it the score is recorded and
   decides nothing.
 - **What for.** Reject, or at least measure, heavily compressed footage, a pixel-level quality property that the
@@ -145,7 +145,7 @@ precede every GPU filter. `any_pass` and `at_least` require at least one decidin
 the number of deciding filters. A filter's `name` is part of its contract because it labels persisted results and
 rejection reasons. Dotted overrides cannot address one list entry; replace the full list.
 
-Sampling starts from the source's ascending display timestamps and probed duration. The collector constructor first
+Sampling starts from the media item's ascending display timestamps and probed duration. The collector constructor first
 refuses an empty display timeline or one whose first-to-last span is greater than the probed duration; equality passes.
 For one frame, the sampling span is the probed duration. Otherwise it is the smaller of the probed duration and the
 interval from the first timestamp through one median frame interval after the last timestamp. `min_samples` raises the
@@ -157,10 +157,10 @@ a grid-construction `ValueError` in the collector, which always supplies a posit
 arises either after a `min_samples` floor raises the effective rate or when display timestamps place the requested grid
 outside the signed int64 nanosecond range. The collector translates every such error to `UnsupportedMediaError`.
 
-With no held last frame and a base rate no greater than half the source frame rate, repeat-expanding the weights gives
+With no held last frame and a base rate no greater than half the media item's frame rate, expanding the weights gives
 the same selection as `sample_closest(..., endpoint=True, dedup=False)`; above that rate, whole-duration coverage
 governs. `FilterConfigBase.distinct_frame_ceiling(max_duration_ns)` returns
-`max(ceil(max_duration_ns * sample_fps / 1e9), min_samples or 0) + 1` using exact arithmetic. For a source with a
+`max(ceil(max_duration_ns * sample_fps / 1e9), min_samples or 0) + 1` using exact arithmetic. For a media item with a
 non-empty display timeline, a first-to-last display span no greater than its probed duration, and a probed duration no
 greater than `max_duration_ns`, the collector plans at most that many distinct frames for the filter. Transient
 sampling data therefore scales with distinct frames rather than with the number of grid points over a held tail. When
@@ -288,7 +288,7 @@ two kinds with `rejection_reason LIKE 'filter:%'`.
 2. `prepare(frame_rgb)` reduces one sampled native-resolution RGB frame in the host's decode loop.
 3. `load(batch_size=...)` initializes actor-local model state; CPU plugins implement it as a no-op.
 4. `evaluate(prepared, sample)` receives each distinct frame's parallel `pts_ns` and `weights`, and returns one
-   source-level `FilterResult`, either in the CPU host or in the plugin's GPU stage.
+   `FilterResult` for the media item being evaluated, either in the CPU host or in the plugin's GPU stage.
 
 For frame filters, video-cut builds the sensor `VideoIndex` with `FULL_DEMUX` (demuxing every video packet without
 decoding) before the pixel decode. For each plugin, the collector derives its grid from
@@ -302,7 +302,7 @@ luminance, then compares absolute adjacent-pixel differences at 4-, 8-, and 16-p
 The baseline averages the two axis means, skipping the first difference along each axis but retaining block
 boundaries. If the baseline is below the flatness threshold, each scale keeps its raw boundary score. Otherwise it
 subtracts the baseline and floors the result at zero. The metric combines scale scores with weights 0.35, 0.5, and 0.15,
-then normalizes to a 1280x720 reference pixel count. The source score is the mean of the normalized distinct-frame
+then normalizes to a 1280x720 reference pixel count. The item score is the mean of the normalized distinct-frame
 values weighted by their nearest-grid selection counts. It has no model or separately licensed artifact.
 
 The `object_presence` plugin prepares each selected frame as keep-ratio BGR with a 640-pixel long side; the detector
@@ -327,7 +327,7 @@ operation during driver preflight, and each actor hashes and loads from that ver
 checkpoint SHA-256, preprocessing, postprocessing, COCO labels, count rule, and thresholds are part of the plugin
 contract. Configuration and contract rendering import only the identity module, not PyTorch or the detector.
 
-`filter_results` persists one entry per evaluated plugin:
+Video-cut's `filter_results` persists one entry per evaluated plugin:
 
 - `name` and `kind` identify the configured plugin;
 - `passed` is true or false for a deciding result and null for score-only mode;
@@ -390,7 +390,7 @@ the span table to the configuration's `cutting_contract`, which carries the gate
 
 ## Hosting and adding frame filters
 
-A recipe hosting frame filters:
+The video-cut host:
 
 1. exposes `FilterBlockConfig`, refuses it on paths that cannot run it, and adds its `contract` to the result binding;
 2. calls each plugin's `preflight()` on the driver;
@@ -403,6 +403,11 @@ A recipe hosting frame filters:
 
 Video-cut supports this only for PyAV TransNetV2 cutting. Fixed-stride has no frame decode, and NVDEC keeps
 full-resolution frames on the GPU, so configuration validation refuses `source_filters` on both paths.
+
+The [clip-scores recipe](curator-next-clip-scores.md) is a second host for the same plugins. It evaluates encoded
+clips after transcode, shares one decode across the configured CPU scorers, and writes raw per-clip scores into
+separate fields. It accepts only score-only settings. Placement determines the scope; plugins have no
+file-versus-clip switch.
 
 To add a plugin:
 

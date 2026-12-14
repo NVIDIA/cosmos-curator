@@ -48,6 +48,7 @@ persisting missing-object rows. This deliberately requires bucket visibility to
 confirm ambiguous absence. Named missing/archived object errors need no probe.
 
 ``transport_stats`` separates delivered transfers from retry/backoff cost.
+Use ``MediaObjectReaderReport`` to log those figures with periodic work totals.
 Credential profiles, clients, and statistics are worker-local; the reader is
 picklable and replacement workers rebuild their clients. URI parsing and
 single-shot storage operations remain in ``local_uri`` and ``storage``.
@@ -62,13 +63,14 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Final, Literal
+from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
 import attrs
 import tenacity
 from azure.core.exceptions import ClientAuthenticationError, ResourceNotFoundError
 from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
+from loguru import logger
 
 from cosmos_curator.core.utils.storage.storage_client import StorageClient
 from cosmos_curator.core.utils.storage.storage_utils import (
@@ -205,6 +207,23 @@ class MediaTransportStats:
     undelivered_seconds: float = 0.0
 
 
+@attrs.frozen
+class MediaTransportTotals:
+    """The scalars of :class:`MediaTransportStats`, read without copying its per-read sequence.
+
+    Attributes:
+        delivered_reads: Reads that succeeded; the length of ``transport_durations``.
+        transport_seconds: The running total of those reads' transport durations.
+
+    """
+
+    delivered_bytes: int = 0
+    delivered_reads: int = 0
+    transport_seconds: float = 0.0
+    attempts: int = 0
+    undelivered_seconds: float = 0.0
+
+
 class _TransportMeter:
     """Accumulate one reader's transport measurements under concurrent reads.
 
@@ -225,6 +244,7 @@ class _TransportMeter:
         self._attempts = 0
         self._delivered_bytes = 0
         self._undelivered_seconds = 0.0
+        self._transport_seconds = 0.0
         # A list, though the snapshot publishes a tuple: appending to a tuple
         # rebuilds it, which would make a reader's Nth read cost O(N).
         #
@@ -247,6 +267,7 @@ class _TransportMeter:
             self._attempts += 1
             self._delivered_bytes += nbytes
             self._transport_durations.append(transport_seconds)
+            self._transport_seconds += transport_seconds
             self._undelivered_seconds += undelivered_seconds
 
     def record_undelivered(self, *, seconds: float) -> None:
@@ -262,9 +283,20 @@ class _TransportMeter:
                 # Copied, not aliased: handing out the live list would let a
                 # caller's summary change under it mid-computation, and let a
                 # later read rewrite a snapshot already taken. The copy is O(N)
-                # in delivered reads and is the cheapest thing any caller does
-                # with the result, since summarising the sequence sorts it.
+                # in delivered reads; callers that compute a distribution can
+                # also pay to sort the sequence.
                 transport_durations=tuple(self._transport_durations),
+                attempts=self._attempts,
+                undelivered_seconds=self._undelivered_seconds,
+            )
+
+    def totals(self) -> MediaTransportTotals:
+        """Return the scalar totals so far, at a cost that does not grow with delivered reads."""
+        with self._lock:
+            return MediaTransportTotals(
+                delivered_bytes=self._delivered_bytes,
+                delivered_reads=len(self._transport_durations),
+                transport_seconds=self._transport_seconds,
                 attempts=self._attempts,
                 undelivered_seconds=self._undelivered_seconds,
             )
@@ -374,6 +406,10 @@ class MediaObjectReader:
         one and compare them.
         """
         return self._meter.snapshot()
+
+    def transport_totals(self) -> MediaTransportTotals:
+        """Return :meth:`transport_stats` without its per-read sequence, for a caller that only logs totals."""
+        return self._meter.totals()
 
     def read(
         self,
@@ -602,6 +638,89 @@ class MediaObjectReader:
                 raise MediaSystemicError(msg)
             self._clients[key] = client
             return client
+
+
+# Use work time so log volume follows total work, not cluster size.
+# Counting calls can leave workers that handle only a few slow calls silent.
+_READER_REPORT_INTERVAL_S: Final = 60.0
+
+
+class MediaObjectReaderReport:
+    """Log a media reader's cumulative transport beside per-call work totals.
+
+    Read through ``reader`` and cache one report per worker process: the
+    logged reader totals cover every read made through that reader, while
+    call, row and wall totals cover only the calls recorded here. A call that
+    raises still counts, with no rows. Idle time does not count, and the last
+    partial interval is not logged.
+
+    Like its reader, one report may be shared across threads and is picklable:
+    a pickled report keeps its reader, label and interval, and starts its
+    totals empty, as the reader restores its measurements. Wall time sums
+    each call's own duration, so calls recorded concurrently overlap in it.
+    """
+
+    def __init__(self, *, reader: MediaObjectReader, label: str, interval_s: float = _READER_REPORT_INTERVAL_S) -> None:
+        """Bind the reader, the label used in log lines, and the recorded work seconds between lines."""
+        self._reader = reader
+        self._label = label
+        self._interval_s = interval_s
+        # Guards every total below: ``+=`` is not atomic under the GIL, for the
+        # reason the reader's ``_TransportMeter`` lock states.
+        self._lock = threading.Lock()
+        self._calls = 0
+        self._rows = 0
+        self._wall_s = 0.0
+        self._wall_s_since_report = 0.0
+
+    def __getstate__(self) -> dict[str, object]:
+        """Return the reader, label and interval, and no totals or lock."""
+        return {"reader": self._reader, "label": self._label, "interval_s": self._interval_s}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Rebind the settings in ``state`` with empty totals and a new lock."""
+        MediaObjectReaderReport.__init__(self, **state)
+
+    @property
+    def reader(self) -> MediaObjectReader:
+        """Return the reader whose transport this report logs."""
+        return self._reader
+
+    @contextmanager
+    def record_call(self, *, rows: int) -> Iterator[None]:
+        """Time one call over ``rows`` rows and record it on exit."""
+        started = time.perf_counter()
+        completed_rows = 0
+        # The reader totals include failed calls' reads, so count their calls
+        # and wall time too. Only their rows are omitted because none are returned.
+        try:
+            yield
+            completed_rows = rows
+        finally:
+            self._record(rows=completed_rows, wall_s=time.perf_counter() - started)
+
+    def _record(self, *, rows: int, wall_s: float) -> None:
+        """Count one call and log if enough work time has accumulated."""
+        with self._lock:
+            self._calls += 1
+            self._rows += rows
+            self._wall_s += wall_s
+            self._wall_s_since_report += wall_s
+            if self._wall_s_since_report < self._interval_s:
+                return
+
+            self._wall_s_since_report = 0.0
+            stats = self._reader.transport_totals()
+            work = f"{self._label} transport after {self._calls} calls, {self._rows} rows"
+            # Borrowed local files are not metered, so a reader with no attempts has no transport to report.
+            if stats.attempts == 0:
+                logger.info(f"{work}: no remote reads; {self._wall_s:.3f} wall s")
+                return
+            logger.info(
+                f"{work}: {stats.delivered_bytes / (1 << 20):.2f} MiB delivered in "
+                f"{stats.transport_seconds:.3f} transport s; {self._wall_s:.3f} wall s, {stats.attempts} attempts, "
+                f"{stats.delivered_reads} delivered reads, {stats.undelivered_seconds:.3f} undelivered s"
+            )
 
 
 def _require_usable_size(uri: str, size_bytes: int, max_bytes: int | None) -> None:

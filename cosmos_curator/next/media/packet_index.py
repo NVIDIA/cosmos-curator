@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Share packet indexing between cutting methods without importing the TransNetV2 model or torch."""
+"""Index local video packets for bit rate and optional display-extent validation."""
 
 from pathlib import Path
 
@@ -21,15 +21,15 @@ def filter_index(path: Path, duration_ns: int | None = None) -> tuple[VideoIndex
     Demuxes every video packet to read its timestamps without decoding.
 
     Raises:
-        InvalidMediaError: If the source is refused as unindexable media, or an extent consumer is requested and
-            the index has no displayable frame or extends past ``duration_ns``.
+        InvalidMediaError: If the source has no video stream or is refused as unindexable media, or an extent
+            consumer is requested and the index has no displayable frame or extends past ``duration_ns``.
 
     """
     with path.open("rb") as stream:
         try:
             # AUTO can refuse a short MOV/MP4 header index, and its bounded probe
             # can miss composition offsets that first appear later in the stream.
-            # Both callers already have the source locally. FULL_DEMUX reads the
+            # Every caller already has the media file locally. FULL_DEMUX reads the
             # video packets without another download or pixel decode.
             index, index_metadata = make_index_and_metadata(
                 stream,
@@ -45,7 +45,7 @@ def filter_index(path: Path, duration_ns: int | None = None) -> tuple[VideoIndex
     video_bit_rate = None if len(index) <= 1 else index_metadata.bit_rate_bps
     if duration_ns is None:
         return index, video_bit_rate
-    # Fixed-stride re-rounds these packet ticks before applying its cap, so
-    # validate the floored display extent first and let equality pass.
+    # Packet indexing floors timestamps while decoding rounds them, so validate
+    # the floored display extent and let equality pass before any later rounding.
     validate_display_extent(index.display_pts_ns, duration_ns)
     return index, video_bit_rate

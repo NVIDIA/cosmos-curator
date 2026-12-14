@@ -24,7 +24,7 @@ from cosmos_curator.core.utils.misc.retry_utils import do_with_retries
 from cosmos_curator.next.core.lance_transactions import find_transaction, iter_transactions
 from cosmos_curator.next.core.ray_checkpoints import VALIDATION_BATCH_SIZE
 from cosmos_curator.next.core.recovery_workspace import RecoveryWorkspace
-from cosmos_curator.next.enrichment.contracts import EnrichmentBindings, EnrichmentSpec
+from cosmos_curator.next.enrichment.contracts import FIELD_SET_METADATA, EnrichmentBindings, EnrichmentSpec
 from cosmos_curator.next.utils.identity import canonical_digest
 
 PUBLICATION_RECEIPT_KEY = "cosmos_curator.enrichment.publication"
@@ -50,6 +50,39 @@ def validate_fields(dataset: lance.LanceDataset, schema: pa.Schema) -> None:
             raise ValueError(msg)
 
 
+def _refuse_other_field_set(dataset: lance.LanceDataset, spec: EnrichmentSpec) -> None:
+    """Name the registered set, or each one, when every output field exists but was registered under other sets."""
+    registered_sets = {
+        (dataset.schema.field(name).metadata or {}).get(FIELD_SET_METADATA) for name in spec.output_fields.names
+    }
+    # Fields without set metadata were not registered by enrichment; validate_fields reports them.
+    if None in registered_sets or registered_sets == {spec.field_set.encode()}:
+        return
+    # Grouped in schema order, not set order, so the message names the sets in a stable order.
+    registered: dict[bytes, list[str]] = {}
+    for field in dataset.schema:
+        field_set = (field.metadata or {}).get(FIELD_SET_METADATA)
+        if field_set is not None and field_set in registered_sets:
+            registered.setdefault(field_set, []).append(field.name)
+    requested = ", ".join(spec.output_fields.names)
+    if len(registered) == 1:
+        (fields,) = registered.values()
+        refusal = (
+            f"Output fields are registered as one set. Registered together: {', '.join(fields)}. "
+            f"Requested: {requested}. Run the registered fields together"
+        )
+    else:
+        sets = " ".join(f"Set {name.decode()}: {', '.join(fields)}." for name, fields in registered.items())
+        refusal = (
+            f"Output fields are registered as separate sets. {sets} Requested: {requested}. Run each set on its own"
+        )
+    msg = (
+        f"{refusal}, or run the new fields under new names as their own set. If another Cosmos Curator version "
+        "wrote the table, re-create it with this version in a new output location."
+    )
+    raise ValueError(msg)
+
+
 def register_fields(bindings: EnrichmentBindings) -> lance.LanceDataset:
     """Register the complete nullable field set, retrying disjoint schema races."""
     spec = bindings.spec
@@ -58,9 +91,22 @@ def register_fields(bindings: EnrichmentBindings) -> lance.LanceDataset:
     def register() -> lance.LanceDataset:
         dataset = lance.dataset(bindings.uri, storage_options=storage_options)
         validate_fields(dataset, spec.input_fields)
-        if not set(spec.output_fields.names) & set(dataset.schema.names):
+        output_names = spec.output_fields.names
+        existing_names = set(dataset.schema.names)
+        present = [name for name in output_names if name in existing_names]
+        if not present:
             dataset.add_columns(spec.output_fields)
             dataset = lance.dataset(bindings.uri, storage_options=storage_options)
+        elif len(present) < len(output_names):
+            missing = [name for name in output_names if name not in existing_names]
+            msg = (
+                f"Output fields are registered as one set. Present: {', '.join(present)}. "
+                f"Missing: {', '.join(missing)}. To add fields beside an existing set, "
+                "run the new fields as their own set. If another Cosmos Curator version wrote the table, "
+                "re-create it with this version in a new output location."
+            )
+            raise ValueError(msg)
+        _refuse_other_field_set(dataset, spec)
         validate_fields(dataset, spec.output_fields)
         return dataset
 

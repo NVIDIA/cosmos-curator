@@ -42,7 +42,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from types import SimpleNamespace
-from typing import Final, Never
+from typing import Any, Final, Never
 
 import attrs
 import botocore.session
@@ -1146,3 +1146,205 @@ def test_failed_staging_never_turns_destination_failures_into_missing_sources(
         pytest.fail("failed staging was yielded")
     assert len(downloads) == (3 if failure == "transport" else 1)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.fixture
+def advance_report_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Advance the report's clock by a test-selected duration."""
+    now = 0.0
+    monkeypatch.setattr(media_reader.time, "perf_counter", lambda: now)
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    return advance
+
+
+def test_transport_report_logs_cumulative_totals_once_at_interval(
+    monkeypatch: pytest.MonkeyPatch,
+    loguru_records: list[dict[str, Any]],
+    advance_report_clock: Callable[[float], None],
+) -> None:
+    """Wait for a full interval before reading the cumulative reader totals and logging them once."""
+    totals_reads = []
+    stats = media_reader.MediaTransportTotals(
+        delivered_bytes=5 << 19, delivered_reads=2, transport_seconds=0.75, attempts=3, undelivered_seconds=0.125
+    )
+
+    def fake_transport_totals(_reader: media_reader.MediaObjectReader) -> media_reader.MediaTransportTotals:
+        totals_reads.append(stats)
+        return stats
+
+    monkeypatch.setattr(media_reader.MediaObjectReader, "transport_totals", fake_transport_totals)
+    report = media_reader.MediaObjectReaderReport(reader=media_reader.MediaObjectReader(), label="Test media")
+
+    with report.record_call(rows=3):
+        advance_report_clock(59.0)
+    assert loguru_records == []
+    assert totals_reads == []
+
+    with report.record_call(rows=4):
+        advance_report_clock(1.0)
+    assert totals_reads == [stats]
+    assert [(record["level"].name, record["message"]) for record in loguru_records] == [
+        (
+            "INFO",
+            "Test media transport after 2 calls, 7 rows: 2.50 MiB delivered in 0.750 transport s; "
+            "60.000 wall s, 3 attempts, 2 delivered reads, 0.125 undelivered s",
+        )
+    ]
+
+
+def test_transport_report_requires_another_full_interval(
+    loguru_records: list[dict[str, Any]], advance_report_clock: Callable[[float], None]
+) -> None:
+    """Start the next interval after the previous line, even if the batch overshot."""
+    report = media_reader.MediaObjectReaderReport(reader=media_reader.MediaObjectReader(), label="Test media")
+
+    with report.record_call(rows=3):
+        advance_report_clock(75.0)
+    assert len(loguru_records) == 1
+
+    with report.record_call(rows=2):
+        advance_report_clock(45.0)
+    assert len(loguru_records) == 1
+
+    with report.record_call(rows=4):
+        advance_report_clock(15.0)
+    assert len(loguru_records) == 2
+    assert loguru_records[-1]["message"] == (
+        "Test media transport after 3 calls, 9 rows: no remote reads; 135.000 wall s"
+    )
+
+
+def test_reader_report_counts_raising_call_time_but_no_rows(
+    loguru_records: list[dict[str, Any]], advance_report_clock: Callable[[float], None]
+) -> None:
+    """Record the duration of a failed call without swallowing its exception."""
+    report = media_reader.MediaObjectReaderReport(reader=media_reader.MediaObjectReader(), label="Test media")
+    message = "fixture call failed"
+
+    def fail() -> None:
+        advance_report_clock(60.0)
+        raise RuntimeError(message)
+
+    with pytest.raises(RuntimeError, match=message), report.record_call(rows=3):
+        fail()
+
+    assert [record["message"] for record in loguru_records] == [
+        "Test media transport after 1 calls, 0 rows: no remote reads; 60.000 wall s"
+    ]
+
+
+def test_reader_report_logs_the_transport_of_the_reader_it_is_given(
+    tmp_path: pathlib.Path, loguru_records: list[dict[str, Any]], advance_report_clock: Callable[[float], None]
+) -> None:
+    """Report the reads made through the caller's reader, including those made before the report existed."""
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(_SCRIPTED_OBJECT_BYTES)
+    reader = media_reader.MediaObjectReader()
+    reader.read(str(clip), max_bytes=16)
+    report = media_reader.MediaObjectReaderReport(reader=reader, label="Test media")
+
+    with report.record_call(rows=1):
+        advance_report_clock(60.0)
+
+    assert len(loguru_records) == 1
+    assert "1 attempts, 1 delivered reads" in loguru_records[0]["message"]
+
+
+def test_reader_report_logs_running_totals_without_copying_per_read_durations(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    loguru_records: list[dict[str, Any]],
+    advance_report_clock: Callable[[float], None],
+) -> None:
+    """Log the snapshot's count and total of delivered reads without the snapshot, whose copy grows per read."""
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(_SCRIPTED_OBJECT_BYTES)
+    reader = media_reader.MediaObjectReader()
+    for _ in range(2):
+        reader.read(str(clip), max_bytes=16)
+    expected = reader.transport_stats()
+
+    def refuse_snapshot(_meter: object) -> Never:
+        pytest.fail("the report copied the per-read transport durations")
+
+    monkeypatch.setattr(media_reader._TransportMeter, "snapshot", refuse_snapshot)
+    report = media_reader.MediaObjectReaderReport(reader=reader, label="Test media")
+    with report.record_call(rows=1):
+        advance_report_clock(60.0)
+
+    (record,) = loguru_records
+    assert f"in {sum(expected.transport_durations):.3f} transport s;" in record["message"]
+    assert "2 attempts, 2 delivered reads" in record["message"]
+
+
+def test_reader_report_logs_at_the_interval_its_caller_sets(
+    loguru_records: list[dict[str, Any]], advance_report_clock: Callable[[float], None]
+) -> None:
+    """Log once the caller's interval of work has accumulated, not the default one."""
+    report = media_reader.MediaObjectReaderReport(
+        reader=media_reader.MediaObjectReader(), label="Test media", interval_s=10.0
+    )
+
+    with report.record_call(rows=1):
+        advance_report_clock(9.0)
+    assert loguru_records == []
+
+    with report.record_call(rows=1):
+        advance_report_clock(1.0)
+    assert [record["message"] for record in loguru_records] == [
+        "Test media transport after 2 calls, 2 rows: no remote reads; 10.000 wall s"
+    ]
+
+
+def test_reader_report_shared_across_threads_loses_no_calls(
+    monkeypatch: pytest.MonkeyPatch, loguru_records: list[dict[str, Any]]
+) -> None:
+    """Count every call recorded concurrently, so the line fires once the totals reach the interval.
+
+    Each call measures exactly one clock step on its own thread, and adding a
+    ``_YieldingSeconds`` hands the GIL to another thread mid-update, so one
+    lost update keeps the totals below the interval and the line never fires.
+    """
+    monkeypatch.setattr(media_reader.time, "perf_counter", _PerThreadClock().monotonic)
+    expected_calls = _CONCURRENT_READERS * _READS_PER_THREAD
+    report = media_reader.MediaObjectReaderReport(
+        reader=media_reader.MediaObjectReader(), label="Test media", interval_s=expected_calls * _CLOCK_STEP_S
+    )
+
+    def record_repeatedly() -> None:
+        for _ in range(_READS_PER_THREAD):
+            with report.record_call(rows=1):
+                pass
+
+    with ThreadPoolExecutor(max_workers=_CONCURRENT_READERS) as pool:
+        submitted = [pool.submit(record_repeatedly) for _ in range(_CONCURRENT_READERS)]
+        for future in submitted:
+            future.result()
+
+    assert [record["message"] for record in loguru_records] == [
+        f"Test media transport after {expected_calls} calls, {expected_calls} rows: no remote reads; "
+        f"{expected_calls * _CLOCK_STEP_S:.3f} wall s"
+    ]
+
+
+def test_unpickled_reader_report_keeps_its_settings_but_not_its_totals(
+    loguru_records: list[dict[str, Any]], advance_report_clock: Callable[[float], None]
+) -> None:
+    """Restore the label and interval, and start the totals empty like the restored reader's meter."""
+    report = media_reader.MediaObjectReaderReport(
+        reader=media_reader.MediaObjectReader(), label="Test media", interval_s=10.0
+    )
+    with report.record_call(rows=4):
+        advance_report_clock(5.0)
+
+    restored = pickle.loads(pickle.dumps(report))  # noqa: S301
+    with restored.record_call(rows=2):
+        advance_report_clock(10.0)
+
+    assert [record["message"] for record in loguru_records] == [
+        "Test media transport after 1 calls, 2 rows: no remote reads; 10.000 wall s"
+    ]

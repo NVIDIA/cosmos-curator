@@ -6,8 +6,8 @@ index until publication is verified lets a fresh driver or Ray cluster finish th
 work.
 
 The shared implementation covers two kinds of publication. **Enrichment** fills a recipe's owned columns on existing
-Lance rows, one whole fragment at a time; `video-transcode`, `video-embed`, `video-caption`, and `multimodal-caption` use it.
-**Append** adds a producer's rows to a Lance table it owns; `video-cut` and `robot-action-split` use it. [The shared
+Lance rows, one whole fragment at a time; `video-transcode`, `video-embed`, `video-caption`, `clip-scores`, and
+`multimodal-caption` use it. **Append** adds a producer's rows to a Lance table it owns; `video-cut` and `robot-action-split` use it. [The shared
 model](#the-shared-model) describes what both kinds share: assumptions, run sequence, workspaces, failure handling, and
 summaries. [Enrichment
 publication](#enrichment-publication) and [append publication](#append-publication) each describe only what their kind
@@ -319,8 +319,12 @@ by the number of selected rows. It preserves the pinned version and physical row
 credentials from the storage profile. `execution.lance_read_batch_size` sets the rows per scanner batch. Read
 parallelism is independent of publication fragments and checkpoint groups, and does not rely on Ray splitting
 whole-fragment tasks. Ray merges each read task's scanner batches into one block and, without `override_num_blocks`,
-sizes read tasks from the CPUs present when the plan starts. Video-embed and video-caption therefore repartition after
-the read so each media download task gets a fixed number of rows.
+sizes read tasks from the CPUs present when the plan starts. Video-embed, video-caption, and clip-scores therefore
+repartition after the read so each media task gets a fixed number of rows, except for a final partial block.
+Clip-scores sets that number with `execution.rows_per_media_task`; video-embed and video-caption use
+`lance_read_batch_size` for both the scanner batch and the media task size. A media task may emit nothing until it
+finishes, so size it for the slowest task and its retry to finish well inside Ray Data's
+[no-progress guard](ray-data.md#actor-pools).
 
 ```mermaid
 flowchart TD
@@ -345,8 +349,11 @@ and column positions holding input fields. File layouts do not hash external med
 columns do not participate in selection compatibility.
 
 Before pinning the input, register the complete nullable output field set or validate existing fields against their
-types, nullability, and ownership. Then enforce the table-wide pending-or-terminal invariant. The helper derives
-`pending`, every fragment whose output fields are pending, from the pinned input's values and retained receipts.
+types, nullability, and ownership. If only some requested output fields exist, registration names the present and
+missing fields and rejects the overlap; run newly added fields as their own set. If every requested field exists but
+was registered as part of another set, registration names the fields registered together, or each set and its fields
+when the requested fields span several sets. Then enforce the table-wide pending-or-terminal invariant. The helper
+derives `pending`, every fragment whose output fields are pending, from the pinned input's values and retained receipts.
 Processing and publication use the frozen `selected` fragments.
 
 | Change | Current recovery behavior |

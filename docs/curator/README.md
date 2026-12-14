@@ -55,6 +55,8 @@ This directory collects documentation for Cosmos Curator. It is organized by the
   task text and defect answers, with verdicts derived at selection time.
 - [Curator Next Video Embedding](design/curator-next-video-embed.md) - model-card Cosmos-Embed1 inference and atomic
   publication across all clip fragments.
+- [Curator Next Clip Scores](design/curator-next-clip-scores.md) - score-only plugins on encoded clips, with
+  resumable score columns on the video-transcode clip table.
 - [Curator Next Video Deduplication](design/curator-next-video-dedup.md) - SemDeDup over Cosmos-Embed1 vectors,
   clustered by e-means and published as one nullable column.
 - [Curator Next Incremental Curation](design/curator-next-incremental-curation.md) - a canonical Lance clip table that

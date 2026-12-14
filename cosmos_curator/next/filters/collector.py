@@ -3,10 +3,10 @@
 
 """Collect frame-filter samples inside a host's existing decode pass.
 
-A host that already decodes a source (video cut decodes it for scene detection) should not decode it again for each
-filter. The collector plans, before decoding starts, exactly which frames each plugin needs, then takes those frames
-from the host's own decode loop as they go by, so every filter adds no decode and no frame is kept beyond what its
-plugin asked for.
+A host that already decodes a media item (for example, a source decoded for scene detection) should not decode it
+again for each filter. The collector plans, before decoding starts, exactly which frames each plugin needs, then
+takes those frames from the host's own decode loop as they go by, so every filter adds no decode and no frame is
+kept beyond what its plugin asked for.
 
 ::
 
@@ -23,14 +23,14 @@ plugin asked for.
 
 Planning, per plugin:
 
-1. Rate. ``sample_fps`` is the base rate. ``min_samples`` raises it so a short source still yields that many grid
+1. Rate. ``sample_fps`` is the base rate. ``min_samples`` raises it so a short media item still yields that many grid
    points, measured over the span the frames actually cover. A held last frame does not widen the span, otherwise it
    would lower the rate the floor demands.
 2. Grid. Grid timestamps start at the first display timestamp and reach the probed duration, so a tail the frames
    do not cover is still scored. Each grid point selects its nearest display frame.
-3. Distinct frames and weights. Many grid points can land on one frame (a slow source or a held last frame). Each
+3. Distinct frames and weights. Many grid points can land on one frame (a low frame rate or a held last frame). Each
    distinct frame is decoded and prepared once and carries a weight, the number of grid points that selected it, so
-   the source score still averages over the whole grid. Past the last frame every further grid point selects that
+   the media item's score still averages over the whole grid. Past the last frame every further grid point selects that
    same frame, so those points are counted arithmetically rather than materialized.
 
 Matching uses two timelines. Selection runs on the sensor library's display timeline (``display_pts_ns``), but a
@@ -77,7 +77,7 @@ def _make_filter_grid(
         # make_ts_grid resolves for any grid small enough to allocate. Both callers
         # pass a positive rate and an end past the start, so a ValueError here comes
         # from a min_samples floor or display timestamps near the signed int64
-        # nanosecond limit; both belong to this source.
+        # nanosecond limit; both belong to this media item.
         msg = f"Filter sampling grid cannot be represented as distinct signed int64 nanosecond timestamps: {exc}"
         raise UnsupportedMediaError(msg) from exc
 
@@ -95,8 +95,8 @@ class FilterFrameCollector:
 
         Args:
             plugins: Built plugins in their block's order, CPU plugins first.
-            index: Source index; grids sample its display timeline, and decoded frames match its stream PTS.
-            duration_ns: Probed source duration. It bounds the span ``min_samples`` is spread over and extends the
+            index: Media item index; grids sample its display timeline, and decoded frames match its stream PTS.
+            duration_ns: Probed media duration. It bounds the span ``min_samples`` is spread over and extends the
                 grid to the first display timestamp plus this duration, but never stops the grid before the last
                 display frame. Construction refuses a display span past this duration, so every constructed collector
                 plans within ``FilterConfigBase.distinct_frame_ceiling(max_duration_ns)`` whenever ``duration_ns`` is
@@ -232,8 +232,8 @@ class FilterFrameCollector:
                 frames = np.empty((len(self._samples[position].weights), *prepared_frame.shape), dtype=np.uint8)
                 self._gpu_frames[position] = frames
             elif prepared_frame.shape != frames.shape[1:]:
-                # A plugin may size its buffer from each decoded frame; mid-source resolution changes are
-                # invalid media for the source, not a task failure like a wrong dtype on one plugin.
+                # A plugin may size its buffer from each decoded frame; a resolution change within the media item
+                # is invalid media, not a task failure like a wrong dtype on one plugin.
                 msg = (
                     f"filter {self._plugins[position].config.name!r} prepared frame shape {prepared_frame.shape} "
                     f"differs from earlier frames {frames.shape[1:]}"

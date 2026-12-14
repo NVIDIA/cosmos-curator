@@ -25,7 +25,7 @@ FILTER_RESULTS_FIELD = pa.field("filter_results", pa.list_(FILTER_RESULT_TYPE))
 
 @attrs.frozen
 class FilterResult:
-    """Represent one filter's persisted source-level outcome."""
+    """Represent one filter's evaluation of a media item."""
 
     name: str
     kind: str

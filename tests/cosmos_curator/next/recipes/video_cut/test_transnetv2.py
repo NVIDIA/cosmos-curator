@@ -42,7 +42,7 @@ from cosmos_curator.next.media.decoded_frames import DECODED_FRAMES_TYPE, Decode
 from cosmos_curator.next.media.failures import InvalidMediaError, UnsupportedMediaError
 from cosmos_curator.next.media.fetch import FetchMediaBytes
 from cosmos_curator.next.media.ffmpeg import VideoMetadata, probe_video_path
-from cosmos_curator.next.recipes.video_cut import packet_index, pipeline, transnetv2, transnetv2_nvdec
+from cosmos_curator.next.recipes.video_cut import pipeline, transnetv2, transnetv2_nvdec
 from cosmos_curator.next.recipes.video_cut.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_cut.config import (
     ExecutionConfig,
@@ -57,8 +57,6 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
 )
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
 from cosmos_curator.next.utils import media_reader
-from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
-from cosmos_curator.sensors.data.video import VideoIndex
 from tests.cosmos_curator.next.gpu_filter_fakes import FakeGpuFilterConfig, stub_gpu_filter
 from tests.cosmos_curator.next.recipes.video_cut.conftest import SOURCE_URIS
 
@@ -745,84 +743,6 @@ def test_missing_filter_sample_becomes_a_source_decode_error(
     assert row["error_message"] == "sampled frame missing from decoded frames"
     assert row["decoded_frames"] is None
     assert row["filter_results"] is None
-
-
-@pytest.mark.parametrize("failure", [UnindexableVideoError, av.error.InvalidDataError])
-def test_filter_index_maps_media_failures(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    failure: type[Exception],
-) -> None:
-    """The sensor index's documented media failures become terminal media errors."""
-    error = failure(0, "invalid data") if failure is av.error.InvalidDataError else failure("no valid frame PTS")
-    monkeypatch.setattr(packet_index, "make_index_and_metadata", Mock(side_effect=error))
-    source = tmp_path / "source.mp4"
-    source.write_bytes(b"")
-    with pytest.raises(InvalidMediaError, match="cannot be packet-indexed"):
-        transnetv2.filter_index(source, 1_000_000_000)
-
-
-def test_filter_index_refuses_index_with_no_displayable_frames(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """A source whose packets are all flagged discard is refused as invalid media for filter sampling."""
-    count = 2
-    pts_ns = np.array([0, 1_000_000_000], dtype=np.int64)
-    is_keyframe = np.zeros(count, dtype=bool)
-    is_keyframe[0] = True
-    is_discard = np.ones(count, dtype=bool)
-    index = VideoIndex(
-        offset=np.arange(count, dtype=np.int64),
-        size=np.ones(count, dtype=np.int64),
-        pts_ns=pts_ns,
-        pts_stream=np.arange(count, dtype=np.int64),
-        is_keyframe=is_keyframe,
-        is_discard=is_discard,
-        kf_pts_ns=pts_ns[:1],
-        kf_pts_stream=np.array([0], dtype=np.int64),
-        time_base=Fraction(1, 1_000_000_000),
-    )
-    metadata = SimpleNamespace(bit_rate_bps=2000)
-    monkeypatch.setattr(packet_index, "make_index_and_metadata", Mock(return_value=(index, metadata)))
-    source = tmp_path / "source.mp4"
-    source.write_bytes(b"")
-    with pytest.raises(InvalidMediaError, match="no displayable frames in its packet index"):
-        transnetv2.filter_index(source, 1_000_000_000)
-
-
-def test_filter_index_refuses_last_frame_past_probed_duration(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Apply the duration bound for the fixed-stride call form, and accept equality there."""
-    count = 3
-    pts_ns = np.array([0, 1_000_000_000, 2_000_000_000], dtype=np.int64)
-    is_keyframe = np.zeros(count, dtype=bool)
-    is_keyframe[0] = True
-    index = VideoIndex(
-        offset=np.arange(count, dtype=np.int64),
-        size=np.ones(count, dtype=np.int64),
-        pts_ns=pts_ns,
-        pts_stream=np.arange(count, dtype=np.int64),
-        is_keyframe=is_keyframe,
-        is_discard=np.zeros(count, dtype=bool),
-        kf_pts_ns=pts_ns[:1],
-        kf_pts_stream=np.array([0], dtype=np.int64),
-        time_base=Fraction(1, 1_000_000_000),
-    )
-    metadata = SimpleNamespace(bit_rate_bps=2000)
-    monkeypatch.setattr(packet_index, "make_index_and_metadata", Mock(return_value=(index, metadata)))
-    source = tmp_path / "source.mp4"
-    source.write_bytes(b"")
-    unbounded_index, unbounded_bit_rate_bps = transnetv2.filter_index(source)
-    assert unbounded_index is index
-    assert unbounded_bit_rate_bps == 2000
-    actual_index, bit_rate_bps = transnetv2.filter_index(source, 2_000_000_000)
-    assert actual_index is index
-    assert bit_rate_bps == 2000
-    with pytest.raises(InvalidMediaError, match="past the probed duration"):
-        transnetv2.filter_index(source, 1_999_999_999)
 
 
 @pytest.mark.parametrize(
