@@ -326,7 +326,7 @@ def test_legacy_transformers_environment_is_model_specific_runtime() -> None:
     legacy_feature = pixi_config["feature"]["legacy-transformers"]
     legacy_pypi_dependencies = legacy_feature["pypi-dependencies"]
 
-    assert legacy_feature["dependencies"]["transformers"] == "==4.55.4"
+    assert legacy_pypi_dependencies["transformers"] == "==4.55.4"
     for dependency_name in ("timm", "torch", "torchvision"):
         assert dependency_name in legacy_pypi_dependencies
     for dependency_name in ("av", "opencv-python-headless"):
@@ -476,6 +476,36 @@ def test_media_policy_matches_root_and_distributable_locks() -> None:
     opencv_wheels = _locked_distributable_opencv_wheels(distributable_lock)
     assert {name for name, _ in opencv_wheels} <= {"opencv-python-headless", "opencv-python", "opencv-contrib-python"}
     assert {version for _, version in opencv_wheels} == {update_distributable_pixi.OPENCV_WHEEL_VERSION}
+
+
+def test_non_cuml_aarch64_environments_use_pypi_pyarrow() -> None:
+    """Verify non-cuML ARM64 envs use the mimalloc-only PyPI pyarrow wheel, not conda libarrow."""
+    pixi_config = tomllib.loads(_read_repo_file("pixi.toml"))
+    for feature_name in ("core", "di"):
+        feature = pixi_config["feature"][feature_name]
+        assert "pyarrow" not in feature["dependencies"]
+        assert "pyarrow" in feature["pypi-dependencies"]
+
+    for lock_path in ("pixi.lock", "distributable/pixi.lock"):
+        environments_yaml = _read_repo_file(lock_path).split("\npackages:\n", 1)[0]
+        lock_data = yaml.safe_load(environments_yaml)
+        assert isinstance(lock_data, dict)
+        environments = lock_data["environments"]
+        for env_name, env_config in environments.items():
+            if env_name == "cuml":
+                continue
+            for platform_name, packages in env_config["packages"].items():
+                if "aarch64" not in platform_name:
+                    continue
+                conda_urls = [entry["conda"] for entry in packages if "conda" in entry]
+                pypi_urls = [entry["pypi"] for entry in packages if "pypi" in entry]
+                assert not any("/libarrow-" in url for url in conda_urls), (
+                    f"{lock_path} {env_name} [{platform_name}] pulls conda libarrow; "
+                    "keep non-cuML ARM64 environments on the PyPI pyarrow wheel."
+                )
+                assert any("/pyarrow-" in url and url.endswith("_aarch64.whl") for url in pypi_urls), (
+                    f"{lock_path} {env_name} [{platform_name}] is missing a PyPI aarch64 pyarrow wheel."
+                )
 
 
 def test_cuml_owns_rapids_channel() -> None:

@@ -40,7 +40,6 @@ nvidia-ml-py = "*"
 nvtx = "==0.2.15"
 openssl = ">=3.6.5,<4.0a0"
 pandas = "*"
-pyarrow = ">=23.0.1"
 pydantic = ">=2.12,<3"
 pyproj = "*"
 pyjwt = ">=2.14.0"
@@ -69,6 +68,7 @@ google-genai = ">=1.59.0"
 msgpack = ">=1.2.3"
 ngcsdk = "*"
 pillow = ">=13.0.0"
+pyarrow = ">=23.0.1"
 pyasn1 = ">=0.6.5"
 pybase64 = ">=1.5.0"
 pylance = ">=15.0.0,<16.0.0"
@@ -222,7 +222,7 @@ platforms = ["linux-64-cuda", "linux-aarch64-cuda"]
 
 [feature.legacy-transformers.dependencies]
 einops = "*"
-transformers = "==4.55.4"
+huggingface_hub = ">=0.34.0,<1.0"
 
 [feature.legacy-transformers.pypi-dependencies]
 cuda-bindings = "==13.0.*"
@@ -230,6 +230,7 @@ PyNvVideoCodec = ">=2.2.4"
 timm = "*"
 torch = "==2.11.0"
 torchvision = "==0.26.0"
+transformers = "==4.55.4"
 
 [feature.paddle-ocr.target.linux-64.dependencies]
 libgl = "*"
