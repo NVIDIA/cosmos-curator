@@ -16,6 +16,7 @@ dependencies = [
     # multithreaded codec cleanup with Python logging callbacks.
     "av>=17.0.0,!=17.0.1",
     "cbor2>=5.9",
+    "hydra4==0.2.0",
     "loguru",
     "mcap>=1.3.1,<2",
     "numpy",
@@ -24,6 +25,7 @@ dependencies = [
     "protobuf>=5,<7",
     "pyarrow>=23.0.1",
     "pydantic>=2.12,<3",
+    "pypcd4>=1.0.0",
     "pyyaml>=6.0.2,<7",
     "scipy",
     "zarr<3",

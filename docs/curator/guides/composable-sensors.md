@@ -160,6 +160,56 @@ Every per-point time must be within mapping support, even when all row timestamp
 For a motion-compensated batch, the mapped alignment times must still refer to the instants used to position its points.
 Clock arithmetic in `clocks.py` remains independent of measurement batch types.
 
+### Hesai P128 decoding
+
+`HesaiP128Decoder` uses Hydra to decode Pandar128E3X protocol 1.4 UDP payloads. Supply
+one complete payload per `Packet`, its recorder arrival `log_time_ns`, per-laser
+`HesaiP128Intrinsics`, and an explicit device clock. For MCAP, each selected channel
+message must contain just that UDP payload. Intrinsics and channel selection are explicit:
+
+```python
+from contextlib import closing
+
+from cosmos_curator.sensors.containers.mcap.container import McapContainer
+from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.decoders.hesai.hydra import HesaiP128Decoder
+from cosmos_curator.sensors.sensor import Sensor
+
+axis = TimeAxis("sensor_timestamp_ns", "lidar_device")
+with McapContainer(source_io) as recording:
+    lidar = Sensor(
+        packets=recording.packets(channel_id=channel_id),
+        decoder=HesaiP128Decoder(intrinsics, time_axes=[axis]),
+        time_axis=axis,
+    )
+    with closing(lidar.iter_batches(batch_size=4)) as batches:
+        for batch in batches:
+            consume(batch.points_xyz, batch.points_timestamps_ns)
+```
+
+Use an unindexed packet producer for sweep decoding: packet index rows are not sweep
+rows. Hydra emits points accumulated at azimuth wraps; the first emitted segment can
+be a partial rotation, and the unfinished final rotation is discarded. Each output
+row's `sensor_timestamps_ns` is its earliest retained point time; `align_timestamps_ns`
+initially matches it. `points_align_index` identifies the owning row for each point.
+Point columns are sorted together by `points_timestamps_ns` within each batch.
+
+XYZ is in metres in the P128 sensor-body frame: origin at the receptor centre,
+X away from the connector, Z toward the top, and Y completing a right-handed system.
+No rig transform or motion compensation is applied. Times are derived from device
+calendar fields and firing offsets, not `log_time_ns`. Hydra requires a UTC-configured
+worker to avoid a local-timezone shift; the adapter rejects other configurations
+without changing the process timezone. That requirement does not establish that the
+device clock is synchronized to UTC. Hydra uses floating-point epoch seconds internally,
+so integer-nanosecond output does not imply nanosecond precision.
+
+For packet-level processing, `decoder.decode_packets(producer.scan())` yields one
+point-array result per packet, including empty results, with its sequence and
+`log_time_ns`. Duplicate returns are filtered using Hydra's configured distance
+threshold; surviving points have no return-type label. Every decoding pass owns
+independent state. Hydra loads intrinsics from a temporary CSV during construction;
+the file is deleted before decoding begins. Packet CRC validation is not provided by Hydra.
+
 ### Sweep sampling and point selection
 
 Attach `sampling.lidar.LidarSweepSampler()` to a LiDAR `Sensor` to associate one whole sweep with each
