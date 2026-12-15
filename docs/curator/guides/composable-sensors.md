@@ -14,7 +14,7 @@ sampling policies, and exceptions within the same package; matching names do not
 | `containers/mp4/`, `containers/mcap/` | Container readers, stream-bound packet producers, indexes, and writers |
 | `decoders/` | Encoded payloads to typed measurements |
 | `data/` | Camera frames and measurement batches |
-| `calibration/` | Static mountings, native NCore ITAR reads, and frame transforms |
+| `calibration/` | ITAR calibration reads and coordinate-frame transforms |
 | `sampling/` | Reference grids and existing alignment policies |
 | `sensor.py`, `contracts.py` | Generic composition and shared protocols |
 | `group.py`, `data/aligned_frame.py` | Shared-grid sampling and validated multi-sensor output |
@@ -32,6 +32,58 @@ Containers handle physical records and seeking. Packet producers expose encoded 
 decoders turn packets into typed observations. `Sensor` selects observations and delegates optional sampling.
 Indexes supply timestamp mappings, observation identities, and decoder setup. Each container format owns its
 physical locations and decode dependencies. Index building and data-integrity checking are separate operations.
+
+## Measurement batch contract
+
+Decoded measurement batches implement `data.sensor_data.SensorData`, including protocol-specific batches
+that retain receiver fields. Its required fields are a nonempty `clock` and matching one-dimensional
+`int64` arrays, `sensor_timestamps_ns` and `align_timestamps_ns`. Both arrays use nanoseconds in the same
+clock. Additional measurement timestamp arrays, including LiDAR point times and interpolation brackets,
+share that clock. Declaring a clock identifies existing values; changing its label does not convert them.
+
+The operations have separate responsibilities:
+
+| Operation | Measurement and timestamp behavior |
+| --- | --- |
+| Decode | Interpret packets and select the requested message family, preserving source observation order. |
+| Batch | Group the supplied observations without sorting or quality filtering. Preserve supplied `align_timestamps_ns`. Use `sensor_timestamps_ns` when alignment is absent. |
+| Convert representation | Change units, fields, or coordinates while preserving both timestamp arrays, their clock, row count and row order. |
+| Sample | Select or interpolate using sensor timestamps; assign the requested reference grid to alignment timestamps. |
+| Map clocks | Explicitly convert applicable timestamp arrays, including alignment, and update the declared clock. |
+| Copy packets | Preserve encoded bytes and packet `log_time_ns` in `PacketData`, which is a different contract. |
+
+For example, a row with `sensor_timestamps_ns=[100]` and `align_timestamps_ns=[105]` must retain both values
+after converting its position to another coordinate frame. Resetting alignment to `[100]` loses the existing
+alignment. Supplying a different clock label to the position conversion would not establish a clock mapping.
+
+Batching preserves duplicate and decreasing timestamps. Data integrity assesses timestamp quality;
+operations requiring ordered input check that precondition themselves. Validate shapes, dtypes and column
+associations according to the concrete type: LiDAR point columns, for example, need not have the same
+length as sweep timestamp arrays. A bounded batch size does not guarantee bounded total reader memory.
+
+Recorder arrival timestamps remain available on packets and intermediate decoded sample records where
+their format provides them. `PacketData` contains packet bytes and recorder times without inventing sensor
+or alignment times. Clock-correlation evidence such as `PpsData` explicitly retains multiple named clocks and
+is not a single-clock measurement batch. The generic decoder interface accommodates these distinct output contracts.
+
+Concrete types also define ownership and lifetime rules. Read-only NumPy views may borrow arrays; another
+owner of the underlying storage can still mutate them. Document whether buffers are borrowed or independently
+owned and how long lazy data remains usable; do not assume a frozen object guarantees immutable array storage.
+
+### Contributor checklist
+
+When adding or changing a batch or decoder:
+
+- Identify whether its output is a `SensorData` measurement batch, packet copy, or clock-correlation evidence.
+  Reuse the corresponding contract and existing array validators; document format-specific field meanings.
+- Test clock propagation, including empty measurement batches, and preserve distinct sensor/alignment
+  timestamps through both direct conversions and any composed conversion path. Clock changes must be explicit.
+- Test source row order, duplicates and decreasing timestamps, relevant shape/dtype validation, and ownership
+  behavior. Keep message-family selection separate from quality filtering during batching.
+- For packet-copy paths, verify original bytes and `log_time_ns` survive. For sampling or clock mapping,
+  test the intended reference grid or converted timestamp fields instead of relaxing preservation assertions.
+
+The protocols describe these obligations; a generic `BatchT` annotation does not enforce them automatically.
 
 ## Time and interval selection
 
@@ -369,18 +421,19 @@ valid position coordinates.
 
 ## Static extrinsics
 
-A static mounting maps coordinates from a named source frame into a named target frame.
+A static extrinsic transform maps coordinates from a named source frame into a named target frame.
 The standalone `cosmos-curator-sensors` package includes the calibration dependencies.
-With the full Curator distribution, use its `sensors` extra. Select static relationships from one
-or more NCore V4 ITAR archives by component name and stored endpoint pair. NCore composes or
-inverts the selected relationships to resolve the requested direction.
+With the full Curator distribution, use its `sensors` extra. Select static transforms from one
+or more NCore V4 ITAR archives by component name and stored source and target frames. NCore composes
+or inverts the selected transforms to resolve the requested direction. Set `component_name` to the
+pose component name stored in your archive.
 
 ```python
 from cosmos_curator.sensors.calibration.itar import read_itar_extrinsics
 
 with open("calibration.zarr.itar", "rb") as archive:
-    mounting = read_itar_extrinsics(
-        [(archive, [("mounting", "imu", "rig")])],
+    imu_to_rig = read_itar_extrinsics(
+        [(archive, [(component_name, "imu", "rig")])],
         source_frame="imu",
         target_frame="rig",
     )
@@ -389,15 +442,15 @@ with open("calibration.zarr.itar", "rb") as archive:
 For remote archives, supply a readable, seekable binary stream opened by the caller. The reader restores
 the stream position and the native NCore edge remains usable after the stream closes.
 
-Pass the edge as `extrinsics=mounting` when constructing a `Sensor`. Camera, GPS, IMU, and ego
-trajectory batches carry that metadata through reads and supported sampling. Sensors and batches can
-share the same edge, so treat its endpoints and matrix as read-only. The caller verifies that
-the mounting's source frame matches the decoded measurement frame. Attaching calibration leaves the
-measurements as decoded, including camera pixels and GPS antenna positions.
+Pass `extrinsics=imu_to_rig` when constructing an IMU `Sensor`. Camera, GPS, IMU, and ego
+trajectory batches carry extrinsics metadata through reads and supported sampling. Sensors and batches
+can share the same transform, so treat its frame names and matrix as read-only. Verify that the source
+frame matches the decoded measurement frame. Attaching calibration leaves the measurements as decoded,
+including camera pixels and GPS antenna positions.
 
-For camera rays in the target frame, pass a camera-to-target edge's matrix to the NCore camera model.
-Use `np.asarray(mounting.T_source_target, dtype=np.float64)` to supply a native-endian matrix, including
-when the caller supplied a byte-swapped edge.
+For camera rays in the target frame, pass the camera-to-target transform's matrix to the NCore camera
+model. Use `np.asarray(camera_to_target.T_source_target, dtype=np.float64)` to supply a native-endian
+matrix, including when the caller supplied a byte-swapped edge.
 
 Use `rebase_trajectory` to express the target body origin and orientation in the same world frame.
 Use `rotate_imu` to express vectors and covariances in target axes at the original measurement origin.

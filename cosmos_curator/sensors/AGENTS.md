@@ -1,5 +1,17 @@
 # Sensor Library — Agent Guidelines
 
+## Measurement Batches
+
+Before adding or changing a decoder, batch type, or batch conversion, read the
+[measurement batch contract](../../docs/curator/guides/composable-sensors.md#measurement-batch-contract)
+and its contributor checklist. Measurement outputs implement `SensorData`, including `clock`;
+protocol-specific fields do not justify omitting that contract. Packet copies and clock-correlation
+evidence use their own explicit contracts.
+
+Keep representation conversion, sampling, and clock mapping separate. Add regression coverage for
+the affected contract before fixing a violation; do not change existing assertions to accommodate
+silent timestamp replacement, clock relabeling, sorting, or row loss.
+
 ## Package Boundary
 
 Within Curator, modules in `cosmos_curator.sensors` may import only this package. The boundary is enforced by

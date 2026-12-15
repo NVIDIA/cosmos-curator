@@ -175,7 +175,12 @@ class IndexedPacketProducer(PacketProducer, Protocol):
 
 
 class Decoder[SampleT, BatchT](Protocol):
-    """Decode source observations and assemble typed batches."""
+    """Decode source observations and assemble typed batches.
+
+    Measurement batches implement SensorData, including its shared clock and
+    timestamp-preservation rules. Packet copies and clock-correlation evidence
+    use their own batch contracts; BatchT is intentionally not bound to SensorData.
+    """
 
     @property
     def time_axes(self) -> Mapping[str, str]:
@@ -183,11 +188,16 @@ class Decoder[SampleT, BatchT](Protocol):
         ...
 
     def decode(self, packets: Iterator[Packet]) -> Iterator[Observation[SampleT]]:
-        """Yield source observations in their original order."""
+        """Yield source observations in their original order, selecting supported message families as needed."""
         ...
 
     def batch(self, observations: Sequence[Observation[SampleT]], *, time_axis: TimeAxis) -> BatchT:
-        """Build a typed batch in the declared clock, retaining supplied timestamp fields."""
+        """Group supplied observations without sorting, quality filtering, or implicit alignment or clock mapping.
+
+        Measurement outputs retain supplied timestamps and their declared clock;
+        absent alignment defaults to sensor time. Representation conversion does
+        not replace existing alignment timestamps or relabel unchanged clock values.
+        """
         ...
 
 

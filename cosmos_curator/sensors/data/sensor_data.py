@@ -9,14 +9,23 @@ import numpy.typing as npt
 
 
 class SensorData(Protocol):
-    """Minimum interface for all sensor data structures.
+    """Minimum interface for decoded measurement batches.
 
-    All timestamp arrays use ``clock``. Reads preserve supplied alignment times,
-    defaulting to sensor times when alignment is absent. Sampling selects using
-    sensor times and replaces alignment values with the requested reference grid.
+    The two timestamp arrays are matching 1-D int64 columns in nanoseconds.
+    ``clock`` is their shared nonempty identity, not a timestamp conversion.
+    Additional measurement timestamp arrays use that clock too.
+
+    Reads preserve supplied ``align_timestamps_ns`` and use
+    ``sensor_timestamps_ns`` when alignment is absent. Unit and coordinate
+    conversions preserve both arrays, their clock, row count and row order.
+    Sampling selects using sensor times and replaces alignment values with
+    the requested reference grid; explicit clock mapping converts the
+    applicable timestamp arrays and updates ``clock``.
 
     Measurement batches preserve duplicate and decreasing timestamps. Operations
     that require ordered timestamps validate that precondition themselves.
+    Array ownership and lazy-data lifetimes are specified by each concrete type.
+    PacketData and multi-clock correlation evidence have separate contracts.
 
     Attributes:
         clock: identity shared with ``TimeAxis.clock`` and clock-map endpoints.
