@@ -10,7 +10,7 @@ import pytest
 from mcap.data_stream import RecordBuilder
 from mcap.exceptions import InvalidMagic, McapError
 from mcap.opcode import Opcode
-from mcap.records import Channel, Chunk
+from mcap.records import Attachment, Channel, Chunk
 from mcap.stream_reader import CRCValidationError
 from mcap.writer import MCAP0_MAGIC, CompressionType, IndexType, Writer
 
@@ -41,6 +41,54 @@ def _summaryless_writer(sink: io.BytesIO) -> Writer:
     )
     writer.start()
     return writer
+
+
+def test_unindexed_attachment_lookup_skips_unrelated_names() -> None:
+    """A large, valid attachment name must not affect lookup of another attachment."""
+    sink = io.BytesIO()
+    writer = Writer(sink, index_types=IndexType.NONE)
+    writer.start()
+    channel = writer.register_channel("/example", "custom", 0)
+    writer.add_message(channel, 0, b"message", 0)
+    writer.add_attachment(0, 0, "é" * (32 * 1024 + 1), "application/octet-stream", b"unrelated")
+    writer.add_attachment(0, 0, "cafè.pb", "application/octet-stream", b"other")
+    writer.add_attachment(0, 0, "café.pb", "application/octet-stream", b"wanted")
+    writer.finish()
+
+    source = _CountingSource(sink.getvalue())
+    with McapContainer(source) as container:
+        source.bytes_read = 0
+        assert container.attachment("café.pb", max_bytes=6).data == b"wanted"
+        assert source.bytes_read < 64 * 1024
+
+
+@pytest.mark.parametrize("indexed", [True, False], ids=["indexed", "unindexed"])
+def test_reads_attachment_with_trailing_fields(*, indexed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An attachment CRC precedes any extension fields in the record."""
+    write_attachment = Attachment.write
+    extension = b"future field"
+
+    def write_extended_attachment(attachment: Attachment, stream: RecordBuilder) -> None:
+        record = RecordBuilder()
+        write_attachment(attachment, record)
+        encoded = record.end()
+        opcode, length = _RECORD_HEADER.unpack_from(encoded)
+        stream.write(_RECORD_HEADER.pack(opcode, length + len(extension)))
+        stream.write(encoded[_RECORD_HEADER.size :])
+        stream.write(extension)
+
+    monkeypatch.setattr(Attachment, "write", write_extended_attachment)
+    with io.BytesIO() as sink:
+        writer = Writer(sink, index_types=IndexType.ALL if indexed else IndexType.NONE)
+        writer.start()
+        channel = writer.register_channel("/example", "custom", 0)
+        writer.add_message(channel, 0, b"message", 0)
+        payload = b"attachment"
+        writer.add_attachment(0, 0, "calibration.pb", "application/octet-stream", payload)
+        writer.finish()
+
+        with McapContainer(sink) as container:
+            assert container.attachment("calibration.pb", max_bytes=len(payload)).data == payload
 
 
 def test_select_topic_stops_discovery_before_reading_unrelated_messages() -> None:

@@ -249,8 +249,8 @@ Clock arithmetic in `clocks.py` remains independent of measurement batch types.
 
 `HesaiP128Decoder` uses Hydra to decode Pandar128E3X protocol 1.4 UDP payloads. Supply
 one complete payload per `Packet`, its recorder arrival `log_time_ns`, per-laser
-`HesaiP128Intrinsics`, and an explicit device clock. For MCAP, each selected channel
-message must contain just that UDP payload. Intrinsics and channel selection are explicit:
+`HesaiP128Intrinsics`, and an explicit device clock. Each MCAP message on the selected channel
+contains one UDP payload. Load the channel's intrinsics before constructing the decoder.
 
 ```python
 from contextlib import closing
@@ -258,10 +258,12 @@ from contextlib import closing
 from cosmos_curator.sensors.containers.mcap.container import McapContainer
 from cosmos_curator.sensors.contracts import TimeAxis
 from cosmos_curator.sensors.decoders.hesai.hydra import HesaiP128Decoder
+from cosmos_curator.sensors.intrinsics.hesai import hesai_p128_intrinsics_from_mcap
 from cosmos_curator.sensors.sensor import Sensor
 
 axis = TimeAxis("sensor_timestamp_ns", "lidar_device")
 with McapContainer(source_io) as recording:
+    intrinsics = hesai_p128_intrinsics_from_mcap(recording, channel_id=channel_id)
     lidar = Sensor(
         packets=recording.packets(channel_id=channel_id),
         decoder=HesaiP128Decoder(intrinsics, time_axes=[axis]),
@@ -271,6 +273,11 @@ with McapContainer(source_io) as recording:
         for batch in batches:
             consume(batch.points_xyz, batch.points_timestamps_ns)
 ```
+
+Channel metadata specifies `sensor_model` (`Pandar128E3X`), `intrinsics_schema`
+(`cosmos_curator.sensors.lidar.v1.HesaiP128Intrinsics`), and `intrinsics_attachment` (the name of the
+`application/protobuf` attachment). The reader accepts legacy `calibration_csv` metadata on channels
+without a binary attachment reference.
 
 Use an unindexed packet producer for sweep decoding: packet index rows are not sweep
 rows. Hydra emits points accumulated at azimuth wraps; the first emitted segment can

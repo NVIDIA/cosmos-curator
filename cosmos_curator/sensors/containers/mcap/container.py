@@ -6,6 +6,7 @@
 import io
 from collections.abc import Generator, Iterator, Mapping
 from dataclasses import dataclass
+from itertools import islice
 from threading import RLock
 from types import MappingProxyType
 from typing import BinaryIO, Self, cast
@@ -16,8 +17,9 @@ from mcap.data_stream import ReadDataStream
 from mcap.exceptions import McapError
 from mcap.opcode import Opcode
 from mcap.reader import FOOTER_SIZE, make_reader
-from mcap.records import Channel, Chunk, DataEnd, Footer, McapRecord, Message, Schema, Statistics
-from mcap.stream_reader import MAGIC_SIZE, StreamReader, get_chunk_data_stream, read_magic
+from mcap.records import Attachment, Channel, Chunk, DataEnd, Footer, McapRecord, Message, Schema, Statistics
+from mcap.stream_reader import MAGIC_SIZE, CRCValidationError, StreamReader, get_chunk_data_stream, read_magic
+from mcap.summary import Summary
 
 from cosmos_curator.sensors.containers.mcap.index import (
     _RECORD_HEADER,
@@ -30,6 +32,9 @@ from cosmos_curator.sensors.contracts import Packet, StreamMetadata
 from cosmos_curator.sensors.data._validation import require_1d
 
 _MAX_RECORD_BYTES = 4 * 2**30  # Match the MCAP reader's record-size limit.
+_MAX_ATTACHMENT_STRING_BYTES = 64 * 1024
+_ATTACHMENT_MIN_BODY_BYTES = 36  # Two timestamps, two string lengths, a data length, and a CRC.
+_ATTACHMENT_DATA_LENGTH_AND_CRC_BYTES = 8 + 4
 
 
 _RECORD_PARSERS = {
@@ -38,6 +43,101 @@ _RECORD_PARSERS = {
     Opcode.CHUNK: Chunk.read,
     Opcode.DATA_END: DataEnd.read,
 }
+
+
+def _summary_at_end(source: BinaryIO, source_size: int) -> Summary | None:
+    reader = make_reader(source)
+    # SeekingReader expects a footer in a fixed location.
+    footer_offset = source_size - FOOTER_SIZE - MAGIC_SIZE
+    if footer_offset >= MAGIC_SIZE:
+        source.seek(footer_offset)
+        footer_header = _RECORD_HEADER.pack(Opcode.FOOTER, FOOTER_SIZE - _RECORD_HEADER.size)
+        if source.read(_RECORD_HEADER.size) == footer_header:
+            return reader.get_summary()
+    return None
+
+
+def _attachment_string(stream: ReadDataStream, record_length: int) -> str:
+    available = record_length - stream.count - 4
+    if available < 0:
+        msg = "MCAP attachment is missing a string length"
+        raise ValueError(msg)
+    size = stream.read4()
+    if size > min(available, _MAX_ATTACHMENT_STRING_BYTES):
+        msg = "MCAP attachment string exceeds record bounds or metadata byte limit"
+        raise ValueError(msg)
+    value = stream.read(size)
+    if len(value) != size:
+        msg = "Truncated MCAP attachment string"
+        raise EOFError(msg)
+    return value.decode("utf-8")
+
+
+def _unindexed_attachment_locations(source: BinaryIO, source_size: int, name: str) -> Iterator[tuple[int, int]]:
+    """Find top-level attachment records without reading packet or chunk bodies."""
+    name_bytes = name.encode("utf-8")
+    if len(name_bytes) > _MAX_ATTACHMENT_STRING_BYTES:
+        msg = "MCAP attachment name exceeds metadata byte limit"
+        raise ValueError(msg)
+    source.seek(MAGIC_SIZE)
+    while source.tell() <= source_size - _RECORD_HEADER.size:
+        offset = source.tell()
+        header = source.read(_RECORD_HEADER.size)
+        if len(header) != _RECORD_HEADER.size:
+            msg = "Truncated MCAP record header"
+            raise EOFError(msg)
+        opcode, length = _RECORD_HEADER.unpack(header)
+        end = source.tell() + length
+        if end > source_size:
+            msg = "MCAP record exceeds source bounds"
+            raise ValueError(msg)
+        if opcode == Opcode.DATA_END:
+            return
+        if opcode == Opcode.ATTACHMENT:
+            if length < _ATTACHMENT_MIN_BODY_BYTES:
+                msg = "Truncated MCAP attachment record"
+                raise ValueError(msg)
+            source.seek(2 * 8, io.SEEK_CUR)  # log_time and create_time
+            stream = ReadDataStream(source)
+            name_size = stream.read4()
+            if name_size > end - source.tell():
+                msg = "MCAP attachment name exceeds record bounds"
+                raise ValueError(msg)
+            if name_size == len(name_bytes) and stream.read(name_size) == name_bytes:
+                yield offset, _RECORD_HEADER.size + length
+        source.seek(end)
+    msg = "MCAP data section is missing its end record"
+    raise ValueError(msg)
+
+
+def _read_attachment(source: BinaryIO, name: str, record_size: int, max_bytes: int) -> Attachment:
+    header = source.read(_RECORD_HEADER.size)
+    length = record_size - _RECORD_HEADER.size
+    if length < _ATTACHMENT_MIN_BODY_BYTES or header != _RECORD_HEADER.pack(Opcode.ATTACHMENT, length):
+        msg = "MCAP attachment record length or type disagrees with its location"
+        raise ValueError(msg)
+    # The SDK's Attachment.read skips the checksum and reads the declared data length directly.
+    stream = ReadDataStream(source, calculate_crc=True)
+    log_time, create_time = stream.read8(), stream.read8()
+    attachment_name = _attachment_string(stream, length)
+    media_type = _attachment_string(stream, length)
+    if attachment_name != name or length - stream.count < _ATTACHMENT_DATA_LENGTH_AND_CRC_BYTES:
+        msg = f"MCAP attachment {name!r} has inconsistent metadata"
+        raise ValueError(msg)
+    data_size = stream.read8()
+    if data_size > max_bytes or data_size > length - stream.count - 4:
+        msg = f"MCAP attachment {name!r} exceeds its byte limit or record bounds"
+        raise ValueError(msg)
+    data = stream.read(data_size)
+    if len(data) != data_size:
+        msg = "Truncated MCAP attachment data"
+        raise EOFError(msg)
+    actual_crc = stream.checksum()
+    expected_crc = stream.read4()
+    attachment = Attachment(create_time=create_time, log_time=log_time, name=name, media_type=media_type, data=data)
+    if expected_crc and expected_crc != actual_crc:
+        raise CRCValidationError(expected_crc, actual_crc, attachment)
+    return attachment
 
 
 def _record_at(source: BinaryIO, source_size: int) -> McapRecord | None:
@@ -192,8 +292,18 @@ class _Cursor(io.BufferedIOBase):
             msg = "cursor is closed"
             raise ValueError(msg)
         with self._container._lock:
-            self._container._source.seek(self._position)
-            data = self._container._source.read(size)
+            source = self._container._source
+            source.seek(self._position)
+            data = source.read(size)
+            if data and len(data) < size:
+                # The MCAP SDK expects a filled read or EOF, even on a caller-owned stream.
+                buffer = bytearray(data)
+                while len(buffer) < size:
+                    chunk = source.read(size - len(buffer))
+                    if not chunk:
+                        break
+                    buffer.extend(chunk)
+                data = bytes(buffer)
         self._position += len(data)
         return data
 
@@ -269,15 +379,7 @@ class McapContainer:
     ) -> tuple[dict[int, Channel], dict[int, Schema], Statistics | None]:
         """Read channel and schema definitions from the summary or data section."""
         with cast("BinaryIO", _Cursor(self)) as cursor:
-            reader = make_reader(cursor)
-            summary = None
-            # SeekingReader assumes a full trailer. Fall back to a sequential read if the footer is misplaced.
-            footer_offset = self._size - FOOTER_SIZE - MAGIC_SIZE
-            if footer_offset >= MAGIC_SIZE:
-                cursor.seek(footer_offset)
-                footer_header = _RECORD_HEADER.pack(Opcode.FOOTER, FOOTER_SIZE - _RECORD_HEADER.size)
-                if cursor.read(_RECORD_HEADER.size) == footer_header:
-                    summary = reader.get_summary()
+            summary = _summary_at_end(cursor, self._size)
             statistics = summary.statistics if summary else None
             if (
                 summary is not None
@@ -325,6 +427,13 @@ class McapContainer:
 
     def channel_metadata(self, channel_id: int) -> Mapping[str, str]:
         """Expose original channel metadata, limited to the selected topic when set."""
+        return MappingProxyType(dict(self._channel_definition(channel_id).metadata))
+
+    def channel_schema_id(self, channel_id: int) -> int:
+        """Return the channel's MCAP schema ID. Zero denotes a schemaless channel."""
+        return self._channel_definition(channel_id).schema_id
+
+    def _channel_definition(self, channel_id: int) -> Channel:
         self._require_open()
         if self._selected_topic is not None and channel_id not in self._streams:
             msg = f"unknown MCAP channel ID: {channel_id}"
@@ -337,7 +446,33 @@ class McapContainer:
                     msg = f"channel metadata changed for channel {channel_id}"
                     raise ValueError(msg)
                 self._channels[channel_id] = channel
-            return MappingProxyType(dict(self._channels[channel_id].metadata))
+            return self._channels[channel_id]
+
+    def attachment(self, name: str, *, max_bytes: int) -> Attachment:
+        """Read one uniquely named attachment with a payload byte limit and checksum validation."""
+        self._require_open()
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+            msg = "MCAP attachment byte limit must be a nonnegative integer"
+            raise ValueError(msg)
+        with cast("BinaryIO", _Cursor(self)) as cursor:
+            summary = _summary_at_end(cursor, self._size)
+            candidates: Iterator[tuple[int, int]]
+            if summary is not None and summary.attachment_indexes:
+                candidates = (
+                    (entry.offset, entry.length) for entry in summary.attachment_indexes if entry.name == name
+                )
+            else:
+                candidates = _unindexed_attachment_locations(cursor, self._size, name)
+            locations = list(islice(candidates, 2))
+            if len(locations) != 1:
+                msg = f"Expected exactly one attachment named {name!r}"
+                raise ValueError(msg)
+            ((offset, size),) = locations
+            if offset < MAGIC_SIZE or offset + size > self._size:
+                msg = f"MCAP attachment {name!r} is outside source bounds"
+                raise ValueError(msg)
+            cursor.seek(offset)
+            return _read_attachment(cursor, name, size, max_bytes)
 
     def scan(self, *, topic: str) -> Generator[Packet]:
         """Stream a topic in physical recording order, one chunk at a time, across all its channels."""
