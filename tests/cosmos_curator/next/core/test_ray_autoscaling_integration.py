@@ -10,10 +10,19 @@ from typing import Any, ClassVar
 import pytest
 import ray
 from ray.data import ActorPoolStrategy
+from ray.data._internal.execution.backpressure_policy import (
+    ENABLED_BACKPRESSURE_POLICIES,
+    ENABLED_BACKPRESSURE_POLICIES_CONFIG_KEY,
+    BackpressurePolicy,
+)
 from ray.data._internal.execution.execution_callback import ExecutionCallback
+from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.streaming_executor import StreamingExecutor
 
-from cosmos_curator.next.core.ray_autoscaling import configure_download_actor_autoscaling
+from cosmos_curator.next.core.ray_autoscaling import (
+    configure_download_actor_autoscaling,
+    configure_model_actor_autoscaling,
+)
 
 
 def _wait_for_file(path: Path) -> None:
@@ -28,18 +37,16 @@ class _Download:
         self._root = Path(root)
 
     def __call__(self, row: dict[str, Any]) -> dict[str, Any]:
-        _wait_for_file(self._root / "downloads")
-        time.sleep(0.05)
-        return row | {"video_bytes": b"x" * (256 * 1024)}
+        # Finish two of the first four tasks. At zero utilization Ray could shrink the pool on its own.
+        _wait_for_file(self._root / ("first_pair" if row["id"] < 2 else "finish"))
+        return row
 
 
-class _Consumer:
-    def __init__(self, root: str) -> None:
-        self._root = Path(root)
+class _PauseDownloads(BackpressurePolicy):
+    """Keep the backlog queued while letting the first pair's outputs drain."""
 
-    def __call__(self, row: dict[str, Any]) -> dict[str, Any]:
-        _wait_for_file(self._root / "consumer")
-        return {"id": row["id"]}
+    def can_add_input(self, op: PhysicalOperator) -> bool:
+        return op.name != "Map(_Download)" or op.metrics.num_inputs_received < 4 or _ObservePool.shrank
 
 
 class _ObservePool(ExecutionCallback):
@@ -55,23 +62,23 @@ class _ObservePool(ExecutionCallback):
         for op, state in (executor._topology or {}).items():
             if op.name != "Map(_Download)":
                 continue
-            pool = op.get_autoscaling_actor_pools()[0]
-            info = pool.get_actor_info()
+            info = op.get_actor_info()
             if info.active == 4 and info.pending == 1:
-                self.root.joinpath("downloads").touch()
+                self.root.joinpath("first_pair").touch()
             if info.pending and info.idle and state.total_enqueued_input_blocks():
                 type(self).saw_pending_with_idle = True
-            if self.saw_pending_with_idle and 0 < info.running < 4 and info.pending == 0:
+            if self.saw_pending_with_idle and info.active == 2 and info.running == 3 and info.pending == 0:
                 type(self).shrank = True
-                self.root.joinpath("consumer").touch()
             if self.shrank and info.active >= 4:
                 type(self).grew_again = True
+                self.root.joinpath("finish").touch()
             assert self.grew_again or time.monotonic() < self._deadline, f"Pool did not shrink and regrow: {info}"
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("combined", [False, True], ids=["download-only", "combined-with-model"])
 def test_download_pool_shrinks_with_pending_actor_and_regrows(
-    curator_io_cluster: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    curator_io_cluster: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, combined: bool
 ) -> None:
     """A fifth unschedulable IO actor must not pin four live actors under backpressure."""
     del curator_io_cluster
@@ -79,15 +86,19 @@ def test_download_pool_shrinks_with_pending_actor_and_regrows(
     monkeypatch.setattr(_ObservePool, "saw_pending_with_idle", False)
     monkeypatch.setattr(_ObservePool, "shrank", False)
     monkeypatch.setattr(_ObservePool, "grew_again", False)
-    source = ray.data.range(256, override_num_blocks=128)
-    source.context.target_max_block_size = 1024**2
+    # One row per task, in order, so the first two rows are among the four initial downloads.
+    source = ray.data.range(16, override_num_blocks=16)
+    source.context.execution_options.preserve_order = True
     source.context.enable_progress_bars = False
-    source.context.downstream_capacity_backpressure_ratio = 1.0
-    source.context.execution_options.resource_limits = source.context.execution_options.resource_limits.copy(
-        object_store_memory=32 * 1024**2
+    source.context.autoscaling_config.actor_pool_util_downscaling_threshold = 0.5
+    source.context.set_config(
+        ENABLED_BACKPRESSURE_POLICIES_CONFIG_KEY, [*ENABLED_BACKPRESSURE_POLICIES, _PauseDownloads]
     )
-    configure_download_actor_autoscaling(source.context)
+    # Observe before ReleasePendingDownloadActors cancels the pending actor on the same step.
     source.context.custom_execution_callback_classes.append(_ObservePool)
+    configure_download_actor_autoscaling(source.context)
+    if combined:
+        configure_model_actor_autoscaling(source.context)
     downloads = source.map(
         _Download,
         fn_constructor_args=(str(tmp_path),),
@@ -99,20 +110,12 @@ def test_download_pool_shrinks_with_pending_actor_and_regrows(
         memory=128 * 1024**2,
         max_concurrency=1,
     )
-    consumed = downloads.map(
-        _Consumer,
-        fn_constructor_args=(str(tmp_path),),
-        compute=ActorPoolStrategy(size=1, max_tasks_in_flight_per_actor=1),
-        num_cpus=0.25,
-        memory=128 * 1024**2,
-        max_concurrency=1,
-    )
     try:
-        result = consumed.materialize()
-        assert sorted(row["id"] for row in result.take_all()) == list(range(256))
+        result = downloads.materialize()
+        assert [row["id"] for row in result.take_all()] == list(range(16))
         assert _ObservePool.saw_pending_with_idle
         assert _ObservePool.shrank
         assert _ObservePool.grew_again
     finally:
-        (tmp_path / "downloads").touch()
-        (tmp_path / "consumer").touch()
+        (tmp_path / "first_pair").touch()
+        (tmp_path / "finish").touch()

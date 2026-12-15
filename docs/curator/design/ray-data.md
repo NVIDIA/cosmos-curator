@@ -201,12 +201,15 @@ preserving bounded pending actor requests when IO slots are full. Pending actors
 further scale-up until capacity becomes available. Actor pools and branches derived from the same source dataset
 share these scaling settings. Separately read datasets, such as the publication plan, keep their own context.
 
-Ray 2.58 also suppresses utilization-based scale-down while an actor is pending. If idle actors hold all IO slots,
-an extra pending actor can therefore prevent the pool from shrinking. `MediaFetch.apply` installs
-`next.core.ray_autoscaling.configure_download_actor_autoscaling` on the media dataset's context. Its execution
-callback cancels a surplus pending IO actor only when ready actors have spare capacity and utilization reaches Ray's
-scale-down threshold. Ray still owns the cooldown, minimum pool size, retirement of idle actors, and future scale-up.
-This workaround depends on the pinned Ray executor and actor-pool interfaces; revisit it when upgrading Ray.
+Ray also suppresses utilization-based scale-down while the backlog justifies a pending actor. If idle actors hold
+all IO slots, an extra pending actor can therefore prevent the pool from shrinking. `MediaFetch.apply` calls
+`configure_download_actor_autoscaling` on the media dataset's context. Its callback cancels a surplus pending IO
+actor when ready actors have spare capacity and utilization falls to or below the download threshold.
+Download-only plans respect Ray's configured threshold (0.5 by default), including an explicit 0.0. Calling
+`configure_model_actor_autoscaling` sets a separate 0.5 threshold for downloads and lets the callback retire idle
+running IO actors in `(0.0, 0.5]`. The callback requests retirement only when a live actor can accept work and
+the live count exceeds the pool minimum. Ray chooses the idle actor and handles the cooldown and future scale-up.
+Revisit this workaround when upgrading the pinned Ray executor or evaluating the actor-only backend.
 
 ### Actor pools
 
@@ -246,9 +249,11 @@ after startup can be dropped in a lull and loaded again later. `configure_model_
 sets that threshold to 0.0, which keeps every actor while any task is in flight, and lowers the upscaling threshold
 to 1.0 so the pool claims GPUs as soon as it has queued work. A pool with nothing in flight still sheds idle actors
 toward its minimum, one per scheduling step, so a full stall upstream can drop replicas added after startup. The
-settings reach every actor pool in the plan, including vLLM's CPU stages and a recipe's own fetch actors. Ray applies
-one autoscaling configuration to a whole plan, so a plan that holds a download pool, such as video-cut's TransNetV2
-plan or multimodal-embedding, keeps the download settings instead; each helper refuses a context the other configured.
+settings reach every actor pool in the plan, including vLLM's CPU stages and a recipe's own fetch actors.
+`configure_model_actor_autoscaling` and `configure_download_actor_autoscaling` compose in either order on one
+`DataContext`: a combined plan keeps the `0.0` threshold for active model pools and the 1-actor scale-up delta for
+`curator_io` stability, while the execution callback scales down underutilized `curator_io` pools (both surplus pending
+and idle running actors) at the `0.5` download threshold.
 
 ### Operator resource reservations
 

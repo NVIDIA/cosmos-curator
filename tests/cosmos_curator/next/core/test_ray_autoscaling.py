@@ -78,75 +78,23 @@ def test_model_autoscaling_configuration_is_scoped() -> None:
     ) == original
 
 
-def test_model_and_download_autoscaling_refuse_to_share_a_plan() -> None:
-    """One plan has one autoscaling configuration, and the download pool needs Ray's downscaling threshold."""
+def test_model_and_download_autoscaling_compose_in_either_order() -> None:
+    """Combined plans keep model downscaling protection, 1-actor IO ramp, and one cleanup callback."""
     download_first = DataContext()
     configure_download_actor_autoscaling(download_first)
-    with pytest.raises(ValueError, match="download pool"):
-        configure_model_actor_autoscaling(download_first)
+    configure_model_actor_autoscaling(download_first)
+    configure_download_actor_autoscaling(download_first)
 
     model_first = DataContext()
     configure_model_actor_autoscaling(model_first)
-    with pytest.raises(ValueError, match="model-pool autoscaling"):
-        configure_download_actor_autoscaling(model_first)
+    configure_download_actor_autoscaling(model_first)
+    configure_model_actor_autoscaling(model_first)
 
-
-@pytest.mark.parametrize("model_settings", [False, True])
-def test_model_pools_keep_loaded_actors_while_work_is_in_flight(
-    monkeypatch: pytest.MonkeyPatch, *, model_settings: bool
-) -> None:
-    """Ray's default threshold retires actors above the floor in a lull; the model settings wait for idleness."""
-    now = [0.0]
-    monkeypatch.setattr(actor_pool_map_operator, "time", SimpleNamespace(time=lambda: now[0]))
-    monkeypatch.setattr(actor_pool_map_operator.ray, "get", lambda _: "test-node")
-    usage = ExecutionResources(cpu=1, gpu=1)
-    pool = _ActorPool(
-        lambda *_: (Mock(), Mock(), usage),
-        AutoscalingActorConfig(
-            min_size=2,
-            max_size=8,
-            initial_size=2,
-            max_tasks_in_flight_per_actor=2,
-            max_actor_concurrency=1,
-            per_actor_resource_usage=usage,
-        ),
-    )
-    # Two actors above the floor, as for GPUs that joined after the plan started.
-    pool.scale(ActorPoolScalingRequest.upscale(delta=4))
-    for ref in pool.get_pending_actor_refs():
-        pool.pending_to_running(ref)
-    busy = pool.select_actors()
-    pool.on_task_submitted(busy)
-    now[0] = 11.0  # Past Ray's ten-second scale-down debounce.
-
-    op = Mock(spec=ActorPoolMapOperator)
-    op.data_context = DataContext()
-    if model_settings:
-        configure_model_actor_autoscaling(op.data_context)
-    op.metrics.num_inputs_received = 100
-    op.metrics.average_num_inputs_per_task = 1
-    op.get_autoscaling_actor_pools.return_value = [pool]
-    op.has_completed.return_value = False
-    op._inputs_complete = False
-    state = Mock()
-    state.op = op
-    state.total_enqueued_input_blocks.return_value = 0
-    state._scheduling_status.under_resource_limits = True
-    resources = Mock()
-    resources.get_allocation.return_value = None
-    resources.get_op_usage.return_value = None
-    resources.get_budget.return_value = None
-    autoscaler = BacklogAwareActorAutoscaler({op: state}, resources, config=op.data_context.autoscaling_config)
-
-    for _ in range(3):
-        autoscaler.try_trigger_scaling()
-    assert pool.num_running_actors() == (4 if model_settings else 2)
-
-    # A fully idle pool still shrinks to its floor, and never below it.
-    pool.on_task_completed(busy)
-    for _ in range(3):
-        autoscaler.try_trigger_scaling()
-    assert pool.num_running_actors() == 2
+    for context in (download_first, model_first):
+        assert context.autoscaling_config.actor_pool_util_upscaling_threshold == 1.0
+        assert context.autoscaling_config.actor_pool_max_upscaling_delta == 1
+        assert context.autoscaling_config.actor_pool_util_downscaling_threshold == 0.0
+        assert context.custom_execution_callback_classes.count(ReleasePendingDownloadActors) == 1
 
 
 def test_download_autoscaling_configuration_is_scoped_and_idempotent() -> None:
@@ -164,103 +112,241 @@ def test_download_autoscaling_configuration_is_scoped_and_idempotent() -> None:
     assert context.custom_execution_callback_classes == original
 
 
-def test_pending_actor_cleanup_preserves_cooldown_active_tasks_and_future_growth(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Exercise Ray's real pool and autoscaler with only Core actor creation mocked."""
-    now = [0.0]
-    monkeypatch.setattr(actor_pool_map_operator, "time", SimpleNamespace(time=lambda: now[0]))
+@pytest.fixture
+def pool_time(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Control Ray's scale-down cooldown and let mock actors become ready without starting Ray."""
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(actor_pool_map_operator, "time", SimpleNamespace(time=clock))
     monkeypatch.setattr(actor_pool_map_operator.ray, "get", lambda _: "test-node")
+    return clock
+
+
+def _make_model_pool() -> _ActorPool:
+    usage = ExecutionResources(cpu=1, gpu=1)
+    pool = _ActorPool(
+        lambda *_: (Mock(), Mock(), usage),
+        AutoscalingActorConfig(
+            min_size=2,
+            max_size=8,
+            initial_size=2,
+            max_tasks_in_flight_per_actor=2,
+            max_actor_concurrency=1,
+            per_actor_resource_usage=usage,
+        ),
+    )
+    # Two actors above the floor, as for GPUs that joined after the plan started.
+    pool.scale(ActorPoolScalingRequest.upscale(delta=4))
+    for ref in pool.get_pending_actor_refs():
+        pool.pending_to_running(ref)
+    return pool
+
+
+def _make_download_pool(*, running: int, pending: int, minimum: int = 1) -> _ActorPool:
     usage = ExecutionResources(cpu=0.25, memory=512 * 1024**2)
     pool = _ActorPool(
         lambda *_: (Mock(), Mock(), usage),
         AutoscalingActorConfig(
-            min_size=1,
+            min_size=minimum,
             max_size=float("inf"),
-            initial_size=1,
+            initial_size=minimum,
             max_tasks_in_flight_per_actor=1,
             max_actor_concurrency=1,
             per_actor_resource_usage=usage,
         ),
     )
-    pool.scale(ActorPoolScalingRequest.upscale(delta=17))
-    for ref in pool.get_pending_actor_refs()[:16]:
+    pool.scale(ActorPoolScalingRequest.upscale(delta=running + pending))
+    for ref in pool.get_pending_actor_refs()[:running]:
         pool.pending_to_running(ref)
-    for _ in range(7):
-        pool.on_task_submitted(pool.select_actors())
+    return pool
 
-    op = Mock(spec=ActorPoolMapOperator)
-    op._ray_remote_args = {"resources": {"curator_io": 1}}
-    op.data_context = DataContext()
-    configure_download_actor_autoscaling(op.data_context)
+
+def _make_pool_op(
+    pool: _ActorPool, context: DataContext, *, io_slots: int = 0, enqueued_blocks: int = 0
+) -> tuple[Mock, Mock]:
+    """Build a mock ActorPoolMapOperator and OpState backed by a real Ray pool."""
+    op = Mock(spec=ActorPoolMapOperator, actor_pool=pool)
+    op._ray_remote_args = {"resources": {"curator_io": io_slots}} if io_slots else {}
+    op.data_context = context
     op.metrics.num_inputs_received = 100
     op.metrics.average_num_inputs_per_task = 1
     op.get_autoscaling_actor_pools.return_value = [pool]
     op.has_completed.return_value = False
     op._inputs_complete = False
-    state = Mock()
-    state.op = op
-    state.total_enqueued_input_blocks.return_value = 100
+    state = Mock(op=op)
+    state.total_enqueued_input_blocks.return_value = enqueued_blocks
     state._scheduling_status.under_resource_limits = True
-    topology = {op: state}
-    resources = Mock()
-    resources.get_allocation.return_value = None
-    resources.get_op_usage.return_value = None
-    resources.get_budget.return_value = None
-    autoscaler = BacklogAwareActorAutoscaler(topology, resources, config=op.data_context.autoscaling_config)
-    callback = ReleasePendingDownloadActors()
-    executor = Mock(_topology=topology)
+    return op, state
 
-    autoscaler.try_trigger_scaling()
-    assert pool.current_size() == 17
-    callback.on_execution_step(executor)
-    assert pool.num_pending_actors() == 1  # The ten-second cooldown still applies.
-    now[0] = 11.0
-    callback.on_execution_step(executor)
-    assert pool.num_pending_actors() == 0
-    assert pool.num_running_actors() == 16
-    for _ in range(5):
-        autoscaler.try_trigger_scaling()
-    assert pool.num_running_actors() == 13  # Seven tasks exceed the 0.5 threshold again.
-    assert pool.num_active_actors() == pool.num_tasks_in_flight() == 7
 
-    # A backlog of 100 tasks requests only one new actor; a late worker can start it.
-    while pool.num_idle_actors():
-        pool.on_task_submitted(pool.select_actors())
-    autoscaler.try_trigger_scaling()
-    callback.on_execution_step(executor)
-    assert pool.num_pending_actors() == 1
-    pool.pending_to_running(pool.get_pending_actor_refs()[0])
-    assert pool.num_running_actors() == 14
+@pytest.mark.parametrize("model_settings", [False, True], ids=["download-only", "model-first"])
+@pytest.mark.parametrize("pending", [0, 1])
+def test_download_cleanup_with_zero_plan_threshold(pool_time: Mock, pending: int, *, model_settings: bool) -> None:
+    """Only explicit model settings override a zero download threshold."""
+    context = DataContext()
+    context.autoscaling_config.actor_pool_util_downscaling_threshold = 0.0
+    if model_settings:
+        configure_model_actor_autoscaling(context)
+    configure_download_actor_autoscaling(context)
+    pool = _make_download_pool(running=2, pending=pending)
+    pool.on_task_submitted(pool.select_actors())
+    op, state = _make_pool_op(pool, context, io_slots=1, enqueued_blocks=100)
+    pool_time.return_value = 11.0
+    ReleasePendingDownloadActors().on_execution_step(Mock(_topology={op: state}))
+    assert pool.current_size() == (1 if model_settings else 2) + pending
 
 
 @pytest.mark.parametrize(
-    ("alive", "active", "pending", "size", "minimum", "util", "inputs", "io_slots"),
+    ("group_size", "pending", "minimum", "busy_group", "expected_live", "expected_pending"),
     [
-        (0, 0, 3, 3, 1, 0.0, 1, 1),  # Starting or restarting actors are not idle capacity.
-        (2, 2, 3, 5, 1, 0.4, 1, 1),  # Pending actors alone lower utilization; ready actors are busy.
-        (2, 0, 1, 3, 3, 0.0, 1, 1),  # Do not scale below the configured minimum.
-        (3, 2, 1, 4, 1, 0.75, 1, 1),  # Respect the configured utilization threshold.
-        (2, 0, 1, 3, 1, 0.0, 0, 1),  # Do not interfere with initial provisioning.
-        (2, 0, 1, 3, 1, 0.0, 1, 0),  # Model and other actor pools are outside this workaround.
-        (2, 0, 0, 2, 1, 0.0, 1, 1),  # Ray already handles ordinary idle-actor retirement.
+        (2, 0, 1, "restarting", 1, 0),  # Both live actors are idle.
+        (1, 0, 1, "restarting", 1, 0),  # Keep the last live actor.
+        (2, 0, 2, "restarting", 2, 0),  # The minimum applies to live capacity.
+        (2, 0, 1, "live", 2, 0),  # Only restarting actors are idle.
+        (2, 1, 1, "restarting", 2, 0),  # Idle live actors cancel a pending actor despite restarting tasks.
+        (2, 1, 1, "live", 2, 1),  # Busy live actors keep a pending actor even with idle restarting actors.
     ],
 )
-def test_pending_actor_cleanup_leaves_needed_capacity_alone(
-    alive: int, active: int, pending: int, size: int, minimum: int, util: float, inputs: int, io_slots: int
+def test_combined_download_cleanup_during_restarts(
+    pool_time: Mock,
+    group_size: int,
+    pending: int,
+    minimum: int,
+    busy_group: str,
+    expected_live: int,
+    expected_pending: int,
 ) -> None:
-    """Only an underutilized IO pool with spare ready capacity can cancel a pending actor."""
-    pool = Mock()
-    pool.num_alive_actors.return_value = alive
-    pool.num_active_actors.return_value = active
-    pool.num_pending_actors.return_value = pending
-    pool.current_size.return_value = size
-    pool.min_size.return_value = minimum
-    pool.get_pool_util.return_value = util
-    op = Mock(spec=ActorPoolMapOperator)
-    op._ray_remote_args = {"resources": {"curator_io": io_slots}}
-    op.data_context = DataContext()
+    """Release surplus pending or live capacity without disturbing tasks on restarting actors."""
+    context = DataContext()
+    configure_download_actor_autoscaling(context)
+    configure_model_actor_autoscaling(context)
+    pool = _make_download_pool(running=0, pending=2 * group_size + pending, minimum=minimum)
+    actors = [pool.pending_to_running(ref) for ref in pool.get_pending_actor_refs()[: 2 * group_size]]
+    live, restarting = actors[:group_size], actors[group_size:]
+    for actor in live:
+        actor._get_local_state.return_value = actor_pool_map_operator._ACTOR_STATE_ALIVE
+    for actor in restarting:
+        actor._get_local_state.return_value = actor_pool_map_operator._ACTOR_STATE_RESTARTING
+    busy = live if busy_group == "live" else restarting
+    for actor in busy:
+        pool.on_task_submitted(actor)
+    pool.refresh_actor_state()
+
+    op, state = _make_pool_op(pool, context, io_slots=1)
+    pool_time.return_value = 11.0
+    ReleasePendingDownloadActors().on_execution_step(Mock(_topology={op: state}))
+    assert pool.num_alive_actors() == expected_live
+    assert pool.num_pending_actors() == expected_pending
+    assert pool.num_restarting_actors() == len(restarting)
+    assert pool.num_tasks_in_flight() == len(busy)
+
+
+@pytest.mark.parametrize("model_settings", [False, True], ids=["download-settings", "combined-settings"])
+def test_download_pool_shrinks_and_regrows_while_model_pool_follows_plan_threshold(
+    pool_time: Mock, *, model_settings: bool
+) -> None:
+    """Downloads release slots at half utilization. Only the model policy protects busy GPU pools."""
+    context = DataContext()
+    context.autoscaling_config.actor_pool_util_downscaling_threshold = 0.5
+    configure_download_actor_autoscaling(context)
+    if model_settings:
+        configure_model_actor_autoscaling(context)
+
+    downloads = _make_download_pool(running=4, pending=1)
+    active_downloads = []
+    for _ in range(2):
+        actor = downloads.select_actors()
+        downloads.on_task_submitted(actor)
+        active_downloads.append(actor)
+    models = _make_model_pool()
+    busy_model = models.select_actors()
+    models.on_task_submitted(busy_model)
+
+    io_op, io_state = _make_pool_op(downloads, context, io_slots=1, enqueued_blocks=100)
+    model_op, model_state = _make_pool_op(models, context)
+    topology = {io_op: io_state, model_op: model_state}
+    resources = Mock(
+        get_allocation=Mock(return_value=None),
+        get_op_usage=Mock(return_value=None),
+        get_budget=Mock(return_value=None),
+    )
+    autoscaler = BacklogAwareActorAutoscaler(topology, resources, config=context.autoscaling_config)
+    callback = ReleasePendingDownloadActors()
+    executor = Mock(_topology=topology)
+
+    def step() -> None:
+        autoscaler.try_trigger_scaling()
+        callback.on_execution_step(executor)
+
+    step()
+    assert (downloads.current_size(), models.current_size()) == (5, 4)
+    pool_time.return_value = 11.0  # Past Ray's ten-second scale-down cooldown.
+    step()
+    assert downloads.num_pending_actors() == 0
+    assert downloads.num_running_actors() == 4
+
+    # Two tasks meet the 0.5 threshold on four actors and exceed it on three.
+    step()
+    assert downloads.num_running_actors() == 3
+    step()
+    assert downloads.num_running_actors() == 3
+    assert downloads.num_active_actors() == downloads.num_tasks_in_flight() == 2
+    assert models.num_running_actors() == (4 if model_settings else 2)
+
+    # Ray handles zero utilization without a second removal by the callback.
+    for actor in active_downloads:
+        downloads.on_task_completed(actor)
+    models.on_task_completed(busy_model)
+    step()
+    assert downloads.num_running_actors() == 2
+
+    # A backlog of 100 tasks requests only one new actor. A late worker can start it.
+    while downloads.num_idle_actors():
+        downloads.on_task_submitted(downloads.select_actors())
+    step()
+    assert downloads.num_pending_actors() == 1
+    downloads.pending_to_running(downloads.get_pending_actor_refs()[0])
+    assert downloads.num_running_actors() == 3
+    step()
+    assert models.num_running_actors() == models.min_size() == 2
+
+
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize(
+    ("running", "active", "pending", "minimum", "inputs", "io_slots"),
+    [
+        (0, 0, 3, 1, 1, 1),  # No ready actors.
+        (2, 2, 3, 1, 1, 1),  # Pending actors alone lower utilization. Ready actors are busy.
+        (2, 0, 1, 3, 1, 1),  # Already at the minimum.
+        (4, 3, 1, 1, 1, 1),  # Above the threshold with a pending actor.
+        (4, 3, 0, 1, 1, 1),  # Above the threshold without one.
+        (2, 0, 1, 1, 0, 1),  # Initial provisioning.
+        (2, 0, 1, 1, 1, 0),  # Non-IO pool with a pending actor.
+        (4, 1, 0, 1, 1, 0),  # Non-IO pool with idle actors.
+        (2, 0, 0, 1, 1, 1),  # Ray already handles fully idle pools.
+    ],
+)
+def test_download_cleanup_leaves_needed_capacity_alone(
+    pool_time: Mock,
+    running: int,
+    active: int,
+    pending: int,
+    minimum: int,
+    inputs: int,
+    io_slots: int,
+    *,
+    combined: bool,
+) -> None:
+    """Only an underutilized IO pool with spare ready capacity can be scaled down by the callback."""
+    context = DataContext()
+    context.autoscaling_config.actor_pool_util_downscaling_threshold = 0.5
+    configure_download_actor_autoscaling(context)
+    if combined:
+        configure_model_actor_autoscaling(context)
+    pool = _make_download_pool(running=running, pending=pending, minimum=minimum)
+    for _ in range(active):
+        pool.on_task_submitted(pool.select_actors())
+    op, state = _make_pool_op(pool, context, io_slots=io_slots)
     op.metrics.num_inputs_received = inputs
-    op.get_autoscaling_actor_pools.return_value = [pool]
-    ReleasePendingDownloadActors().on_execution_step(Mock(_topology={op: Mock()}))
-    pool.scale.assert_not_called()
+    pool_time.return_value = 11.0
+    ReleasePendingDownloadActors().on_execution_step(Mock(_topology={op: state}))
+    assert pool.current_size() == running + pending
