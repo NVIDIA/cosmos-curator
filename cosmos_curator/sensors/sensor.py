@@ -20,6 +20,7 @@ from cosmos_curator.sensors.contracts import (
     Observation,
     PacketProducer,
     Sampler,
+    StreamIndex,
     TimeAxis,
     _timestamp_ns,
 )
@@ -109,6 +110,11 @@ class Sensor[SampleT, BatchT]:
     def source_time_axis(self) -> TimeAxis:
         """The original selected field and clock, retained after mapping."""
         return self._source_time_axis
+
+    @property
+    def index(self) -> StreamIndex | None:
+        """The stream index of an indexed packet producer, or ``None`` for a scan-only one."""
+        return self._packets.index if isinstance(self._packets, IndexedPacketProducer) else None
 
     def _map_times(self, timestamps: npt.NDArray[np.int64]) -> npt.NDArray[np.int64]:
         if self._clock_mapping is None:

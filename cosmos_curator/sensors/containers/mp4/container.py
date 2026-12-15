@@ -31,12 +31,19 @@ class Mp4PacketProducer:
         yield from self._packets(0)
 
     def read(self, positions: npt.NDArray[np.int64]) -> Iterator[Packet]:
-        """Read from the preceding keyframe through the last selected packet; decoders flush delayed frames."""
+        """Read from the preceding keyframe through the last selected packet; decoders flush delayed frames.
+
+        The selection is copied now, while the decode plan is built on first iteration, so a
+        caller that reads only timestamps never needs one.
+        """
+        return self._read_from(np.array(positions, dtype=np.int64, copy=True))
+
+    def _read_from(self, positions: npt.NDArray[np.int64]) -> Iterator[Packet]:
         plan = make_streaming_decode_plan(self.index.video.frame_index, positions)
         if plan.preceding_keyframe_idx is None:
-            return self._packets(0, stop=0)
+            return
         stop = int(np.max(self.index.observation_ids[positions])) + 1
-        return self._packets(plan.preceding_keyframe_idx, stop=stop)
+        yield from self._packets(plan.preceding_keyframe_idx, stop=stop)
 
     def _packets(self, start: int, *, stop: int | None = None) -> Iterator[Packet]:
         frame_index, metadata = self.index.video.frame_index, self.index.video.metadata

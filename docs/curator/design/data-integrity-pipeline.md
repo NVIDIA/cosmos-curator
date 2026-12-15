@@ -55,7 +55,8 @@ without touching the kernel:
 - A run that covered its input exits 0 regardless of data-quality findings. A nonzero exit
   means the pipeline could not meet its operational contract — invalid config, Ray failure, a
   failed write — or could not cover everything it was asked to.
-- Data-quality failures and unreadable inputs are persisted as findings; the run continues.
+- Data-quality failures are persisted as findings, and a session that cannot be measured
+  through as an INCOMPLETE session row; the run continues.
 - A failure to *reach* data is not a finding about it, and is never persisted as one.
 - Consume the recipe's library APIs, not the internals of its entry points.
 - The recipe package must not import Ray at import time, so
@@ -70,29 +71,34 @@ without touching the kernel:
 
 | Symbol | Location | Purpose |
 | --- | --- | --- |
-| `run_checks` | `sources.py:90` | measure one stream URI, returning check results, video info and the resolved config |
-| `discover_streams` | `discovery.py:86` | expand one session path into sorted stream URIs |
+| `plan_session` | `session_runner.py` | list one session and resolve each declared sensor to exactly one file: none is *missing*, several *ambiguous* |
+| `measure_session` | `session_runner.py` | open the resolved files as sensors and run the kernel's `run_metrics` then `judge`, retrying the whole session on a transient transport error |
+| `open_sensor` | `sources.py` | open one file as a declared sensor: a composed, unmapped sensorlib `Sensor` |
+| `run_metrics` | `sensors/data_integrity/engine.py` | the kernel's session entry point: each sensor's declared metrics, then the cross-sensor groups from the sensors' bounds |
+| `judge` / `judge_metric` | `sensors/data_integrity/judge.py`, `instruments.py` | apply a threshold policy to a session's measurements, or to one stored outcome |
 | `new_run_id` | `store.py:100` | `uuid4().hex`, shared by every row in one run |
 | `content_identity` | `store.py:130` | provenance `HEAD` / `stat` for one source; best-effort, never raises |
-| `stream_key` | `store.py:171` | the dedup key one stream's rows agree on |
+| `stream_key` | `store.py` | the dedup key one sensor input's rows agree on |
+| `session_rows` | `store.py` | every store row one session's result produces; both executors use it |
 | `INSTRUMENTS` / `instrument` | `core/sensors/data_integrity/instruments.py:330,341` | the five instrument specs, and the name → spec lookup both row builders take |
 | `append_rows` | `store.py:312` | create-or-append rows to one Lance dataset |
 | `commit_run` | `store.py:329` | the commit point; must be the last dataset write |
-| `write_run` | `store.py:385` | the CLIs' one-session path: build rows, append, commit, write the manifest |
+| `write_run` | `store.py` | the CLI's one-session path: append the rows, commit, write the manifest |
 | `write_manifest` | `store.py:533` | overwrite `manifest.json` to describe the most recent run |
-| `stream_result` | `core/sensors/data_integrity/results.py:286` | package metrics and video info into a `StreamResult`, default selector included |
-| `StreamResult` | `core/sensors/data_integrity/results.py` | per-stream result; `error` carries an unreadable input |
+| `SessionMeasurements` / `SessionJudgment` | `sensors/data_integrity/results.py` | what a session measured, per sensor and per group, and the verdicts on it |
 
 All paths are under `cosmos_curator/next/recipes/data_integrity/` unless noted. This recipe
 imports nothing from `cli.py` or `session_cli.py`.
 
-`discover_streams` expands exactly one session path — local directories via a recursive
-`rglob`, cloud prefixes via `storage_cli.list_storage_objects` — filtered to
-`VIDEO_SUFFIXES = (".mp4", ".mov", ".m4v", ".mkv")` and returned sorted. Its `limit` caps
-streams per session, where 0 means no cap. Its `stream_globs` narrows the recursion to the
-subprefixes that hold the session's real streams (see [What a session
-is](#what-a-session-is)); with globs set the cloud listing is issued uncapped, since a cap
-spent before filtering would come back holding mostly excluded keys.
+`plan_session` lists one session once (local directories via a recursive `rglob`, cloud
+prefixes via `storage_cli.list_storage_objects`) and matches each declared source's `glob` /
+`exclude_glob` against the path below the session. Each declared sensor must match exactly one
+file per session. A sensor whose source matches nothing is *missing*, one matching several is
+*ambiguous*; either leaves the session INCOMPLETE and nothing is opened. Two sensors may read
+different topics of one MCAP file. A session holding no files at all is empty, which reads as a
+wrong path rather than as every sensor missing. Files under another session of the same run
+are left to that session, so a parent selected alongside a nested session does not measure
+the nested one's files.
 
 ### What a session is
 
@@ -107,11 +113,11 @@ expected to be synchronized. So the session is the uuid, not the recorder — sp
 recorder would ask `multi_sensor_spread` and `multi_sensor_overlap` whether each recorder
 agrees with itself, which is not the question those metrics exist to answer.
 
-That makes `input.stream_globs` load-bearing rather than a convenience. Discovery recurses,
+That makes each source's `glob` load-bearing rather than a convenience. Listing recurses,
 and an observed bucket kept copies of the same cameras beside the recorders (`__original/`,
-`triage/`, `derived/` siblings), which unfiltered would measure every camera several times
-and present one rig as having twenty sensors. `stream_globs: ["recorder-*/*"]` keeps the
-session whole while measuring each camera once. Patterns are matched against the path below
+`triage/`, `derived/` siblings), which a loose glob would measure several times and present
+as one rig with twenty sensors. `glob: ["recorder-*/front.mp4"]` keeps the session whole while
+measuring each camera once, and `exclude_glob` drops what a glob still catches. Patterns are matched against the path below
 the session with `PurePosixPath.full_match`, anchored there: `*` stops at a `/`, so
 `recorder-*/*` does not reach `triage/recorder-00/front.mp4`, and `**` spans depth for a
 recorder that nests its cameras further down.
@@ -208,8 +214,13 @@ plain default.
 
 ### Config Contract
 
+Nothing runs unless it is declared. A config names its **sources** (files of each session),
+its **sensors** (how each source is read), and its **metrics** (which metrics run, on one
+sensor or across several). Every declared sensor must be measured by some metric group,
+since a declared sensor is read, and its source required, in every session.
+
 ```yaml
-schema_version: 1
+schema_version: 2
 kind: data-integrity
 
 input:
@@ -217,14 +228,46 @@ input:
   session_list_uri: null    # file of session paths: one per line, or a JSON array
   session_roots: []         # dataset roots to expand into session paths
   session_depth: 1          # prefix levels below each root that name a session
-  limit: null               # max streams per session; null maps to discover_streams limit=0
-  stream_globs: []          # keep only streams matching these globs, relative to the session
-  mp4_index_uri: null       # mp4-index manifest.lance; one named here and unreadable fails the run
+
+sources:                    # files of each session, by session-relative glob; each must match exactly one file
+  gps_source:
+    glob: ["recorder-*/gps.mcap"]
+    exclude_glob: ["derived/*"]
+  front_camera_source:
+    glob: ["recorder-*/front.mp4"]
+
+sensors:                    # how each source is read; two sensors may read two topics of one MCAP
+  gps_sensor:
+    type: gps               # gps | camera | imu (imu is refused until it can be read)
+    source: gps_source
+    expected_hz: 1.0        # null = the container's nominal rate; mcap has none, so required for rate/gap/jitter
+    container: {kind: mcap, topic: /gps}
+  front_camera:
+    type: camera
+    source: front_camera_source
+    expected_hz: null
+    container:
+      kind: mp4
+      index_uri: s3://example-bucket/mp4-index/manifest.lance  # unreadable or unbuilt fails the run
+      timestamp_fields: [eof_ns]  # clock preference; without index_uri, list edited_pts_ns or pts_ns
+    clock: vehicle          # named clock of the sensor timestamps; required in a cross-sensor group, else null = named after the sensor
+    clock_mapping: null     # a clock_mappings entry from this sensor's clock onto the compared one
+
+metrics:                    # only these run
+  gps_timing:
+    sensor: gps_sensor      # per-stream metrics: one sensor
+    metrics: [timestamp_ordering, rate, timestamp_gap, jitter]
+  front_camera_timing:
+    sensor: front_camera
+    metrics: [timestamp_ordering, rate, timestamp_gap, jitter, frame_reordering_present]
+  rig_sync:
+    sensors: [front_camera] # cross-sensor metrics: a list of sensors; a metric may run in several groups
+    metrics: [multi_sensor_spread, multi_sensor_overlap]
+
+clock_mappings: {}          # named measured clock pairs (paired_values) or chains of them
 
 checks:
-  expected_hz: null         # cameras only; null = per-stream header rate, or unavailable (see below)
-  batch_size: 0             # timestamps per metric update; 0 feeds the whole array at once
-  camera_alignment_fields: [eof_ns]  # clock preference; [eof_ns, edited_pts_ns] allows container PTS
+  batch_size: 0             # samples per metric update; 0 = each reader's default
   thresholds:               # shown at their kernel defaults; omit any key to keep it
     max_strict_violations: 0
     max_rate_deviation_percent: 5.0
@@ -239,28 +282,33 @@ output:
 
 execution:                  # all fields optional; shown with defaults
   s3_profile_name: null
-  azure_profile_name: default
   endpoint_url: null
   session_concurrency: 8      # concurrent session-measurement tasks
   stream_concurrency: 1       # streams di measures at once; a pipeline task measures them in sequence
-  stream_attempts: 3          # attempts per stream when the failure looks transient
+  session_attempts: 3         # attempts per session when the failure looks transient
   append_batch_size: 512      # sessions per driver-side append
   progress: false             # Ray Data progress bars
   no_progress_timeout_s: 7200 # how long one session may run before Ray calls it wedged; -1 disables
-
-gps:                        # optional; omit (or null) to check cameras only
-  globs: ["recorder-*/gps.mcap"]  # GPS MCAP files, relative to the session; required in the block
-  topic: /gps               # MCAP topic holding foxglove.LocationFix messages
-  expected_hz: 1.0          # fix rate the rate, gap and jitter checks are judged against
 ```
 
-`cosmos-curator pipeline template data-integrity` checks cameras in `input.sessions` and
-writes to `output.store_root`. Its clock preference is `[eof_ns, edited_pts_ns]`, so a
-first run can measure ordinary MP4s using container presentation times without building an
-index. A DASH or other `sidx` MP4 without recorder clocks instead ends in a stream ERROR
-on that first run unless `input.mp4_index_uri` supplies stream 0 or the file is remuxed.
-To require recorded EOF timestamps, supply `input.mp4_index_uri` and use `[eof_ns]`, the
-model default. Add the `gps` block to check GPS files as well.
+Config validation refuses a sensor reading an unknown source, a group naming an unknown
+sensor or metric, a per-stream metric declared under `sensors` (or a cross-sensor one under
+`sensor`), a metric whose input type the sensor's data does not provide (frame reordering
+reads `CameraData`, so it cannot run on GPS), and a metric declared twice for one sensor. A
+sensor's container kind follows its type: cameras are `mp4` (MP4/MOV files), GPS is an `mcap`
+topic. `kind` selects the container's own options, so `topic` exists only for MCAP and a future
+kind brings its own. An `mp4` container without `index_uri` must list `pts_ns` or
+`edited_pts_ns`, since EOF/SOF/MOE exist only in an index. A cross-sensor group naming a sensor
+that declares no `clock`, or whose sensors end on different clocks after each one's
+`clock_mapping`, is refused too: see
+[Which clock sensors are compared on](#which-clock-sensors-are-compared-on).
+
+`examples/data-integrity.yaml` declares what the v1 recipe ran implicitly: timing and frame
+reordering on every camera, timing on GPS, and spread/overlap across the cameras.
+`cosmos-curator pipeline template data-integrity` declares the same checks with
+`timestamp_fields: [eof_ns, edited_pts_ns]`, so a first run can measure ordinary MP4s using
+container presentation times without building an index. To require recorded EOF timestamps,
+set the camera's `container.index_uri` and use `[eof_ns]`, the model default.
 `cosmos-curator pipeline schema data-integrity` documents every setting.
 
 `execution.no_progress_timeout_s` widens Ray Data's own 30-minute window, which is far too
@@ -273,64 +321,56 @@ stream count nor the stream size is capped, so the field is configurable: raise 
 sessions, or set `-1` to drop the check entirely. It stays finite by default so a genuine
 deadlock is still reported rather than waited on.
 
-`checks:` carries only the knobs `run_checks` already takes. It is not the check-declaration
-format that [Data Integrity Design](data-integrity-design.md) leaves open, and taking the
-name should not be read as a position on it.
-
-Leaving `expected_hz` null is the right default across a heterogeneous dataset, since
-`resolve_expected_hz` then takes each stream's own nominal `avg_frame_rate`
+Leaving a sensor's `expected_hz` null is the right default across a heterogeneous dataset,
+since `resolve_expected_hz` then takes each stream's own nominal rate
 (`ExpectedHzSource.HEADER`). Where a container reports no nominal rate it resolves to
-`UNAVAILABLE`, and `run_metrics` builds no rate, gap or jitter metric at all — three of the
-five come back undefined for that stream rather than wrong. That is the `is_defined` null row
-in the exit-status table.
+`UNAVAILABLE`, and `run_metrics` builds no rate, gap or jitter metric at all — they come back
+undefined for that stream rather than wrong. That is the `is_defined` null row in the
+exit-status table. MCAP declares no nominal rate, so the config refuses rate, gap or jitter on an `mcap`
+sensor without `expected_hz` rather than letting them skip.
 
-`gps` checks each session's GPS recording beside its cameras. A GPS stream is an MCAP topic
-of `foxglove.LocationFix` messages, opened with the same schema and mapping
-`multimodal-split` uses. It runs the four timing checks (ordering, rate, gap, jitter) and not
-the frame-reordering flag, which a GPS recording has no notion of:
+**Metrics take sensor-data batches.** Each per-stream metric's `update(batch)` takes the
+sensor library's data class (`GpsData`, `CameraData`) and reads its `sensor_timestamps_ns`,
+the capture clock; for a camera, `container.timestamp_fields` decides which clock fills it.
+The engine reads each stream once, feeding each batch to its sensor's per-stream metrics, so
+memory stays bounded by the batch size. A cross-sensor metric then takes each finished
+stream's first and last `sensor_timestamps_ns` with `add(start_ns, end_ns)`; a stream that
+errored has no bounds, so only measured streams are compared, and a retried one counts once.
+
+**GPS** is an MCAP topic of `foxglove.LocationFix` messages, opened with the same schema and
+mapping `multimodal-split` uses:
 
 - **Clock.** It is measured on the timestamp inside each message, the receiver's own record
-  of the fix, so its row reports
-  `timestamp_source: sensor`. Messages are read in the order they were written, not
-  sorted by `log_time`, so a clock that steps backwards fails ordering even when
-  `log_time` steps back with it. They are read through `McapContainer.scan(topic=...)` and `ProtobufDecoder` in bounded
-  `GpsData` batches that check structure without sorting, so the defects this tool counts are kept.
+  of the fix, so its row reports `timestamp_source: sensor`. Messages are read in the order
+  they were written, not sorted by `log_time`, so a clock that steps backwards fails ordering
+  even when `log_time` steps back with it. They are read through
+  `McapContainer.scan(topic=...)` and `ProtobufDecoder` in bounded `GpsData` batches that
+  check structure without sorting, so the defects this tool counts are kept.
 - **Resampled clips.** Earlier `multimodal-split` versions used the output grid as each
   fix's timestamp and recorded the resampling method in each fix's `cosmos_curator.sampling`
   metadata. Measuring those clips would verify the grid. The first fix's resampling metadata
   is checked, and its presence causes a stream error.
-- **Reads.** The file is streamed once in written order, one chunk at a time. GPS
-  recordings are single-topic, so this reads only GPS data. A glob that matched a file
-  holding other topics too would download all of it.
-- **Rate.** MCAP declares no nominal rate, so `gps.expected_hz` stands in for the header
-  rate a video would supply and is recorded as `expected_hz_source: user`. `checks.expected_hz`
-  applies to cameras only.
-- **Discovery.** `gps.globs` is matched independently of `input.stream_globs` and is not
-  counted toward `input.limit`: those exist to pick cameras out of a session that holds
-  copies of them. Only matched files are read, because a session's other MCAP files hold
-  IMU, ego trajectory and LiDAR.
-- **Missing or empty recording.** With `gps` set, a session that has cameras but no file
-  matching `gps.globs` gets an errored GPS stream, sourced as the session joined with the
-  first glob, so the session is `ERROR` rather than passing on its cameras alone. A failed
-  GPS conversion leaves exactly this: no `gps.mcap`, only the converter's failure record.
-  A session with no cameras gets no such stream, so a wrong session path still reads as
-  an empty session. A GPS file with no fixes on its topic is a stream error too, since
-  every check would skip and skipped checks pass. The missing stream's source is a glob,
-  not a file, so its store row is never superseded by the real file's row once the GPS
-  is converted: the store's rollup keeps counting it as an errored stream, so the
-  store's overall status stays `ERROR` until it is re-measured into a fresh root.
-- **Single file.** A session path naming one MCAP file is measured as that GPS stream,
-  as a path naming one video is measured as that camera.
-- **Session metrics.** GPS never contributes to `multi_sensor_spread` or
-  `multi_sensor_overlap`. At one fix a second a healthy GPS stream starts and stops up to a
-  second from the cameras by sampling alone, which fails the 5% overlap limit on sessions
-  that are fine (5.6% on one sampled PhysicalAI session).
+- **Reads.** The file is streamed once in written order, one chunk at a time.
+- **Empty recording.** A topic with no fixes is a stream error, since every check would skip
+  and skipped checks pass.
 - **Store.** A GPS stream row uses the `mcap_topic` selector with its topic as the value,
-  and leaves `codec_name` and `has_bframes` null; no schema change is involved.
+  and leaves `codec_name` and `has_bframes` null.
+
+**Missing and ambiguous sources.** A declared sensor whose source matches no file in a
+session, or more than one, leaves the session INCOMPLETE rather than passing on its other
+sensors: nothing is read, and the session row records each unresolved sensor and why. A
+session holding no files at all is empty instead, so a wrong session path still reads as one.
+
+**Session metrics are declared.** `multi_sensor_spread` and `multi_sensor_overlap` run only
+for a declared cross-sensor group, over its sensors' bounds. One metric may run in several
+groups, such as a cameras-only group beside a cameras-plus-GPS one; each group's rows carry
+its name. A GPS stream at
+one fix a second starts and stops up to a second from the cameras by sampling alone, so a
+group that should pass on healthy rigs lists cameras only.
 
 `execution` names the three credential fields explicitly rather than taking the single
 `storage_profile` that `robot-action-split` and `multimodal-split` take, because
-`run_checks`, `discover_streams` and `content_identity` already take them individually and
+`open_stream`, `list_session_files` and `content_identity` already take them individually and
 this recipe passes them through. The two are not the same field under different names —
 `storage_profile` selects a Curator profile while `s3_profile_name` selects an AWS one — and
 [Root expansion](#root-expansion-shares-one-lister-with-multimodal-split) is where that
@@ -340,7 +380,8 @@ difference has to be handled.
 `get_lance_storage_options` raises on an `az://` root rather than silently writing an
 unauthenticated store, so the config rejects one while resolving — because the store is
 written last, and a typo should not cost a whole session. Both entry points share that one
-check, in `DataIntegrityOutputConfig`. Reading *sessions* from `az://` is unaffected.
+check, in `DataIntegrityOutputConfig`. Sessions are local or `s3://` too: the config and
+session expansion reject `az://` session paths, roots and session lists.
 
 A null `store_root` is valid on `ResolvedDataIntegrityConfig`, because `di` shares this `kind`
 and may report without persisting. A pipeline run may not, and one `kind` gives a field
@@ -400,9 +441,8 @@ let a run measure a bucket it cannot enumerate. Since the client is now always a
 `sessions.py` calls the bound `S3Client.list_child_prefixes(prefix)` rather than the
 module-level function.
 
-`session_roots` on `az://` is rejected rather than expanded: neither shared lister offers a
-delimited listing there. Sessions themselves may still live on `az://`; only expanding a root
-into them cannot.
+Data integrity is local or `s3://` only, so `session_roots` on `az://` is rejected along with
+any other `az://` session input.
 
 Consuming it settles four smaller things:
 
@@ -414,10 +454,8 @@ Consuming it settles four smaller things:
   `session_path`, and their `source_session_id` is the child directory name — which is *not*
   the store's `session_id`. That stays `identity.session_id(session_path)`, a
   backend-namespaced digest. The child name belongs in logs, not in a row.
-- **`limit` means two different things.** Theirs caps sessions, applied after dedup and
-  sort; this config's caps streams per session, and keeps that meaning. A session cap is
-  worth having here too, but it has to arrive as `session_limit` rather than widening
-  `limit` into a field that means whichever the reader assumes.
+- **`limit` caps sessions there.** Theirs caps sessions, applied after dedup and sort. A
+  session cap is worth having here too, as `session_limit`.
 - **Local sessions stay absolute paths, not `file://` URIs.** The shared local lister resolves them with
   `os.path.abspath`, which is what `identity.normalize_source` does to a scheme-less source.
   A `file://` URI would keep its scheme verbatim there and hash to a different `stream_id`
@@ -440,18 +478,19 @@ Throughput is a separate question from what the measurement is about, and it doe
 the other way in practice. A rig carries the same sensor suite from session to session, so
 sessions hold similar stream counts rather than skewed ones, and Ray Data hands the next
 session to whichever worker frees up first. If a session ever does run long enough to matter,
-the lever is inside the task — `run_session` already takes `max_workers` for exactly this —
+the lever is inside the task — `measure_session` already takes `max_workers` for exactly this —
 not a different record.
 
 Aligning the unit of work first is what kept the store's session-grain half a schema
 addition rather than a rewrite: each task now judges its session as well as its streams and
 emits the three tables in [data-integrity-store-schema.md][store-schema] section 5. Both
-tools reach that verdict through one function, `session_runner.session_metrics`, so a
+tools reach that verdict through one function, the kernel's `run_metrics`, so a
 session the CLI fails is not one the pipeline records as passing — and a session the CLI
 skips for want of a shared sensor clock is not one the pipeline records at all.
 
 Within a session the kernel's requirement is unchanged: each stream is read once, through
-`run_checks`, which takes exactly one URI, and folded into every instrument.
+`open_stream`, which takes exactly one URI, and folded into every declared metric. The
+cross-sensor groups then read only each finished stream's bounds, so they cost no second read.
 
 ### Ray Dataset Record Structure
 
@@ -460,17 +499,17 @@ every record shares one Arrow schema:
 
 ```python
 # driver-built input: one record per session
-{"session_path": str}
+{"session_path": str, "nested": list[str]}   # nested: the run's sessions under this one
 
 # after map(check_session): one record per session
 {
     "session_path": str,
-    "streams": int,         # streams the session held; 0 if it could not be listed
-    "unreadable": int,      # of those, how many were read and found unreadable
-    "unreachable": int,     # of those, how many could not be reached at all
+    "expected_sensor_inputs": int,  # sensors the plan needs
+    "measured_sensor_inputs": int,  # all of them, or 0 when not measured through
+    "incomplete": str,      # "" unless the session was not measured through, else why
+    "listing_failed": bool, # whether the reason is that it could not be listed
     "failed_metrics": int,
-    "failed_session_metrics": int,  # of the session's own verdicts, how many failed
-    "listing_error": str,   # "" unless the session could not be listed
+    "failed_session_metrics": int,  # of the groups' verdicts, how many failed
     "rows": bytes,          # serialized {dataset_name: [store row, ...]}, the whole session
 }
 ```
@@ -478,14 +517,14 @@ every record shares one Arrow schema:
 Every column is present on every record, whatever happened to the session, and one
 constructor builds them all for that reason. `iter_batches` concatenates blocks, and a
 column that is a string in one block and null in another has no common Arrow type to
-concatenate under — which is why `listing_error` is `""` rather than null when there was no
-error, and why an unlistable session still reports zeroed counters rather than omitting them.
+concatenate under — which is why `incomplete` is `""` rather than null when the session was
+measured through, and why an unlistable session still reports zeroed counters.
 
 The counters are what the run summary is built from, and — for the last two — the exit
-status: the driver cannot count streams before the run, since listing now happens inside the
-tasks, so it sums them as batches arrive.
+status: the driver cannot count sensor inputs before the run, since listing happens inside
+the tasks, so it sums them as batches arrive.
 
-Workers build the store rows rather than handing the `StreamResult` back for the driver to
+Workers build the store rows rather than handing the session result back for the driver to
 convert, for two reasons. The first is the per-stream `content_identity` HEAD: `write_run`
 avoids issuing those serially only because the session CLI hands it `storage_stats` gathered
 for its progress display, and a Ray driver has no such collection, so building rows
@@ -505,14 +544,10 @@ to create the table on first write; Curator Next producers avoid that by creatin
 their table once on the driver before any work (shared append publication's `open_target`),
 and there is no reason to inherit the race.
 
-`stream_idx` is not in the record: it selects which video stream to open *inside* a
-container, and stays at the `run_checks` default of 0, which is also `di`'s default — so a
-container holding more than one video stream has only its first measured, and reaching a
-secondary track stays a single-session operation. `check_session` packages each successful
-run through the shared `results.stream_result` helper and takes the default selector,
-exactly as the session runner does, because `stream_key` hashes the selector alongside the
-source: hand-building a `StreamResult` with a different selector would fork stream identity
-from what `di` writes for the same file. `run_id` and `created_at` are
+A camera always measures video stream 0: a container holding more than one video stream has
+only its first measured. `check_session` builds its rows through `store.session_rows`, the
+same builder `di` uses, because `stream_key` hashes the selector alongside the source: a
+second builder could fork stream identity from what `di` writes for the same file. `run_id` and `created_at` are
 computed once on the driver and passed into `check_session`, so every row in one run shares
 them.
 
@@ -522,17 +557,17 @@ them.
 pipeline.run(config)
   │
   ├─ expand_sessions(config.input)          → list[str] of session paths
-  │      explicit list + list file + root expansion; distinct, and none nested
-  │      inside another; an empty result is a config error
+  │      explicit list + list file + root expansion; distinct; a session nested
+  │      in another is kept, and the parent leaves its files to it; empty is a config error
   │
   ├─ run_id = store.new_run_id()            → one id for the whole invocation
   │
-  ├─ ray.data.from_items([{"session_path": p} for p in sessions])
+  ├─ ray.data.from_items([{"session_path": p, "nested": [...]} for p in sessions])
   │      .map(check_session)                → one record per session, carrying its rows
-  │           lists the session, then measures each stream in sequence
-  │           never raises: a failed listing comes back as `listing_error`
-  │           an unreadable stream becomes a stream row carrying `error`
-  │           an unreachable stream becomes a count, and no row
+  │           lists the session, resolves one file per sensor, then measures them
+  │           never raises: a session not measured through (unlisted, a sensor
+  │           missing or ambiguous, a read that keeps failing) is an INCOMPLETE
+  │           session row saying why, and nothing else
   │      .iter_batches()                    → finished sessions arrive on the driver
   │
   ├─ per batch, on the driver:
@@ -544,7 +579,7 @@ pipeline.run(config)
   ├─ zero rows across every session         → error, before the commit; nothing visible
   ├─ commit_run(root, run_id=run_id, ...)   → run.lance; everything above becomes visible
   ├─ write_manifest(root, run_id=run_id, ...)  → manifest.json
-  ├─ any session unlisted or stream unreachable → IncompleteRunError, after the commit
+  ├─ any session unlisted or incomplete     → IncompleteRunError, after the commit
   └─ return summary dict                    → PipelineRunOutput; runtime echoes it; exit 0
 ```
 
@@ -570,14 +605,16 @@ invisible, exactly as any other run that does not reach its commit. That error n
 way it got there, not the first one it found, because they ask different things of an
 operator: sessions that could not be listed (the paths or the credentials), streams that
 could not be reached (the credentials or the endpoint), and sessions that genuinely hold no
-video (the paths or `input.limit`). A run can arrive by several of those roads at once — one
+files (the session paths). A session that holds files but none a sensor's source matches is
+INCOMPLETE instead, with that sensor recorded as missing. A run can arrive by several of those roads at once — one
 stale path beside two empty sessions is a mix, not a single cause — and naming one would send
 an operator after the wrong thing, with no summary and no readable row behind it to correct
 the impression.
 
-De-duplicating sources is no longer possible mid-run, and does not need to be: since no
-session is nested inside another (see [One source reached twice in one
-run](#one-source-reached-twice-in-one-run)), no source is reachable from two of them.
+De-duplicating sources is no longer possible mid-run, and does not need to be: a session
+leaves the files of any session nested inside it to that session (see [One source reached
+twice in one run](#one-source-reached-twice-in-one-run)), so no source is reachable from two
+of them.
 
 Retries happen inside the worker, not around it, because nothing escapes the worker at all.
 `configure_ray_data_stability` (`next/core/ray_runtime.py`) sets
@@ -597,32 +634,29 @@ plan. Its patterns are matched as substrings of the formatted `"ClassName: messa
 its retries aborts the dataset, since `max_errored_blocks` is 0 by default and a block holds
 several sessions, so the run that dies takes every session already measured with it.
 
-The retry that does fire is `run_one_stream`'s `max_attempts`, which `check_session` passes
-from `execution.stream_attempts`. Per-stream isolation is unchanged — a stream that fails
-every attempt is still one row rather than a failed session — and a read timeout stops being
-recorded as a data-quality finding manufactured by the network. `max_attempts` defaults to 1,
-so a caller that says nothing retries nothing; `di` passes the same `execution.stream_attempts`
-through `run_session`, so one config cannot mean three attempts under Ray and one without it.
+The retry that does fire is in `session_runner.measure_session`, which reads
+`execution.session_attempts`. One `run_metrics` call is one attempt, so a transient transport
+error reopens every source and measures the session again. A session that fails every attempt
+is one INCOMPLETE session row saying why, not a failed run, and a read timeout is never
+recorded as a data-quality finding. `di` uses the same loop through `run_session`, so one
+config cannot mean three attempts under Ray and one without it.
 
 Listing has no retry, which is a real cost of catching it here rather than letting it escape:
 a transient blip while listing costs that session its measurement for this run, where the
 map-level retry would have given it two more attempts. Accepted rather than overlooked. The
 retry only ever applied to a listing failure that had already put the whole block at risk,
 the run now names the unlisted session and exits nonzero rather than quietly covering less,
-and a bounded retry around the listing itself — the shape `run_one_stream` already has — is
+and a bounded retry around the listing itself — the shape the session retry already has — is
 additive if blips prove common in practice.
 
-Which failures count as transient is decided by a short list of exception class names beside
-`run_one_stream`, matched against the raised exception's MRO — a third copy of Ray's own list
+Which failures count as transient is decided by a short list of exception class names in
+`session_runner`, matched against the raised exception's MRO — a third copy of Ray's own list
 in principle, but not in practice: the two existing copies (`_MAP_RETRY_PATTERNS` in
 `next/core/ray_runtime.py` and its twin in the legacy `_runtime.py`) are private, and
 `next/AGENTS.md` forbids `next/` importing the legacy tree at all. Matching the hierarchy,
 which Ray's string match cannot do, is also what lets this list be shorter: bare `OSError` is
 deliberately absent, because here it would drag in `FileNotFoundError` and `PermissionError`
-and spend the whole budget re-confirming that a path is still missing. A second list beside it
-answers the different question of which failures mean the data was *unreachable* rather than
-retryable — see [Failure Isolation and Exit
-Status](#failure-isolation-and-exit-status).
+and spend the whole budget re-confirming that a path is still missing.
 
 ---
 
@@ -648,20 +682,13 @@ the profile and endpoint themselves instead:
    `session_measurements/<metric>.lance` (`store_schema.session_metric_dataset_path`, one
    per entry in `SESSION_INSTRUMENTS`) and `session_evaluation.lance`.
 2. `commit_run(...)` once, appending the single `run.lance` row that makes everything above
-   visible. Its `num_streams` is every stream the invocation *recorded* across all sessions,
-   unreadable ones included, since those are rows too — but not the unreachable ones, which
-   produced none. `write_run` counts every stream it attempted, and for a single session
-   those are the same number; here they are not, and the run row is a claim about what is in
-   the store. `reevaluate` is the only caller passing null there, because a re-judge touches
-   no stream.
+   visible. Its `num_streams` is every sensor input the invocation recorded in
+   `stream.lance`. `reevaluate` is the only caller passing null there, because a re-judge
+   touches no sensor.
 3. `write_manifest(...)`, overwriting the store's single `manifest.json` to describe the
    most recent run.
 
-This sequence has been run end to end on local Ray — four streams across two sessions, one
-unreadable, plus a third session path dropped for being nested inside one of them — and
-produces one committed run, each session's provenance on its own rows, no verdict rows for
-the unreadable stream, and a store `reevaluate` then re-judges. What remains unproven is
-scale and the cloud paths, not the store contract.
+What remains unproven is scale and the cloud paths, not the store contract.
 
 Nothing is grouped by session on the way in. Every row already carries its own
 `session_path`, stamped by the worker that produced it, so the driver appends in arrival
@@ -679,7 +706,7 @@ uses are the public seam a driver needs. Workers then build every row through pu
 `content_identity` for provenance, `stream_key(result)` for the dedup key, `instrument` for
 each result's spec, and the three per-stream builders — plus `session_key` and the three
 session-grain builders for the session's own rows. `content_identity` has to be handed the
-run's `s3_profile_name` / `azure_profile_name` / `endpoint_url`, exactly as `write_run` hands
+run's `s3_profile_name` / `endpoint_url`, exactly as `write_run` hands
 them: it never raises, so an unprofiled `HEAD` records empty provenance instead of failing.
 
 The session-grain half then added what it needed: three builders, `session_key`, three dataset
@@ -687,7 +714,9 @@ names and a dedup key of their own, and `STORE_SCHEMA_VERSION` at 2 — all of i
 version-1 store still reads (see [data-integrity-store-schema.md][store-schema] section 5).
 Sensor timestamps then took it to 3 by adding `timestamp_source` to `stream.lance`, which is
 *not* additive: an append has to match the dataset's schema, so a store written at 1 or 2 needs
-a fresh root rather than a migration.
+a fresh root rather than a migration. Version 5 adds the declared sensor names and the named
+clocks (`stream.lance.timestamp_field` and `clock`, and `clock` on every session metric row),
+also with a fresh root.
 What did not change is the commit rule, or `write_run`'s one production call site,
 `store_cli.persist_run`, which is what both entry points go through, so neither changes.
 
@@ -716,9 +745,9 @@ work rather than part of this recipe.
 ### One source reached twice in one run
 
 `stream.lance` and the metric tables de-duplicate on `stream_id` alone, ordered by
-`created_at` DESC then `run_id` DESC. `stream_id` hashes the absolute
-`(source, selector_type, selector_value)` triple, deliberately independent of the session it
-was discovered under, so `di` and this recipe produce one row for the same bytes rather than
+`created_at` DESC then `run_id` DESC. `stream_id` hashes the absolute source, its
+`(selector_type, selector_value)` pair and the sensor name, deliberately independent of the
+session it was discovered under, so `di` and this recipe produce one row for the same bytes rather than
 two (store schema, "Dedup keys" and "Stream identity").
 
 Every row in one invocation shares one `run_id` and one `created_at`. So if a source is
@@ -734,12 +763,10 @@ provenance it exists to preserve.
 
 Expansion is therefore the only place this is prevented, since each session is measured on
 its own and no later stage sees two of them together. `expand_sessions` returns distinct
-paths, and then drops any session that lies under another — matching whole path segments, so
-`clips/a` swallows `clips/a/b` but not `clips/ab`. The enclosing session is the one kept,
-because listing recurses, so it already covers the nested one's streams; dropping it would
-lose coverage where dropping the nested one loses nothing. Sorting first is what makes the
-choice deterministic rather than dependent on which input form named which path, and both
-drops are logged.
+paths and keeps every one of them. A session nested inside another — matching whole path
+segments, so `clips/a` encloses `clips/a/b` but not `clips/ab` — is measured on its own, and
+the enclosing session's listing leaves out every file under it. Each file is therefore
+listed by exactly one session: the innermost selected one that holds it.
 
 Two spellings of one path and two paths for one source are all this catches. Two genuinely
 distinct sessions that both point at the same bytes — through a symlink, or a bucket alias —
@@ -754,77 +781,58 @@ block configures the run rather than individual sessions.
 
 ## Failure Isolation and Exit Status
 
-Nothing propagates out of `check_session`. What varies is what a failure is taken as evidence
-*of*, and there are three answers rather than two.
+Nothing propagates out of `check_session`. A session is measured through or it is not:
+`run_metrics` reads every sensor the plan needs in one attempt, and any error reading one
+propagates to `measure_session`. A transient transport error is retried, a whole session at a
+time; anything else, or a transport error that exhausts `execution.session_attempts`, leaves
+the session INCOMPLETE. Its `session.lance` row carries the error, and it has no rows in any
+other dataset.
 
-**The data is bad.** A failed open or decode becomes `StreamResult(error=str(exc),
-metrics=[])`, which the store already persists as a stream row with no measurement or
-evaluation rows, and the session's other streams are measured regardless. That is not merely
-the same *representation* `session_runner` produces today — it is the same logic, so
-`check_session` calls it rather than restating it: `_run_one_stream` is promoted to
-`run_one_stream`. Data-quality FAILs are ordinary evaluation rows. Neither reaches the exit
-status.
+That applies to bad data too, for now: a corrupt file makes its session INCOMPLETE rather than
+producing a per-stream error row. Telling corrupt data from an unreachable source needs a
+sensorlib media-error base class (MP4 has a partial one, `UnindexableVideoError`; MCAP and
+protobuf raise bare `ValueError` or `EOFError`), which is a follow-up. Writing no measurement
+rows for an INCOMPLETE session also means a token that expires halfway through a fleet run
+cannot supersede an earlier healthy measurement with a manufactured error.
 
-**We could not reach the data.** An expired token, a 403, a 503 or a transport error that
-exhausts `max_attempts` says nothing about the stream, so it is counted and no row is written.
-Recording it as that stream's `error` would publish a data-quality claim the environment
-manufactured — and because readers resolve to the newest row per `stream_id`, that claim
-supersedes a healthy measurement from an earlier run, so a token that expires halfway through
-a fleet run leaves every stream after it reading back as broken. Writing nothing leaves the
-last real answer standing. `run_one_stream` raises `InfrastructureError` for these, under an
-opt-in `raise_infrastructure_errors` flag: `di` leaves it off, because an operator is watching
-and every failure is one line of a report, and only a run over thousands of streams needs the
-distinction.
+Data-quality FAILs are ordinary evaluation rows. Neither they nor INCOMPLETE sessions reach
+the pipeline's exit status directly: the run commits what it measured and then raises
+`IncompleteRunError` when any session was not measured through.
 
-Classification is `is_infrastructure_error`, reading three signals in order — the exception's
-class hierarchy (`NoCredentialsError`, `ProfileNotFound`, our own `StorageCliError`, which on
-this path can only be a failure to build a credentialled client), the backend's error code
-(`ExpiredToken`, `AccessDenied`, `SignatureDoesNotMatch`), and the HTTP status (401, 403, and
-anything 5xx). The last two are read defensively off whatever attributes the exception
-carries, because the alternative is importing botocore and azure.core to name two types. The
-404 family is deliberately absent: an object that is gone is a fact about the dataset, and
-belongs in a row.
+`sources.error_chain`, `sources.error_code` and `sources.http_status` read an S3 failure's code
+and status through `smart_open`'s `IOError` wrapper, which keeps the `botocore` error only as
+`backend_error` and `__cause__`.
 
-Both are read through the whole exception chain, not off the exception itself. Reads on this
-path go through `smart_open`, which replaces every failed S3 call with a plain `IOError` and
-keeps the `botocore` error only as `backend_error` and `__cause__` — so absent, denied and
-unavailable all arrive as one exception type carrying none of the two signals above. Read from
-the top only, a 403 looked like nothing at all and the stream got the manufactured
-data-quality error this section exists to prevent. `sources.error_chain` does the walk and
-`sources.error_code` / `sources.http_status` read the two signals off it. These helpers live
-in the source I/O module, where the `smart_open` wrapper is used.
+**Which clock a stream is measured on.** A camera's `container.timestamp_fields` is an
+ordered preference shared with `multimodal-split`: `eof_ns`, `sof_ns`, `moe_ns`, `pts_ns`,
+`edited_pts_ns`, defaulting to `[eof_ns]`. Each stream is measured on the first field available
+to it, and a stream with none leaves its session INCOMPLETE — the run carries on. A stream with a
+current `mp4-index` row takes its clock from that row alone; EOF/SOF/MOE come from an index
+extension, and plain `mp4-index` output has none of them. For any other stream, EOF/SOF/MOE
+are unavailable; explicitly selected `pts_ns` and `edited_pts_ns` are read from the video's
+own index, without and with the edit list; a non-MP4/MOV file is an error naming the
+container. `dts_ns` is not offered, because decode order
+always ascends and so cannot fail the ordering metric.
 
-**Which clock a stream is measured on.** `checks.camera_alignment_fields` is an ordered
-preference shared with `multimodal-split`: `eof_ns`, `sof_ns`, `moe_ns`, `pts_ns`, `edited_pts_ns`,
-defaulting to `[eof_ns]`. Each stream is measured on the first field available to it, and a stream
-with none is a per-stream error — the run carries on. A stream with a current `mp4-index` row takes
-its clock from that row alone; EOF/SOF/MOE come from an index extension, and plain `mp4-index`
-output has none of them. For any other stream, EOF/SOF/MOE are unavailable; explicitly
-selected `pts_ns` and `edited_pts_ns` are read from the container, without and with the edit list. `dts_ns` is not offered, because decode order always ascends and so
-cannot fail the ordering metric. A run over sources without recorder clocks lists `edited_pts_ns`
-after `eof_ns` to keep measuring them on container PTS.
-
-**Timestamp-only access.** The recipe passes a narrow timeline adapter to the metrics
-engine rather than constructing a camera sensor or video decoder. A usable manifest row
-supplies timestamps and video metadata without opening the video. Otherwise, raw PTS uses
-the promoted MP4 header indexer; edited PTS retains the video indexer's `AUTO` behavior,
-including a full packet demux for B-frames, composition offsets, and non-MOV/MP4 containers.
-A MOV/MP4 header index that ends before the stream produces a stream ERROR with the
-`input.mp4_index_uri` or stream-copy-remux remedies. Neither path decodes video frames.
-Timestamp batches preserve the existing presentation order, duplicates, and recorded-clock regressions.
+**Timestamp-only access.** A camera is a composed sensorlib `Sensor` over an `Mp4Index`
+(`Mp4Container` + `CpuVideoDecoder`); its batches carry the index's timestamps in presentation
+order, and the container's source refuses every read, so decoding a frame raises. A file with
+a usable manifest row is measured from that row without opening the video. Any other file is
+indexed with the sensor library's `index_video`. Batches preserve the presentation order,
+duplicates, and recorded-clock regressions.
 
 **Recorded clocks require an index.** Data-integrity never probes or reads timestamp NPY
 sidecars or derived-clip marker files. A stream without a usable index cannot supply
 EOF/SOF/MOE, even if legacy artifacts exist beside its video. With the default `[eof_ns]`,
-that stream is a per-stream error. Explicitly listing `pts_ns` or `edited_pts_ns` permits
+that leaves its session INCOMPLETE. Explicitly listing `pts_ns` or `edited_pts_ns` permits
 measurement on container PTS instead. An index remains optional for those modes.
 
 **This recipe grades source sessions.** Container PTS describes the mux's timeline rather
 than the recorder's clock. Indexed EOF/SOF/MOE must have established acquisition-time
 provenance; a resampling grid does not establish rig synchronization.
 
-The selected clock also decides the session grain. `session_metrics`
-rolls the contributing streams' clocks into one value — `sensor` only when every one of them
+The selected clock also decides the session grain. `run_metrics` rolls each group's
+sensors' clocks into one value — `sensor` only when every one of them
 reported it, else `container_pts` or `mixed` — and both session-grain metrics declare
 `requires_sensor_timestamps`, so on anything but `sensor` they never run. Their rows are
 written all-null and their verdicts are `SKIPPED`, naming the clock that was measured instead.
@@ -833,16 +841,87 @@ regenerated grid, so the zero spread it produces is the encoder's, and a stored 
 `di-reevaluate` would rebuild into a pass. `session.lance.timestamp_source` carries the cause,
 because a null row cannot.
 
+### Which clock sensors are compared on
+
+Sensor timestamps on every stream are not enough to compare them: a camera's EOF and a GPS
+fix can both be sensor timestamps on clocks that never agreed. Each stream therefore records
+the `TimeAxis` it was read on, the timestamp field and a named clock, in
+`stream.lance.timestamp_field` and `clock`:
+
+- **Sensor timestamps** are on the sensor's `clock`. A cross-sensor group may name only sensors
+  that declare one, since an undeclared clock is named after the sensor and so is shared with
+  no other.
+- **Container PTS** is on each video's own media timeline, `media:<source>`, shared with no
+  other file.
+
+A cross-sensor group compares bounds only when every stream lands on one clock. A sensor's
+`clock_mapping` names a `clock_mappings` entry (`paired_values` or a `chain`, as in
+`cosmos_curator.sensors.clock_config`), and each stream's start and end are mapped through it
+before comparing. The clock compared on is stored in each session metric row's `clock`.
+
+For example, cameras on the vehicle clock and GPS on its receiver clock, compared on the
+vehicle clock:
+
+```yaml
+sensors:
+  front_camera:
+    type: camera
+    source: front_camera_file
+    clock: vehicle                  # EOF/SOF/MOE are on this clock
+    container: {kind: mp4, index_uri: s3://example-bucket/mp4-index/manifest.lance, timestamp_fields: [eof_ns]}
+  rear_camera:
+    type: camera
+    source: rear_camera_file
+    clock: vehicle
+    container: {kind: mp4, index_uri: s3://example-bucket/mp4-index/manifest.lance, timestamp_fields: [eof_ns]}
+  gps:
+    type: gps
+    source: gps_recording
+    expected_hz: 1.0
+    clock: gps                      # without clock_mapping, rig_sync below is refused at load
+    clock_mapping: gps_to_vehicle
+    container: {kind: mcap, topic: /gps}
+
+metrics:
+  camera_sync:
+    sensors: [front_camera, rear_camera]
+    metrics: [multi_sensor_spread, multi_sensor_overlap]
+  rig_sync:                         # multi_sensor_spread again: each group's result is stored under its name
+    sensors: [front_camera, rear_camera, gps]
+    metrics: [multi_sensor_spread]
+
+clock_mappings:
+  gps_to_vehicle:
+    kind: paired_values
+    source_clock: gps
+    target_clock: vehicle
+    source_timestamps_ns: [0, 100000000000]           # the same events, read on the gps clock
+    target_timestamps_ns: [5000000000, 105000000000]  # and on the vehicle clock: GPS reads 5 s behind
+```
+
+Two sensors that already share a clock need only the same `clock:` name and no mapping.
+
+Where there is no common clock, the outcome depends on when it is known:
+
+| Case | Result |
+| --- | --- |
+| A group's sensor declares no `clock` | Config refused at load |
+| Declared clocks of a group's sensors differ, and no mapping joins them | Config refused at load |
+| A sensor is on container PTS | `SKIPPED`, naming the clock, as above |
+| A sensor's bounds fall outside its mapping's measured pairs | `SKIPPED`: no common clock |
+| A group's sensor has no file, or two | the session is INCOMPLETE and nothing is measured |
+
+A bound outside the mapping is a skip, not an error: the sensors themselves are fine, and
+the mapping does not extrapolate past its measured pairs unless `max_extrapolation_ns`
+allows it.
+
 **We could not reach the session.** A listing failure — a stale path, a moved bucket, a
-denied prefix, an expired token — comes back as `listing_error` on that session's record
-*and* as a `session.lance` row with `error` set. Not symmetric with an unreachable stream,
-and deliberately: an unreachable stream has a healthy row from an earlier run that a
-manufactured error would supersede, while an unlisted session has a `session_id` nothing
-else will ever say a word about. Writing the row is the only way that path is recorded at
-all. The run still raises `IncompleteRunError` — the row explains the gap, it does not make
+denied prefix, an expired token — comes back as `listing_failed`, with the cause in
+`incomplete`, on that session's record *and* as a `session.lance` row with `error` set. Writing the row is the only way that path
+is recorded at all. The run still raises `IncompleteRunError` — the row explains the gap, it does not make
 the run complete.
 
-The last two are why a run has a third outcome: **completed, but did not cover its input.**
+Sessions not measured through, for either reason, are why a run has a third outcome: **completed, but did not cover its input.**
 The driver commits everything it measured, writes the manifest, and only *then* raises
 `IncompleteRunError`. Ordering is the whole point — the measurements are durable and readable,
 and the nonzero exit says only that the coverage is short. A stale entry in a manifest of
@@ -850,10 +929,10 @@ thousands of session paths is close to inevitable, and it should cost the run it
 not its rows. A raising run is reported by its exception's text and nothing else —
 `{"ok": false, "error": "runtime", "message": ...}` under `--json`, the propagated traceback
 otherwise — so that message has to stand alone: it names the run id, the store root, the
-counts, and up to five unlisted paths before summarising the rest.
+counts, and up to five unlisted or incomplete paths before summarising the rest.
 
 Closing the gap means re-running, which re-measures the sessions that already succeeded as
-well: the store dedups on `stream_id` and keeps the newest row, so the result is correct
+well: the store keeps the newest row per key, so the result is correct
 rather than cheap. Covering only what was missed is incremental restart, which stays a
 [non-goal](#non-goals).
 
@@ -861,22 +940,21 @@ A session that lists cleanly and holds nothing is not a failure of the *run* —
 session is a legitimate finding about the input — but it is counted and reported, because a
 stale S3 prefix lists clean and empty too, and the count is the only thing that separates
 "the prefix moved" from "this session has no video in it". Its own verdict is a different
-question: nothing was measured, so the session rolls up `ERROR`, exactly as a live report
-grades one.
+question: nothing was measured, so the session rolls up `INCOMPLETE`, exactly as a live
+report grades one.
 
 | Situation | Persisted as | Exit |
 | --- | --- | --- |
 | Metric FAIL against the thresholds | evaluation row | 0 |
-| Session-grain metric FAIL against the thresholds | `session_evaluation` row | 0 |
-| Unreadable or undecodable input | stream row with `error` | 0 |
+| Cross-sensor metric FAIL against the thresholds | `session_evaluation` row, keyed by group | 0 |
 | Metric ran but was undefined on too little data | measurement row with `is_defined` false, plus a `SKIPPED` evaluation row | 0 |
 | Metric never ran, with no usable rate | measurement row with `is_defined` null, plus a `SKIPPED` evaluation row | 0 |
-| Session listed cleanly and held no streams | `session.lance` row with `num_streams` 0, no `error` and a null `timestamp_source` — nothing contributed a clock — plus a never-ran session measurement and a `SKIPPED` verdict per session metric; counted in the summary. Rolls up `ERROR`, matching a live report on an empty session | 0 |
-| No field in `camera_alignment_fields` available to the stream — under the default, no usable indexed `eof_ns` | stream row with `error` naming the requested fields | 0 |
-| No sensor clock, with container PTS listed in `camera_alignment_fields` | stream row measured on `container_pts`, recorded in `timestamp_source` | 0 |
-| Session whose streams were not all on sensor times | `session.lance` row with `timestamp_source` `container_pts` or `mixed`, plus a session measurement row with `is_defined` null and every metric column null, and a `SKIPPED` verdict naming the clock. Not counted as a failure, and a re-judge cannot turn it into a pass | 0 |
-| Session of one camera, that camera on sensor times | session measurement row with `is_defined` false and `num_sensors` 1, plus a `SKIPPED` verdict — measured, with nothing to compare, which is a different finding from the row above | 0 |
-| Stream unreachable: expired token, 403, 5xx, or an exhausted transport budget | no stream row; counted, and reported by the failure. Its session's row records it in `num_unreachable`, so the session rolls up `ERROR` rather than `PASS` until a later run reaches every stream — even if an earlier run measured the whole session | nonzero, after the commit |
+| No sensor clock, with container PTS listed in `container.timestamp_fields` | stream row measured on `container_pts`, recorded in `timestamp_source` | 0 |
+| Group whose sensors were not all on sensor times | session measurement row with `is_defined` null and every metric column null, and a `SKIPPED` verdict naming the clock. A re-judge cannot turn it into a pass | 0 |
+| Group of one sensor, on sensor times | session measurement row with `is_defined` false and `num_sensors` 1, plus a `SKIPPED` verdict | 0 |
+| A sensor's source matched no file, or several | `session.lance` row: INCOMPLETE, with `unresolved_sensor_names` / `unresolved_reasons`, nothing else | nonzero, after the commit |
+| A read failed: unreadable or corrupt file, no requested clock, expired token, 403, 5xx, or an exhausted transport budget | `session.lance` row: INCOMPLETE, with the error, nothing else | nonzero, after the commit |
+| Session listed cleanly and held no files | `session.lance` row: INCOMPLETE, "the session holds no files" | nonzero, after the commit |
 | Session that could not be listed | `session.lance` row with `error` set, and nothing else; counted and named by the failure | nonzero, after the commit |
 | Invalid config, or an input set expanding to zero sessions | nothing | nonzero |
 | Nothing measured anywhere | rows may exist, uncommitted and unread | nonzero |
@@ -884,14 +962,14 @@ grades one.
 | Store write or commit failure | nothing visible to a reader | nonzero |
 | Interrupted with Ctrl-C | rows may exist, uncommitted and unread | nonzero |
 
-A run that covered its input returns `{"run_id", "sessions", "streams", "unreadable",
-"unreachable", "unlisted_sessions", "empty_sessions", "failed_metrics",
-"failed_session_metrics", "store_root"}`, which
-the kind's `run` wraps in a `PipelineRunOutput` — the dict as `json_payload`, plus a
-one-line `message` naming the run id, the stream count and the findings. Findings are counted
-there, never encoded in the exit status. `unreachable` and `unlisted_sessions` are always zero
-in that payload, since a run reaching it has none; when they are not, the same counts arrive
-in the exception's message instead. Per-session progress is logged at INFO.
+A run that covered its input returns `{"run_id", "sessions", "sensor_inputs",
+"unlisted_sessions", "incomplete_sessions", "failed_metrics", "failed_session_metrics",
+"store_root"}`, which the kind's `run` wraps in a `PipelineRunOutput` — the dict as
+`json_payload`, plus a one-line `message` naming the run id, the sensor-input count and the
+findings. Findings are counted there, never encoded in the exit status.
+`unlisted_sessions` and `incomplete_sessions` are always zero in that payload, since a run
+reaching it has none; when they are not, the same counts arrive in the exception's message
+instead. Per-session progress is logged at INFO.
 
 ---
 
@@ -907,9 +985,8 @@ New, under `cosmos_curator/next/recipes/data_integrity/`:
 | `pipeline.py` | driver `run_config(config) -> dict` plus an argparse `main()`, and `IncompleteRunError`; the only module that imports Ray |
 | `pipeline_kind.py` | `PIPELINE_KIND = ConfigPipelineKind(...)`: the `DataIntegrityPipelineConfig` model, the template's example inputs, and a `_run` that imports the pipeline lazily (`noqa: PLC0415`) and builds the run message; template, validation, rendering and schema are derived from the model, and `prepare_run` resolves the config before returning the run |
 
-Modified: `store.py` (the two renames above), `session_runner.py` (`_run_one_stream` promoted
-to `run_one_stream`, plus `max_attempts`, `raise_infrastructure_errors`, `InfrastructureError`
-and `is_infrastructure_error`), `store_schema.py` (the `tool` comment at `:155`,
+Modified: `store.py` (the two renames above), `session_runner.py` (`plan_session`,
+`measure_session` and the session retry), `store_schema.py` (the `tool` comment at `:155`,
 one word), `core/utils/storage/s3_client.py` and `storage_utils.py` (the two hoisted listers),
 `next/recipes/multimodal_split/discovery.py` (repointed at them), and
 `pipelines/builtin_pipeline_kinds.py` (one `module:attribute` entry). The two
@@ -920,25 +997,25 @@ composition-root tests that pin the registered names —
 ## Relationship to the `di` tool
 
 `di` is the single-session tool, and takes the same config this recipe does rather than its
-own flags; a lone video is simply a session of one stream.
+own flags; a lone video is simply a session of one sensor.
 
 | Concern | `di` | `data-integrity` |
 | --- | --- | --- |
 | Unit of input | one session, which may be a lone video | many sessions |
 | Session enumeration | `input.sessions`, exactly one entry | expanded from `input`, all three forms |
-| Concurrency | `ThreadPoolExecutor` over streams (`execution.stream_concurrency`) | Ray Data over sessions (`execution.session_concurrency`) |
+| Concurrency | `ThreadPoolExecutor` over sensors (`execution.stream_concurrency`) | Ray Data over sessions (`execution.session_concurrency`) |
 | Entry point | config file + four output flags | config file + `pipeline_runtime` |
 | Metric kernel | shared | shared |
 | Store | optional (`output.store_root` may be null); `write_run` | required; `append_rows` then `commit_run` |
-| Exit status | `PASS` / `FAIL` / `ERROR` as 0 / 1 / 2 | 0 on full coverage, nonzero on operational failure or short coverage |
-| Unreachable input | that stream's `ERROR`, in the report | counted, not recorded, and the run exits nonzero |
+| Exit status | `PASS` / `FAIL` / `INCOMPLETE` as 0 / 1 / 2 | 0 on full coverage, nonzero on operational failure or short coverage |
+| Session not measured through | `INCOMPLETE` with the reason, in the report | a session row with the reason, and the run exits nonzero |
 
 The last three rows are the only ones where this recipe deliberately behaves *differently*
 rather than simply doing more, and all three follow from scale. A nonzero code on FAIL is
 useful in an interactive tool; a pipeline over thousands of sessions must not report a
-data-quality finding as a job failure. Likewise, for one session an unreachable stream is a
-line in a report the operator is already reading, while for a fleet run it is a row that
-would outlive the run that wrote it. And a pipeline run's committed rows are its entire
+data-quality finding as a job failure. Likewise, for one session an incomplete session is a
+line in a report the operator is already reading, while for a fleet run it is a row and a
+nonzero exit after the commit. And a pipeline run's committed rows are its entire
 output, so it cannot be allowed the null store root that lets `di` print a report in an
 environment carrying neither Lance nor Ray.
 
@@ -972,24 +1049,17 @@ section 5.
 
 **Reuse `session_runner.run_session` inside a Ray task.** Attractive because it is the
 existing single-session orchestrator. Rejected for what surrounds the loop rather than the
-loop itself: it re-runs discovery, assembles a `SessionReport` this recipe does not persist,
-and owns the progress hooks a CLI needs. `check_session` calls `run_one_stream` directly
+loop itself: it re-runs discovery and owns the progress hooks a CLI needs. `check_session` calls `measure_session` directly
 instead, which is the part that is shared. Its `max_workers` pool is the shape an
 intra-session concurrency knob would take if one is ever wanted — deferred, not rejected,
 and until then there is only one knob because the pool's default is a single worker.
 
-**An unreachable stream recorded as a stream row, like an unreadable one.** The cheapest
-thing, and what the first implementation did. Rejected because the row is a lie that outlives
-the run: `error` reads as a claim about the data, readers resolve to the newest row per
-`stream_id`, and so an expired token retroactively marks healthy streams broken. A row that
-said "unreachable" in a column of its own would fix the ambiguity but not the supersession,
-and it needs a schema change to say it.
-
-**Fail the whole run the moment a stream turns out to be unreachable.** Honest, and it stops
-the pollution at the first stream rather than the last. Rejected because a single 503 in a
-fleet run would then discard every session already measured, which is the same trade the
-listing failure used to make and the reason it is being undone. Committing first and failing
-after keeps both halves: the measurements stand, and the run still says it fell short.
+**Keep measuring the readable sensors of a session when one fails.** What the first
+implementation did, recording the failed one as an errored or dropped stream. Rejected with the
+move to sensor inputs: a cross-sensor verdict judged without one of its sensors describes a
+different rig, an errored row's `error` reads as a claim about the data that an expired token
+can manufacture, and a dropped stream let a session PASS with a file missing. A session is now
+measured through or reported INCOMPLETE with the reason.
 
 **A per-session error row for an unlistable session.** Deferred while there was no
 session-grain table to write it to, and now what happens: the row carries `error` and the
@@ -1003,19 +1073,18 @@ it listable *now*, so it is one more round trip per session against the same fai
 and a token that expires mid-run is untouched by it. It is additive later as a fast-fail
 convenience, not as the contract.
 
-One narrow case does validate up front: `input.mp4_index_uri`. `run_config` opens the
-`mp4-index` manifest once, before it lists a session and before Ray starts, and a configured
-manifest it cannot open fails the run. That is not the rejected alternative above — it is one
-read rather than one per session, and it proves a config setting rather than a path's
-liveness. It fails rather than falling back because the index decides which *clock* the run
+One narrow case does validate up front: each camera's `container.index_uri`. `run_config`
+opens each named `mp4-index` manifest on the driver, before it lists a session and before Ray
+starts, so a configured manifest that cannot be opened, or is not built, fails the run early.
+Each worker process then opens it again, once, and reuses it across its sessions. That is not
+the rejected alternative above: it proves a config setting rather than a path's liveness. It fails rather than falling back because the index decides which *clock* the run
 measures on: scanning the videos instead would put part of the run on media PTS
 where the rest is on indexed EOF, a difference no stored row explains. A manifest that is readable but
 does not cover a video, or whose row no longer matches its bytes, still falls back to reading
-that one video's explicitly selected container PTS, or records an error when none of the
-requested clocks is available — that is a miss, not a misconfiguration. Where the two part is a configured
-manifest that does not exist: `di` reads that as "not built yet" and scans, while a run reads
-it as a typo and fails. An operator watching one session can afford to scan, a
-thousand-session run cannot afford to do it silently.
+that one video's explicitly selected container PTS, or leaves the session INCOMPLETE when
+none of the requested clocks is available — that is a miss, not a misconfiguration. A
+configured manifest that does not exist fails `di` and a run alike: it is read as a typo,
+not as an index still to build.
 
 **A bespoke argparse entry point reusing `di`'s exit codes.** Rejected: that returns
 1 on a data-quality FAIL. `pipeline.py` keeps an argparse `main()` for local iteration, but
@@ -1029,8 +1098,7 @@ it, and something else now does.
 
 ## Delivery Plan
 
-1. **Prep** — the two store renames with `write_run` following, `_run_one_stream` promoted
-   and given `max_attempts`, and the two listers hoisted out of `multimodal-split`. Each is
+1. **Prep** — the two store renames with `write_run` following, the per-stream retry, and the two listers hoisted out of `multimodal-split`. Each is
    small enough to review on sight, and together they unblock everything else.
 2. **Config, input contract, processing, CLI registration** — everything except Ray. This
    establishes the exit-status and summary contract early, as `robot_action_split` did.
@@ -1046,12 +1114,12 @@ Under `tests/cosmos_curator/next/recipes/data_integrity/`:
 | Test | Asserts |
 | --- | --- |
 | `test_config.py` | resolution, dotted overrides, the pipeline model's required store root, and the rejections: an empty input block, an `az://` or bucketless store root, a deeper `session_depth`, the underscored kind |
-| `test_sessions.py` | all three input forms, S3 roots against a fake lister; empty expansion raises; overlapping roots and repeated entries collapse to distinct sessions; a nested session is dropped while a session merely sharing a name prefix is not |
-| `test_processing.py` | a session yields a row per stream it holds, plus five measurement and five evaluation rows for each readable one, and its own `session.lance` row with two session measurements and two session verdicts; a failing session metric is counted in `failed_session_metrics`; an unreadable stream yields a stream row carrying `error` without costing its siblings; an empty session yields counters, a session row and `SKIPPED` session rows, but no stream row; an unlistable session is reported as `listing_error` rather than raised, persisting its `session.lance` row with `error` set and nothing beneath it; a mode-`000` video -- a real read failure under a listing that succeeds, not an injected exception -- is counted as *unreachable*, since the open raises `PermissionError`, and so leaves no stream row; committed through the real Lance store, a complete run that fails a three-camera session on a late camera followed by a rerun that cannot reach it rolls up `ERROR` rather than `PASS`, keeps the rerun's per-stream rows, and a later complete run restores `FAIL` with every run's session row kept; every record carries every column, at one type |
-| `test_pipeline.py` | local Ray over two sessions with one corrupt file: exit 0, exactly one committed `run_id`, each session's `session_path` present on its own rows, findings persisted, and the coverage counters zero; a third session path nested inside one of them is measured once, under the session enclosing it; a stale session path alongside good ones raises `IncompleteRunError` *after* the good sessions are committed and readable; a run where nothing could be listed commits nothing; an unreachable stream under sessions that all list cleanly raises `IncompleteRunError` while leaving the store's row count and the run row's `num_streams` unchanged, and records `num_unreachable` on that session's row; a session holding no streams is counted without failing the run; a failing session metric reaches the store and is counted in the run's `failed_session_metrics`; a run that measured nothing names every cause it had rather than the first, over both a mixed run and the message itself; an unwritable store root fails the run |
+| `test_sessions.py` | all three input forms, S3 roots against a fake lister; empty expansion raises; overlapping roots and repeated entries collapse to distinct sessions; a nested session is kept and its parent leaves its files to it, while a session merely sharing a name prefix is not nested |
+| `test_processing.py` | a session yields a row per sensor input, its measurement and evaluation rows, and its own `session.lance` row with its groups' measurements and verdicts; a failing group metric is counted in `failed_session_metrics`; an unlistable, ambiguous or unreadable session is recorded as an INCOMPLETE session row saying why, with nothing beneath it; every record carries every column, at one type |
+| `test_pipeline.py` | local Ray over several sessions: one committed `run_id`, each session's `session_path` on its own rows; a stale or incomplete session alongside good ones raises `IncompleteRunError` *after* the good sessions are committed and readable; a run where nothing was measured commits nothing and names every cause; a nested session path is measured on its own, its files left out of its parent's; an unwritable store root fails the run |
 | `test_pipeline_kind.py` | The example permits container timestamps on unindexed cameras. The schema and config operations require a pipeline store root. The run message reports findings while allowing the run to succeed. |
 | `test_store.py` (extend) | a caller can assemble a run from the public builders, `append_rows` and `commit_run` |
-| `test_session_runner.py` (extend) | `max_attempts` defaults to one attempt, retries a transport error, and never retries a malformed file or a missing path; an interrupt cuts the backoff short instead of waiting it out; and, under `raise_infrastructure_errors`, an unreachable stream raises with its source and cause while a genuinely missing or corrupt one still gets a verdict |
+| `test_session_runner.py` | each sensor resolves to exactly one file, and a missing or ambiguous one leaves the session INCOMPLETE without opening anything; a transport error retries the whole session up to `session_attempts`, and a malformed file or a missing path is never retried; an interrupt cuts the backoff short instead of waiting it out |
 
 In `test_builtin_pipeline_kinds.py`, `test_every_recipe_kind_is_registered` checks the registry against
 the recipe exports on disk. The CLI uses the registered names in its help and unknown-kind errors.
@@ -1059,7 +1127,7 @@ the recipe exports on disk. The CLI uses the registered names in its help and un
 `test_next_kind_templates_are_runnable_and_documented` validates each printed template, and
 `test_config_operations_load_only_client_packages` checks the host dependency boundary.
 
-The boundary is this recipe's own seams. `run_checks`, the instruments and the evaluators
+The boundary is this recipe's own seams. `open_sensor`, the instruments and the evaluators
 are already covered by the kernel and recipe suites and are not re-tested here.
 
 ---
@@ -1081,9 +1149,8 @@ the choice:
 
 - The two store row builders are public, so a driver can compose a run from one place instead
   of per-call `noqa`s or one run per session.
-- `check_session` reuses `run_one_stream` rather than restating its wide catch, and the
-  bounded retry rides on that helper's new `max_attempts` — default 1, so a caller that does
-  not ask for retries does not get them.
+- `check_session` reuses `measure_session` rather than restating its wide catch, and the
+  bounded retry is the session retry there, read from `execution.session_attempts`.
 - `session_concurrency` takes a plain default. `next/AGENTS.md` forbids `next/` importing
   the legacy `pipelines/ray_data` tree, which is where the helpers that would size it from
   the live cluster live, so promoting them is that migration's work rather than this
@@ -1097,18 +1164,18 @@ The first implementation is complete when:
 
 - one invocation over multiple sessions writes exactly one `run_id` into one store root,
   and every row carries the `session_path` and `session_id` of the session it came from
-- a run whose inputs include both data-quality failures and unreadable files exits 0,
-  persisting the failures as evaluation rows and each unreadable input as a stream row
-  carrying `error`
+- a run whose inputs include data-quality failures exits 0, persisting them as evaluation
+  rows; a session with an unreadable, missing or ambiguous input is an INCOMPLETE session
+  row saying why, and the run commits the rest before exiting nonzero
 - invalid config, a Ray execution failure, and a failed store write each exit nonzero, and
   no data-quality finding produces a nonzero exit
 - a run whose input includes a session that cannot be listed still commits every session it
   did measure, exits nonzero, and names the unlisted path in what it reports
-- a stream that could not be reached leaves no row at all, so an earlier run's measurement of
-  that stream is still the newest row a reader resolves to
+- a session not measured through leaves no sensor rows, so an earlier run's measurement of
+  its sensors is still the newest row a reader resolves to
 - an input set that expands to zero sessions is rejected as a configuration error
-- a session path nested inside another configured session is measured once, under the session
-  enclosing it, so no two rows in a run collide on `stream_id`
+- a session path nested inside another configured session is measured on its own, and its
+  files are left out of the enclosing session's, so no two rows in a run collide on `stream_id`
 - a store written by `di` is readable and appendable by the pipeline, and a store
   written by the pipeline is re-judgeable by `reevaluate.reevaluate()` (which stamps
   `tool="di-reevaluate"` and keys off `measurement_run_id`), across both grains and with

@@ -18,7 +18,7 @@ from mcap.writer import CompressionType, IndexType, Writer
 
 from cosmos_curator.sensors.calibration.pose import NCoreEdge
 from cosmos_curator.sensors.containers.mcap.container import McapContainer
-from cosmos_curator.sensors.contracts import Observation, TimeAxis
+from cosmos_curator.sensors.contracts import IndexedPacketProducer, Observation, TimeAxis
 from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
 from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.data.imu import ImuData
@@ -471,3 +471,16 @@ def test_group_attributes_gps_interpolation_failure_for_msl_mapping() -> None:
     assert caught.value.reason is AlignmentFailureReason.GPS_INCOMPATIBLE_ALTITUDE_REFERENCE
     assert caught.value.sensor_id == "roof_gps"
     np.testing.assert_array_equal(caught.value.align_timestamps_ns, [_EPOCH + 25])
+
+
+def test_index_exposes_the_producer_index_or_none(recording: tuple[io.BytesIO, dict[str, int]]) -> None:
+    """An indexed producer's index is reachable from the sensor; a scan-only producer has none."""
+    source, channels = recording
+    with McapContainer(source) as container:
+        packets = container.packets(channel_id=channels["gps"])
+        sensor = _sensor(container, channels, "gps")
+        if isinstance(packets, IndexedPacketProducer):
+            assert sensor.index is not None
+            assert sensor.index.time_axes == packets.index.time_axes
+        else:
+            assert sensor.index is None

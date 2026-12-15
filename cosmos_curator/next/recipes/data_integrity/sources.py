@@ -13,68 +13,51 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Turn a URI into an open sensor and run the metrics over it.
+"""Open one declared sensor's file from a URI as a sensorlib sensor.
 
-The IO wrapper around the per-stream engine
-(:mod:`cosmos_curator.sensors.data_integrity.engine`): the engine takes an
-already-open sensor and performs no IO, so resolving a local path or cloud URI into
-a stream, and constructing the sensor on it, happens here. That split is what keeps
-the sensor library backend-agnostic -- it never accepts a URI and imports no cloud
-client (see :mod:`cosmos_curator.sensors.containers.mp4.container`) -- and it is why these two
-functions sit in the recipe rather than beside the metrics they call.
+The I/O half around the engine (:mod:`cosmos_curator.sensors.data_integrity.engine`):
+resolving a local path or cloud URI, opening the container, and composing a
+:class:`~cosmos_curator.sensors.sensor.Sensor`. The sensor library never takes a URI,
+which is why this sits in the recipe.
 
-Both entry points build on :func:`run_checks` through the concurrent session runner
-(:mod:`.session_runner`): the ``di`` tool (:mod:`.session_cli`) and the Ray Data
-pipeline (:mod:`.pipeline`).
-
-An MCAP source is a GPS stream, handed to :func:`.gps_streams.measure_gps`; the rest
-of this module is about cameras.
-
-Which clock a stream is measured on follows ``checks.camera_alignment_fields``, an
-ordered preference shared with ``multimodal-split``
-(:mod:`cosmos_curator.next.recipes.mp4_index.timestamp_field_selection`). Given an ``mp4-index``
-manifest, a stream the manifest covers takes its timeline from the index instead of
-being opened (:mod:`cosmos_curator.next.recipes.mp4_index.index_lookup`). Every other
-stream can use explicitly selected container PTS, whether the manifest has no row for
-it or the row it has cannot be used. Recorded EOF/SOF/MOE clocks require an index.
+* An MCAP sensor (GPS) reads its topic in recorded order (:mod:`.gps_streams`).
+* An MP4 sensor (camera) is an indexed sensor whose frames are never read. With
+  ``container.index_uri``, a covered file is described by its mp4-index row and the
+  video is never opened. Otherwise the video's header is indexed for ``pts_ns`` /
+  ``edited_pts_ns``; EOF/SOF/MOE clocks require the index.
 """
 
+import io
 import pathlib
-import time
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
-from fractions import Fraction
-from typing import BinaryIO, get_args
+from typing import Any, BinaryIO, cast
 
-import numpy as np
-import numpy.typing as npt
 from loguru import logger
 
 from cosmos_curator.core.utils.storage.storage_utils import is_remote_path
 from cosmos_curator.core.utils.storage_cli import open_storage_source
 from cosmos_curator.next.recipes.data_integrity import storage_io
-from cosmos_curator.next.recipes.data_integrity.config import GpsConfig
-from cosmos_curator.next.recipes.data_integrity.discovery import is_mcap
-from cosmos_curator.next.recipes.data_integrity.gps_streams import measure_gps
-from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
-from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import (
-    CameraAlignmentField,
-    first_complete_alignment_field,
+from cosmos_curator.next.recipes.data_integrity.config import (
+    CONTAINER_TIMESTAMP_FIELDS,
+    McapContainerConfig,
+    SensorConfig,
 )
-from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex, Mp4Metadata
+from cosmos_curator.next.recipes.data_integrity.gps_streams import gps_sensor
+from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
+from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import first_complete_alignment_field
+from cosmos_curator.sensors.containers.mcap.container import McapContainer
+from cosmos_curator.sensors.containers.mp4.box_primitives import BoxNotFoundError, MalformedBoxHeaderError
+from cosmos_curator.sensors.containers.mp4.container import Mp4Container
+from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4FrameIndex, Mp4Index, Mp4Metadata
 from cosmos_curator.sensors.containers.mp4.indexing import index_video
-from cosmos_curator.sensors.containers.mp4.probing import HeaderIndexUnavailableError
-from cosmos_curator.sensors.containers.video import make_index_and_metadata
-from cosmos_curator.sensors.contracts import TimestampSource
-from cosmos_curator.sensors.data._validation import require_1d
-from cosmos_curator.sensors.data_integrity.engine import run_metrics
-from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
-from cosmos_curator.sensors.data_integrity.results import CheckResult, ResolvedConfig, VideoInfo
+from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.data.camera import CameraData
+from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecoder
+from cosmos_curator.sensors.sensor import Sensor
 
 #: The camera clock preference when a caller names none, matching the config default.
-DEFAULT_ALIGNMENT_FIELDS: tuple[CameraAlignmentField, ...] = ("eof_ns",)
-_CAMERA_ALIGNMENT_FIELDS: frozenset[str] = frozenset(get_args(CameraAlignmentField))
+_CONTAINER_FIELDS = frozenset(CONTAINER_TIMESTAMP_FIELDS)
 
 
 @contextmanager
@@ -82,7 +65,6 @@ def open_source(
     source: str,
     *,
     s3_profile_name: str | None,
-    azure_profile_name: str,
     endpoint_url: str | None = None,
     stream_wrapper: Callable[[BinaryIO], BinaryIO] | None = None,
 ) -> Generator[BinaryIO]:
@@ -99,7 +81,6 @@ def open_source(
         with open_storage_source(
             source,
             s3_profile_name=s3_profile_name,
-            azure_profile_name=azure_profile_name,
             endpoint_url=endpoint_url,
         ) as remote_stream:
             yield stream_wrapper(remote_stream) if stream_wrapper is not None else remote_stream
@@ -188,7 +169,6 @@ def observed_size_bytes(
     source: str,
     *,
     s3_profile_name: str | None = None,
-    azure_profile_name: str = "default",
     endpoint_url: str | None = None,
 ) -> int | None:
     """Return how many bytes sit at *source* now, or ``None`` if the size cannot be read.
@@ -200,7 +180,6 @@ def observed_size_bytes(
         stat = storage_io.object_stat(
             source,
             s3_profile_name=s3_profile_name,
-            azure_profile_name=azure_profile_name,
             endpoint_url=endpoint_url,
         )
         return None if stat is None else stat.size_bytes
@@ -210,286 +189,160 @@ def observed_size_bytes(
         return None
 
 
-@dataclass(frozen=True)
-class _CameraTimeline:
-    """Adapt container timestamps and video properties to the metrics interface, without a decoder."""
+class _TimestampsOnlySource(io.RawIOBase):
+    """A media source that refuses every read: data integrity checks a video's timestamps, never its frames.
 
-    timestamps_ns: npt.NDArray[np.int64]
-    codec_name: str
-    has_bframes: bool
-    avg_frame_rate: Fraction
-    timestamp_source: TimestampSource
+    Lets an indexed camera be composed as a sensor without opening the video. Its
+    batches carry the index's timestamps; decoding a frame fails, since the source
+    reports no bytes and refuses every read.
+    """
 
-    @property
-    def start_ns(self) -> int:
-        """First presentation-order timestamp, including a recorded clock's regressions."""
-        return int(self.timestamps_ns[0])
+    def readable(self) -> bool:
+        return True
 
-    @property
-    def end_ns(self) -> int:
-        """Last presentation-order timestamp."""
-        return int(self.timestamps_ns[-1])
+    def seekable(self) -> bool:
+        return True
 
-    def stream_timestamps(self, batch_size: int = 0) -> Iterator[npt.NDArray[np.int64]]:
-        """Yield consecutive timestamp batches without sorting or decoding."""
-        if batch_size < 0:
-            msg = f"batch_size must be non-negative, got {batch_size}"
-            raise ValueError(msg)
-        if batch_size == 0:
-            yield self.timestamps_ns
-            return
-        for start in range(0, len(self.timestamps_ns), batch_size):
-            yield self.timestamps_ns[start : start + batch_size]
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:  # noqa: ARG002 -- nothing to seek
+        return 0
+
+    def readinto(self, buffer: Any) -> int:  # noqa: ANN401, ARG002 -- io's own buffer protocol
+        msg = "data-integrity camera checks read timestamps only"
+        raise RuntimeError(msg)
 
 
-def _index_timeline(index: Mp4FrameIndex, metadata: Mp4Metadata, field: str) -> _CameraTimeline:
-    """Read a complete index column in presentation order; retain the old metrics provenance."""
-    timestamps_ns = np.asarray(getattr(index, field))[index.pts_sort_order]
-    require_1d("timestamps_ns", timestamps_ns, np.int64)
-    if not len(timestamps_ns):
-        msg = "timestamps_ns must describe at least one observation"
-        raise ValueError(msg)
-    offsets = index.composition_offset_ticks
-    return _CameraTimeline(
-        timestamps_ns=timestamps_ns,
-        codec_name=metadata.codec_name,
-        has_bframes=offsets is not None and bool(np.any(offsets != 0)),
-        avg_frame_rate=Fraction(metadata.avg_frame_rate_num, metadata.avg_frame_rate_den)
-        if metadata.avg_frame_rate_den
-        else Fraction(0),
-        timestamp_source=TimestampSource.CONTAINER_PTS
-        if field in ("pts_ns", "edited_pts_ns")
-        else TimestampSource.SENSOR,
-    )
+def media_clock(source: str) -> str:
+    """Name the clock of one video's own container timestamps: its media timeline, shared with no other file."""
+    return f"media:{source}"
 
 
-def _indexed_sensor(
-    source: str,
-    record: tuple[Mp4FrameIndex, Mp4Metadata],
-    alignment_fields: Sequence[str],
-) -> _CameraTimeline | None:
-    """Build a sensor over *record* on the first complete field, or ``None`` to open the video.
+def _camera_axis(source: str, field: str, clock: str) -> TimeAxis:
+    """Put ``field`` on the sensor ``clock``, or on the video's own media clock for a container field."""
+    return TimeAxis(field, media_clock(source) if field in _CONTAINER_FIELDS else clock)
 
-    A row with none of *alignment_fields* is a finding about this stream, so it raises
-    rather than falling back to the media: the row is current, and opening the video
-    could not supply a sensor clock the index lacks. A row that cannot describe this
-    stream at all is expected rather than exceptional -- an index whose frame count
-    disagrees with its own metadata -- so it is logged at debug and answered by reading
-    the media instead, exactly as if the manifest had no row.
 
-    The chosen timeline is not required to ascend, unlike ``multimodal-split``'s use of
-    the same rule: a recorder clock that steps backwards is what the ordering metric is
-    here to report.
+def _indexed_video(
+    source: str, record: tuple[Mp4FrameIndex, Mp4Metadata], fields: Sequence[str], clock: str
+) -> tuple[Mp4Index, TimeAxis] | None:
+    """Build the index for *record* on its first complete field, or ``None`` when the row cannot describe the stream.
+
+    A row with none of *fields* raises: the row is current, and the video could not
+    supply a sensor clock the index lacks. A row whose frame count disagrees with its
+    own metadata is answered by reading the video instead.
 
     Raises:
-        ValueError: If the row populates none of *alignment_fields* for every frame.
+        ValueError: if the row populates none of *fields* for every frame.
 
     """
-    index, metadata = record
-    alignment_field = first_complete_alignment_field(index, alignment_fields)
-    if alignment_field is None:
+    frame_index, metadata = record
+    field = first_complete_alignment_field(frame_index, fields)
+    if field is None:
         msg = (
             f"mp4-index record for {source} has no complete camera timestamp column from "
-            f"{list(alignment_fields)}; set checks.camera_alignment_fields to include one it has"
+            f"{list(fields)}; set container.timestamp_fields to include one it has"
         )
         raise ValueError(msg)
-    if len(index) == 0 or len(index) != metadata.frame_count:
+    if len(frame_index) == 0 or len(frame_index) != metadata.frame_count:
         logger.debug("mp4-index row for {} cannot answer; opening the video", source)
         return None
-    return _index_timeline(index, metadata, alignment_field)
+    axis = _camera_axis(source, field, clock)
+    return Mp4Index(IndexedVideo(frame_index, metadata, b""), {axis.field: axis.clock}), axis
 
 
-def _validate_alignment_fields(alignment_fields: Sequence[str]) -> tuple[str, ...]:
-    """Return *alignment_fields* as a tuple, rejecting an empty list or an unknown field."""
-    fields = tuple(alignment_fields)
-    if not fields:
-        msg = "alignment_fields must name at least one camera timestamp field"
-        raise ValueError(msg)
-    unknown = [field for field in fields if field not in _CAMERA_ALIGNMENT_FIELDS]
-    if unknown:
-        msg = f"unknown camera alignment field(s) {unknown}; expected some of {sorted(_CAMERA_ALIGNMENT_FIELDS)}"
-        raise ValueError(msg)
-    return fields
-
-
-def _measure_media(  # noqa: PLR0913 -- the source, its clock preference, and the open/metric settings
-    source: str,
-    *,
-    alignment_fields: tuple[str, ...],
-    expected_hz: float | None,
-    thresholds: Thresholds,
-    stream_idx: int,
-    batch_size: int,
-    s3_profile_name: str | None,
-    azure_profile_name: str,
-    endpoint_url: str | None,
-    stats: dict[str, float] | None,
-    stream_wrapper: Callable[[BinaryIO], BinaryIO] | None,
-) -> tuple[list[CheckResult], VideoInfo, ResolvedConfig]:
-    """Measure an unindexed stream using an explicitly selected container PTS clock.
-
-    Recorded EOF/SOF/MOE clocks require an index. Legacy sidecars are never probed.
-    """
-    for field in alignment_fields:
-        if field not in ("pts_ns", "edited_pts_ns"):
-            continue
-        with open_source(
-            source,
-            s3_profile_name=s3_profile_name,
-            azure_profile_name=azure_profile_name,
-            endpoint_url=endpoint_url,
-            stream_wrapper=stream_wrapper,
-        ) as src:
-            t0 = time.perf_counter()
-            sensor: _CameraTimeline
-            if field == "pts_ns":
-                video = index_video(src, stream_idx=stream_idx)
-                sensor = _index_timeline(video.frame_index, video.metadata, field)
-            else:
-                # Preserve AUTO's full demux for reordered or non-MOV/MP4 streams; restate a
-                # short-header refusal with data integrity's own remedies.
-                try:
-                    index, metadata = make_index_and_metadata(src, stream_idx=stream_idx)
-                except HeaderIndexUnavailableError as e:
-                    # The library's text also offers FULL_DEMUX, which data integrity has no setting for.
-                    # With AUTO and header fallback, the only error reaching here is AUTO's short MOV/MP4
-                    # header refusal, so the reason is stated here instead of copied from the library.
-                    msg = (
-                        f"video stream {stream_idx} MOV/MP4 header index ends before the stream; to measure "
-                        "edited_pts_ns, index this file with the mp4-index recipe and pass input.mp4_index_uri "
-                        "for stream 0, or use a stream-copy remux"
-                    )
-                    raise HeaderIndexUnavailableError(msg) from e
-                if not len(index.display_pts_ns):
-                    msg = "video stream contains no displayable frames"
-                    raise ValueError(msg)
-                sensor = _CameraTimeline(
-                    timestamps_ns=index.display_pts_ns,
-                    codec_name=metadata.codec_name,
-                    has_bframes=metadata.has_bframes,
-                    avg_frame_rate=metadata.avg_frame_rate,
-                    timestamp_source=TimestampSource.CONTAINER_PTS,
-                )
-            if stats is not None:
-                stats["sensor_init_ms"] = (time.perf_counter() - t0) * 1000
-            return run_metrics(
-                sensor, expected_hz=expected_hz, thresholds=thresholds, batch_size=batch_size, stats=stats
-            )
-    msg = (
-        f"no requested camera timestamps for {source} from "
-        f"{list(alignment_fields)}; add edited_pts_ns to checks.camera_alignment_fields to measure container PTS, "
-        f"EOF/SOF/MOE require input.mp4_index_uri"
+def camera_sensor(index: Mp4Index, axis: TimeAxis) -> Sensor[Any, CameraData]:
+    """Compose an indexed camera whose batches carry ``axis`` timestamps and whose frames are never read."""
+    container = Mp4Container(cast("BinaryIO", _TimestampsOnlySource()), index=index)
+    return Sensor(
+        packets=container.packets(track_id=index.video.metadata.track_id),
+        decoder=CpuVideoDecoder(),
+        time_axis=axis,
     )
-    raise ValueError(msg)
 
 
-def run_checks(  # noqa: PLR0913
-    source: str,
-    *,
-    expected_hz: float | None,
-    thresholds: Thresholds = DEFAULT_THRESHOLDS,
-    stream_idx: int = 0,
-    batch_size: int = 0,
-    s3_profile_name: str | None = None,
-    azure_profile_name: str = "default",
-    endpoint_url: str | None = None,
-    stats: dict[str, float] | None = None,
-    stream_wrapper: Callable[[BinaryIO], BinaryIO] | None = None,
-    index_lookup: Mp4IndexLookup | None = None,
-    alignment_fields: Sequence[str] = DEFAULT_ALIGNMENT_FIELDS,
-    gps: GpsConfig | None = None,
-) -> tuple[list[CheckResult], VideoInfo, ResolvedConfig]:
-    """Open ``source``, build a sensor over it, and run every metric on it.
+def _container_field(source: str, fields: Sequence[str]) -> str:
+    """Return the first container clock in *fields*, which the video itself can supply.
 
-    The I/O wrapper around :func:`~cosmos_curator.sensors.data_integrity.engine.run_metrics`:
-    it resolves the local path or cloud stream, constructs the sensor, and delegates
-    the compute. Any open / decode failure propagates as an exception for the caller
-    to classify (``di`` records a per-stream ERROR; the pipeline additionally sorts
-    unreachable from unreadable).
-
-    Also where the stream's clock is chosen, from *alignment_fields* in order, so both
-    entry points inherit one rule -- the one ``multimodal-split`` applies to cameras. A
-    stream with a current ``mp4-index`` row is measured from that row alone, and never
-    opens the video; any other stream can use explicitly selected container PTS (see
-    :func:`_measure_media`). A stream for which no listed field is available raises, so
-    it is recorded as an error rather than silently measured on another clock.
-
-    Args:
-        source: local path, ``s3://`` URI, or ``az://`` URI.
-        expected_hz: expected sample rate for the rate-dependent metrics.
-        thresholds: pass/fail policy (see :class:`Thresholds`).
-        stream_idx: which video stream to open (default 0). Only 0 can use the index,
-            since a manifest row is keyed by file rather than by track.
-        batch_size: timestamps per metric update; 0 feeds the whole array at once.
-        s3_profile_name: optional AWS profile forwarded to ``open_storage_source``.
-        azure_profile_name: Azure profile forwarded to ``open_storage_source``.
-        endpoint_url: optional S3 endpoint override for S3-compatible stores.
-        stats: optional out-parameter; ``sensor_init_ms`` is recorded here in
-            addition to the ``stream_ms`` / ``evaluate_ms`` from ``run_metrics``.
-        stream_wrapper: optional wrapper applied to the opened video (e.g. a byte-counting
-            reader for progress), for local paths as well as cloud URIs.
-        index_lookup: optional opened ``mp4-index`` manifest. When it holds a usable row
-            for ``source``, the timeline comes from that row instead of from the video;
-            otherwise explicitly selected container PTS can be read from the video.
-            Costs one metadata lookup per stream to confirm the row still describes
-            the bytes there. Consulted only for
-            ``stream_idx`` 0, since a manifest row is keyed by file, not by track.
-        alignment_fields: camera timestamp fields in preference order (see
-            :data:`~cosmos_curator.next.recipes.mp4_index.timestamp_field_selection.CameraAlignmentField`).
-        gps: GPS settings; required when ``source`` is an MCAP file, unused otherwise.
-
-    Returns:
-        The tuple returned by ``run_metrics``.
+    Only reached for a stream the configured index has no usable row for: config
+    validation requires a container clock when no index is configured.
 
     Raises:
-        ValueError: If no field in ``alignment_fields`` is available for the stream,
-            if ``alignment_fields`` is empty or names an unknown field, or if
-            ``source`` is an MCAP file and no ``gps`` config says how to read it.
+        ValueError: if *fields* names none.
 
     """
-    if is_mcap(source):
-        if gps is None:
-            msg = f"{source} is an MCAP file, but no gps block is configured to say how to read it"
-            raise ValueError(msg)
-        with open_source(
-            source,
-            s3_profile_name=s3_profile_name,
-            azure_profile_name=azure_profile_name,
-            endpoint_url=endpoint_url,
-            stream_wrapper=stream_wrapper,
-        ) as src:
-            return measure_gps(src, gps=gps, thresholds=thresholds, batch_size=batch_size, stats=stats)
-    fields = _validate_alignment_fields(alignment_fields)
-    # A manifest row is keyed by file, not by track, so it only describes the stream
-    # the indexer chose. Any other stream_idx is opened instead.
-    if index_lookup is not None and stream_idx == 0:
-        t0 = time.perf_counter()
-        record = index_lookup.index_for(
+    field = next((field for field in fields if field in _CONTAINER_FIELDS), None)
+    if field is None:
+        msg = (
+            f"no requested camera timestamps for {source} from {list(fields)}: the mp4-index has no usable row "
+            "for it; add edited_pts_ns to container.timestamp_fields to measure it on container PTS"
+        )
+        raise ValueError(msg)
+    return field
+
+
+@contextmanager
+def open_sensor(  # noqa: PLR0913 -- the source, its sensor, and the read settings
+    source: str,
+    sensor: SensorConfig,
+    *,
+    clock: str,
+    s3_profile_name: str | None = None,
+    endpoint_url: str | None = None,
+    index_lookups: Mapping[str, Mp4IndexLookup] | None = None,
+    stream_wrapper: Callable[[BinaryIO], BinaryIO] | None = None,
+) -> Generator[Sensor[Any, Any]]:
+    """Open ``source`` as ``sensor``, unmapped, on ``clock``; the source stays open until exit.
+
+    Args:
+        source: local path or ``s3://`` URI.
+        sensor: the declared sensor this file belongs to.
+        clock: the named clock the sensor's timestamps are on.
+        s3_profile_name: AWS profile for ``s3://`` sources.
+        endpoint_url: S3 endpoint override.
+        index_lookups: opened mp4-index manifests, by ``container.index_uri``.
+        stream_wrapper: optional wrapper around the opened byte stream.
+
+    Raises:
+        ValueError: if the file holds no requested camera clock, or is not MP4/MOV.
+
+    """
+    container = sensor.container
+    if isinstance(container, McapContainerConfig):
+        with (
+            open_source(
+                source,
+                s3_profile_name=s3_profile_name,
+                endpoint_url=endpoint_url,
+                stream_wrapper=stream_wrapper,
+            ) as src,
+            McapContainer(src) as mcap,
+        ):
+            yield gps_sensor(mcap, container.topic, clock=clock)
+        return
+
+    indexed = None
+    lookup = (index_lookups or {}).get(container.index_uri) if container.index_uri is not None else None
+    if lookup is not None:
+        record = lookup.index_for(
             source,
             media_size_bytes=observed_size_bytes(
                 source,
                 s3_profile_name=s3_profile_name,
-                azure_profile_name=azure_profile_name,
                 endpoint_url=endpoint_url,
             ),
         )
-        indexed = None if record is None else _indexed_sensor(source, record, fields)
-        if indexed is not None:
-            if stats is not None:
-                stats["sensor_init_ms"] = (time.perf_counter() - t0) * 1000
-            return run_metrics(
-                indexed, expected_hz=expected_hz, thresholds=thresholds, batch_size=batch_size, stats=stats
-            )
-    return _measure_media(
-        source,
-        alignment_fields=fields,
-        expected_hz=expected_hz,
-        thresholds=thresholds,
-        stream_idx=stream_idx,
-        batch_size=batch_size,
-        s3_profile_name=s3_profile_name,
-        azure_profile_name=azure_profile_name,
-        endpoint_url=endpoint_url,
-        stats=stats,
-        stream_wrapper=stream_wrapper,
-    )
+        indexed = None if record is None else _indexed_video(source, record, container.timestamp_fields, clock)
+    if indexed is None:
+        axis = _camera_axis(source, _container_field(source, container.timestamp_fields), clock)
+        with open_source(
+            source,
+            s3_profile_name=s3_profile_name,
+            endpoint_url=endpoint_url,
+            stream_wrapper=stream_wrapper,
+        ) as src:
+            try:
+                video = index_video(src)
+            except (BoxNotFoundError, MalformedBoxHeaderError) as exc:
+                msg = f"{source} could not be read as MP4/MOV ({exc}); container kind mp4 reads MP4/MOV files only"
+                raise ValueError(msg) from exc
+        indexed = Mp4Index(video, {axis.field: axis.clock}), axis
+    yield camera_sensor(*indexed)

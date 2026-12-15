@@ -16,8 +16,8 @@
 """Generic data-integrity framework for the sensor library.
 
 The reusable half of data integrity: the metrics, the pass/fail policy that judges
-them, the vocabulary their results are expressed in, and the per-stream engine
-(:mod:`.engine`) that runs the lot over one already-open sensor. Backend-agnostic
+them, the vocabulary their results are expressed in, the engine (:mod:`.engine`) that
+measures one session's already-open sensors, and the judge (:mod:`.judge`). Backend-agnostic
 throughout -- nothing here accepts a URI, imports a cloud client, or parses an
 argument, which is what lets the sensor library use it directly.
 

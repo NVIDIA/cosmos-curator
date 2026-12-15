@@ -45,11 +45,19 @@ from cosmos_curator.next.recipes.data_integrity.cli_support import (
     PASS_EXIT_CODE,
     interrupt_guard,
 )
-from cosmos_curator.next.recipes.data_integrity.config import DataIntegrityExecutionConfig
+from cosmos_curator.next.recipes.data_integrity.config import DataIntegrityExecutionConfig, ResolvedDataIntegrityConfig
+from cosmos_curator.next.recipes.data_integrity.session_runner import SessionResult
 from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
-from cosmos_curator.sensors.data_integrity.results import CheckResult, CheckStatus, SessionReport, StreamResult
+from cosmos_curator.sensors.data_integrity.results import OverallStatus
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import (
+    CAMERA_METRICS,
+    declared_checks,
+    incomplete_result,
+    make_result,
+)
 
 SESSION = "/data/session"
+_PERIOD_NS = 10_000_000  # 100 Hz, the synthetic sensors' declared rate
 
 
 @pytest.fixture
@@ -62,9 +70,10 @@ def config(tmp_path: pathlib.Path) -> Callable[..., list[str]]:
 
     def _write(session: str = SESSION, **blocks: object) -> list[str]:
         data: dict[str, object] = {
-            "schema_version": 1,
+            "schema_version": 2,
             "kind": "data-integrity",
             "input": {"sessions": [session]},
+            **declared_checks(),
             **blocks,
         }
         path = tmp_path / "di.yaml"
@@ -79,41 +88,33 @@ def _boom_stat(_source: str) -> StorageStat:
     raise StorageCliError(msg)
 
 
-def _stream(source: str, status: CheckStatus, *, error: str | None = None) -> StreamResult:
-    if error is not None:
-        return StreamResult(
-            source=source,
-            codec_name=None,
-            has_bframes=None,
-            num_samples=None,
-            start_ns=None,
-            end_ns=None,
-            metrics=[],
-            error=error,
-        )
-    return StreamResult(
-        source=source,
-        codec_name="h264",
-        has_bframes=False,
-        num_samples=10,
-        start_ns=0,
-        end_ns=1,
-        metrics=[CheckResult("rate", status, "rate=ok", measurement=None, evaluation=None)],
-    )
+def _timeline(n: int = 10, *, start: int = 0, period: int = _PERIOD_NS) -> list[int]:
+    return [start + i * period for i in range(n)]
+
+
+def _passing(*names: str) -> SessionResult:
+    """Build a session whose every sensor passes; one ``a`` sensor by default."""
+    return make_result({name: _timeline() for name in names or ("a",)})
+
+
+def _failing() -> SessionResult:
+    """One sensor running at half its declared rate, so its rate check fails."""
+    return make_result({"a": _timeline(period=2 * _PERIOD_NS)})
 
 
 def _stub_session(
     monkeypatch: pytest.MonkeyPatch,
-    report: SessionReport | None = None,
+    report: SessionResult | None = None,
     *,
     capture: dict[str, object] | None = None,
 ) -> None:
     """Replace the runner, optionally recording the arguments it was handed."""
-    result = SessionReport("s", [_stream("a", CheckStatus.PASS)]) if report is None else report
+    result = _passing() if report is None else report
 
-    def _run(session_path: str, **kwargs: object) -> SessionReport:
+    def _run(session_path: str, config: object, **kwargs: object) -> SessionResult:
         if capture is not None:
             capture["session_path"] = session_path
+            capture["config"] = config
             capture.update(kwargs)
         return result
 
@@ -130,8 +131,8 @@ def test_exit_code_pass(
 
 
 def test_exit_code_fail(monkeypatch: pytest.MonkeyPatch, config: Callable[..., list[str]]) -> None:
-    """A session with a failing stream exits 1."""
-    _stub_session(monkeypatch, SessionReport("s", [_stream("a", CheckStatus.FAIL)]))
+    """A session with a failing sensor exits 1."""
+    _stub_session(monkeypatch, _failing())
     assert session_cli.main(config()) == FAIL_EXIT_CODE
 
 
@@ -140,40 +141,34 @@ def test_a_failing_session_metric_exits_one_on_its_own(
     capsys: pytest.CaptureFixture[str],
     config: Callable[..., list[str]],
 ) -> None:
-    """No stream is at fault, so nothing but the session verdict can carry this to the exit code."""
-    _stub_session(
-        monkeypatch,
-        SessionReport(
-            "s",
-            [_stream("a", CheckStatus.PASS), _stream("b", CheckStatus.PASS)],
-            metrics=[CheckResult("multi_sensor_overlap", CheckStatus.FAIL, "non_overlap_percent=40", None, None)],
-        ),
+    """No sensor is at fault, so nothing but the group verdict can carry this to the exit code."""
+    late = make_result(
+        {"a": _timeline(1_000), "b": _timeline(600, start=400 * _PERIOD_NS)},
+        groups={"rig": ["a", "b"]},
     )
+    assert late.judgment is not None
+    assert all(v.status.value != "FAIL" for by_metric in late.judgment.sensors.values() for v in by_metric.values())
+    _stub_session(monkeypatch, late)
 
     assert session_cli.main(config()) == FAIL_EXIT_CODE
     out = capsys.readouterr().out
     assert "multi_sensor_overlap" in out, "an operator handed exit 1 has to be able to see what failed"
 
 
-def test_unmeasured_stream_exits_error_even_alongside_a_failure(
-    monkeypatch: pytest.MonkeyPatch, config: Callable[..., list[str]]
+def test_an_incomplete_session_exits_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config: Callable[..., list[str]]
 ) -> None:
-    """A session mixing a FAIL with an unreadable stream exits 2, not 1.
-
-    The exit code has to carry the same precedence as the verdict, so a caller
-    scripting on it can tell "measured and bad" (1) from "not fully measured" (2)
-    and re-queue only the latter.
-    """
-    _stub_session(
-        monkeypatch,
-        SessionReport("s", [_stream("a", CheckStatus.FAIL), _stream("b", CheckStatus.PASS, error="boom")]),
-    )
+    """A session not measured through exits 2, so a caller can re-queue it rather than read it as a FAIL."""
+    _stub_session(monkeypatch, incomplete_result("s", unresolved={"camera": "missing"}))
     assert session_cli.main(config()) == ERROR_EXIT_CODE
+    out = capsys.readouterr().out
+    assert "camera: missing" in out
+    assert "Session overall: INCOMPLETE" in out
 
 
 def test_exit_code_error_on_empty_session(monkeypatch: pytest.MonkeyPatch, config: Callable[..., list[str]]) -> None:
-    """A session with no discovered streams exits 2 (ERROR)."""
-    _stub_session(monkeypatch, SessionReport("s", []))
+    """A session holding no files exits 2 (INCOMPLETE)."""
+    _stub_session(monkeypatch, incomplete_result("s", empty=True, error="the session holds no files"))
     assert session_cli.main(config()) == ERROR_EXIT_CODE
 
 
@@ -188,18 +183,13 @@ def test_the_config_blocks_reach_the_runner(monkeypatch: pytest.MonkeyPatch, con
 
     argv = config(
         session="s3://bucket/clips/uuid/",
-        input={
-            "sessions": ["s3://bucket/clips/uuid/"],
-            "limit": 5,
-            "stream_globs": ["recorder-*/*", "*.mp4"],
-        },
-        checks={"expected_hz": 30.0, "batch_size": 128},
+        input={"sessions": ["s3://bucket/clips/uuid/"]},
+        checks={"batch_size": 128},
         execution={
             "s3_profile_name": "prof",
-            "azure_profile_name": "azprof",
             "endpoint_url": "https://endpoint.io",
             "stream_concurrency": 4,
-            "stream_attempts": 5,
+            "session_attempts": 5,
         },
     )
     assert session_cli.main(argv) == PASS_EXIT_CODE
@@ -207,15 +197,13 @@ def test_the_config_blocks_reach_the_runner(monkeypatch: pytest.MonkeyPatch, con
     # Normalized, because one session measured here and by a pipeline run has to carry
     # one session_id in the store; the trailing slash is what normalization drops.
     assert seen["session_path"] == "s3://bucket/clips/uuid"
-    assert seen["expected_hz"] == 30.0
-    assert seen["batch_size"] == 128
-    assert seen["limit"] == 5
-    assert seen["stream_globs"] == ("recorder-*/*", "*.mp4")
-    assert seen["s3_profile_name"] == "prof"
-    assert seen["azure_profile_name"] == "azprof"
+    resolved = seen["config"]
+    assert isinstance(resolved, ResolvedDataIntegrityConfig)
+    assert resolved.checks.batch_size == 128
+    assert resolved.execution.s3_profile_name == "prof"
+    assert resolved.execution.stream_concurrency == 4
+    assert resolved.execution.session_attempts == 5
     assert seen["endpoint_url"] == "https://endpoint.io"
-    assert seen["max_workers"] == 4
-    assert seen["max_attempts"] == 5
 
 
 def test_configured_retries_are_honoured_without_being_asked_for(
@@ -231,23 +219,7 @@ def test_configured_retries_are_honoured_without_being_asked_for(
     _stub_session(monkeypatch, capture=seen)
 
     assert session_cli.main(config()) == PASS_EXIT_CODE
-    assert seen["max_attempts"] == DataIntegrityExecutionConfig().stream_attempts
-
-
-def test_an_omitted_limit_means_no_cap_rather_than_zero_streams(
-    monkeypatch: pytest.MonkeyPatch, config: Callable[..., list[str]]
-) -> None:
-    """The config spells "no cap" as null and the runner as 0, so the two have to be bridged.
-
-    Forwarding the null unchanged would be a type error; forwarding it as a falsy cap
-    would measure nothing and report an empty session as a finding about the data.
-    """
-    seen: dict[str, object] = {}
-    _stub_session(monkeypatch, capture=seen)
-
-    assert session_cli.main(config()) == PASS_EXIT_CODE
-    assert seen["limit"] == 0
-    assert seen["stream_globs"] == ()
+    assert seen["config"].execution.session_attempts == DataIntegrityExecutionConfig().session_attempts  # type: ignore[attr-defined]
 
 
 def test_thresholds_come_from_the_config_including_the_session_limits(
@@ -263,7 +235,7 @@ def test_thresholds_come_from_the_config_including_the_session_limits(
     _stub_session(monkeypatch, capture=seen)
 
     assert session_cli.main(config()) == PASS_EXIT_CODE
-    assert seen["thresholds"] == DEFAULT_THRESHOLDS
+    assert seen["config"].checks.thresholds.to_thresholds() == DEFAULT_THRESHOLDS  # type: ignore[attr-defined]
 
     argv = config(
         checks={
@@ -276,7 +248,7 @@ def test_thresholds_come_from_the_config_including_the_session_limits(
         }
     )
     assert session_cli.main(argv) == PASS_EXIT_CODE
-    assert seen["thresholds"] == Thresholds(
+    assert seen["config"].checks.thresholds.to_thresholds() == Thresholds(  # type: ignore[attr-defined]
         max_gaps=4,
         allow_frame_reordering=True,
         max_sensor_spread_ns=250_000_000,
@@ -289,10 +261,12 @@ def test_a_set_override_reaches_the_runner(monkeypatch: pytest.MonkeyPatch, conf
     seen: dict[str, object] = {}
     _stub_session(monkeypatch, capture=seen)
 
-    argv = [*config(), "--set", "checks.expected_hz=30", "--set", "execution.stream_concurrency=8"]
+    argv = [*config(), "--set", "sensors.camera.expected_hz=30", "--set", "execution.stream_concurrency=8"]
     assert session_cli.main(argv) == PASS_EXIT_CODE
-    assert seen["expected_hz"] == 30.0
-    assert seen["max_workers"] == 8
+    resolved = seen["config"]
+    assert isinstance(resolved, ResolvedDataIntegrityConfig)
+    assert resolved.sensors["camera"].expected_hz == 30.0
+    assert resolved.execution.stream_concurrency == 8
 
 
 def test_an_invalid_config_value_is_a_clean_error_before_anything_is_read(
@@ -367,45 +341,10 @@ def test_an_input_naming_more_than_one_session_is_refused_without_expanding_it(
     assert "run-pipeline" in stderr
 
 
-def test_a_lone_video_file_is_a_session_of_one_stream(
-    monkeypatch: pytest.MonkeyPatch, config: Callable[..., list[str]]
-) -> None:
-    """Why there is no separate single-video tool: discovery resolves a file like a prefix."""
-    seen: dict[str, object] = {}
-    _stub_session(monkeypatch, capture=seen)
-
-    assert session_cli.main(config(session="/data/front.mp4")) == PASS_EXIT_CODE
-    assert seen["session_path"] == "/data/front.mp4"
-
-
-def test_the_stream_index_reaches_the_runner(monkeypatch: pytest.MonkeyPatch, config: Callable[..., list[str]]) -> None:
-    """--stream-idx has no config twin, and the store keys on it, so it must not be dropped."""
-    seen: dict[str, object] = {}
-    _stub_session(monkeypatch, capture=seen)
-
-    assert session_cli.main(config()) == PASS_EXIT_CODE
-    assert seen["stream_idx"] == 0
-
-    assert session_cli.main([*config(), "--stream-idx", "1"]) == PASS_EXIT_CODE
-    assert seen["stream_idx"] == 1
-
-
-def test_a_negative_stream_index_is_rejected_at_parse_time(
-    config: Callable[..., list[str]], capsys: pytest.CaptureFixture[str]
-) -> None:
-    """One of the four flags left, so it keeps its own validator rather than the model's."""
-    with pytest.raises(SystemExit) as excinfo:
-        session_cli.main([*config(), "--stream-idx", "-1"])
-    assert excinfo.value.code == 2  # argparse's own usage-error status
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "argument --stream-idx:" in captured.err
-
-
 def test_a_config_without_a_manifest_never_reaches_for_one(
     monkeypatch: pytest.MonkeyPatch, config: Callable[..., list[str]]
 ) -> None:
-    """Reading from the index is opt-in, so an unset ``mp4_index_uri`` must not open a dataset."""
+    """Reading from the index is opt-in, so an unset ``container.index_uri`` must not open a dataset."""
     seen: dict[str, object] = {}
     _stub_session(monkeypatch, capture=seen)
     monkeypatch.setattr(
@@ -413,7 +352,7 @@ def test_a_config_without_a_manifest_never_reaches_for_one(
     )
 
     assert session_cli.main(config()) == PASS_EXIT_CODE
-    assert seen["index_lookup"] is None
+    assert seen["index_lookups"] == {}
 
 
 def test_the_manifest_is_opened_once_and_handed_down(
@@ -425,9 +364,21 @@ def test_the_manifest_is_opened_once_and_handed_down(
     _stub_session(monkeypatch, capture=seen)
     monkeypatch.setattr(cli_support.Mp4IndexLookup, "open", staticmethod(lambda *_a, **_k: lookup))
 
-    argv = config(input={"sessions": [SESSION], "mp4_index_uri": "s3://bucket/mp4-index/manifest.lance"})
+    argv = config(**declared_checks(index_uri="s3://bucket/mp4-index/manifest.lance"))
     assert session_cli.main(argv) == PASS_EXIT_CODE
-    assert seen["index_lookup"] is lookup
+    assert seen["index_lookups"] == {"s3://bucket/mp4-index/manifest.lance": lookup}
+
+
+def test_a_configured_manifest_that_is_not_built_fails_rather_than_reading_the_videos(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config: Callable[..., list[str]]
+) -> None:
+    """A named but absent manifest is a typo; falling back would time one run two ways."""
+    monkeypatch.setattr(cli_support.Mp4IndexLookup, "open", staticmethod(lambda *_a, **_k: None))
+    monkeypatch.setattr(session_cli, "run_session", lambda *_a, **_k: pytest.fail("measured anyway"))
+
+    argv = config(**declared_checks(index_uri="s3://bucket/mp4-index/manifest.lance"))
+    assert session_cli.main(argv) == ERROR_EXIT_CODE
+    assert "holds no mp4-index manifest" in capsys.readouterr().err
 
 
 def test_an_unreadable_manifest_is_reported_as_the_manifest_failing(
@@ -442,11 +393,11 @@ def test_an_unreadable_manifest_is_reported_as_the_manifest_failing(
     monkeypatch.setattr(cli_support.Mp4IndexLookup, "open", staticmethod(_explode))
     monkeypatch.setattr(session_cli, "run_session", lambda *_a, **_k: pytest.fail("measured anyway"))
 
-    argv = config(input={"sessions": [SESSION], "mp4_index_uri": "s3://bucket/mp4-index/manifest.lance"})
+    argv = config(**declared_checks(index_uri="s3://bucket/mp4-index/manifest.lance"))
     assert session_cli.main(argv) == ERROR_EXIT_CODE
 
     stderr = capsys.readouterr().err
-    assert "input.mp4_index_uri s3://bucket/mp4-index/manifest.lance could not be read" in stderr
+    assert "container.index_uri s3://bucket/mp4-index/manifest.lance could not be read" in stderr
     assert "record_schema_version" in stderr, "the underlying reason has to survive the rewrap"
     assert "could not check session" not in stderr
 
@@ -460,7 +411,7 @@ def test_interrupt_exits_without_a_report(
     invite reading it as the whole session; the exit code carries the outcome instead.
     """
 
-    def _interrupt(*_a: object, **_k: object) -> SessionReport:
+    def _interrupt(*_a: object, **_k: object) -> SessionResult:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(session_cli, "run_session", _interrupt)
@@ -482,7 +433,7 @@ def test_interrupt_masked_as_a_decode_error_still_reports_an_interruption(
     deliberate cancellation.
     """
 
-    def _fail_as_libav_would(*_a: object, **_k: object) -> SessionReport:
+    def _fail_as_libav_would(*_a: object, **_k: object) -> SessionResult:
         signal.raise_signal(signal.SIGINT)
         msg = "Invalid data found when processing input"
         raise ValueError(msg)
@@ -506,9 +457,9 @@ def test_interrupt_swallowed_by_libav_still_reports_an_interruption(
     case is a returned report evidence that the operator still wants the answer.
     """
 
-    def _finish_anyway(*_a: object, **_k: object) -> SessionReport:
+    def _finish_anyway(*_a: object, **_k: object) -> SessionResult:
         signal.raise_signal(signal.SIGINT)  # cooperative: sets the flag, does not raise
-        return SessionReport("s", [_stream("a", CheckStatus.PASS)])
+        return _passing()
 
     monkeypatch.setattr(session_cli, "run_session", _finish_anyway)
 
@@ -555,7 +506,7 @@ def test_json_output_is_valid(
     session_cli.main([*config(), "--json"])
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "PASS"
-    assert payload["num_streams"] == 1
+    assert (payload["num_expected_sensor_inputs"], payload["num_measured_sensor_inputs"]) == (1, 1)
 
 
 def test_missing_local_path_exits_error(config: Callable[..., list[str]], capsys: pytest.CaptureFixture[str]) -> None:
@@ -564,58 +515,103 @@ def test_missing_local_path_exits_error(config: Callable[..., list[str]], capsys
     assert "error:" in capsys.readouterr().err
 
 
-def test_bogus_video_dir_is_error(tmp_path: pathlib.Path, config: Callable[..., list[str]]) -> None:
-    """End-to-end (no mocks): a dir of undecodable mp4s discovers streams but exits ERROR."""
+def test_a_corrupt_video_leaves_the_session_incomplete(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str], config: Callable[..., list[str]]
+) -> None:
+    """End-to-end (no mocks): the one file resolves, cannot be read, and the session exits 2 saying why."""
     session = tmp_path / "session"
     session.mkdir()
     (session / "a.mp4").write_bytes(b"not a real video")
     assert session_cli.main(config(session=str(session))) == ERROR_EXIT_CODE
+    out = capsys.readouterr().out
+    assert "not measured:" in out
+    assert "Session overall: INCOMPLETE" in out
 
 
-def _one_bad_video(tmp_path: pathlib.Path, count: int = 1) -> str:
-    session = tmp_path / "session"
-    session.mkdir(parents=True)
-    for index in range(count):
-        (session / f"{index}.mp4").write_bytes(b"not a real video")
-    return str(session)
-
-
-def test_progress_is_off_for_a_single_stream_and_on_for_several(
+def test_a_glob_matching_two_files_is_ambiguous(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str], config: Callable[..., list[str]]
 ) -> None:
-    """The default follows the stream count, which is only known after the listing.
+    """One sensor name means one file: two matches are reported against the sensor, and nothing is read."""
+    session = tmp_path / "session"
+    session.mkdir()
+    for name in ("front.mp4", "rear.mp4"):
+        (session / name).write_bytes(b"never opened")
+    assert session_cli.main(config(session=str(session))) == ERROR_EXIT_CODE
+    out = capsys.readouterr().out
+    assert "camera: ambiguous" in out
+    assert "0 of 1 measured" in out
 
-    One stream's start line is immediately followed by the report itself, so it says
-    nothing the operator is not about to be told; with several, knowing which stream is
-    being waited on is the whole value.
-    """
-    session_cli.main(config(session=_one_bad_video(tmp_path)))
+
+def test_a_sensor_with_no_file_is_missing(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str], config: Callable[..., list[str]]
+) -> None:
+    """A session that holds files, none of them the camera's, names the camera as missing."""
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "notes.txt").write_text("not a video")
+    assert session_cli.main(config(session=str(session))) == ERROR_EXIT_CODE
+    assert "camera: missing" in capsys.readouterr().out
+
+
+def _cameras(tmp_path: pathlib.Path, video: bytes, count: int) -> dict[str, object]:
+    """Write ``count`` real videos into one session and declare one camera sensor per file."""
+    session = tmp_path / "session"
+    session.mkdir(parents=True)
+    container = {"kind": "mp4", "timestamp_fields": ["edited_pts_ns"]}
+    sources: dict[str, object] = {}
+    sensors: dict[str, object] = {}
+    for index in range(count):
+        (session / f"cam{index}.mp4").write_bytes(video)
+        sources[f"cam{index}"] = {"glob": [f"cam{index}.mp4"]}
+        sensors[f"cam{index}"] = {"type": "camera", "source": f"cam{index}", "container": container}
+    metrics = {f"cam{index}_timing": {"sensor": f"cam{index}", "metrics": CAMERA_METRICS[:1]} for index in range(count)}
+    return {
+        "session": str(session),
+        "input": {"sessions": [str(session)]},
+        "sources": sources,
+        "sensors": sensors,
+        "metrics": metrics,
+    }
+
+
+def test_progress_is_off_for_a_single_sensor_and_on_for_several(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    config: Callable[..., list[str]],
+    h264_video: Callable[..., bytes],
+) -> None:
+    """The default follows the sensor count: one sensor's line would arrive with the report itself."""
+    session_cli.main(config(**_cameras(tmp_path / "one", h264_video(), 1)))
     assert "[1/1]" not in capsys.readouterr().err
 
-    session_cli.main(config(session=_one_bad_video(tmp_path / "many", count=3)))
+    session_cli.main(config(**_cameras(tmp_path / "many", h264_video(), 3)))
     assert "[1/3]" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("flag", "shown"), [("--progress", True), ("--no-progress", False)])
-def test_an_explicit_progress_flag_overrides_the_stream_count(
+def test_an_explicit_progress_flag_overrides_the_sensor_count(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture[str],
     config: Callable[..., list[str]],
+    h264_video: Callable[..., bytes],
     flag: str,
     shown: bool,  # noqa: FBT001 - a parametrized expectation, not a mode switch
 ) -> None:
     """Either direction, so the default is a default rather than a rule."""
-    session_cli.main([*config(session=_one_bad_video(tmp_path)), flag])
+    session_cli.main([*config(**_cameras(tmp_path, h264_video(), 1)), flag])
     assert ("[1/1]" in capsys.readouterr().err) is shown
 
 
 def test_progress_lines_never_leak_onto_stdout(
-    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str], config: Callable[..., list[str]]
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    config: Callable[..., list[str]],
+    h264_video: Callable[..., bytes],
 ) -> None:
     """Stdout stays a single report / JSON document, whatever progress is doing."""
-    session_cli.main([*config(session=_one_bad_video(tmp_path)), "--progress"])
+    session_cli.main([*config(**_cameras(tmp_path, h264_video(), 1)), "--progress"])
     captured = capsys.readouterr()
-    assert "-> ERROR" in captured.err
+    assert "[1/1] -> PASS" in captured.err
     assert "[1/1]" not in captured.out
 
 
@@ -656,8 +652,9 @@ def test_the_store_records_this_tool_as_the_writer(
     seen: dict[str, object] = {}
     _stub_session(monkeypatch)
 
-    def _persist(store_root: str, _streams: object, **kwargs: object) -> str:
+    def _persist(store_root: str, result: object, **kwargs: object) -> str:
         seen["store_root"] = store_root
+        seen["result"] = result
         seen.update(kwargs)
         return "run-id"
 
@@ -665,80 +662,79 @@ def test_the_store_records_this_tool_as_the_writer(
     assert session_cli.main(config(output={"store_root": "/data/di-store"})) == PASS_EXIT_CODE
     assert seen["store_root"] == "/data/di-store"
     assert seen["tool"] == "di"
+    assert isinstance(seen["result"], SessionResult), "the store gets the same result the report printed"
+    assert isinstance(seen["config"], ResolvedDataIntegrityConfig)
 
 
-def test_perf_profile_reports_each_stream_and_the_session_around_them(
+def test_perf_profile_reports_each_sensor_and_the_session_around_them(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config: Callable[..., list[str]]
 ) -> None:
-    """Phases are per stream because that is the grain they are measured at.
+    """Read timings are per sensor; ``render_ms`` and the total are the session's own."""
+    result = _passing("a", "b")
 
-    ``render_ms`` and the total are session-grain: one report is rendered, and the total
-    has to be the session's elapsed time rather than a sum of phases, which would exceed
-    it as soon as two streams overlap.
-    """
-    report = SessionReport("s", [_stream("a", CheckStatus.PASS), _stream("b", CheckStatus.PASS)])
-
-    def _run(_session_path: str, **kwargs: object) -> SessionReport:
+    def _run(_session_path: str, _config: object, **kwargs: object) -> SessionResult:
         stats = kwargs["stats"]
         assert isinstance(stats, dict)
-        stats["a"] = {"sensor_init_ms": 1.0, "stream_ms": 2.0, "evaluate_ms": 3.0}
-        stats["b"] = {"sensor_init_ms": 4.0, "stream_ms": 5.0, "evaluate_ms": 6.0}
-        return report
+        stats["a"] = {"read_ms": 2.0}
+        stats["b"] = {"read_ms": 5.0}
+        return result
 
     monkeypatch.setattr(session_cli, "run_session", _run)
     assert session_cli.main([*config(), "--perf-profile"]) == PASS_EXIT_CODE
 
     err = capsys.readouterr().err
-    assert "[1/2] a" in err
-    assert "[2/2] b" in err
-    assert "sensor_init_ms = 4.000" in err
+    assert "[1/2] a: /data/session/a.mp4" in err
+    assert "[2/2] b: /data/session/b.mp4" in err
+    assert "read_ms        = 5.000" in err
+    assert "num_samples    = 10" in err
     assert "render_ms" in err
     assert "total_ms" in err
     assert "stream_concurrency = 1" in err
 
 
-def test_perf_profile_shows_a_gps_stream_by_topic_rather_than_codec(
+def test_perf_profile_shows_a_gps_sensor_by_kind_rather_than_codec(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config: Callable[..., list[str]]
 ) -> None:
     """GPS has no codec or reordering flag to show."""
-    gps = attrs.evolve(
-        _stream("g", CheckStatus.PASS), selector_type="mcap_topic", selector_value="/gps", sensor_type="gps"
-    )
+    camera = _passing("g")
+    assert camera.measurements is not None
+    gps = attrs.evolve(camera.measurements.sensors["g"], sensor_type="gps", codec_name=None, has_bframes=None)
+    result = attrs.evolve(camera, measurements=attrs.evolve(camera.measurements, sensors={"g": gps}))
 
-    def _run(_session_path: str, **kwargs: object) -> SessionReport:
+    def _run(_session_path: str, _config: object, **kwargs: object) -> SessionResult:
         stats = kwargs["stats"]
         assert isinstance(stats, dict)
-        stats["g"] = {"sensor_init_ms": 1.0, "stream_ms": 2.0, "evaluate_ms": 3.0}
-        return SessionReport("s", [gps])
+        stats["g"] = {"read_ms": 2.0}
+        return result
 
     monkeypatch.setattr(session_cli, "run_session", _run)
     assert session_cli.main([*config(), "--perf-profile"]) == PASS_EXIT_CODE
 
     err = capsys.readouterr().err
-    assert "topic          = /gps" in err
+    assert "sensor         = gps" in err
     assert "codec" not in err
 
 
 def test_perf_profile_says_when_the_phases_cannot_be_added_up(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config: Callable[..., list[str]]
 ) -> None:
-    """Above concurrency 1 the per-stream phases overlap, so a profile has to say so."""
+    """Above concurrency 1 the per-sensor reads overlap, so a profile has to say so."""
     _stub_session(monkeypatch)
     argv = [*config(execution={"stream_concurrency": 4}), "--perf-profile"]
     assert session_cli.main(argv) == PASS_EXIT_CODE
-    assert "streams overlap" in capsys.readouterr().err
+    assert "sensors overlap" in capsys.readouterr().err
 
 
-def test_perf_profile_distinguishes_an_unmeasured_stream_from_an_instant_one(
+def test_perf_profile_distinguishes_an_unmeasured_sensor_from_an_instant_one(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config: Callable[..., list[str]]
 ) -> None:
-    """A stream that errored was never timed, and zeros would read as a stream that flew."""
-    _stub_session(monkeypatch, SessionReport("s", [_stream("a", CheckStatus.PASS, error="moov atom not found")]))
+    """A sensor that was never read was never timed, and zeros would read as one that flew."""
+    _stub_session(monkeypatch, incomplete_result("s", files={"a": "a.mp4"}, error="moov atom not found"))
     assert session_cli.main([*config(), "--perf-profile"]) == ERROR_EXIT_CODE
 
     err = capsys.readouterr().err
-    assert "not measured  = ERROR" in err
-    assert "sensor_init_ms" not in err
+    assert "not measured  = INCOMPLETE" in err
+    assert "read_ms" not in err
 
 
 def test_no_perf_profile_means_no_stats_are_collected(
@@ -801,7 +797,7 @@ def test_progress_drops_live_counter_when_streams_overlap(capsys: pytest.Capture
     stream.read()
     assert capsys.readouterr().err == ""
 
-    progress.finish(1, 2, _stream("s3://bucket/clip.mp4", CheckStatus.PASS))
+    progress.finish(1, 2, "s3://bucket/clip.mp4", OverallStatus.PASS)
     err = capsys.readouterr().err
     assert "\r" not in err
     assert "MB read" in err

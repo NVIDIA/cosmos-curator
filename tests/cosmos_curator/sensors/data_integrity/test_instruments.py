@@ -20,10 +20,10 @@ import math
 import attrs
 import pytest
 
+from cosmos_curator.sensors.data.camera import CameraData
+from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.data_integrity.instruments import (
-    CAMERA_INSTRUMENTS,
     DEFAULT_THRESHOLDS,
-    GPS_INSTRUMENTS,
     INSTRUMENTS,
     NAME_REORDERING,
     SESSION_INSTRUMENTS,
@@ -251,15 +251,17 @@ def test_the_two_grains_stay_in_separate_registries() -> None:
 
 def test_every_per_sensor_metric_is_registered_once() -> None:
     """What a stream may run is what the store builds datasets for, each exactly once."""
-    assert set(CAMERA_INSTRUMENTS) | set(GPS_INSTRUMENTS) == set(INSTRUMENTS)
     assert len(INSTRUMENTS) == len(set(INSTRUMENTS))
-    assert INSTRUMENTS[: len(CAMERA_INSTRUMENTS)] == CAMERA_INSTRUMENTS
+    assert not any(spec.cross_sensor for spec in INSTRUMENTS)
+    assert all(spec.cross_sensor for spec in SESSION_INSTRUMENTS)
 
 
-def test_gps_runs_the_timing_metrics_without_the_codec_flag() -> None:
-    """A GPS recording has no frame reordering, so the metric that judges it is not in its set."""
-    assert NAME_REORDERING not in {spec.name for spec in GPS_INSTRUMENTS}
-    assert list(GPS_INSTRUMENTS) == [spec for spec in CAMERA_INSTRUMENTS if spec.name != NAME_REORDERING]
+def test_frame_reordering_accepts_only_camera_data() -> None:
+    """A GPS recording has no frame reordering, so the metric refuses GPS batches."""
+    reordering = instrument(NAME_REORDERING)
+    assert reordering.accepts(CameraData)
+    assert not reordering.accepts(GpsData)
+    assert all(spec.accepts(GpsData) for spec in INSTRUMENTS if spec is not reordering)
 
 
 def test_every_field_kind_maps_to_a_python_type() -> None:

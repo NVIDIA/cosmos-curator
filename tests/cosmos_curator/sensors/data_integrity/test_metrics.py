@@ -51,25 +51,25 @@ def _ts(values: list[int]) -> np.ndarray:
 
 def _ordering(timestamps_ns: np.ndarray):  # noqa: ANN202
     metric = TimestampOrderingMetric()
-    metric.update(timestamps_ns=timestamps_ns)
+    metric.fold(timestamps_ns)
     return metric.measurement()
 
 
 def _rate(timestamps_ns: np.ndarray, *, expected_hz: float):  # noqa: ANN202
     metric = RateMetric(expected_hz=expected_hz)
-    metric.update(timestamps_ns=timestamps_ns)
+    metric.fold(timestamps_ns)
     return metric.measurement()
 
 
 def _gap(timestamps_ns: np.ndarray, *, expected_hz: float):  # noqa: ANN202
     metric = TimestampGapMetric(expected_hz=expected_hz)
-    metric.update(timestamps_ns=timestamps_ns)
+    metric.fold(timestamps_ns)
     return metric.measurement()
 
 
 def _jitter(timestamps_ns: np.ndarray, *, expected_hz: float):  # noqa: ANN202
     metric = JitterMetric(expected_hz=expected_hz)
-    metric.update(timestamps_ns=timestamps_ns)
+    metric.fold(timestamps_ns)
     return metric.measurement()
 
 
@@ -130,9 +130,9 @@ def test_ordering_streaming_matches_one_shot() -> None:
     one_shot = _ordering(full)
 
     metric = TimestampOrderingMetric()
-    metric.update(timestamps_ns=full[:2])  # [0, 1]
-    metric.update(timestamps_ns=full[2:4])  # [1, 5] -> seam 1 -> 1 is a duplicate
-    metric.update(timestamps_ns=full[4:])  # [3, 4] -> seam 5 -> 3 is decreasing
+    metric.fold(full[:2])  # [0, 1]
+    metric.fold(full[2:4])  # [1, 5] -> seam 1 -> 1 is a duplicate
+    metric.fold(full[4:])  # [3, 4] -> seam 5 -> 3 is decreasing
     streamed = metric.measurement()
 
     assert streamed == one_shot
@@ -143,8 +143,8 @@ def test_ordering_streaming_matches_one_shot() -> None:
 def test_ordering_streaming_seam_index() -> None:
     """A violation at a window boundary is recorded at the correct global index."""
     metric = TimestampOrderingMetric()
-    metric.update(timestamps_ns=_ts([0, 10]))  # samples 0, 1
-    metric.update(timestamps_ns=_ts([5, 20]))  # sample 2 (=5) < 10 -> decreasing at index 2
+    metric.fold(_ts([0, 10]))  # samples 0, 1
+    metric.fold(_ts([5, 20]))  # sample 2 (=5) < 10 -> decreasing at index 2
     m = metric.measurement()
     assert m.decreasing_count == 1
     assert m.first_decreasing_index == 2
@@ -211,8 +211,8 @@ def test_rate_streaming_matches_one_shot() -> None:
     one_shot = _rate(full, expected_hz=100.0)
 
     metric = RateMetric(expected_hz=100.0)
-    metric.update(timestamps_ns=full[:3])
-    metric.update(timestamps_ns=full[3:])  # seam interval 29e6 - 21e6 must be counted
+    metric.fold(full[:3])
+    metric.fold(full[3:])  # seam interval 29e6 - 21e6 must be counted
     streamed = metric.measurement()
 
     assert streamed.num_intervals == one_shot.num_intervals
@@ -223,8 +223,8 @@ def test_rate_streaming_matches_one_shot() -> None:
 def test_rate_streaming_filters_seam_backward_step() -> None:
     """A non-monotonic step landing on a window seam is filtered, not counted as an interval."""
     metric = RateMetric(expected_hz=100.0)
-    metric.update(timestamps_ns=_ts([0, 10_000_000]))  # one forward interval
-    metric.update(timestamps_ns=_ts([5_000_000, 15_000_000]))  # seam 5e6 - 10e6 < 0 -> filtered
+    metric.fold(_ts([0, 10_000_000]))  # one forward interval
+    metric.fold(_ts([5_000_000, 15_000_000]))  # seam 5e6 - 10e6 < 0 -> filtered
     m = metric.measurement()
     assert m.num_filtered == 1  # the backward seam interval
     assert m.num_intervals == 2  # the two forward intervals
@@ -264,8 +264,8 @@ def test_gap_first_index_when_first_interval_is_a_gap() -> None:
 def test_gap_first_index_stable_across_windows() -> None:
     """A gap in a later window is still counted but does not overwrite first_gap_index from an earlier one."""
     metric = TimestampGapMetric(expected_hz=100.0)
-    metric.update(timestamps_ns=_ts([0, 50_000_000]))  # gap on interval 0 -> first_gap_index 1
-    metric.update(timestamps_ns=_ts([100_000_000]))  # 50 -> 100 is a second (seam) gap, first already set
+    metric.fold(_ts([0, 50_000_000]))  # gap on interval 0 -> first_gap_index 1
+    metric.fold(_ts([100_000_000]))  # 50 -> 100 is a second (seam) gap, first already set
     m = metric.measurement()
     assert m.num_gaps == 2
     assert m.first_gap_index == 1
@@ -305,8 +305,8 @@ def test_gap_streaming_matches_one_shot() -> None:
     one_shot = _gap(full, expected_hz=100.0)
 
     metric = TimestampGapMetric(expected_hz=100.0)
-    metric.update(timestamps_ns=full[:3])  # [0, 10, 20]
-    metric.update(timestamps_ns=full[3:])  # [50, 60] -> the 20->50 gap is on the seam
+    metric.fold(full[:3])  # [0, 10, 20]
+    metric.fold(full[3:])  # [50, 60] -> the 20->50 gap is on the seam
     streamed = metric.measurement()
 
     assert streamed.num_gaps == one_shot.num_gaps == 1
@@ -354,8 +354,8 @@ def test_jitter_streaming_matches_one_shot() -> None:
     one_shot = _jitter(full, expected_hz=100.0)
 
     metric = JitterMetric(expected_hz=100.0)
-    metric.update(timestamps_ns=full[:3])
-    metric.update(timestamps_ns=full[3:])  # seam interval 30e6 - 22e6 must be included
+    metric.fold(full[:3])
+    metric.fold(full[3:])  # seam interval 30e6 - 22e6 must be included
     streamed = metric.measurement()
 
     assert streamed.num_intervals == one_shot.num_intervals
@@ -376,7 +376,7 @@ def test_jitter_reports_filtered_count() -> None:
 def test_bframes_present() -> None:
     """The metric reports that the header signals B-frames (reordering)."""
     metric = FrameReorderingPresentMetric()
-    metric.update(has_reordering=True)
+    metric.record(has_reordering=True)
     m = metric.measurement()
     assert m.has_reordering is True
     assert m.is_defined is True
@@ -385,7 +385,7 @@ def test_bframes_present() -> None:
 def test_bframes_absent() -> None:
     """A stream with no reordering signal reports has_reordering False."""
     metric = FrameReorderingPresentMetric()
-    metric.update(has_reordering=False)
+    metric.record(has_reordering=False)
     assert metric.measurement().has_reordering is False
 
 
@@ -399,9 +399,9 @@ def test_bframes_undefined_without_update() -> None:
 def test_bframes_second_update_rejected() -> None:
     """A second update() is rejected — the metric consumes a single video's flag."""
     metric = FrameReorderingPresentMetric()
-    metric.update(has_reordering=True)
+    metric.record(has_reordering=True)
     with pytest.raises(RuntimeError, match="single video"):
-        metric.update(has_reordering=False)
+        metric.record(has_reordering=False)
 
 
 # --- overflow / bad-input hardening -------------------------------------------
@@ -455,9 +455,9 @@ def test_rate_seam_interval_overflow_is_rejected() -> None:
     windows must not slip through by computing the seam outside the overflow check.
     """
     metric = RateMetric(expected_hz=100.0)
-    metric.update(timestamps_ns=_ts([INT64_MIN]))
+    metric.fold(_ts([INT64_MIN]))
     with pytest.raises(ValueError, match="int64 range"):
-        metric.update(timestamps_ns=_ts([INT64_MAX]))
+        metric.fold(_ts([INT64_MAX]))
 
 
 def test_rate_handles_total_duration_exceeding_int64() -> None:
@@ -489,9 +489,9 @@ def test_timestamp_update_rejects_non_1d(metric_cls) -> None:  # noqa: ANN001
     """A 2-D timestamp array is rejected up front, before any running state is mutated."""
     metric = _construct(metric_cls)
     with pytest.raises(ValueError, match="1-D"):
-        metric.update(timestamps_ns=np.array([[0, 1], [2, 3]], dtype=np.int64))
+        metric.fold(np.array([[0, 1], [2, 3]], dtype=np.int64))
     # state untouched: a subsequent valid one-shot behaves as if the bad call never happened
-    metric.update(timestamps_ns=_ts([0, 10_000_000, 20_000_000]))
+    metric.fold(_ts([0, 10_000_000, 20_000_000]))
     assert metric.measurement().num_samples == 3
 
 
@@ -500,7 +500,7 @@ def test_timestamp_update_rejects_wrong_dtype(metric_cls) -> None:  # noqa: ANN0
     """A non-int64 timestamp array is rejected."""
     metric = _construct(metric_cls)
     with pytest.raises(ValueError, match="int64"):
-        metric.update(timestamps_ns=np.array([0.0, 1.0, 2.0], dtype=np.float64))
+        metric.fold(np.array([0.0, 1.0, 2.0], dtype=np.float64))
 
 
 @pytest.mark.parametrize("bad", [None, 1, "true"])
@@ -508,17 +508,17 @@ def test_bframes_rejects_non_bool(bad) -> None:  # noqa: ANN001
     """A non-boolean flag (notably the None sentinel) is rejected, not silently stored."""
     metric = FrameReorderingPresentMetric()
     with pytest.raises(TypeError, match="bool"):
-        metric.update(has_reordering=bad)
+        metric.record(has_reordering=bad)
     # state untouched: still undefined, and still accepts a real update afterwards
     assert metric.measurement().is_defined is False
-    metric.update(has_reordering=True)
+    metric.record(has_reordering=True)
     assert metric.measurement().has_reordering is True
 
 
 def test_bframes_accepts_numpy_bool() -> None:
     """A numpy bool is coerced to a Python bool, so has_reordering is the real singleton."""
     metric = FrameReorderingPresentMetric()
-    metric.update(has_reordering=np.True_)
+    metric.record(has_reordering=np.True_)
     assert metric.measurement().has_reordering is True
 
 
@@ -578,8 +578,8 @@ def test_gap_threshold_above_max_interval_yields_no_gap() -> None:
 def test_ordering_streaming_keeps_earliest_violation_index() -> None:
     """A later seam violation does not overwrite the earliest recorded violation index."""
     metric = TimestampOrderingMetric()
-    metric.update(timestamps_ns=_ts([0, 5, 3]))  # decreasing at index 2
-    metric.update(timestamps_ns=_ts([1, 2]))  # seam 3 -> 1 decreasing at index 3
+    metric.fold(_ts([0, 5, 3]))  # decreasing at index 2
+    metric.fold(_ts([1, 2]))  # seam 3 -> 1 decreasing at index 3
     m = metric.measurement()
     assert m.decreasing_count == 2
     assert m.first_decreasing_index == 2  # earliest, not the later seam index 3
@@ -588,8 +588,8 @@ def test_ordering_streaming_keeps_earliest_violation_index() -> None:
 def test_ordering_streaming_keeps_earliest_duplicate_index() -> None:
     """A later duplicate on a window seam does not overwrite the earliest duplicate index."""
     metric = TimestampOrderingMetric()
-    metric.update(timestamps_ns=_ts([0, 5, 5]))  # duplicate at index 2
-    metric.update(timestamps_ns=_ts([5, 6]))  # seam 5 -> 5 duplicate at index 3
+    metric.fold(_ts([0, 5, 5]))  # duplicate at index 2
+    metric.fold(_ts([5, 6]))  # seam 5 -> 5 duplicate at index 3
     m = metric.measurement()
     assert m.duplicate_count == 2
     assert m.first_duplicate_index == 2  # earliest, not the later seam index 3
@@ -598,8 +598,8 @@ def test_ordering_streaming_keeps_earliest_duplicate_index() -> None:
 def test_ordering_streaming_clean_seam_has_no_violation() -> None:
     """An increasing seam between windows produces no violation."""
     metric = TimestampOrderingMetric()
-    metric.update(timestamps_ns=_ts([0, 1]))
-    metric.update(timestamps_ns=_ts([2, 3]))  # seam 1 -> 2 is increasing
+    metric.fold(_ts([0, 1]))
+    metric.fold(_ts([2, 3]))  # seam 1 -> 2 is increasing
     m = metric.measurement()
     assert m.decreasing_count == 0
     assert m.duplicate_count == 0
@@ -627,13 +627,13 @@ def test_empty_window_mid_stream_is_noop(metric_cls) -> None:  # noqa: ANN001
     w2 = _ts([30_000_000, 41_000_000, 49_000_000])
 
     with_empty = _construct(metric_cls)
-    with_empty.update(timestamps_ns=w1)
-    with_empty.update(timestamps_ns=_ts([]))
-    with_empty.update(timestamps_ns=w2)
+    with_empty.fold(w1)
+    with_empty.fold(_ts([]))
+    with_empty.fold(w2)
 
     without = _construct(metric_cls)
-    without.update(timestamps_ns=w1)
-    without.update(timestamps_ns=w2)
+    without.fold(w1)
+    without.fold(w2)
 
     assert with_empty.measurement() == without.measurement()
 
@@ -644,14 +644,14 @@ def test_gap_empty_window_mid_stream_is_noop() -> None:
     w2 = _ts([50_000_000, 60_000_000])  # the 20 -> 50 gap lands on the seam
 
     with_empty = TimestampGapMetric(expected_hz=100.0)
-    with_empty.update(timestamps_ns=w1)
-    with_empty.update(timestamps_ns=_ts([]))
-    with_empty.update(timestamps_ns=w2)
+    with_empty.fold(w1)
+    with_empty.fold(_ts([]))
+    with_empty.fold(w2)
     a = with_empty.measurement()
 
     without = TimestampGapMetric(expected_hz=100.0)
-    without.update(timestamps_ns=w1)
-    without.update(timestamps_ns=w2)
+    without.fold(w1)
+    without.fold(w2)
     b = without.measurement()
 
     assert a.num_gaps == b.num_gaps == 1
@@ -673,7 +673,7 @@ def test_timestamp_update_rejects_non_ndarray() -> None:
     """A non-array input (e.g. a Python list) is rejected before any state changes."""
     metric = TimestampOrderingMetric()
     with pytest.raises(TypeError, match="ndarray"):
-        metric.update(timestamps_ns=[0, 1, 2])  # type: ignore[arg-type]
+        metric.fold([0, 1, 2])  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("metric_cls", [RateMetric, TimestampGapMetric, JitterMetric])
@@ -742,17 +742,21 @@ def _jitter_measurement():  # noqa: ANN202
 # --- MultiSensorSpreadMetric / MultiSensorOverlapMetric -----------------------
 
 
+def _feed(metric: MultiSensorSpreadMetric | MultiSensorOverlapMetric, bounds: Bounds) -> None:
+    """One stream per bound pair."""
+    for start_ns, end_ns in bounds:
+        metric.add(start_ns, end_ns)
+
+
 def _spread(bounds: Bounds) -> MultiSensorSpreadMeasurement:
     metric = MultiSensorSpreadMetric()
-    for start_ns, end_ns in bounds:
-        metric.update(start_ns=start_ns, end_ns=end_ns)
+    _feed(metric, bounds)
     return metric.measurement()
 
 
 def _overlap(bounds: Bounds) -> MultiSensorOverlapMeasurement:
     metric = MultiSensorOverlapMetric()
-    for start_ns, end_ns in bounds:
-        metric.update(start_ns=start_ns, end_ns=end_ns)
+    _feed(metric, bounds)
     return metric.measurement()
 
 
@@ -834,14 +838,13 @@ def test_a_lone_sensor_overlaps_nothing_and_reports_no_duration(bounds: Bounds) 
 
 
 @pytest.mark.parametrize("metric_cls", [MultiSensorSpreadMetric, MultiSensorOverlapMetric])
-def test_the_order_sensors_are_folded_in_does_not_matter(metric_cls: SessionMetric) -> None:
-    """These are symmetric in their inputs, which is what lets a session feed them as streams finish."""
+def test_the_order_sensors_are_added_in_does_not_matter(metric_cls: SessionMetric) -> None:
+    """These are symmetric in their inputs, so sensors read in parallel may finish in any order."""
     bounds: Bounds = [(300, 1_400), (0, 1_000), (150, 1_250)]
 
     def measure(items: Bounds) -> SessionMeasurement:
         metric = metric_cls()
-        for start_ns, end_ns in items:
-            metric.update(start_ns=start_ns, end_ns=end_ns)
+        _feed(metric, items)
         return metric.measurement()
 
     assert measure(bounds) == measure(list(reversed(bounds)))
@@ -850,30 +853,30 @@ def test_the_order_sensors_are_folded_in_does_not_matter(metric_cls: SessionMetr
 @pytest.mark.parametrize("metric_cls", [MultiSensorSpreadMetric, MultiSensorOverlapMetric])
 @pytest.mark.parametrize("bad", [1.5, "0", None, True, np.True_])
 def test_bounds_must_be_integer_nanoseconds(metric_cls: SessionMetric, bad: object) -> None:
-    """A bool is rejected too: an int subclass folded in as a timestamp would look plausible."""
+    """A bool is rejected too: an int subclass added as a timestamp would look plausible."""
     with pytest.raises(TypeError):
-        metric_cls().update(start_ns=bad, end_ns=1_000)
+        metric_cls().add(bad, 1_000)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("metric_cls", [MultiSensorSpreadMetric, MultiSensorOverlapMetric])
 def test_bounds_outside_int64_are_rejected(metric_cls: SessionMetric) -> None:
     """The store's column is int64; a bound that cannot land in one is caught at the boundary."""
     with pytest.raises(ValueError, match="int64"):
-        metric_cls().update(start_ns=0, end_ns=2**63)
+        metric_cls().add(0, 2**63)
 
 
 @pytest.mark.parametrize("metric_cls", [MultiSensorSpreadMetric, MultiSensorOverlapMetric])
 def test_numpy_integer_bounds_are_accepted(metric_cls: SessionMetric) -> None:
-    """Bounds arrive from numpy timelines, so the int64 scalars they yield must fold in as they are."""
+    """Bounds arrive from numpy timelines, so the int64 scalars they yield must be added as they are."""
     metric = metric_cls()
-    metric.update(start_ns=np.int64(0), end_ns=np.int64(1_000))
-    metric.update(start_ns=np.int64(100), end_ns=np.int64(1_100))
+    metric.add(np.int64(0), np.int64(1_000))  # type: ignore[arg-type]
+    metric.add(np.int64(100), np.int64(1_100))  # type: ignore[arg-type]
     assert metric.measurement().num_sensors == 2
 
 
 def _bframes_measurement():  # noqa: ANN202
     metric = FrameReorderingPresentMetric()
-    metric.update(has_reordering=True)
+    metric.record(has_reordering=True)
     return metric.measurement()
 
 

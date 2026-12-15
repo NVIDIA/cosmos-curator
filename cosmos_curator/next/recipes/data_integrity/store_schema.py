@@ -18,10 +18,9 @@
 Four kinds of dataset, described in full in
 ``docs/curator/design/data-integrity-store-schema.md``:
 
-* ``stream.lance`` -- one row per stream a run touched, *including* ones that could
-  not be opened. A stream that fails to open produces no measurements, so without
-  this dataset the broken stream would vanish from the store entirely.
-* ``measurements/<metric>.lance`` -- one row per stream, one dataset per metric,
+* ``stream.lance`` -- one row per sensor input a run measured: which file, which
+  stream inside it, and its bounds on its own clock and on the compared one.
+* ``measurements/<metric>.lance`` -- one row per sensor input, one dataset per metric,
   with the measured fields as native typed columns.
 * ``evaluation.lance`` -- one row per policy x stream x metric. The one tall
   dataset, because verdicts have a uniform shape whatever produced them.
@@ -85,13 +84,27 @@ from cosmos_curator.sensors.data_integrity.instruments import (
 #: from an ``mp4-index`` manifest instead of from the media. ``session.lance`` keeps its
 #: three values: a ``"container_dts"`` stream counts as ``"container_pts"`` there.
 #: Current writers no longer emit it -- an indexed stream is measured on the clock
-#: ``checks.camera_alignment_fields`` selects, which is ``"sensor"`` for EOF/SOF/MOE and
+#: ``container.timestamp_fields`` selects, which is ``"sensor"`` for EOF/SOF/MOE and
 #: ``"container_pts"`` for PTS -- but readers still accept it for rows already stored.
 #:
 #: 4 added ``num_unreachable`` to :data:`SESSION_SCHEMA`, so a session row says how
 #: many of the streams it found its own run could not reach. Not additive, for the
 #: same reason 3 was not: a store written at version 3 or earlier needs a fresh root.
-STORE_SCHEMA_VERSION = 4
+#:
+#: 5 was never released; its changes ship as part of 6. It added the declared sensor names:
+#: ``sensor_name`` to :data:`STREAM_SCHEMA` and
+#: ``sensor_names`` and ``unmeasured_sensor_names`` to every session-grain metric dataset, beside that metric's own
+#: ``timestamp_source``; and the named clocks: ``timestamp_field`` and ``clock`` to
+#: :data:`STREAM_SCHEMA`, ``clock`` to every session-grain metric dataset. Not additive either: a store
+#: written at version 4 or earlier needs a fresh root.
+#:
+#: 6 records sensor inputs rather than streams. :data:`STREAM_SCHEMA` loses ``error`` (a
+#: sensor that cannot be read now leaves its session INCOMPLETE instead of a row) and gains
+#: the compared bounds. :data:`SESSION_SCHEMA` replaces its stream counts with
+#: ``num_expected_sensor_inputs``, ``num_measured_sensor_inputs`` and the unresolved
+#: sensors. Every session-grain metric and verdict row gains ``group_name``, which joins
+#: their keys so one metric can run in several groups. Not additive: a fresh root.
+STORE_SCHEMA_VERSION = 6
 
 STREAM_DATASET = "stream.lance"
 EVALUATION_DATASET = "evaluation.lance"
@@ -143,6 +156,8 @@ STREAM_SCHEMA: pa.Schema = pa.schema(
         pa.field("relative_key", pa.string()),
         pa.field("selector_type", pa.string(), nullable=False),
         pa.field("selector_value", pa.string(), nullable=False),
+        # The declared sensor this stream was read as; null for a stream measured outside one.
+        pa.field("sensor_name", pa.string()),
         # Content identity, for the staleness question the other signals cannot see:
         # the code is unchanged but the bytes behind the path were replaced. Free --
         # the HEAD that fills these is already issued for the progress display.
@@ -163,9 +178,15 @@ STREAM_SCHEMA: pa.Schema = pa.schema(
         # numbers, not the source clock that explains them. A query for streams whose
         # cadence is real has to filter on this.
         pa.field("timestamp_source", pa.string()),
-        # Non-null means the source could not be read; this stream has no rows in any
-        # metric dataset.
-        pa.field("error", pa.string()),
+        # The timestamp field read and the named clock it is on. Container PTS is on the
+        # video's own media timeline, named after the file.
+        pa.field("timestamp_field", pa.string()),
+        pa.field("clock", pa.string()),
+        # The bounds the cross-sensor metrics compared, after the sensor's clock mapping;
+        # null outside a cross-sensor group or when no common clock was found.
+        pa.field("compared_clock", pa.string()),
+        pa.field("compared_start_ns", pa.int64()),
+        pa.field("compared_end_ns", pa.int64()),
     ]
 )
 
@@ -189,9 +210,7 @@ _VERDICT_PROVENANCE_FIELDS: list[pa.Field] = [
 #: a session, because the evaluation path that produces it is the same one.
 _VERDICT_OUTCOME_FIELDS: list[pa.Field] = [
     pa.field("metric_name", pa.string(), nullable=False),
-    # The single verdict column. An earlier draft also carried the kernel's
-    # PASS/FAIL as a separate column, but CheckStatus is derived from it, so the
-    # two could never disagree and only invited the question of which to filter on.
+    # The single verdict column: an EvaluationResult's status, SKIPPED included.
     pa.field("check_status", pa.string(), nullable=False),
     # Null together when nothing was judged, which is what makes it structurally
     # impossible to store a verdict for a measurement that was never taken.
@@ -279,15 +298,13 @@ SESSION_SCHEMA: pa.Schema = pa.schema(
         pa.field("created_at", _TIMESTAMP, nullable=False),
         pa.field("session_path", pa.string(), nullable=False),
         pa.field("locator_namespace", pa.string(), nullable=False),
-        # What the run found under this session, and how much of it was not usable.
-        # A session listed but empty is 0 and 0, which is a finding about the input.
-        pa.field("num_streams", pa.int64(), nullable=False),
-        pa.field("num_unreadable", pa.int64(), nullable=False),
-        # How many of the streams found this run could not reach, and so left without
-        # a row. Nonzero means the session-grain verdicts beside this row were judged
-        # over fewer streams than the session holds, so the rollup cannot call it PASS
-        # (or FAIL) until a later run measures it through.
-        pa.field("num_unreachable", pa.int64(), nullable=False),
+        # Coverage: the sensors the plan needs, and how many were measured. Fewer measured
+        # than expected means the session is INCOMPLETE, and its verdicts are absent.
+        pa.field("num_expected_sensor_inputs", pa.int64(), nullable=False),
+        pa.field("num_measured_sensor_inputs", pa.int64(), nullable=False),
+        # Sensors whose source matched no file or several, with why, pairwise.
+        pa.field("unresolved_sensor_names", pa.list_(pa.string()), nullable=False),
+        pa.field("unresolved_reasons", pa.list_(pa.string()), nullable=False),
         # Which clock this session's streams were measured on, rolled up by
         # :func:`~cosmos_curator.sensors.data_integrity.results.session_timestamp_source`:
         # ``sensor`` only when every contributing stream had one, else ``container_pts``
@@ -296,10 +313,9 @@ SESSION_SCHEMA: pa.Schema = pa.schema(
         # session-grain measurement legible: the metric row says only that it did not
         # run, and this column says why.
         pa.field("timestamp_source", pa.string()),
-        # Non-null means the session itself could not be listed: no streams were
-        # found, so it has no rows in any other dataset. The session-level analogue
-        # of stream.error, and the reason one stale path in a large manifest costs a
-        # row rather than every measurement the run had already taken.
+        # Non-null means the session was not measured through: it could not be listed,
+        # a sensor was unresolved, or a read failed. It then has no rows in any other
+        # dataset, and one bad session in a large manifest costs a row rather than the run.
         pa.field("error", pa.string()),
     ]
 )
@@ -314,6 +330,14 @@ SESSION_MEASUREMENT_IDENTITY_FIELDS: list[pa.Field] = [
     pa.field("run_id", pa.string(), nullable=False),
     pa.field("created_at", _TIMESTAMP, nullable=False),
     pa.field("session_path", pa.string(), nullable=False),
+    # The cross-sensor group, part of the key: one metric may run in several groups.
+    pa.field("group_name", pa.string(), nullable=False),
+    # The declared sensors the group compared, and the kind of clock they shared.
+    pa.field("sensor_names", pa.list_(pa.string()), nullable=False),
+    pa.field("timestamp_source", pa.string()),
+    # The clock the bounds were compared on, after each sensor's clock mapping; null when
+    # the metric did not run.
+    pa.field("clock", pa.string()),
     pa.field("instrument_version", pa.int32(), nullable=False),
     # Three states, as in MEASUREMENT_IDENTITY_FIELDS. Here false is the common one:
     # a session of a single sensor has nothing to compare, which is measured and
@@ -339,6 +363,7 @@ SESSION_MEASUREMENT_SCHEMAS: dict[str, pa.Schema] = {
 SESSION_EVALUATION_SCHEMA: pa.Schema = pa.schema(
     [
         pa.field("session_id", pa.string(), nullable=False),
+        pa.field("group_name", pa.string(), nullable=False),
         *_VERDICT_PROVENANCE_FIELDS,
         # Not nullable, unlike its per-stream twin: a session verdict is keyed on the
         # session it judges, so there is always a path.
@@ -346,3 +371,13 @@ SESSION_EVALUATION_SCHEMA: pa.Schema = pa.schema(
         *_VERDICT_OUTCOME_FIELDS,
     ]
 )
+
+#: Every dataset one run can append to, keyed by its store-relative name.
+DATASET_SCHEMAS: dict[str, pa.Schema] = {
+    STREAM_DATASET: STREAM_SCHEMA,
+    EVALUATION_DATASET: EVALUATION_SCHEMA,
+    **{metric_dataset_path(name): schema for name, schema in MEASUREMENT_SCHEMAS.items()},
+    SESSION_DATASET: SESSION_SCHEMA,
+    SESSION_EVALUATION_DATASET: SESSION_EVALUATION_SCHEMA,
+    **{session_metric_dataset_path(name): schema for name, schema in SESSION_MEASUREMENT_SCHEMAS.items()},
+}

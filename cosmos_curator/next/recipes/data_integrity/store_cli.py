@@ -25,29 +25,25 @@ is written last and a typo would otherwise cost a whole session.
 """
 
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 from cosmos_curator.core.utils.storage.storage_client import StorageStat
-from cosmos_curator.sensors.data_integrity.instruments import Thresholds
-from cosmos_curator.sensors.data_integrity.results import CheckResult, StreamResult
+
+if TYPE_CHECKING:
+    from cosmos_curator.next.recipes.data_integrity.config import ResolvedDataIntegrityConfig
+    from cosmos_curator.next.recipes.data_integrity.session_runner import SessionResult
 
 
 def persist_run(  # noqa: PLR0913 -- provenance plus credentials, all independent
     store_path: str,
-    streams: list[StreamResult],
+    result: "SessionResult",
     *,
-    session_path: str | None,
-    thresholds: Thresholds,
+    config: "ResolvedDataIntegrityConfig",
     tool: str,
-    session_metrics: list[CheckResult] | None = None,
     storage_stats: Mapping[str, StorageStat] | None = None,
-    s3_profile_name: str | None = None,
-    azure_profile_name: str = "default",
     endpoint_url: str | None = None,
 ) -> str:
-    """Append one run to the store at ``store_path`` and return its ``run_id``.
-
-    ``session_metrics`` carries the session's own verdicts, which only a whole-session
-    run has; see :func:`~.store.write_run`.
+    """Append one session's result to the store at ``store_path`` and return its ``run_id``.
 
     Errors propagate: the operator asked for the results to be saved, so a store that
     could not be written is a failed run even when every check passed, and the tool
@@ -55,17 +51,21 @@ def persist_run(  # noqa: PLR0913 -- provenance plus credentials, all independen
     """
     # Imported here, not at module scope, so `lance` / `pyarrow` load only for a run
     # whose config set output.store_root.
-    from cosmos_curator.next.recipes.data_integrity import store  # noqa: PLC0415
+    from cosmos_curator.next.recipes.data_integrity import processing, store  # noqa: PLC0415
 
+    run_id = store.new_run_id()
+    created_at = store.utc_now()
+    rows = processing.result_rows(
+        result, config=config, run_id=run_id, created_at=created_at, storage_stats=storage_stats
+    )
     return store.write_run(
         store_path,
-        streams,
-        session_path=session_path,
-        thresholds=thresholds,
+        rows,
+        session_path=result.session_path,
+        thresholds=config.checks.thresholds.to_thresholds(),
         tool=tool,
-        session_metrics=session_metrics,
-        storage_stats=storage_stats,
-        s3_profile_name=s3_profile_name,
-        azure_profile_name=azure_profile_name,
+        run_id=run_id,
+        created_at=created_at,
+        s3_profile_name=config.execution.s3_profile_name,
         endpoint_url=endpoint_url,
     )

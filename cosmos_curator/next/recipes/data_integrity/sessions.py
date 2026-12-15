@@ -31,6 +31,7 @@ successful run that measured zero streams.
 """
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 from loguru import logger
@@ -122,8 +123,7 @@ def list_sessions_under_root(
 
     Raises:
         ValueError: if ``root`` is an ``az://`` URI or carries another unsupported
-            scheme. Sessions themselves may live on ``az://``; only expanding a root
-            needs a delimited listing, which the shared listers do not offer there.
+            scheme; data integrity reads local paths and ``s3://`` only.
         FileNotFoundError: if the root does not exist or holds nothing.
 
     """
@@ -142,50 +142,23 @@ def list_sessions_under_root(
     return [_join(local_root, child) for child in list_child_directories(local_root)]
 
 
-def _enclosing_session(session: str, kept: set[str]) -> str | None:
-    """Return the kept session ``session`` lies under, if any.
+def nested_sessions(sessions: Sequence[str]) -> dict[str, tuple[str, ...]]:
+    """By session, the other sessions in ``sessions`` that lie under it.
 
-    Walks the candidate's own parent paths rather than scanning what is kept, which
-    keeps this linear in path depth instead of quadratic in session count, and only
-    matches whole segments: ``clips/a`` encloses ``clips/a/b`` but not ``clips/ab``.
+    A session's listing recurses, so without this a file under a nested session would
+    be measured twice: once on its own and once as part of the session enclosing it.
+    The enclosing session leaves these out of its own listing instead. Matches whole
+    segments only: ``clips/a`` encloses ``clips/a/b`` but not ``clips/ab``.
     """
-    head = session
-    while "/" in head:
-        head = head.rpartition("/")[0]
-        if head in kept:
-            return head
-    return None
-
-
-def _drop_nested(sessions: list[str]) -> list[str]:
-    """Drop any session that lies under another, keeping the enclosing one.
-
-    ``discover_streams`` recurses, so a session nested under another is measured
-    twice: once on its own and once as part of the session enclosing it. Both times
-    the source string is identical, so both row sets carry the same ``stream_id``
-    under this run's single ``run_id``, and nothing is left to break the tie. The
-    enclosing session is the one kept, because it already covers the nested one's
-    streams -- dropping it would lose coverage, where dropping the nested one loses
-    nothing.
-
-    Sorting the input first is what makes the choice deterministic rather than
-    dependent on which form of the input named which path: an enclosing session
-    sorts before everything under it.
-    """
-    kept: list[str] = []
-    seen: set[str] = set()
-    for session in sessions:
-        enclosing = _enclosing_session(session, seen)
-        if enclosing is not None:
-            logger.warning(
-                "session {} lies under {} and would be measured twice; dropping the nested one",
-                session,
-                enclosing,
-            )
-            continue
-        kept.append(session)
-        seen.add(session)
-    return kept
+    selected = set(sessions)
+    nested: dict[str, list[str]] = {}
+    for session in sorted(selected):
+        head = session
+        while "/" in head:
+            head = head.rpartition("/")[0]
+            if head in selected:
+                nested.setdefault(head, []).append(session)
+    return {parent: tuple(children) for parent, children in nested.items()}
 
 
 def single_session(input_config: DataIntegrityInputConfig) -> str:
@@ -205,8 +178,8 @@ def single_session(input_config: DataIntegrityInputConfig) -> str:
         input_config: the resolved ``input`` block.
 
     Returns:
-        The session path: a directory, a cloud prefix, or a single video file, all of
-        which :func:`~.discovery.discover_streams` handles.
+        The session path: a directory or a cloud prefix, both of
+        which :func:`~.discovery.list_session_files` lists.
 
     Raises:
         ValueError: if the config names the expanding forms, or names anything other
@@ -250,10 +223,9 @@ def expand_sessions(
     ``stream_id``. Local paths therefore come back absolute, without following
     symlinks, and cloud URIs keep their key verbatim minus a trailing slash.
 
-    Sessions nested inside other sessions are then dropped by :func:`_drop_nested`,
-    for the same reason: this is the whole of the run's protection against one source
-    being measured twice, since each session is measured independently and no later
-    stage sees them together.
+    A session nested inside another is kept: the enclosing session leaves the nested
+    one's files out of its own listing instead (see :func:`nested_sessions`), so every
+    selected session is measured and no file twice.
 
     Args:
         input_config: the resolved ``input`` block.
@@ -264,8 +236,9 @@ def expand_sessions(
         sessions in the same order.
 
     Raises:
-        ValueError: if the whole input expands to no sessions at all. A run that
-            measured nothing is a mistake in the config, not a passing run.
+        ValueError: if the whole input expands to no sessions at all (a run that
+            measured nothing is a mistake in the config, not a passing run), or a
+            listed session is on ``az://``, which is not supported.
 
     """
     collected: list[str] = list(input_config.sessions)
@@ -288,6 +261,10 @@ def expand_sessions(
         logger.info("expanded {} into {} sessions", root, len(expanded))
         collected.extend(expanded)
 
+    azure = [path for path in collected if path.startswith("az://")]
+    if azure:
+        msg = f"data-integrity reads local paths and s3:// only; az:// is not supported: {azure[0]!r}"
+        raise ValueError(msg)
     distinct = sorted({identity.normalize_source(path) for path in collected})
     if not distinct:
         msg = (
@@ -295,7 +272,7 @@ def expand_sessions(
             "name sessions that exist"
         )
         raise ValueError(msg)
-    sessions = tuple(_drop_nested(distinct))
+    sessions = tuple(distinct)
     if len(sessions) != len(collected):
         logger.info("input named {} session paths, {} distinct", len(collected), len(sessions))
     return sessions

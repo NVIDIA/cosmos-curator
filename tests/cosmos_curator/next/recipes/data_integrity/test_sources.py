@@ -13,14 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for turning a URI into an open sensor and running the metrics over it."""
+"""Unit tests for opening a declared sensor's file as a composed sensorlib sensor."""
 
 import contextlib
 import io
 import pathlib
 import threading
 from collections.abc import Callable
-from typing import BinaryIO
+from types import SimpleNamespace
+from typing import Any, BinaryIO
 
 import attrs
 import av
@@ -29,18 +30,60 @@ import numpy.typing as npt
 import pytest
 
 from cosmos_curator.next.recipes.data_integrity.cli_support import cancellable_reader
-from cosmos_curator.next.recipes.data_integrity.session_runner import is_infrastructure_error
+from cosmos_curator.next.recipes.data_integrity.config import SensorConfig
 from cosmos_curator.next.recipes.data_integrity.sources import (
+    media_clock,
     observed_size_bytes,
+    open_sensor,
     open_source,
-    run_checks,
 )
 from cosmos_curator.sensors.containers.mp4.box_locate import get_moov_auto
-from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex, Mp4Metadata
+from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex, Mp4Index, Mp4Metadata
 from cosmos_curator.sensors.containers.mp4.moov import parse_video_track
-from cosmos_curator.sensors.contracts import TimestampSource
-from cosmos_curator.sensors.data_integrity.instruments import NAME_ORDERING
-from cosmos_curator.sensors.data_integrity.results import CheckResult, CheckStatus
+from cosmos_curator.sensors.contracts import TimeAxis, TimestampSource
+from cosmos_curator.sensors.data_integrity.evaluation import EvaluationResult, EvaluationStatus
+from cosmos_curator.sensors.data_integrity.instruments import INSTRUMENTS, NAME_ORDERING
+from cosmos_curator.sensors.data_integrity.results import (
+    SensorMeasurements,
+)
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import measure
+
+_INDEX_URI = "/data/mp4-index/manifest.lance"
+
+#: Epoch-scale, so a sensor timeline cannot be confused with a container's own: PTS
+#: is counted from the start of one file, and starts at or near zero.
+_SENSOR_EPOCH_NS = 1_767_225_600_000_000_000  # 2026-01-01T00:00:00Z
+
+#: A recorder's timeline when there is one, else the container's displayed PTS.
+_EOF_OR_PTS = ("eof_ns", "edited_pts_ns")
+
+
+def _camera(*, fields: tuple[str, ...] = ("eof_ns",), indexed: bool = False) -> SensorConfig:
+    container: dict[str, object] = {"kind": "mp4", "timestamp_fields": list(fields)}
+    if indexed:
+        container["index_uri"] = _INDEX_URI
+    return SensorConfig.model_validate({"type": "camera", "source": "cameras", "container": container})
+
+
+def _lookups(index_lookup: object) -> dict[str, Any] | None:
+    return None if index_lookup is None else {_INDEX_URI: index_lookup}
+
+
+def run_checks(
+    source: str,
+    *,
+    alignment_fields: tuple[str, ...] = ("eof_ns",),
+    index_lookup: object = None,
+    stream_wrapper: Callable[[BinaryIO], BinaryIO] | None = None,
+) -> tuple[SensorMeasurements, dict[str, EvaluationResult]]:
+    """Open *source* as one camera and run every per-sensor metric over it."""
+    return measure(
+        source,
+        _camera(fields=alignment_fields, indexed=index_lookup is not None),
+        INSTRUMENTS,
+        index_lookups=_lookups(index_lookup),
+        stream_wrapper=stream_wrapper,
+    )
 
 
 def _open_local(path: pathlib.Path, wrapper: object = None) -> None:
@@ -48,7 +91,6 @@ def _open_local(path: pathlib.Path, wrapper: object = None) -> None:
     with open_source(
         str(path),
         s3_profile_name=None,
-        azure_profile_name="default",
         stream_wrapper=wrapper,  # type: ignore[arg-type]
     ) as stream:
         stream.read(1)
@@ -81,7 +123,7 @@ def test_a_local_stream_is_closed_on_exit(tmp_path: pathlib.Path) -> None:
     clip.write_bytes(b"not a real video")
     captured: list[BinaryIO] = []
 
-    with open_source(str(clip), s3_profile_name=None, azure_profile_name="default") as stream:
+    with open_source(str(clip), s3_profile_name=None) as stream:
         captured.append(stream)
         assert not stream.closed
 
@@ -97,7 +139,6 @@ def test_cancelling_stops_a_local_read_too(tmp_path: pathlib.Path) -> None:
     with open_source(
         str(clip),
         s3_profile_name=None,
-        azure_profile_name="default",
         stream_wrapper=lambda stream: cancellable_reader(stream, cancel),
     ) as stream:
         assert stream.read(16) == b"x" * 16
@@ -106,12 +147,10 @@ def test_cancelling_stops_a_local_read_too(tmp_path: pathlib.Path) -> None:
 
 
 def test_an_abort_stops_a_real_local_check(tmp_path: pathlib.Path, h264_video: Callable[..., bytes]) -> None:
-    """End to end through libav: an abort leaves a local source with nothing to decode.
+    """End to end through the indexer: an abort leaves a local source with nothing to read.
 
-    The pairing is the point. The same clip evaluates normally when the event is clear,
-    so the failure below is the abort taking effect rather than a bad file, which is only
-    possible because local paths now go through the wrapper instead of being handed to
-    the sensor as a Path and read straight off disk.
+    The same clip measures normally while the event is clear, so the failure is the
+    abort taking effect rather than a bad file.
     """
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(h264_video(bframes=0))
@@ -120,16 +159,13 @@ def test_an_abort_stops_a_real_local_check(tmp_path: pathlib.Path, h264_video: C
     def _check() -> object:
         return run_checks(
             str(clip),
-            expected_hz=None,
             stream_wrapper=lambda stream: cancellable_reader(stream, cancel),
             alignment_fields=_EOF_OR_PTS,
         )
 
-    results, _info, _cfg = _check()  # type: ignore[misc]
-    assert results, "the clip should evaluate normally while the event is clear"
-
+    assert _check()
     cancel.set()
-    with pytest.raises(av.error.InvalidDataError):
+    with pytest.raises(ValueError, match="reads MP4/MOV files only"):
         _check()
 
 
@@ -152,132 +188,33 @@ def test_a_cloud_source_still_takes_the_cloud_branch(monkeypatch: pytest.MonkeyP
         "cosmos_curator.next.recipes.data_integrity.sources.open_storage_source", _fake_open_storage_source
     )
 
-    with open_source("s3://bucket/key.mp4", s3_profile_name=None, azure_profile_name="default") as stream:
+    with open_source("s3://bucket/key.mp4", s3_profile_name=None) as stream:
         assert stream.read() == b"cloud bytes"
 
     assert opened == ["s3://bucket/key.mp4"]
 
 
-#: Epoch-scale, so a sensor timeline cannot be confused with a container's own
-#: timeline: PTS is counted from the start of one file, and starts at or near zero.
-_SENSOR_EPOCH_NS = 1_767_225_600_000_000_000  # 2026-01-01T00:00:00Z
-
-#: The preference that keeps the pre-CVC-1401 behaviour: a recorder's timeline when there
-#: is one, else the container's displayed PTS. The default, ``("eof_ns",)``, refuses the
-#: second half, so tests about the container clock name it explicitly.
-_EOF_OR_PTS = ("eof_ns", "edited_pts_ns")
-
-
-@pytest.mark.parametrize("malformed", [False, True])
-@pytest.mark.parametrize("marker_suffix", [None, ".sensor_timestamps.npy", ".observations.npy"])
-@pytest.mark.parametrize("field", ["pts_ns", "edited_pts_ns"])
-def test_legacy_sidecars_are_never_opened_or_used(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-    monkeypatch: pytest.MonkeyPatch,
-    malformed: bool,  # noqa: FBT001
-    marker_suffix: str | None,
-    field: str,
-) -> None:
-    """Only an index supplies recorded clocks, regardless of nearby legacy artifacts."""
-    clip = tmp_path / "front.mp4"
-    clip.write_bytes(h264_video(frames=30))
-    sidecar = pathlib.Path(f"{clip}.timestamps.npy")
-    if malformed:
-        sidecar.write_bytes(b"not a numpy file")
-    else:
-        np.save(sidecar, _SENSOR_EPOCH_NS + np.arange(30, dtype=np.int64) * 33_333_333)
-    if marker_suffix is not None:
-        pathlib.Path(f"{clip}{marker_suffix}").write_bytes(b"obsolete marker")
-    opened: list[str] = []
-
-    @contextlib.contextmanager
-    def _record_open(source: str, **kwargs: object) -> object:
-        opened.append(source)
-        with open_source(source, **kwargs) as stream:  # type: ignore[arg-type]
-            yield stream
-
-    monkeypatch.setattr("cosmos_curator.next.recipes.data_integrity.sources.open_source", _record_open)
-
-    _results, info, _cfg = run_checks(str(clip), expected_hz=None, alignment_fields=("eof_ns", field))
-
-    assert info.timestamp_source is TimestampSource.CONTAINER_PTS
-    assert info.start_ns == 0
-    assert opened == [str(clip)]
-
-    with pytest.raises(ValueError, match=r"EOF/SOF/MOE require input\.mp4_index_uri"):
-        run_checks(str(clip), expected_hz=None)
-    assert opened == [str(clip)]
-
-
-def test_a_video_with_no_sensor_timeline_is_an_error_unless_container_pts_is_allowed(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-) -> None:
-    """The default asks for the recorder's clock, and a stream that has none cannot answer.
-
-    Measured on container PTS anyway, the stream would report numbers about a clock
-    nobody asked for. Listing ``edited_pts_ns`` is how a run opts back in, and the bound
-    proves which clock was used -- PTS is counted from the start of the file, so it
-    begins at zero rather than anywhere near a wall clock.
-    """
-    clip = tmp_path / "front.mp4"
-    clip.write_bytes(h264_video(frames=30))
-
-    with pytest.raises(ValueError, match="no requested camera timestamps"):
-        run_checks(str(clip), expected_hz=None)
-
-    _results, info, _cfg = run_checks(str(clip), expected_hz=None, alignment_fields=_EOF_OR_PTS)
-    assert info.start_ns == 0
-    assert info.timestamp_source is TimestampSource.CONTAINER_PTS
-
-
-def test_raw_pts_is_measured_from_the_container_without_an_index(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-) -> None:
-    """``pts_ns`` is the container clock before edit lists, read from the media itself."""
-    clip = tmp_path / "front.mp4"
-    clip.write_bytes(h264_video(frames=30))
-
-    _results, info, _cfg = run_checks(str(clip), expected_hz=None, alignment_fields=("pts_ns",))
-
-    assert info.num_samples == 30
-    assert info.timestamp_source is TimestampSource.CONTAINER_PTS
-
-
 @pytest.mark.parametrize("field", ["eof_ns", "sof_ns", "moe_ns"])
-def test_index_only_clocks_cannot_be_read_from_the_media(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-    field: str,
+def test_index_only_clocks_need_an_index(field: str) -> None:
+    """Recorded clocks exist only in an index's output, so the config refuses them without one."""
+    with pytest.raises(ValueError, match=r"need container\.index_uri"):
+        _camera(fields=(field,))
+
+
+@pytest.mark.parametrize("field", ["pts_ns", "edited_pts_ns"])
+def test_container_pts_is_measured_from_the_media_without_an_index(
+    tmp_path: pathlib.Path, h264_video: Callable[..., bytes], field: str
 ) -> None:
-    """Recorded clocks exist only in an index extension's output."""
+    """Read from the video itself, on that file's own media clock; PTS starts at zero."""
     clip = tmp_path / "front.mp4"
     clip.write_bytes(h264_video(frames=30))
 
-    with pytest.raises(ValueError, match=r"EOF/SOF/MOE require input\.mp4_index_uri"):
-        run_checks(str(clip), expected_hz=None, alignment_fields=(field,))
+    sensor, _ = run_checks(str(clip), alignment_fields=("eof_ns", field) if field == "edited_pts_ns" else (field,))
 
-
-@pytest.mark.parametrize(
-    ("fields", "match"),
-    [((), "at least one"), (("dts_ns",), "unknown camera alignment field")],
-)
-def test_an_unusable_preference_is_refused_before_anything_is_read(
-    tmp_path: pathlib.Path, fields: tuple[str, ...], match: str
-) -> None:
-    """DTS is not offered: decode order always ascends, so it cannot describe timing."""
-    with pytest.raises(ValueError, match=match):
-        run_checks(str(tmp_path / "absent.mp4"), expected_hz=None, alignment_fields=fields)
-
-
-def test_invalid_timestamps_are_not_mistaken_for_an_unreachable_source() -> None:
-    """The two failure kinds stay distinct, since only one of them says the data is bad."""
-    assert not is_infrastructure_error(ValueError("invalid indexed timestamps"))
-    # A missing object is a fact about the dataset, so it stays a finding rather than
-    # an absence of one -- which is why the 404 family is not infrastructure.
-    assert not is_infrastructure_error(FileNotFoundError("front.mp4"))
+    assert sensor.num_samples == 30
+    assert sensor.start_ns == 0
+    assert sensor.timestamp_source is TimestampSource.CONTAINER_PTS
+    assert sensor.time_axis == TimeAxis(field, media_clock(str(clip)))
 
 
 def _index_for(video_bytes: bytes) -> tuple[Mp4FrameIndex, Mp4Metadata]:
@@ -325,18 +262,13 @@ class _StubLookup:
         return self._record
 
 
-def _comparable(results: list[CheckResult]) -> list[tuple[object, ...]]:
-    """Reduce each result to the values a store row and a report line are built from."""
-    return [(r.name, r.status, r.reason, r.measurement, r.evaluation) for r in results]
-
-
 def _eof_ns(frames: int) -> npt.NDArray[np.int64]:
     """Return an end-of-frame clock on the recorder's epoch, one entry per frame."""
     return _SENSOR_EPOCH_NS + np.arange(frames, dtype=np.int64) * 33_333_333
 
 
 def _opened(opened: list[str]) -> Callable[[BinaryIO], BinaryIO]:
-    """Return a stream wrapper that records each stream ``run_checks`` opens, by name."""
+    """Return a stream wrapper that records each stream opened, by name."""
 
     def _wrap(stream: BinaryIO) -> BinaryIO:
         opened.append(str(getattr(stream, "name", stream)))
@@ -345,54 +277,79 @@ def _opened(opened: list[str]) -> Callable[[BinaryIO], BinaryIO]:
     return _wrap
 
 
-def test_an_indexed_stream_is_measured_on_its_eof_clock_without_opening_the_video(
+def test_an_indexed_camera_is_measured_on_its_eof_clock_without_opening_the_video(
     tmp_path: pathlib.Path,
     h264_video: Callable[..., bytes],
 ) -> None:
-    """The timeline comes from the index's EOF column, proven by deleting the file after building it."""
+    """The timeline comes from the index's EOF column; the file is deleted and nothing is opened."""
     clip = tmp_path / "front.mp4"
     video_bytes = h264_video(frames=30)
     clip.write_bytes(video_bytes)
     eof_ns = _eof_ns(30)
     lookup = _StubLookup(str(clip), video_bytes, eof_ns=eof_ns)
     clip.unlink()
+    opened: list[str] = []
 
-    _results, info, _cfg = run_checks(str(clip), expected_hz=None, index_lookup=lookup)  # type: ignore[arg-type]
+    sensor, _ = run_checks(str(clip), index_lookup=lookup, stream_wrapper=_opened(opened))
 
-    assert info.num_samples == 30
-    assert info.timestamp_source is TimestampSource.SENSOR
-    assert info.start_ns == int(eof_ns[0])
-    assert info.end_ns == int(eof_ns[-1])
+    assert sensor.num_samples == 30
+    assert sensor.timestamp_source is TimestampSource.SENSOR
+    assert sensor.time_axis == TimeAxis("eof_ns", "vehicle")
+    assert (sensor.start_ns, sensor.end_ns) == (int(eof_ns[0]), int(eof_ns[-1]))
     assert lookup.asked == [str(clip)]
+    assert opened == [], "an indexed camera opened its video"
+
+
+def test_an_indexed_camera_refuses_to_read_a_frame(tmp_path: pathlib.Path, h264_video: Callable[..., bytes]) -> None:
+    """Timestamps come from the index; there are no bytes behind it to decode."""
+    clip = tmp_path / "front.mp4"
+    video_bytes = h264_video(frames=30)
+    clip.write_bytes(video_bytes)
+    lookup = _StubLookup(str(clip), video_bytes, eof_ns=_eof_ns(30))
+
+    with open_sensor(str(clip), _camera(indexed=True), clock="vehicle", index_lookups=_lookups(lookup)) as sensor:
+        batch = next(iter(sensor.iter_batches(5)))
+        assert batch.sensor_timestamps_ns.tolist() == _eof_ns(5).tolist()
+        with pytest.raises((ValueError, RuntimeError)):
+            next(batch.frames())
+
+
+@pytest.mark.parametrize("bframes", [0, 2])
+def test_a_composed_camera_exposes_its_mp4_index(
+    tmp_path: pathlib.Path, h264_video: Callable[..., bytes], bframes: int
+) -> None:
+    """Codec and reordering are reachable from the sensor itself, through its index."""
+    clip = tmp_path / "front.mp4"
+    clip.write_bytes(h264_video(frames=30, bframes=bframes))
+
+    with open_sensor(str(clip), _camera(fields=("edited_pts_ns",)), clock="vehicle") as sensor:
+        index = sensor.index
+        assert isinstance(index, Mp4Index)
+        assert index.video.metadata.codec_name == "h264"
+        assert sensor.time_axis == sensor.source_time_axis, "the recipe hands the engine unmapped sensors"
+
+    measured, _ = run_checks(str(clip), alignment_fields=("edited_pts_ns",))
+    assert (measured.codec_name, measured.has_bframes) == ("h264", bool(bframes))
 
 
 def test_an_indexed_eof_clock_that_steps_back_is_measured_not_refused(
     tmp_path: pathlib.Path,
     h264_video: Callable[..., bytes],
 ) -> None:
-    """A recorder clock that runs backwards is the ordering metric's finding, not a reason to skip the stream.
-
-    ``multimodal-split`` refuses such a timeline because it cannot cut on it; this
-    recipe exists to report it.
-    """
+    """A recorder clock that runs backwards is the ordering metric's finding, not a reason to skip."""
     clip = tmp_path / "front.mp4"
     video_bytes = h264_video(frames=30)
     clip.write_bytes(video_bytes)
     eof_ns = _eof_ns(30)
     eof_ns[10], eof_ns[11] = eof_ns[11], eof_ns[10]
 
-    results, info, _cfg = run_checks(
-        str(clip),
-        expected_hz=None,
-        index_lookup=_StubLookup(str(clip), video_bytes, eof_ns=eof_ns),  # type: ignore[arg-type]
-    )
+    sensor, verdicts = run_checks(str(clip), index_lookup=_StubLookup(str(clip), video_bytes, eof_ns=eof_ns))
 
-    assert info.timestamp_source is TimestampSource.SENSOR
-    ordering = next(result for result in results if result.name == NAME_ORDERING)
-    assert ordering.status is CheckStatus.FAIL
+    assert sensor.timestamp_source is TimestampSource.SENSOR
+    assert verdicts[NAME_ORDERING].status is EvaluationStatus.FAIL
 
 
-def test_an_indexed_stream_without_the_requested_clock_is_an_error(
+def test_an_indexed_camera_without_the_requested_clock_is_an_error(
     tmp_path: pathlib.Path,
     h264_video: Callable[..., bytes],
 ) -> None:
@@ -404,11 +361,11 @@ def test_an_indexed_stream_without_the_requested_clock_is_an_error(
     clip.unlink()
 
     with pytest.raises(ValueError, match=r"no complete camera timestamp column from \['eof_ns'\]"):
-        run_checks(str(clip), expected_hz=None, index_lookup=lookup)  # type: ignore[arg-type]
+        run_checks(str(clip), index_lookup=lookup)
 
 
 @pytest.mark.parametrize("field", ["pts_ns", "edited_pts_ns"])
-def test_an_indexed_stream_falls_through_to_a_listed_container_clock(
+def test_an_indexed_camera_falls_through_to_a_listed_container_clock(
     tmp_path: pathlib.Path,
     h264_video: Callable[..., bytes],
     field: str,
@@ -420,18 +377,14 @@ def test_an_indexed_stream_falls_through_to_a_listed_container_clock(
     lookup = _StubLookup(str(clip), video_bytes)
     clip.unlink()
 
-    _results, info, _cfg = run_checks(
-        str(clip),
-        expected_hz=None,
-        index_lookup=lookup,  # type: ignore[arg-type]
-        alignment_fields=("eof_ns", field),
-    )
+    sensor, _ = run_checks(str(clip), index_lookup=lookup, alignment_fields=("eof_ns", field))
 
-    assert info.num_samples == 30
-    assert info.timestamp_source is TimestampSource.CONTAINER_PTS
+    assert sensor.num_samples == 30
+    assert sensor.timestamp_source is TimestampSource.CONTAINER_PTS
+    assert sensor.time_axis == TimeAxis(field, media_clock(str(clip)))
 
 
-def test_an_unindexed_stream_falls_back_to_opening_the_video(
+def test_an_unindexed_camera_falls_back_to_opening_the_video(
     tmp_path: pathlib.Path,
     h264_video: Callable[..., bytes],
 ) -> None:
@@ -441,98 +394,29 @@ def test_an_unindexed_stream_falls_back_to_opening_the_video(
     covered.write_bytes(video_bytes)
     other = tmp_path / "rear.mp4"
     other.write_bytes(h264_video(frames=20))
+    opened: list[str] = []
 
-    _results, info, _cfg = run_checks(
+    sensor, _ = run_checks(
         str(other),
-        expected_hz=None,
-        index_lookup=_StubLookup(str(covered), video_bytes),  # type: ignore[arg-type]
+        index_lookup=_StubLookup(str(covered), video_bytes),
         alignment_fields=_EOF_OR_PTS,
+        stream_wrapper=_opened(opened),
     )
 
-    assert info.num_samples == 20, "the fallback measured the index's video instead of this one"
+    assert sensor.num_samples == 20, "the fallback measured the index's video instead of this one"
+    assert opened == [str(other)]
 
 
-def test_a_partial_index_cannot_recover_eof_from_a_sidecar(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-) -> None:
-    """A manifest miss leaves EOF unavailable even if a valid legacy sidecar exists."""
+def test_an_index_miss_cannot_supply_a_recorded_clock(tmp_path: pathlib.Path, h264_video: Callable[..., bytes]) -> None:
+    """Without a row and without a container clock listed, there is nothing to measure."""
     covered = tmp_path / "front.mp4"
     video_bytes = h264_video(frames=30)
     covered.write_bytes(video_bytes)
     other = tmp_path / "rear.mp4"
     other.write_bytes(h264_video(frames=20))
-    np.save(f"{other}.timestamps.npy", _eof_ns(20))
 
-    with pytest.raises(ValueError, match=r"EOF/SOF/MOE require input\.mp4_index_uri"):
-        run_checks(
-            str(other),
-            expected_hz=None,
-            index_lookup=_StubLookup(str(covered), video_bytes),  # type: ignore[arg-type]
-        )
-
-
-def test_the_index_is_not_consulted_for_a_stream_it_cannot_describe(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-) -> None:
-    """A manifest row is keyed by file, not by track, so it cannot answer for stream 1."""
-    clip = tmp_path / "front.mp4"
-    video_bytes = h264_video(frames=30)
-    clip.write_bytes(video_bytes)
-    lookup = _StubLookup(str(clip), video_bytes, eof_ns=_eof_ns(30))
-
-    with pytest.raises(IndexError):
-        run_checks(
-            str(clip),
-            expected_hz=None,
-            stream_idx=1,
-            index_lookup=lookup,  # type: ignore[arg-type]
-            alignment_fields=_EOF_OR_PTS,
-        )
-
-    assert lookup.asked == [], "the index answered for a stream it does not describe"
-
-
-@pytest.mark.parametrize("indexed_eof", [True, False])
-def test_an_indexed_stream_never_reads_the_sidecar_beside_it(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-    indexed_eof: bool,  # noqa: FBT001
-) -> None:
-    """With a current row, the index alone decides the clock, as in ``multimodal-split``.
-
-    The sidecar here would win under the old rule and would fail its frame-count check
-    if read, so neither outcome can come from it. With EOF in the row, that clock is
-    measured; without it, the stream is an error rather than a quiet fall back to the
-    deprecated sidecar.
-    """
-    clip = tmp_path / "front.mp4"
-    video_bytes = h264_video(frames=30)
-    clip.write_bytes(video_bytes)
-    np.save(f"{clip}.timestamps.npy", _SENSOR_EPOCH_NS + 7 + np.arange(29, dtype=np.int64) * 33_333_333)
-    eof_ns = _eof_ns(30)
-    lookup = _StubLookup(str(clip), video_bytes, eof_ns=eof_ns if indexed_eof else None)
-    opened: list[str] = []
-
-    if indexed_eof:
-        _results, info, _cfg = run_checks(
-            str(clip),
-            expected_hz=None,
-            index_lookup=lookup,  # type: ignore[arg-type]
-            stream_wrapper=_opened(opened),
-        )
-        assert info.timestamp_source is TimestampSource.SENSOR
-        assert info.start_ns == int(eof_ns[0])
-    else:
-        with pytest.raises(ValueError, match="no complete camera timestamp column"):
-            run_checks(
-                str(clip),
-                expected_hz=None,
-                index_lookup=lookup,  # type: ignore[arg-type]
-                stream_wrapper=_opened(opened),
-            )
-    assert opened == [], "an indexed stream opened its video or sidecar"
+    with pytest.raises(ValueError, match="the mp4-index has no usable row"):
+        run_checks(str(other), index_lookup=_StubLookup(str(covered), video_bytes))
 
 
 @pytest.mark.parametrize("bframes", [0, 2])
@@ -543,21 +427,16 @@ def test_indexed_and_walked_container_pts_measure_identically(
 ) -> None:
     """The same clock read two ways must give the same timeline, bounds, and verdicts.
 
-    The B-frame clip's ``ctts`` is one constant delay that its ``elst`` cancels exactly --
-    the shape common encoders emit -- so it exercises the edit list on both paths.
+    The B-frame clip's ``ctts`` is one constant delay that its ``elst`` cancels exactly,
+    so it exercises the edit list on both paths.
     """
     clip = tmp_path / "front.mp4"
     video_bytes = h264_video(frames=30, bframes=bframes)
     clip.write_bytes(video_bytes)
 
-    walked_results, walked_info, walked_cfg = run_checks(
-        str(clip), expected_hz=None, alignment_fields=("edited_pts_ns",)
-    )
-    indexed_results, indexed_info, indexed_cfg = run_checks(
-        str(clip),
-        expected_hz=None,
-        index_lookup=_StubLookup(str(clip), video_bytes),  # type: ignore[arg-type]
-        alignment_fields=("edited_pts_ns",),
+    walked, walked_verdicts = run_checks(str(clip), alignment_fields=("edited_pts_ns",))
+    indexed, indexed_verdicts = run_checks(
+        str(clip), index_lookup=_StubLookup(str(clip), video_bytes), alignment_fields=("edited_pts_ns",)
     )
 
     if bframes:
@@ -565,15 +444,11 @@ def test_indexed_and_walked_container_pts_measure_identically(
         assert offsets is not None
         assert len(np.unique(offsets)) == 1, "the fixture is the uniform-offset case, not per-frame offsets"
         assert offsets[0] != 0
-        assert indexed_info.has_bframes is True, "composition offsets are how the index sees reordering"
-    assert indexed_info.timestamp_source is TimestampSource.CONTAINER_PTS
-    assert indexed_info == walked_info
-    assert indexed_cfg == walked_cfg
-    # Compared field by field rather than as whole CheckResults: the frozen measurements
-    # are attrs classes with eq=False, so two separately computed ones are never equal
-    # however identical their values. These fields are what the store and the report
-    # read, and they compare by value.
-    assert _comparable(indexed_results) == _comparable(walked_results)
+        assert indexed.has_bframes is True, "composition offsets are how the index sees reordering"
+    assert indexed.timestamp_source is TimestampSource.CONTAINER_PTS
+    # Outcomes compared through their verdicts: measurements are attrs classes with eq=False.
+    assert attrs.evolve(indexed, outcomes={}) == attrs.evolve(walked, outcomes={})
+    assert indexed_verdicts == walked_verdicts
 
 
 def test_the_index_is_told_how_large_the_video_is_now(
@@ -586,7 +461,7 @@ def test_the_index_is_told_how_large_the_video_is_now(
     clip.write_bytes(video_bytes)
     lookup = _StubLookup(str(clip), video_bytes, eof_ns=_eof_ns(30))
 
-    run_checks(str(clip), expected_hz=None, index_lookup=lookup)  # type: ignore[arg-type]
+    run_checks(str(clip), index_lookup=lookup)
 
     assert lookup.sizes == [len(video_bytes)]
 
@@ -599,34 +474,37 @@ def test_a_local_video_is_sized_without_being_read(tmp_path: pathlib.Path) -> No
     assert observed_size_bytes(str(clip)) == 10
 
 
+def test_a_video_that_cannot_be_sized_reports_nothing_rather_than_raising(tmp_path: pathlib.Path) -> None:
+    """Being unable to decide is an answer: the caller reads the video, as it would with no index."""
+    assert observed_size_bytes(str(tmp_path / "absent.mp4")) is None
+
+
 @pytest.mark.parametrize("field", ["pts_ns", "edited_pts_ns"])
 @pytest.mark.parametrize("indexed", [False, True])
-def test_camera_timing_never_constructs_a_video_decoder(
+def test_camera_timing_never_decodes_a_frame(
     tmp_path: pathlib.Path,
     h264_video: Callable[..., bytes],
     monkeypatch: pytest.MonkeyPatch,
     field: str,
     indexed: bool,  # noqa: FBT001
 ) -> None:
-    """Both media fallback and manifest access measure B-frame timing without a decoder."""
+    """Both the media fallback and the index measure B-frame timing without opening a codec."""
     clip = tmp_path / "front.mp4"
     video_bytes = h264_video(frames=30, bframes=2)
     clip.write_bytes(video_bytes)
 
-    def unexpected_decoder(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("timestamp-only checks constructed a video decoder")
+    def unexpected_codec(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("timestamp-only checks opened a video codec")
 
-    monkeypatch.setattr("cosmos_curator.sensors.decoders.cpu_video.CpuVideoDecoder", unexpected_decoder)
-    monkeypatch.setattr("cosmos_curator.core.sensors.utils.video.CpuVideoDecoder", unexpected_decoder)
-    _, info, _ = run_checks(
+    codecs = SimpleNamespace(CodecContext=SimpleNamespace(create=unexpected_codec))
+    monkeypatch.setattr("cosmos_curator.sensors.decoders.cpu_video.av", codecs)
+    sensor, _ = run_checks(
         str(clip),
-        expected_hz=None,
-        batch_size=7,
         alignment_fields=(field,),
-        index_lookup=_StubLookup(str(clip), video_bytes) if indexed else None,  # type: ignore[arg-type]
+        index_lookup=_StubLookup(str(clip), video_bytes) if indexed else None,
     )
-    assert info.num_samples == len(_index_for(video_bytes)[0])
-    assert info.timestamp_source is TimestampSource.CONTAINER_PTS
+    assert sensor.num_samples == len(_index_for(video_bytes)[0])
+    assert sensor.timestamp_source is TimestampSource.CONTAINER_PTS
 
 
 def test_index_count_mismatch_falls_back_to_media(tmp_path: pathlib.Path, h264_video: Callable[..., bytes]) -> None:
@@ -637,29 +515,43 @@ def test_index_count_mismatch_falls_back_to_media(tmp_path: pathlib.Path, h264_v
     lookup = _StubLookup(str(clip), video_bytes)
     index, metadata = lookup._record
     lookup._record = (index, attrs.evolve(metadata, frame_count=31))
+    opened: list[str] = []
 
-    _, info, _ = run_checks(
-        str(clip),
-        expected_hz=None,
-        alignment_fields=("edited_pts_ns",),
-        index_lookup=lookup,  # type: ignore[arg-type]
+    sensor, _ = run_checks(
+        str(clip), alignment_fields=("edited_pts_ns",), index_lookup=lookup, stream_wrapper=_opened(opened)
     )
-    assert info.num_samples == 30
+
+    assert sensor.num_samples == 30
+    assert opened == [str(clip)]
+
+
+def test_a_non_mp4_camera_is_refused_by_name(tmp_path: pathlib.Path) -> None:
+    """A Matroska file has no moov box; the error says the container is the problem."""
+    clip = tmp_path / "front.mkv"
+    buffer = io.BytesIO()
+    with av.open(buffer, mode="w", format="matroska") as container:
+        stream = container.add_stream("h264", rate=30)
+        stream.width, stream.height, stream.pix_fmt = 64, 64, "yuv420p"
+        for i in range(5):
+            frame = av.VideoFrame.from_ndarray(np.full((64, 64, 3), i, dtype=np.uint8), format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    clip.write_bytes(buffer.getvalue())
+
+    with pytest.raises(ValueError, match="reads MP4/MOV files only"):
+        run_checks(str(clip), alignment_fields=_EOF_OR_PTS)
 
 
 def test_invalid_indexed_pts_is_rejected_before_measurement(
     tmp_path: pathlib.Path, h264_video: Callable[..., bytes]
 ) -> None:
-    """Promoting index access preserves the camera reader's timestamp dtype validation."""
+    """An index row with non-integer timestamps is refused rather than measured."""
     clip = tmp_path / "front.mp4"
     lookup = _StubLookup(str(clip), h264_video(frames=30))
     index, metadata = lookup._record
     lookup._record = (attrs.evolve(index, pts_ns=index.pts_ns.astype(np.float64)), metadata)
 
-    with pytest.raises(ValueError, match=r"timestamps_ns.*int64"):
-        run_checks(str(clip), expected_hz=None, alignment_fields=("pts_ns",), index_lookup=lookup)  # type: ignore[arg-type]
-
-
-def test_a_video_that_cannot_be_sized_reports_nothing_rather_than_raising(tmp_path: pathlib.Path) -> None:
-    """Being unable to decide is an answer: the caller reads the video, as it would with no index."""
-    assert observed_size_bytes(str(tmp_path / "absent.mp4")) is None
+    with pytest.raises(ValueError, match="int64"):
+        run_checks(str(clip), alignment_fields=("pts_ns",), index_lookup=lookup)

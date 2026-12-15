@@ -55,10 +55,50 @@ PIPELINE_KIND = ConfigPipelineKind(
         ),
         example={
             "input": {"sessions": ["s3://example-bucket/clips/0a1b2c/"]},
-            "checks": {"camera_alignment_fields": ["eof_ns", "edited_pts_ns"]},
+            # One source per sensor: each must match exactly one file per session.
+            "sources": {
+                "front_camera_file": {"glob": ["recorder-*/front.mp4"]},
+                "rear_camera_file": {"glob": ["recorder-*/rear.mp4"]},
+                "gps_file": {"glob": ["recorder-*/gps.mcap"]},
+            },
+            "sensors": {
+                "front_camera": {
+                    "type": "camera",
+                    "source": "front_camera_file",
+                    "clock": "vehicle",
+                    "container": {"kind": "mp4", "timestamp_fields": ["eof_ns", "edited_pts_ns"]},
+                },
+                "rear_camera": {
+                    "type": "camera",
+                    "source": "rear_camera_file",
+                    "clock": "vehicle",
+                    "container": {"kind": "mp4", "timestamp_fields": ["eof_ns", "edited_pts_ns"]},
+                },
+                "gps": {
+                    "type": "gps",
+                    "source": "gps_file",
+                    "expected_hz": 1.0,
+                    "container": {"kind": "mcap", "topic": "/gps"},
+                },
+            },
+            "metrics": {
+                "front_camera_timing": {
+                    "sensor": "front_camera",
+                    "metrics": ["timestamp_ordering", "rate", "timestamp_gap", "jitter", "frame_reordering_present"],
+                },
+                "rear_camera_timing": {
+                    "sensor": "rear_camera",
+                    "metrics": ["timestamp_ordering", "rate", "timestamp_gap", "jitter", "frame_reordering_present"],
+                },
+                "gps_timing": {"sensor": "gps", "metrics": ["timestamp_ordering", "rate", "timestamp_gap", "jitter"]},
+                "camera_sync": {
+                    "sensors": ["front_camera", "rear_camera"],
+                    "metrics": ["multi_sensor_spread", "multi_sensor_overlap"],
+                },
+            },
             "output": {"store_root": "s3://example-bucket/di_store/"},
         },
-        required=("input.sessions|input.session_list_uri|input.session_roots",),
+        required=("input.sessions|input.session_list_uri|input.session_roots", "sources", "sensors", "metrics"),
     ),
     run=_run,
 )

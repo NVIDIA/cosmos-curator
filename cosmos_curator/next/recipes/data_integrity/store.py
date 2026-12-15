@@ -16,10 +16,11 @@
 """Durable Lance store for data-integrity measurements and evaluations.
 
 Writes what a run learned so it never has to be learned again: the facts go into
-per-metric datasets, the verdicts into ``evaluation.lance``, and every stream --
-including one that could not be opened -- into ``stream.lance``. Tightening a
-threshold later re-judges the stored facts (see :mod:`.reevaluate`) instead of
-re-reading a single byte of source data.
+per-metric datasets, the verdicts into ``evaluation.lance``, every measured sensor
+input into ``stream.lance``, and every session -- including one that could not be
+measured through, with why -- into ``session.lance``. Tightening a threshold later
+re-judges the stored facts (see :mod:`.reevaluate`) instead of re-reading a single
+byte of source data.
 
 Datasets are **append-only**. A re-run adds rows rather than replacing them, so the
 history stays auditable; readers that want current state ask for the newest row per
@@ -48,7 +49,7 @@ import json
 import pathlib
 import uuid
 from collections.abc import Mapping
-from typing import cast
+from typing import Any, cast
 
 import attrs
 import lance  # type: ignore[import-untyped]
@@ -60,6 +61,7 @@ from cosmos_curator.core.utils.storage.storage_utils import is_remote_path
 from cosmos_curator.core.utils.storage_cli import get_lance_storage_options
 from cosmos_curator.next.recipes.data_integrity import storage_io, store_schema
 from cosmos_curator.sensors.data_integrity import identity
+from cosmos_curator.sensors.data_integrity.evaluation import EvaluationResult, EvaluationStatus
 from cosmos_curator.sensors.data_integrity.instruments import (
     INSTRUMENTS,
     SESSION_INSTRUMENTS,
@@ -69,12 +71,14 @@ from cosmos_curator.sensors.data_integrity.instruments import (
     instrument_versions,
 )
 from cosmos_curator.sensors.data_integrity.results import (
-    CheckResult,
-    CheckStatus,
+    GroupMeasurements,
+    NotMeasured,
+    Outcome,
     OverallStatus,
+    SensorMeasurements,
+    SessionJudgment,
+    SessionMeasurements,
     SessionTimestampSource,
-    StreamResult,
-    session_clock,
 )
 
 #: Newest-first ordering applied before de-duplication. ``run_id`` is a UUID so its
@@ -124,7 +128,8 @@ def join(root: str, name: str) -> str:
     return f"{root.rstrip('/')}/{name}"
 
 
-def _utc_now() -> datetime.datetime:
+def utc_now() -> datetime.datetime:
+    """Return the current UTC time, for stamping a run's rows."""
     return datetime.datetime.now(datetime.UTC)
 
 
@@ -133,7 +138,6 @@ def content_identity(
     *,
     stat: StorageStat | None = None,
     s3_profile_name: str | None = None,
-    azure_profile_name: str = "default",
     endpoint_url: str | None = None,
 ) -> ContentIdentity:
     """Resolve the content identity of one source, best-effort.
@@ -154,7 +158,6 @@ def content_identity(
             else storage_io.object_stat(
                 source,
                 s3_profile_name=s3_profile_name,
-                azure_profile_name=azure_profile_name,
                 endpoint_url=endpoint_url,
             )
         )
@@ -171,16 +174,14 @@ def content_identity(
     )
 
 
-def stream_key(stream: StreamResult) -> str:
-    """Derive the dedup key of one stream, selector included.
+def stream_key(source: str, *, selector_type: str, selector_value: str, sensor_name: str | None) -> str:
+    """Derive the dedup key of one sensor input: its file, the stream inside it, and the sensor it was read as.
 
     One function so the ``stream.lance`` row and the metric / evaluation rows that
     reference it cannot disagree about what the key is.
     """
     return identity.stream_id(
-        stream.source,
-        selector_type=stream.selector_type,
-        selector_value=stream.selector_value,
+        source, selector_type=selector_type, selector_value=selector_value, sensor_name=sensor_name
     )
 
 
@@ -188,51 +189,70 @@ def session_key(session_path: str) -> str:
     """Derive the dedup key of one session.
 
     :func:`identity.session_id` is optional-valued only to carry the "there is no
-    session" case a single-stream run has; given a path there is always an id, and
-    every caller here has one.
+    session" case; given a path there is always an id, and every caller here has one.
     """
     return cast("str", identity.session_id(session_path))
 
 
 def stream_row(  # noqa: PLR0913 -- one argument per fact the row records
-    stream: StreamResult,
+    sensor: SensorMeasurements,
     *,
+    source: str,
+    selector: tuple[str, str],
     stream_id: str,
     run_id: str,
     created_at: datetime.datetime,
     session_path: str | None,
     content: ContentIdentity,
 ) -> dict[str, object]:
-    """Build the ``stream.lance`` row for one stream, errored or not."""
+    """Build the ``stream.lance`` row for one measured sensor input."""
     return {
         "stream_id": stream_id,
         "run_id": run_id,
         "created_at": created_at,
         "session_id": identity.session_id(session_path),
         "session_path": session_path,
-        "locator_namespace": identity.locator_namespace(stream.source),
-        "source": stream.source,
-        "relative_key": identity.relative_key(session_path, stream.source),
-        "selector_type": stream.selector_type,
-        "selector_value": stream.selector_value,
+        "locator_namespace": identity.locator_namespace(source),
+        "source": source,
+        "relative_key": identity.relative_key(session_path, source),
+        "selector_type": selector[0],
+        "selector_value": selector[1],
+        "sensor_name": sensor.sensor_name,
         "content_etag": content.etag,
         "content_size_bytes": content.size_bytes,
         "content_last_modified": content.last_modified,
-        "codec_name": stream.codec_name,
-        "has_bframes": stream.has_bframes,
-        "num_samples": stream.num_samples,
-        "start_ns": stream.start_ns,
-        "end_ns": stream.end_ns,
-        "expected_hz": stream.expected_hz,
-        "expected_hz_source": (stream.expected_hz_source.value if stream.expected_hz_source is not None else None),
-        "timestamp_source": (stream.timestamp_source.value if stream.timestamp_source is not None else None),
-        "error": stream.error,
+        "codec_name": sensor.codec_name,
+        "has_bframes": sensor.has_bframes,
+        "num_samples": sensor.num_samples,
+        "start_ns": sensor.start_ns,
+        "end_ns": sensor.end_ns,
+        "expected_hz": sensor.expected_hz,
+        "expected_hz_source": sensor.expected_hz_source.value,
+        "timestamp_source": sensor.timestamp_source.value,
+        "timestamp_field": sensor.time_axis.field,
+        "clock": sensor.clock,
+        "compared_clock": sensor.compared_clock,
+        "compared_start_ns": sensor.compared_start_ns,
+        "compared_end_ns": sensor.compared_end_ns,
     }
+
+
+def _metric_columns(spec: InstrumentSpec, outcome: Outcome) -> dict[str, object]:
+    """Project an outcome onto a metric row: ``is_defined`` and the measured fields, all null when not measured.
+
+    A metric that did not run is stored as ``is_defined = null`` with every metric
+    column null -- deliberately a row rather than an absence, so "we considered this
+    metric and it could not run" stays distinguishable from "this metric was not part of
+    the run".
+    """
+    if isinstance(outcome, NotMeasured):
+        return {"is_defined": None, **dict.fromkeys(spec.field_names)}
+    return {"is_defined": outcome.is_defined, **spec.to_row(outcome)}
 
 
 def measurement_row(  # noqa: PLR0913 -- a metric row is its identity prefix, all independent
     spec: InstrumentSpec,
-    result: CheckResult,
+    outcome: Outcome,
     *,
     stream_id: str,
     source: str,
@@ -240,34 +260,21 @@ def measurement_row(  # noqa: PLR0913 -- a metric row is its identity prefix, al
     created_at: datetime.datetime,
     session_path: str | None,
 ) -> dict[str, object]:
-    """Build one metric dataset's row, including the "never ran" shape.
-
-    ``raw_measurement is None`` means the metric was never constructed (no usable
-    expected rate), which is stored as ``is_defined = null`` with every metric
-    column null -- deliberately a row rather than an absence, so "we considered this
-    metric and it could not run" stays distinguishable from "this metric was not
-    part of the run".
-    """
-    measurement = result.raw_measurement
-    row: dict[str, object] = {
+    """Build one metric dataset's row, including the "never ran" shape."""
+    return {
         "stream_id": stream_id,
         "run_id": run_id,
         "created_at": created_at,
         "session_path": session_path,
         "source": source,
         "instrument_version": spec.version,
-        "is_defined": None if measurement is None else measurement.is_defined,
+        **_metric_columns(spec, outcome),
     }
-    if measurement is None:
-        row.update(dict.fromkeys(spec.field_names))
-    else:
-        row.update(spec.to_row(measurement))
-    return row
 
 
 def _verdict_columns(  # noqa: PLR0913 -- a verdict row is many independent provenance fields
     spec: InstrumentSpec,
-    result: CheckResult,
+    verdict: EvaluationResult[Any],
     *,
     run_id: str,
     measurement_run_id: str,
@@ -278,12 +285,9 @@ def _verdict_columns(  # noqa: PLR0913 -- a verdict row is many independent prov
 ) -> dict[str, object]:
     """Build every column a verdict row carries apart from what it is a verdict *about*.
 
-    Shared by the per-stream and session-grain builders so the SKIPPED rule below is
-    stated once: two copies of it could disagree, and the whole point of the rule is
-    that it cannot.
+    ``margin`` and ``threshold`` are null together on a SKIPPED verdict, which is what
+    makes it structurally impossible to store a verdict for something never judged.
     """
-    judged = result.status is not CheckStatus.SKIPPED
-    margin = result.evaluation.get("margin") if result.evaluation is not None else None
     return {
         "run_id": run_id,
         "measurement_run_id": measurement_run_id,
@@ -292,17 +296,17 @@ def _verdict_columns(  # noqa: PLR0913 -- a verdict row is many independent prov
         "created_at": created_at,
         "session_path": session_path,
         "metric_name": spec.name,
-        "check_status": result.status.value,
-        "margin": float(margin) if isinstance(margin, (int, float)) else None,
-        "threshold": float(spec.threshold(thresholds)) if judged else None,
-        "reason": result.reason,
+        "check_status": verdict.status.value,
+        "margin": None if verdict.margin is None else float(verdict.margin),
+        "threshold": None if verdict.threshold is None else float(verdict.threshold),
+        "reason": verdict.reason,
         "instrument_version": spec.version if instrument_version is None else instrument_version,
     }
 
 
 def build_evaluation_row(  # noqa: PLR0913 -- a verdict row is many independent provenance fields
     spec: InstrumentSpec,
-    result: CheckResult,
+    verdict: EvaluationResult[Any],
     *,
     stream_id: str,
     source: str,
@@ -315,21 +319,16 @@ def build_evaluation_row(  # noqa: PLR0913 -- a verdict row is many independent 
 ) -> dict[str, object]:
     """Build one ``evaluation.lance`` row.
 
-    ``margin`` and ``threshold`` are null together on a SKIPPED row, which is what
-    makes it structurally impossible to store a verdict for something that was never
-    judged.
-
     ``instrument_version`` records which measuring code produced the *input*, so
     re-evaluation must pass the version off the stored measurement rather than let it
-    default to the registry's current one -- a re-judge does not re-measure, and
-    claiming otherwise would hide that the facts came from older code.
+    default to the registry's current one -- a re-judge does not re-measure.
     """
     return {
         "stream_id": stream_id,
         "source": source,
         **_verdict_columns(
             spec,
-            result,
+            verdict,
             run_id=run_id,
             measurement_run_id=measurement_run_id,
             created_at=created_at,
@@ -346,37 +345,29 @@ def session_row(  # noqa: PLR0913 -- one argument per fact the row records
     run_id: str,
     created_at: datetime.datetime,
     session_path: str,
-    num_streams: int,
-    num_unreadable: int,
-    num_unreachable: int = 0,
+    num_expected_sensor_inputs: int,
+    num_measured_sensor_inputs: int,
+    unresolved: Mapping[str, str] | None = None,
     timestamp_source: SessionTimestampSource | None = None,
     error: str | None = None,
 ) -> dict[str, object]:
-    """Build the ``session.lance`` row for one session, listed or not.
+    """Build the ``session.lance`` row for one session, measured through or not.
 
-    ``error`` set is the session-level twin of an errored stream: the session could
-    not be listed, so it found no streams and has no rows in any other dataset. It
-    is still a row, because a stale path in a large manifest is a finding about the
-    input, and the alternative is a run that says nothing about it at all.
-
-    ``timestamp_source`` defaults to null for the same reason: a session with no
-    contributing streams was measured on no clock at all. Callers holding streams
-    should pass :func:`session_clock` over them rather than deriving it again.
-
-    ``num_unreachable`` counts streams the run found but could not reach (see
-    :class:`~.session_runner.InfrastructureError`), which have no row anywhere else.
-    It defaults to 0 for callers that record every stream they find, unreachable or
-    not, as a row of its own.
+    ``error`` set says why the session was not measured: it could not be listed, a sensor
+    was unresolved, or a read failed. It then has no rows in any other dataset, but is
+    still a row, because one bad session in a large manifest is a finding about the input.
     """
+    unresolved = unresolved or {}
     return {
         "session_id": session_id,
         "run_id": run_id,
         "created_at": created_at,
         "session_path": session_path,
         "locator_namespace": identity.locator_namespace(session_path),
-        "num_streams": num_streams,
-        "num_unreadable": num_unreadable,
-        "num_unreachable": num_unreachable,
+        "num_expected_sensor_inputs": num_expected_sensor_inputs,
+        "num_measured_sensor_inputs": num_measured_sensor_inputs,
+        "unresolved_sensor_names": list(unresolved),
+        "unresolved_reasons": list(unresolved.values()),
         "timestamp_source": None if timestamp_source is None else timestamp_source.value,
         "error": error,
     }
@@ -384,42 +375,40 @@ def session_row(  # noqa: PLR0913 -- one argument per fact the row records
 
 def session_measurement_row(  # noqa: PLR0913 -- a metric row is its identity prefix, all independent
     spec: InstrumentSpec,
-    result: CheckResult,
+    outcome: Outcome,
     *,
+    group: GroupMeasurements,
     session_id: str,
     run_id: str,
     created_at: datetime.datetime,
     session_path: str,
 ) -> dict[str, object]:
-    """Build one session-grain metric dataset's row.
+    """Build one session-grain metric dataset's row for one cross-sensor group.
 
-    The same "never ran" shape as :func:`measurement_row`, and for the same reason:
-    ``is_defined = null`` with every metric column null says the metric was
-    considered and could not run, which an absent row could not say. Both session
-    metrics reach it whenever their sensors were not all on sensor times, and the
-    null columns are the point: a stored zero spread would be re-judged into a pass.
-    ``session.lance``'s ``timestamp_source`` says which of the causes it was.
+    The same "never ran" shape as :func:`measurement_row`. Both session metrics reach it
+    whenever their sensors were not all on one sensor clock, and the null columns are the
+    point: a stored zero spread would be re-judged into a pass. ``timestamp_source`` says
+    which cause it was.
     """
-    measurement = result.raw_measurement
-    row: dict[str, object] = {
+    return {
         "session_id": session_id,
         "run_id": run_id,
         "created_at": created_at,
         "session_path": session_path,
+        "group_name": group.name,
+        "sensor_names": list(group.sensors),
+        "timestamp_source": None if group.timestamp_source is None else group.timestamp_source.value,
+        "clock": group.clock,
         "instrument_version": spec.version,
-        "is_defined": None if measurement is None else measurement.is_defined,
+        **_metric_columns(spec, outcome),
     }
-    if measurement is None:
-        row.update(dict.fromkeys(spec.field_names))
-    else:
-        row.update(spec.to_row(measurement))
-    return row
 
 
 def build_session_evaluation_row(  # noqa: PLR0913 -- a verdict row is many independent provenance fields
     spec: InstrumentSpec,
-    result: CheckResult,
+    verdict: EvaluationResult[Any],
     *,
+    group_name: str,
     session_id: str,
     run_id: str,
     measurement_run_id: str,
@@ -428,16 +417,13 @@ def build_session_evaluation_row(  # noqa: PLR0913 -- a verdict row is many inde
     thresholds: Thresholds,
     instrument_version: int | None = None,
 ) -> dict[str, object]:
-    """Build one ``session_evaluation.lance`` row.
-
-    :func:`build_evaluation_row` with ``session_id`` in place of ``stream_id`` and no
-    ``source``; every rule that one documents holds here unchanged.
-    """
+    """Build one ``session_evaluation.lance`` row: :func:`build_evaluation_row` keyed by session and group."""
     return {
         "session_id": session_id,
+        "group_name": group_name,
         **_verdict_columns(
             spec,
-            result,
+            verdict,
             run_id=run_id,
             measurement_run_id=measurement_run_id,
             created_at=created_at,
@@ -446,6 +432,128 @@ def build_session_evaluation_row(  # noqa: PLR0913 -- a verdict row is many inde
             instrument_version=instrument_version,
         ),
     }
+
+
+def session_rows(  # noqa: PLR0913 -- a session's rows need its outcome and its provenance, all independent
+    session_path: str,
+    *,
+    files: Mapping[str, str],
+    selectors: Mapping[str, tuple[str, str]],
+    num_expected_sensor_inputs: int,
+    unresolved: Mapping[str, str],
+    measurements: SessionMeasurements | None,
+    judgment: SessionJudgment | None,
+    error: str | None,
+    thresholds: Thresholds,
+    run_id: str,
+    created_at: datetime.datetime,
+    storage_stats: Mapping[str, StorageStat] | None = None,
+    s3_profile_name: str | None = None,
+    endpoint_url: str | None = None,
+) -> dict[str, list[dict[str, object]]]:
+    """Turn one session's outcome into every store row it produces, by store-relative dataset name.
+
+    The one row builder both executors use, so ``di`` and the pipeline write identical rows.
+
+    Args:
+        session_path: the session.
+        files: by sensor name, the file each measured sensor read.
+        selectors: by sensor name, ``(selector_type, selector_value)`` naming the stream inside its file.
+        num_expected_sensor_inputs: how many sensors the plan needs.
+        unresolved: by sensor name, why a sensor had no file.
+        measurements: what was measured; ``None`` when the session was not measured through.
+        judgment: the verdicts over ``measurements``.
+        error: why ``measurements`` is ``None``.
+        thresholds: the policy ``judgment`` was produced under.
+        run_id: the id every row of this invocation shares.
+        created_at: the timestamp every row of this invocation shares.
+        storage_stats: ``HEAD`` responses the caller already has, by source.
+        s3_profile_name: AWS profile for resolving content identity.
+        endpoint_url: S3 endpoint override.
+
+    """
+    key = session_key(session_path)
+    rows: dict[str, list[dict[str, object]]] = collections.defaultdict(list)
+    rows[store_schema.SESSION_DATASET].append(
+        session_row(
+            session_id=key,
+            run_id=run_id,
+            created_at=created_at,
+            session_path=session_path,
+            num_expected_sensor_inputs=num_expected_sensor_inputs,
+            num_measured_sensor_inputs=0 if measurements is None else len(measurements.sensors),
+            unresolved=unresolved,
+            timestamp_source=None if measurements is None else measurements.timestamp_source,
+            error=error,
+        )
+    )
+    if measurements is None or judgment is None:
+        return dict(rows)
+    known = dict(storage_stats or {})
+    for name, sensor in measurements.sensors.items():
+        source = files[name]
+        stream_id = stream_key(
+            source, selector_type=selectors[name][0], selector_value=selectors[name][1], sensor_name=name
+        )
+        content = content_identity(
+            source, stat=known.get(source), s3_profile_name=s3_profile_name, endpoint_url=endpoint_url
+        )
+        rows[store_schema.STREAM_DATASET].append(
+            stream_row(
+                sensor,
+                source=source,
+                selector=selectors[name],
+                stream_id=stream_id,
+                run_id=run_id,
+                created_at=created_at,
+                session_path=session_path,
+                content=content,
+            )
+        )
+        identity_columns = {"stream_id": stream_id, "source": source, "run_id": run_id, "created_at": created_at}
+        for metric, outcome in sensor.outcomes.items():
+            spec = instrument(metric)
+            rows[store_schema.metric_dataset_path(metric)].append(
+                measurement_row(spec, outcome, session_path=session_path, **identity_columns)  # type: ignore[arg-type]
+            )
+            rows[store_schema.EVALUATION_DATASET].append(
+                build_evaluation_row(
+                    spec,
+                    judgment.sensors[name][metric],
+                    measurement_run_id=run_id,
+                    session_path=session_path,
+                    thresholds=thresholds,
+                    **identity_columns,  # type: ignore[arg-type]
+                )
+            )
+    for group in measurements.groups.values():
+        for metric, outcome in group.outcomes.items():
+            spec = instrument(metric)
+            rows[store_schema.session_metric_dataset_path(metric)].append(
+                session_measurement_row(
+                    spec,
+                    outcome,
+                    group=group,
+                    session_id=key,
+                    run_id=run_id,
+                    created_at=created_at,
+                    session_path=session_path,
+                )
+            )
+            rows[store_schema.SESSION_EVALUATION_DATASET].append(
+                build_session_evaluation_row(
+                    spec,
+                    judgment.groups[group.name][metric],
+                    group_name=group.name,
+                    session_id=key,
+                    run_id=run_id,
+                    measurement_run_id=run_id,
+                    created_at=created_at,
+                    session_path=session_path,
+                    thresholds=thresholds,
+                )
+            )
+    return dict(rows)
 
 
 def _ensure_local_parent(uri: str) -> None:
@@ -503,7 +611,7 @@ def commit_run(  # noqa: PLR0913 -- a commit records the run it closes, which is
     row: dict[str, object] = {
         "run_id": run_id,
         "created_at": created_at,
-        "committed_at": _utc_now(),
+        "committed_at": utc_now(),
         "tool": tool,
         "session_path": session_path,
         "policy_id": policy_id(thresholds),
@@ -537,20 +645,17 @@ def completed_runs(
 
 def write_run(  # noqa: PLR0913 -- a run's provenance is genuinely many independent facts
     root: str,
-    streams: list[StreamResult],
+    rows: Mapping[str, list[dict[str, object]]],
     *,
     session_path: str | None,
     thresholds: Thresholds,
     tool: str,
-    session_metrics: list[CheckResult] | None = None,
-    run_id: str | None = None,
-    created_at: datetime.datetime | None = None,
-    storage_stats: Mapping[str, StorageStat] | None = None,
+    run_id: str,
+    created_at: datetime.datetime,
     s3_profile_name: str | None = None,
-    azure_profile_name: str = "default",
     endpoint_url: str | None = None,
 ) -> str:
-    """Append one run's streams, measurements and evaluations to the store at ``root``.
+    """Append one run's rows, from :func:`session_rows`, to the store at ``root``, then commit it.
 
     The datasets are written first and the run is committed to ``run.lance`` last, so
     a write that dies partway through leaves rows that no reader will believe (see
@@ -558,122 +663,24 @@ def write_run(  # noqa: PLR0913 -- a run's provenance is genuinely many independ
     a human reading the directory, not part of the contract.
 
     Args:
-        root: local directory or ``s3://`` prefix holding the store. Created on
-            first write.
-        streams: the run's per-stream results, errored ones included -- an errored
-            stream is the case the store exists to preserve.
-        session_path: the session these streams were discovered under, or ``None``
-            for a run that spans more than one.
+        root: local directory or ``s3://`` prefix holding the store. Created on first write.
+        rows: store-relative dataset name to rows, every one stamped with ``run_id``.
+        session_path: the session the rows describe, or ``None`` for a run over many.
         thresholds: the policy the verdicts were produced under.
         tool: which entry point wrote this run, recorded in the manifest.
-        session_metrics: the session's own verdicts, from
-            :func:`~.session_runner.session_metrics`. Written to the three
-            session-grain datasets, which a single-stream run has no subject for --
-            hence ``None``, and hence nothing being written for one even if a caller
-            passes verdicts alongside a null ``session_path``.
-        run_id: id shared by every row written here; minted when omitted.
-        created_at: timestamp shared by every row; now (UTC) when omitted.
-        storage_stats: ``HEAD`` responses the caller already has, by source. The
-            session CLI collects these for its progress display, so passing them
-            keeps the run at one ``HEAD`` per stream; anything absent is resolved
-            here.
-        s3_profile_name: AWS profile for an ``s3://`` store and for resolving
-            content identity.
-        azure_profile_name: Azure profile used only for content identity; an
-            ``az://`` *store* is rejected (see ``get_lance_storage_options``).
+        run_id: id shared by every row in ``rows``.
+        created_at: timestamp shared by every row in ``rows``.
+        s3_profile_name: AWS profile for an ``s3://`` store.
         endpoint_url: S3 endpoint override for S3-compatible stores.
 
     Returns:
         The ``run_id`` every row was written under.
 
     """
-    run_id = run_id or new_run_id()
-    created_at = created_at or _utc_now()
     storage_options = get_lance_storage_options(root, s3_profile_name=s3_profile_name, endpoint_url=endpoint_url)
-    known = dict(storage_stats or {})
-
-    stream_rows: list[dict[str, object]] = []
-    measurement_rows: dict[str, list[dict[str, object]]] = {spec.name: [] for spec in INSTRUMENTS}
-    evaluation_rows: list[dict[str, object]] = []
-
-    for stream in streams:
-        stat = content_identity(
-            stream.source,
-            stat=known.get(stream.source),
-            s3_profile_name=s3_profile_name,
-            azure_profile_name=azure_profile_name,
-            endpoint_url=endpoint_url,
-        )
-        key = stream_key(stream)
-        stream_rows.append(
-            stream_row(
-                stream,
-                stream_id=key,
-                run_id=run_id,
-                created_at=created_at,
-                session_path=session_path,
-                content=stat,
-            )
-        )
-        # An errored stream was never measured, so it has no metric or verdict rows
-        # anywhere -- only the stream row above records that it was attempted.
-        if stream.error is not None:
-            continue
-        for result in stream.metrics:
-            spec = instrument(result.name)
-            measurement_rows[spec.name].append(
-                measurement_row(
-                    spec,
-                    result,
-                    stream_id=key,
-                    source=stream.source,
-                    run_id=run_id,
-                    created_at=created_at,
-                    session_path=session_path,
-                )
-            )
-            evaluation_rows.append(
-                build_evaluation_row(
-                    spec,
-                    result,
-                    stream_id=key,
-                    source=stream.source,
-                    run_id=run_id,
-                    measurement_run_id=run_id,
-                    created_at=created_at,
-                    session_path=session_path,
-                    thresholds=thresholds,
-                )
-            )
-
-    append_rows(stream_rows, join(root, store_schema.STREAM_DATASET), store_schema.STREAM_SCHEMA, storage_options)
-    for spec in INSTRUMENTS:
-        append_rows(
-            measurement_rows[spec.name],
-            join(root, store_schema.metric_dataset_path(spec.name)),
-            store_schema.MEASUREMENT_SCHEMAS[spec.name],
-            storage_options,
-        )
-    append_rows(
-        evaluation_rows,
-        join(root, store_schema.EVALUATION_DATASET),
-        store_schema.EVALUATION_SCHEMA,
-        storage_options,
-    )
-    # Guarded on the path, not on the verdicts: a session-grain row is keyed by
-    # session_id, so a single-stream run has nothing to key one on.
-    if session_path is not None:
-        _write_session_rows(
-            root,
-            streams,
-            session_metrics or [],
-            session_path=session_path,
-            run_id=run_id,
-            created_at=created_at,
-            thresholds=thresholds,
-            storage_options=storage_options,
-        )
-
+    for dataset, dataset_rows in rows.items():
+        append_rows(dataset_rows, join(root, dataset), store_schema.DATASET_SCHEMAS[dataset], storage_options)
+    num_streams = len(rows.get(store_schema.STREAM_DATASET, []))
     # Last, and deliberately so: until this lands, nothing written above is visible to
     # a reader. See commit_run.
     commit_run(
@@ -683,10 +690,9 @@ def write_run(  # noqa: PLR0913 -- a run's provenance is genuinely many independ
         tool=tool,
         session_path=session_path,
         thresholds=thresholds,
-        num_streams=len(streams),
+        num_streams=num_streams,
         storage_options=storage_options,
     )
-
     write_manifest(
         root,
         run_id=run_id,
@@ -694,84 +700,11 @@ def write_run(  # noqa: PLR0913 -- a run's provenance is genuinely many independ
         session_path=session_path,
         thresholds=thresholds,
         tool=tool,
-        num_streams=len(streams),
+        num_streams=num_streams,
         s3_profile_name=s3_profile_name,
         endpoint_url=endpoint_url,
     )
     return run_id
-
-
-def _write_session_rows(  # noqa: PLR0913 -- a session's rows need its provenance, all independent
-    root: str,
-    streams: list[StreamResult],
-    session_metrics: list[CheckResult],
-    *,
-    session_path: str,
-    run_id: str,
-    created_at: datetime.datetime,
-    thresholds: Thresholds,
-    storage_options: dict[str, str] | None,
-) -> None:
-    """Append one session's row, its measurements and its verdicts.
-
-    The session-grain half of :func:`write_run`, and written on the same terms: before
-    the commit, so a torn write leaves rows nobody believes. Called with no verdicts
-    when the caller has none to offer, which still writes the ``session.lance`` row --
-    that the session was covered at all is a fact worth keeping.
-    """
-    key = session_key(session_path)
-    append_rows(
-        [
-            session_row(
-                session_id=key,
-                run_id=run_id,
-                created_at=created_at,
-                session_path=session_path,
-                num_streams=len(streams),
-                num_unreadable=sum(1 for stream in streams if stream.error is not None),
-                timestamp_source=session_clock(streams),
-            )
-        ],
-        join(root, store_schema.SESSION_DATASET),
-        store_schema.SESSION_SCHEMA,
-        storage_options,
-    )
-    evaluation_rows: list[dict[str, object]] = []
-    for result in session_metrics:
-        spec = instrument(result.name)
-        append_rows(
-            [
-                session_measurement_row(
-                    spec,
-                    result,
-                    session_id=key,
-                    run_id=run_id,
-                    created_at=created_at,
-                    session_path=session_path,
-                )
-            ],
-            join(root, store_schema.session_metric_dataset_path(spec.name)),
-            store_schema.SESSION_MEASUREMENT_SCHEMAS[spec.name],
-            storage_options,
-        )
-        evaluation_rows.append(
-            build_session_evaluation_row(
-                spec,
-                result,
-                session_id=key,
-                run_id=run_id,
-                measurement_run_id=run_id,
-                created_at=created_at,
-                session_path=session_path,
-                thresholds=thresholds,
-            )
-        )
-    append_rows(
-        evaluation_rows,
-        join(root, store_schema.SESSION_EVALUATION_DATASET),
-        store_schema.SESSION_EVALUATION_SCHEMA,
-        storage_options,
-    )
 
 
 def write_manifest(  # noqa: PLR0913 -- a manifest records many provenance fields
@@ -877,7 +810,8 @@ _STREAM_KEY: tuple[str, ...] = ("stream_id",)
 
 #: ``session_evaluation.lance``'s dedup key, named because :func:`session_rollup`
 #: resolves that dataset's history itself, per session row.
-_SESSION_EVALUATION_KEY: tuple[str, ...] = ("session_id", "metric_name", "policy_id")
+_STREAM_EVALUATION_KEY: tuple[str, ...] = ("stream_id", "metric_name", "policy_id")
+_SESSION_EVALUATION_KEY: tuple[str, ...] = ("session_id", "group_name", "metric_name", "policy_id")
 
 
 def _read(  # noqa: PLR0913 -- a read is its dataset, its key, and how to resolve it
@@ -1040,7 +974,7 @@ def read_evaluations(  # noqa: PLR0913 -- read options plus credentials, all ind
     return _read(
         root,
         join(root, store_schema.EVALUATION_DATASET),
-        key=("stream_id", "metric_name", "policy_id"),
+        key=_STREAM_EVALUATION_KEY,
         latest=latest,
         include_incomplete=include_incomplete,
         completed=completed,
@@ -1083,7 +1017,7 @@ def read_session_measurements(  # noqa: PLR0913 -- read options plus credentials
     s3_profile_name: str | None = None,
     endpoint_url: str | None = None,
 ) -> list[dict[str, object]]:
-    """Read one session-grain metric's dataset, newest row per ``session_id``.
+    """Read one session-grain metric's dataset, newest row per ``session_id`` and group.
 
     See :func:`read_streams` for the shared arguments.
 
@@ -1097,7 +1031,7 @@ def read_session_measurements(  # noqa: PLR0913 -- read options plus credentials
     return _read(
         root,
         join(root, store_schema.session_metric_dataset_path(metric_name)),
-        key=("session_id",),
+        key=("session_id", "group_name"),
         latest=latest,
         include_incomplete=include_incomplete,
         completed=completed,
@@ -1114,7 +1048,7 @@ def read_session_evaluations(  # noqa: PLR0913 -- read options plus credentials,
     s3_profile_name: str | None = None,
     endpoint_url: str | None = None,
 ) -> list[dict[str, object]]:
-    """Read ``session_evaluation.lance``, newest row per ``(session_id, metric_name, policy_id)``.
+    """Read ``session_evaluation.lance``, newest row per ``(session_id, group_name, metric_name, policy_id)``.
 
     Keyed on ``policy_id`` for the same reason :func:`read_evaluations` is: a re-judge
     under a tightened policy adds a generation of verdicts beside the originals.
@@ -1181,23 +1115,40 @@ def stale_reasons(
     return reasons
 
 
-def _stream_statuses(streams: list[dict[str, object]], evaluations: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Reduce each stored stream and its verdicts to one status, sorted by source."""
-    failed: set[object] = {row["stream_id"] for row in evaluations if row["check_status"] == CheckStatus.FAIL.value}
-    # Every metric a run considered writes a verdict row, SKIPPED ones included, so a
-    # stream missing from this set was not judged under the requested policy at all.
-    judged: set[object] = {row["stream_id"] for row in evaluations}
+def _stream_statuses(
+    streams: list[dict[str, object]],
+    evaluations: list[dict[str, object]],
+    sessions: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Reduce each stored stream and its verdicts to one status, sorted by source.
+
+    Like :func:`_session_statuses`, only the run that wrote a session's newest row counts:
+    streams that run did not write (a sensor since renamed or dropped) are left out, and
+    a stream's verdicts are those judging that run's measurement, newest per metric and
+    policy, so a metric since removed from the config no longer fails it.
+    """
+    newest_run = {row["session_id"]: row["run_id"] for row in sessions}
+    by_stream: dict[object, list[dict[str, object]]] = collections.defaultdict(list)
+    for evaluation in evaluations:
+        by_stream[evaluation["stream_id"]].append(evaluation)
     per_stream: list[dict[str, object]] = []
     for row in sorted(streams, key=lambda item: str(item["source"])):
-        if row["error"] is not None:
-            status = OverallStatus.ERROR
-        elif row["stream_id"] in failed:
+        if newest_run.get(row["session_id"], row["run_id"]) != row["run_id"]:
+            continue
+        verdicts = _latest_per_key(
+            [
+                evaluation
+                for evaluation in by_stream.get(row["stream_id"], [])
+                if evaluation["measurement_run_id"] == row["run_id"]
+            ],
+            _STREAM_EVALUATION_KEY,
+        )
+        if any(verdict["check_status"] == EvaluationStatus.FAIL.value for verdict in verdicts):
             status = OverallStatus.FAIL
-        elif row["stream_id"] not in judged:
-            # No verdict is not a pass. Reached when the policy asked for does not
-            # exist, or when only some streams have been re-judged under it: the
-            # session is incomplete, which is the same claim ERROR already makes.
-            status = OverallStatus.ERROR
+        elif not verdicts:
+            # Every metric a run considered writes a verdict row, SKIPPED ones included, so
+            # none means the policy asked for was not applied to this measurement.
+            status = OverallStatus.INCOMPLETE
         else:
             status = OverallStatus.PASS
         per_stream.append({"stream_id": row["stream_id"], "source": row["source"], "status": status.value})
@@ -1210,53 +1161,25 @@ def _session_statuses(
 ) -> list[dict[str, object]]:
     """Reduce each stored session and its own verdicts to one status, sorted by path.
 
-    ``sessions`` is the newest row per session, and coverage is read off that row
-    alone. A row with ``num_unreachable`` above zero was written by a run that could
-    not reach some stream the session holds (see
-    :class:`~.session_runner.InfrastructureError`), so the session-grain verdicts it
-    wrote were judged over fewer streams than the session has. That is ``ERROR`` on
-    the same grounds an errored stream is -- the session was not measured through, so
-    there is nothing to call a pass, and no re-judge can complete it.
+    ``sessions`` is the newest row per session, and coverage is read off that row alone:
+    a session whose run measured fewer sensors than its plan needs, or none, is
+    ``INCOMPLETE``, and no re-judge can complete it. Coverage is deliberately not pieced
+    together across runs, since a cross-sensor verdict describes the sensors it was
+    computed from.
 
-    Coverage is deliberately *not* pieced together across runs. A cross-sensor verdict
-    describes the streams it was computed from, so streams one run reached cannot
-    complete a verdict another run judged without them: that is how a partial re-run
-    used to replace a failing session check with a passing one while the stream that
-    failed it still counted from history. A session completes when a single run
-    measures it through, which writes a newer row with nothing unreachable.
-
-    A stream that was reached but could not be read is not part of this count: it has
-    a row carrying an ``error``, and the session still errors --
-    through :func:`_stream_statuses`, which grades that row directly and whose ``ERROR``
-    outranks anything this pass returns. The two passes ask different questions, so
-    neither has to restate the other's rule.
-
-    A session found to hold nothing is ``ERROR`` too, matching
-    :meth:`~cosmos_curator.sensors.data_integrity.results.SessionReport.status`
-    on an empty session, and for the same reason rather than by coincidence.
-
-    Verdicts are read only from the run that wrote the newest row: ``evaluations`` is
-    every stored session verdict, and only those whose ``measurement_run_id`` is that
-    row's ``run_id`` count, newest per metric and policy. Pairing the newest row with
-    whichever verdicts happen to be newest would let a complete run's row vouch for a
-    partial run's verdicts, as when the complete run was judged under a different
-    policy than the one asked for. A re-judge keeps ``measurement_run_id`` pointing at
-    the run that measured, so its verdicts still pair with that run's row.
-
-    A session some run *has* judged under the policy asked for, but not the run that
-    wrote its newest row, is ``ERROR``: the verdicts it has describe a different
-    measurement, and borrowing them is exactly the pairing above. A session with no
-    verdicts at all under that policy keeps the old reading -- a session row may be
-    written without verdicts when its writer had none to offer (see
-    :func:`write_run`), and that absence says nothing either way, whereas a missing
-    stream row is a claim about coverage.
+    Verdicts are read only from the run that wrote the newest row: only those whose
+    ``measurement_run_id`` is that row's ``run_id`` count, newest per group, metric and
+    policy. A session some run judged under the policy asked for, but not the run that
+    wrote its newest row, is ``INCOMPLETE``: those verdicts describe a different
+    measurement.
     """
     by_session: dict[object, list[dict[str, object]]] = collections.defaultdict(list)
     for evaluation in evaluations:
         by_session[evaluation["session_id"]].append(evaluation)
     per_session: list[dict[str, object]] = []
     for row in sorted(sessions, key=lambda item: str(item["session_path"])):
-        found = cast("int", row["num_streams"])
+        measured = cast("int", row["num_measured_sensor_inputs"])
+        expected = cast("int", row["num_expected_sensor_inputs"])
         verdicts = _latest_per_key(
             [
                 evaluation
@@ -1265,19 +1188,13 @@ def _session_statuses(
             ],
             _SESSION_EVALUATION_KEY,
         )
-        if row["error"] is not None:
-            # Never listed, so never measured: the session-level twin of an errored
-            # stream, and beyond a re-judge's reach for the same reason.
-            status = OverallStatus.ERROR
-        elif found == 0 or cast("int", row["num_unreachable"]) > 0:
-            # Not measured through: the session held nothing, or the run that wrote
-            # this row could not reach some of what it held. Both are the claim ERROR
-            # already makes.
-            status = OverallStatus.ERROR
+        if row["error"] is not None or measured == 0 or measured < expected:
+            # Not measured through, so beyond a re-judge's reach.
+            status = OverallStatus.INCOMPLETE
         elif not verdicts and by_session.get(row["session_id"]):
             # Judged, but only by runs other than the one that measured it last.
-            status = OverallStatus.ERROR
-        elif any(verdict["check_status"] == CheckStatus.FAIL.value for verdict in verdicts):
+            status = OverallStatus.INCOMPLETE
+        elif any(verdict["check_status"] == EvaluationStatus.FAIL.value for verdict in verdicts):
             status = OverallStatus.FAIL
         else:
             status = OverallStatus.PASS
@@ -1302,56 +1219,38 @@ def session_rollup(
     s3_profile_name: str | None = None,
     endpoint_url: str | None = None,
 ) -> dict[str, object]:
-    """Roll the stored rows back up into a session verdict.
+    """Roll the stored rows back up into a verdict, by the live report's precedence.
 
-    Reproduces the live report's precedence exactly (see
-    :meth:`~cosmos_curator.sensors.data_integrity.results.SessionReport.status`):
-    ``ERROR`` outranks ``FAIL`` because an errored stream was never measured, so no
-    re-evaluation can complete it, and an empty store is ``ERROR`` for the same
-    reason. ``SKIPPED`` never fails a stream.
-
-    A stream with no verdict under the requested ``policy`` is ``ERROR`` too, on the
-    same grounds: nothing was judged, so there is nothing to call a pass.
-
-    Stored session-grain verdicts fold in on the same terms a live report folds them
-    in: a failing one fails the rollup, and a session that could not be listed errors
-    it. Without them a store could read back ``PASS`` for a session whose own verdict
-    is ``FAIL`` -- the store-side twin of the bug the live report had. The one rule
-    that does *not* carry over is the missing-verdict one above: a session legitimately
-    has no session-grain verdicts when its caller had none to offer, which says nothing
-    either way, whereas a stream is always measured against every metric.
-
-    A session is also ``ERROR`` when its newest row records streams that run could not
-    reach, so a run that measured only part of a session cannot leave the store calling
-    it ``PASS`` -- including after an earlier run measured the whole session and failed
-    it. Coverage belongs to the run that judged the session, not to the store's history;
-    see :func:`_session_statuses`.
+    ``INCOMPLETE`` outranks ``FAIL``: a session not measured through can only be read
+    again, while a ``FAIL`` can be re-judged. An empty store is ``INCOMPLETE``, and so is
+    a sensor with no verdict under the requested ``policy``. ``SKIPPED`` never fails.
 
     Args:
         root: the store root.
         policy: restrict verdicts to one ``policy_id``; ``None`` uses every stored
             verdict, which is what you want for a store holding a single policy.
-            A policy no stream was judged under rolls up to ``ERROR``, not ``PASS``.
         s3_profile_name: AWS profile for an ``s3://`` store.
         endpoint_url: S3 endpoint override.
 
     Raises:
-        ValueError: if the store's session rows predate store schema 4 and so carry no
-            ``num_unreachable``; such a store needs a fresh root.
+        ValueError: if the store's session rows predate store schema 6; such a store
+            needs a fresh root.
 
     """
     # One ledger read shared by every pass below, so they cannot disagree about which
     # runs are committed even if one lands mid-write.
     finished = completed_runs(root, s3_profile_name=s3_profile_name, endpoint_url=endpoint_url)
     streams = read_streams(root, completed=finished, s3_profile_name=s3_profile_name, endpoint_url=endpoint_url)
-    evaluations = read_evaluations(root, completed=finished, s3_profile_name=s3_profile_name, endpoint_url=endpoint_url)
+    # Every committed verdict: _stream_statuses pairs them with the run that wrote each stream.
+    evaluations = read_evaluations(
+        root, latest=False, completed=finished, s3_profile_name=s3_profile_name, endpoint_url=endpoint_url
+    )
     sessions = read_sessions(root, completed=finished, s3_profile_name=s3_profile_name, endpoint_url=endpoint_url)
-    if sessions and "num_unreachable" not in sessions[0]:
-        # A session row from before store schema 4, which had no coverage column; see
-        # store_schema.STORE_SCHEMA_VERSION. Refused rather than read as zero, since a
-        # missing count would let a partial session roll up as measured through.
+    if sessions and "num_measured_sensor_inputs" not in sessions[0]:
+        # A session row from before store schema 6, which counted streams rather than
+        # sensor inputs. Refused rather than guessed at.
         msg = (
-            f"store at {root} holds session.lance rows without num_unreachable (store schema 3 or earlier); "
+            f"store at {root} holds session.lance rows from store schema 5 or earlier; "
             f"session rollups need schema {store_schema.STORE_SCHEMA_VERSION}, so re-measure into a fresh store root"
         )
         raise ValueError(msg)
@@ -1364,13 +1263,13 @@ def session_rollup(
         evaluations = [row for row in evaluations if row["policy_id"] == policy]
         session_evaluations = [row for row in session_evaluations if row["policy_id"] == policy]
 
-    per_stream = _stream_statuses(streams, evaluations)
+    per_stream = _stream_statuses(streams, evaluations, sessions)
     per_session = _session_statuses(sessions, session_evaluations)
     counts = _status_counts(per_stream)
     session_counts = _status_counts(per_session)
 
-    if not per_stream or counts[OverallStatus.ERROR.value] or session_counts[OverallStatus.ERROR.value]:
-        overall = OverallStatus.ERROR
+    if not per_stream or counts[OverallStatus.INCOMPLETE.value] or session_counts[OverallStatus.INCOMPLETE.value]:
+        overall = OverallStatus.INCOMPLETE
     elif counts[OverallStatus.FAIL.value] or session_counts[OverallStatus.FAIL.value]:
         overall = OverallStatus.FAIL
     else:

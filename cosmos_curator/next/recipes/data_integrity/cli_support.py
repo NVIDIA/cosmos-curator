@@ -31,7 +31,7 @@ import signal
 import sys
 import threading
 import types
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from typing import BinaryIO, cast
 
@@ -201,21 +201,30 @@ def cancellable_reader(stream: BinaryIO, cancel: threading.Event) -> BinaryIO:
     return cast("BinaryIO", _CancellableReader(stream, cancel))
 
 
-def open_index_manifest(
-    manifest_uri: str | None,
+def open_index_manifests(
+    manifest_uris: Iterable[str],
     *,
     s3_profile_name: str | None,
     endpoint_url: str | None,
-) -> Mp4IndexLookup | None:
-    """Open the manifest ``input.mp4_index_uri`` names, or return ``None`` if it names none.
+) -> dict[str, Mp4IndexLookup]:
+    """Open each ``container.index_uri`` manifest, keyed by URI.
 
-    Raises :class:`StorageCliError` if the manifest cannot be opened, so the failure is
-    reported against the manifest rather than against the session or the video.
+    Raises :class:`StorageCliError` if a manifest cannot be opened or holds no
+    manifest, so the failure is reported against the manifest rather than the video.
     """
-    if manifest_uri is None:
-        return None
-    try:
-        return Mp4IndexLookup.open(manifest_uri, s3_profile_name=s3_profile_name, endpoint_url=endpoint_url)
-    except Exception as exc:
-        msg = f"input.mp4_index_uri {manifest_uri} could not be read: {exc}"
-        raise StorageCliError(msg) from exc
+    lookups: dict[str, Mp4IndexLookup] = {}
+    for uri in manifest_uris:
+        try:
+            lookup = Mp4IndexLookup.open(uri, s3_profile_name=s3_profile_name, endpoint_url=endpoint_url)
+        except Exception as exc:
+            msg = f"container.index_uri {uri} could not be read: {exc}"
+            raise StorageCliError(msg) from exc
+        if lookup is None:
+            msg = (
+                f"container.index_uri {uri} holds no mp4-index manifest; build it with the "
+                f"mp4-index recipe, or unset container.index_uri and add edited_pts_ns to "
+                f"container.timestamp_fields to read the videos directly"
+            )
+            raise StorageCliError(msg)
+        lookups[uri] = lookup
+    return lookups

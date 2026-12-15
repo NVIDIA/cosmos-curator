@@ -150,7 +150,7 @@ refuses such a file rather than reading the whole file.
 What to do:
   - A stream-copy remux writes a complete header index: `ffmpeg -i input.mp4 -c copy output.mp4`
   - Or index the file with the mp4-index recipe and use that index.
-    Data integrity reads it through `input.mp4_index_uri`.
+    Data integrity reads it through a camera sensor's `container.index_uri`.
   - For more detail, see: {VIDEO_REQUIREMENTS_DOCS_URL}
 """
 

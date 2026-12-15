@@ -13,87 +13,73 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Engine for the data-integrity metrics: run them all and judge them.
+"""Engine for the data-integrity metrics: measure one session's sensors.
 
-This is the single source of truth for *running every data-integrity metric against
-its subject and evaluating the results*. What it adds on top of the metric kernel
-(:mod:`.metrics` / :mod:`.evaluation`) is the running: :func:`run_metrics` streams one
-open sensor's timeline into every per-stream metric and resolves the effective
-expected rate (:func:`resolve_expected_hz`), while :func:`run_session_metrics` folds a
-session's sensor bounds into every session-grain metric.
+:func:`run_metrics` is the entry point. Given the session's sensors, already opened
+by the caller, and a :class:`MetricPlan`, it reads each sensor once on its own clock,
+then compares the cross-sensor groups from each sensor's first and last timestamp,
+converted to a common clock with the plan's clock mappings. It only measures:
+:func:`~.judge.judge` applies a threshold policy afterwards.
 
-Everything here is pure compute over an already-open sensor. There is no I/O, no
-URI handling and no argparse: opening a source is the caller's job, which is what
-keeps this module usable by the sensor library itself. The value-level validators
-(:func:`validate_expected_hz` and friends) are the library-boundary counterpart of
-a CLI's argparse ``type=`` layer, so direct callers of these APIs get the same
-fail-fast contract an operator would.
-
-The vocabulary the results are expressed in lives in :mod:`.results`, and which
-threshold applies to which measurement in :mod:`.instruments`. Rendering and
-aggregation live with the callers.
+There is no URI handling, retrying or scheduling here. The caller opens the sources,
+composes the sensors, and decides what to do when a read fails, which is what lets
+the same checks run from a CLI, Ray or Airflow. One call is one attempt: any error
+reading a sensor propagates.
 """
 
 import math
 import time
-from collections.abc import Iterable, Sequence
-from typing import Protocol
+from collections.abc import Callable, Collection, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Protocol
 
+import attrs
+import numpy as np
+from numpy.typing import NDArray
+
+from cosmos_curator.sensors.clocks import ClockMapping
+from cosmos_curator.sensors.contracts import StreamIndex, TimeAxis, TimestampSource
 from cosmos_curator.sensors.data_integrity.instruments import (
-    CAMERA_INSTRUMENTS,
     DEFAULT_THRESHOLDS,
-    NAME_GAP,
-    NAME_JITTER,
-    NAME_ORDERING,
-    NAME_RATE,
-    NAME_REORDERING,
-    NAME_SENSOR_OVERLAP,
-    NAME_SENSOR_SPREAD,
-    SESSION_INSTRUMENTS,
     InstrumentSpec,
+    MetricContext,
     Thresholds,
-    evaluate_metric,
 )
-from cosmos_curator.sensors.data_integrity.metrics import (
-    FrameReorderingPresentMetric,
-    JitterMetric,
-    Measurement,
-    MultiSensorOverlapMetric,
-    MultiSensorSpreadMetric,
-    RateMetric,
-    TimestampGapMetric,
-    TimestampOrderingMetric,
-)
+from cosmos_curator.sensors.data_integrity.metrics import Measurement, SensorBatch
 from cosmos_curator.sensors.data_integrity.results import (
-    CheckResult,
-    CheckStatus,
     ExpectedHzSource,
-    IntegritySensor,
+    GroupMeasurements,
+    NotMeasured,
+    Outcome,
     ResolvedConfig,
     SensorBounds,
+    SensorMeasurements,
+    SessionMeasurements,
     SessionTimestampSource,
-    VideoInfo,
     session_timestamp_source,
 )
 
 # Reason attached to a rate-dependent check that has no usable expected rate.
 REASON_MISSING_HZ = "skipped: no expected rate provided and container header lacks a nominal frame rate"
 
+#: Reason on a cross-sensor check whose streams, all on sensor timestamps, could not be put
+#: on one clock: different clocks with no mapping between them, or bounds outside a mapping.
+REASON_NO_COMMON_CLOCK = (
+    "skipped: the compared sensors share no common clock; declare one clock for them, "
+    "or a clock_mapping that covers their recordings"
+)
+
 #: What a session was measured on, for the reason on a check that needed sensor times.
 #: ``None`` is its own phrase because "no sensor reported a clock" is not a clock.
-#: ``SENSOR`` is absent because it is not a cause: a session on sensor times runs the
-#: check rather than skipping it.
+#: ``SENSOR`` is absent: a session on sensor times that still skips lacked a common
+#: clock (:data:`REASON_NO_COMMON_CLOCK`).
 _SESSION_SOURCE_PHRASES: dict[SessionTimestampSource | None, str] = {
     SessionTimestampSource.CONTAINER_PTS: "every sensor was measured on container PTS",
     SessionTimestampSource.MIXED: "the sensors disagree on which clock they were measured on",
     None: "no sensor reported a clock",
 }
 
-#: Fallback for a caller that has no cause to name. A single run cannot produce one:
-#: its session row and its measurements are built from the same streams through
-#: :func:`~.results.session_clock`, so they agree by construction. Two runs can --
-#: one that measures a session and a later one that records it without measuring it --
-#: which is why a re-judge looks the clock up per measuring run rather than per session.
+#: Fallback for a caller that has no cause to name, such as a stored row recording no clock.
 _UNEXPLAINED_SOURCE_PHRASE = "the session's record does not name a clock that explains it"
 
 
@@ -128,10 +114,10 @@ def validate_positive_int(name: str, value: int) -> int:
     return value
 
 
-def resolve_expected_hz(user_hz: float | None, sensor: IntegritySensor) -> ResolvedConfig:
+def resolve_expected_hz(user_hz: float | None, nominal_hz: float | None) -> ResolvedConfig:
     """Resolve the effective expected sample rate and record its origin.
 
-    Priority: explicit ``user_hz`` > container header ``avg_frame_rate`` > unavailable.
+    Priority: explicit ``user_hz`` > the container's ``nominal_hz`` > unavailable.
 
     An explicit ``user_hz`` is the authoritative baseline: it states independently
     what the sensor sampling rate was supposed to be, which is the only way to judge
@@ -148,9 +134,8 @@ def resolve_expected_hz(user_hz: float | None, sensor: IntegritySensor) -> Resol
     at the wrong speed tends to declare a header rate that matches it. Supply an
     expected rate explicitly whenever that distinction matters.
 
-    ``Fraction(0)`` -- the sentinel used in
-    :mod:`cosmos_curator.sensors.containers.video` when the header lacks a usable
-    rate -- collapses to ``UNAVAILABLE`` and rate-dependent metrics SKIP.
+    A ``nominal_hz`` of ``None`` or ``0`` is ``UNAVAILABLE`` and rate-dependent
+    metrics SKIP.
 
     Raises:
         ValueError: if ``user_hz`` is non-positive or non-finite (see
@@ -160,211 +145,431 @@ def resolve_expected_hz(user_hz: float | None, sensor: IntegritySensor) -> Resol
     user_hz = validate_expected_hz(user_hz)
     if user_hz is not None:
         return ResolvedConfig(expected_hz=user_hz, expected_hz_source=ExpectedHzSource.USER)
-    nominal = sensor.avg_frame_rate
-    if nominal.numerator == 0:
+    if not nominal_hz:
         return ResolvedConfig(expected_hz=None, expected_hz_source=ExpectedHzSource.UNAVAILABLE)
-    return ResolvedConfig(expected_hz=float(nominal), expected_hz_source=ExpectedHzSource.HEADER)
+    return ResolvedConfig(expected_hz=float(nominal_hz), expected_hz_source=ExpectedHzSource.HEADER)
 
 
-def video_info(sensor: IntegritySensor) -> VideoInfo:
-    """Snapshot the sensor-level facts shared by both reports."""
-    has_samples = bool(sensor.timestamps_ns.size)
-    return VideoInfo(
-        codec_name=sensor.codec_name,
-        has_bframes=sensor.has_bframes,
-        num_samples=sensor.timestamps_ns.size,
-        start_ns=sensor.start_ns if has_samples else None,
-        end_ns=sensor.end_ns if has_samples else None,
-        timestamp_source=sensor.timestamp_source,
-    )
+@attrs.define
+class _Extent:
+    """Sample count and ``sensor_timestamps_ns`` bounds over every batch."""
 
+    num_samples: int = 0
+    start_ns: int | None = None
+    end_ns: int | None = None
 
-def _skipped_missing_hz(name: str) -> CheckResult:
-    """Build a SKIPPED result for a rate-dependent metric with no usable rate."""
-    return CheckResult(
-        name=name, status=CheckStatus.SKIPPED, reason=REASON_MISSING_HZ, measurement=None, evaluation=None
-    )
+    def update(self, timestamps_ns: NDArray[np.int64]) -> None:
+        if not len(timestamps_ns):
+            return
+        self.num_samples += len(timestamps_ns)
+        low, high = int(timestamps_ns.min()), int(timestamps_ns.max())
+        self.start_ns = low if self.start_ns is None else min(self.start_ns, low)
+        self.end_ns = high if self.end_ns is None else max(self.end_ns, high)
 
 
 def reason_without_sensor_timestamps(session_source: SessionTimestampSource | None) -> str:
     """Phrase why a session metric needing sensor times could not run.
 
     Public because a re-judge has to say the same thing. Nothing about a stored
-    never-ran row explains itself -- every column on it is null -- so
-    ``di-reevaluate`` rebuilds the reason from ``session.lance``'s recorded clock,
+    never-ran row explains itself -- every metric column on it is null -- so
+    ``di-reevaluate`` rebuilds the reason from that row's recorded ``timestamp_source``,
     and rebuilding it here rather than beside the reader is what keeps the two
     invocations describing one session the same way.
 
     The cause is named rather than elided because the fix differs by cause: a session
     on container PTS needs recorded sensor clocks, while a mixed one has some
-    already and is missing the rest.
+    already and is missing the rest. A session on sensor timestamps that still did not
+    run lacked a common clock.
     """
+    if session_source is SessionTimestampSource.SENSOR:
+        return REASON_NO_COMMON_CLOCK
     phrase = _SESSION_SOURCE_PHRASES.get(session_source, _UNEXPLAINED_SOURCE_PHRASE)
     return f"skipped: comparing sensors needs sensor timestamps, but {phrase}"
 
 
-def _skipped_without_sensor_timestamps(name: str, session_source: SessionTimestampSource | None) -> CheckResult:
-    """Build a SKIPPED result for a session metric whose sensors lacked a shared sensor clock."""
-    return CheckResult(
-        name=name,
-        status=CheckStatus.SKIPPED,
-        reason=reason_without_sensor_timestamps(session_source),
-        measurement=None,
-        evaluation=None,
-    )
+class _StreamInstrument(Protocol):  # pragma: no cover
+    """A per-stream metric: fed every batch, then finalized once."""
 
-
-class _MetricInstrument(Protocol):  # pragma: no cover
-    """The one thing :func:`run_metrics` needs of a metric once it has been fed."""
+    def update(self, batch: SensorBatch) -> None:
+        """Fold one sensor-data batch."""
+        ...
 
     def measurement(self) -> Measurement:
         """Finalize the immutable measurement."""
         ...
 
 
-def run_metrics(  # noqa: PLR0913 -- the sensor plus one keyword per engine setting
-    sensor: IntegritySensor,
-    *,
-    expected_hz: float | None,
-    thresholds: Thresholds = DEFAULT_THRESHOLDS,
-    batch_size: int = 0,
-    stats: dict[str, float] | None = None,
-    instruments: Sequence[InstrumentSpec] = CAMERA_INSTRUMENTS,
-) -> tuple[list[CheckResult], VideoInfo, ResolvedConfig]:
-    """Run ``instruments`` over one open sensor and evaluate them.
+class _CrossInstrument(Protocol):  # pragma: no cover
+    """A cross-sensor metric: fed each finished stream's bounds."""
 
-    Streams the sensor's timestamps once (``stream_timestamps(batch_size)``),
-    folding them into the ordering / rate / gap / jitter instruments, records the
-    frame-reordering flag, then evaluates each metric against ``thresholds``. A
-    metric whose measurement is undefined -- or whose expected rate is unavailable
-    -- is reported ``SKIPPED`` and never handed to an evaluator.
+    def add(self, start_ns: int, end_ns: int) -> None:
+        """Fold one stream's first and last sensor timestamp."""
+        ...
 
-    Pure compute: the sensor is already open, so this performs no I/O and is the
-    unit every entry point shares.
+    def measurement(self) -> Measurement:
+        """Finalize the immutable measurement."""
+        ...
 
-    Args:
-        sensor: an opened sensor exposing the :class:`IntegritySensor` surface.
-        expected_hz: expected sample rate in Hz; ``None`` falls back to the
-            sensor's nominal ``avg_frame_rate`` (see :func:`resolve_expected_hz`).
-        thresholds: pass/fail policy (see :class:`Thresholds`).
-        batch_size: window size for streaming timestamps; ``0`` = one batch. The
-            kernel guarantees the streaming result matches the one-shot result.
-        stats: optional out-parameter; when provided, ``stream_ms`` and
-            ``evaluate_ms`` wall-clock phase timings (milliseconds) are recorded.
-        instruments: metrics to report, in order; defaults to the camera set.
 
-    Returns:
-        ``(results, video_info, resolved_cfg)`` with ``results`` in ``instruments``
-        order (by default ordering, rate, gap, jitter, reordering).
-
-    Raises:
-        ValueError: if ``expected_hz`` or ``batch_size`` is invalid (see
-            :func:`validate_expected_hz` / :func:`validate_non_negative_int`).
-
-    """
-    batch_size = validate_non_negative_int("batch_size", batch_size)
-    resolved_cfg = resolve_expected_hz(expected_hz, sensor)
-    hz = resolved_cfg.expected_hz
-
-    ordering = TimestampOrderingMetric()
-    rate = RateMetric(expected_hz=hz) if hz is not None else None
-    gap = TimestampGapMetric(expected_hz=hz) if hz is not None else None
-    jitter = JitterMetric(expected_hz=hz) if hz is not None else None
-    timestamp_driven = [m for m in (ordering, rate, gap, jitter) if m is not None]
-
-    t0 = time.perf_counter()
-    for window in sensor.stream_timestamps(batch_size):
-        for metric in timestamp_driven:
-            metric.update(timestamps_ns=window)
-    reordering = FrameReorderingPresentMetric()
-    # A non-video sensor has no reordering flag; the metric stays undefined.
-    if sensor.has_bframes is not None:
-        reordering.update(has_reordering=sensor.has_bframes)
-    if stats is not None:
-        stats["stream_ms"] = (time.perf_counter() - t0) * 1000
-
-    # Report order comes from the registry: ordering (correctness of the timeline
-    # itself) -> rate/gap/jitter (need a rate to judge) -> codec-level reordering, so
-    # timeline defects read first. A rate-dependent metric with no usable rate was
-    # never constructed above and so has no measurement to judge at all.
-    built: dict[str, _MetricInstrument | None] = {
-        NAME_ORDERING: ordering,
-        NAME_RATE: rate,
-        NAME_GAP: gap,
-        NAME_JITTER: jitter,
-        NAME_REORDERING: reordering,
-    }
-    t0 = time.perf_counter()
-    results: list[CheckResult] = []
-    for spec in instruments:
-        instrument = built[spec.name]
-        if instrument is None:
-            results.append(_skipped_missing_hz(spec.name))
+def _on_common_clock(
+    bounds: Sequence[SensorBounds], clock_mappings: Mapping[str, ClockMapping]
+) -> tuple[list[SensorBounds], str] | None:
+    """Map each stream's bounds through its sensor's clock mapping; ``None`` unless all land on one clock."""
+    mapped: list[SensorBounds] = []
+    for bound in bounds:
+        mapping = None if bound.sensor_name is None else clock_mappings.get(bound.sensor_name)
+        if mapping is not None:
+            if bound.clock != mapping.source_clock:
+                return None
+            try:
+                start_ns, end_ns = mapping.map(np.array([bound.start_ns, bound.end_ns], dtype=np.int64)).tolist()
+            except ValueError:  # outside the mapping's measured support
+                return None
+            mapped.append(attrs.evolve(bound, start_ns=start_ns, end_ns=end_ns, clock=mapping.target_clock))
         else:
-            results.append(evaluate_metric(spec, instrument.measurement(), thresholds))
-    if stats is not None:
-        stats["evaluate_ms"] = (time.perf_counter() - t0) * 1000
-    return results, video_info(sensor), resolved_cfg
+            mapped.append(bound)
+    clocks = {bound.clock for bound in mapped}
+    if len(clocks) != 1 or None in clocks:
+        return None
+    (clock,) = clocks
+    assert clock is not None
+    return mapped, clock
 
 
-def run_session_metrics(
-    bounds: Iterable[SensorBounds],
-    *,
-    thresholds: Thresholds = DEFAULT_THRESHOLDS,
-) -> list[CheckResult]:
-    """Run every session-grain metric over one session's sensor bounds and evaluate them.
+#: Samples per batch when the caller asks for the reader's default.
+DEFAULT_BATCH_SIZE = 4096
 
-    The counterpart of :func:`run_metrics` for the metrics whose subject is a session
-    rather than a stream. It takes the bounds and nothing else -- no sensors, no
-    sources, no session path -- because that is all these metrics read, and taking less
-    keeps a caller free to feed bounds it has already collected (a session runner
-    holding finished per-stream results) rather than sensors it would have to reopen.
+#: Timestamp fields a video container supplies itself, rather than a sensor clock.
+CONTAINER_TIME_FIELDS = frozenset({"dts_ns", "pts_ns", "edited_pts_ns"})
 
-    A sensor that produced no timestamps has no bounds and is the caller's to leave
-    out: an absent sensor is a different finding from a late one, and only the caller
-    knows which sensors it expected. With fewer than two bounds every session metric
-    reports ``SKIPPED``, having nothing to compare.
 
-    Comparing sensors is only meaningful when they share a clock, so a metric declaring
-    ``requires_sensor_timestamps`` does not run at all unless every sensor here
-    reported real sensor times -- see :func:`session_timestamp_source`. That check
-    comes *first*, ahead of the two-sensor minimum, and the two skips are deliberately
-    different: one lone camera measured on sensor times is a session that was measured
-    and found to have nothing to compare, while one measured on container PTS was never
-    measurable in the first place.
+#: The axis field a decoded batch's ``sensor_timestamps_ns`` carries when the sensor has no index.
+SENSOR_TIMESTAMP_FIELD = "sensor_timestamp_ns"
 
-    Args:
-        bounds: one :class:`SensorBounds` per sensor, in any order -- these metrics are
-            symmetric in their inputs.
-        thresholds: pass/fail policy (see :class:`Thresholds`).
 
-    Returns:
-        One :class:`CheckResult` per session metric, in registry order.
+class SensorInput(Protocol):  # pragma: no cover
+    """What :func:`run_metrics` reads from a sensor; :class:`~cosmos_curator.sensors.sensor.Sensor` is one."""
+
+    @property
+    def time_axis(self) -> TimeAxis:
+        """The axis batches are delivered on."""
+        ...
+
+    @property
+    def source_time_axis(self) -> TimeAxis:
+        """The axis the source recorded."""
+        ...
+
+    @property
+    def index(self) -> StreamIndex | None:
+        """The stream index, when the sensor has one."""
+        ...
+
+    def iter_batches(self, batch_size: int = 1) -> Any:  # noqa: ANN401 -- Sensor's own generator type
+        """Yield batches in source order."""
+        ...
+
+
+@attrs.define(frozen=True)
+class SensorMetrics:
+    """The per-sensor metrics declared for one sensor, and its kind."""
+
+    sensor_type: str
+    specs: tuple[InstrumentSpec, ...]
+    expected_hz: float | None = None
+
+
+@attrs.define(frozen=True)
+class CrossSensorGroup:
+    """Cross-sensor metrics over ``sensors``."""
+
+    name: str
+    sensors: tuple[str, ...]
+    specs: tuple[InstrumentSpec, ...]
+
+
+def validate_group_sensors(group: str, sensors: Collection[str], known: Collection[str]) -> None:
+    """Refuse a cross-sensor group that is empty or names a sensor not in ``known``.
 
     Raises:
-        TypeError: if a bound is not an integer.
-        ValueError: if a bound is outside int64 nanoseconds.
+        ValueError: if ``sensors`` is empty or names an unknown sensor.
 
     """
-    sensors = list(bounds)
-    session_source = session_timestamp_source(sensor.timestamp_source for sensor in sensors)
-    on_sensor_timestamps = session_source is SessionTimestampSource.SENSOR
+    if not sensors:
+        msg = f"metric group {group!r} names no sensors"
+        raise ValueError(msg)
+    unknown = [sensor for sensor in sensors if sensor not in known]
+    if unknown:
+        msg = f"metric group {group!r} names unknown sensor {unknown[0]!r}"
+        raise ValueError(msg)
 
-    spread = MultiSensorSpreadMetric()
-    overlap = MultiSensorOverlapMetric()
-    for sensor in sensors:
-        spread.update(start_ns=sensor.start_ns, end_ns=sensor.end_ns)
-        overlap.update(start_ns=sensor.start_ns, end_ns=sensor.end_ns)
 
-    built: dict[str, _MetricInstrument] = {
-        NAME_SENSOR_SPREAD: spread,
-        NAME_SENSOR_OVERLAP: overlap,
+@attrs.define(frozen=True)
+class MetricPlan:
+    """Which metrics run on a session: per sensor, then across sensors.
+
+    Raises:
+        ValueError: if a group is empty or names a sensor not in ``sensors``, or a
+            metric is declared where it cannot run: a cross-sensor one on a sensor,
+            or a per-sensor one in a group.
+
+    """
+
+    sensors: Mapping[str, SensorMetrics]
+    groups: tuple[CrossSensorGroup, ...] = ()
+    thresholds: Thresholds = DEFAULT_THRESHOLDS
+    #: By sensor name: how that sensor's clock maps onto the clock its groups compare on.
+    clock_mappings: Mapping[str, ClockMapping] = attrs.field(factory=dict)
+
+    def __attrs_post_init__(self) -> None:
+        """Refuse an empty group, one naming a sensor the plan does not measure, or a misplaced metric."""
+        for name, metrics in self.sensors.items():
+            for spec in metrics.specs:
+                if spec.cross_sensor:
+                    msg = f"sensor {name!r}: {spec.name!r} is a cross-sensor metric; declare it in a group"
+                    raise ValueError(msg)
+        for group in self.groups:
+            validate_group_sensors(group.name, group.sensors, self.sensors)
+            for spec in group.specs:
+                if not spec.cross_sensor:
+                    msg = f"metric group {group.name!r}: {spec.name!r} is a per-sensor metric; declare it on a sensor"
+                    raise ValueError(msg)
+
+
+@attrs.define(frozen=True, auto_exc=True)
+class MissingSensorsError(Exception):
+    """The plan needs sensors the caller did not supply; nothing was read.
+
+    Attributes:
+        missing_by_group: by cross-sensor group name, or by the sensor's own name for its
+            per-sensor metrics, the missing sensors that block it, in plan order.
+
+    """
+
+    missing_by_group: Mapping[str, tuple[str, ...]]
+
+    @property
+    def missing(self) -> tuple[str, ...]:
+        """Every missing sensor, once, in plan order."""
+        return tuple(dict.fromkeys(name for names in self.missing_by_group.values() for name in names))
+
+    def __str__(self) -> str:
+        """Name the missing sensors."""
+        return f"missing sensor input(s): {', '.join(repr(name) for name in self.missing)}"
+
+
+def _needed(plan: MetricPlan) -> list[str]:
+    """Every sensor the plan measures or compares, in plan order."""
+    in_groups = {sensor for group in plan.groups for sensor in group.sensors}
+    return [name for name, metrics in plan.sensors.items() if metrics.specs or name in in_groups]
+
+
+def missing_sensors(plan: MetricPlan, names: Collection[str]) -> dict[str, tuple[str, ...]]:
+    """Return what :class:`MissingSensorsError` would carry for ``names``; empty when none are missing.
+
+    Pure, with no I/O, so a caller can check before opening anything.
+    """
+    present = set(names)
+    missing: dict[str, tuple[str, ...]] = {
+        name: (name,) for name, metrics in plan.sensors.items() if metrics.specs and name not in present
     }
-    # A gated metric's accumulator was fed above but is never read: its numbers are an
-    # artifact of the mux, and a stored artifact is one a re-judge can turn into a pass.
-    return [
-        _skipped_without_sensor_timestamps(spec.name, session_source)
-        if spec.requires_sensor_timestamps and not on_sensor_timestamps
-        else evaluate_metric(spec, built[spec.name].measurement(), thresholds)
-        for spec in SESSION_INSTRUMENTS
+    for group in plan.groups:
+        absent = tuple(sensor for sensor in group.sensors if sensor not in present)
+        if absent:
+            missing[group.name] = absent
+    return missing
+
+
+def _video_facts(index: StreamIndex | None) -> tuple[str | None, bool | None, float | None]:
+    """Read ``(codec_name, has_bframes, nominal_hz)`` from an MP4 index; all ``None`` for any other sensor."""
+    video = getattr(index, "video", None)
+    if video is None:
+        return None, None, None
+    metadata, frame_index = video.metadata, video.frame_index
+    offsets = frame_index.composition_offset_ticks
+    nominal_hz = metadata.avg_frame_rate_num / metadata.avg_frame_rate_den if metadata.avg_frame_rate_den else None
+    return metadata.codec_name, offsets is not None and bool(np.any(offsets != 0)), nominal_hz
+
+
+def _measure_sensor(
+    name: str,
+    sensor: SensorInput,
+    metrics: SensorMetrics,
+    *,
+    batch_size: int,
+    stats: dict[str, float] | None,
+) -> SensorMeasurements:
+    """Read one sensor once, feeding every per-sensor metric.
+
+    Raises:
+        ValueError: if the sensor holds no samples.
+
+    """
+    codec_name, has_bframes, nominal_hz = _video_facts(sensor.index)
+    resolved = resolve_expected_hz(metrics.expected_hz, nominal_hz)
+    context = MetricContext(expected_hz=resolved.expected_hz, has_bframes=has_bframes)
+    built: dict[str, _StreamInstrument | None] = {spec.name: spec.build(context) for spec in metrics.specs}
+    runnable = [metric for metric in built.values() if metric is not None]
+    extent = _Extent()
+    t0 = time.perf_counter()
+    for batch in sensor.iter_batches(batch_size):
+        extent.update(batch.sensor_timestamps_ns)
+        for metric in runnable:
+            metric.update(batch)
+    if stats is not None:
+        stats["read_ms"] = (time.perf_counter() - t0) * 1000
+    if extent.start_ns is None or extent.end_ns is None:
+        # Otherwise every check skips and the sensor passes.
+        msg = f"sensor {name!r} holds no samples"
+        raise ValueError(msg)
+    outcomes: dict[str, Outcome] = {}
+    for spec in metrics.specs:
+        instrument = built[spec.name]
+        outcomes[spec.name] = NotMeasured(REASON_MISSING_HZ) if instrument is None else instrument.measurement()
+    axis = sensor.source_time_axis
+    return SensorMeasurements(
+        sensor_name=name,
+        sensor_type=metrics.sensor_type,
+        num_samples=extent.num_samples,
+        start_ns=extent.start_ns,
+        end_ns=extent.end_ns,
+        timestamp_source=(
+            TimestampSource.CONTAINER_PTS if axis.field in CONTAINER_TIME_FIELDS else TimestampSource.SENSOR
+        ),
+        time_axis=axis,
+        expected_hz=resolved.expected_hz,
+        expected_hz_source=resolved.expected_hz_source,
+        outcomes=outcomes,
+        codec_name=codec_name,
+        has_bframes=has_bframes,
+    )
+
+
+def _measure_group(
+    group: CrossSensorGroup,
+    sensors: Mapping[str, SensorMeasurements],
+    clock_mappings: Mapping[str, ClockMapping],
+) -> tuple[GroupMeasurements, list[SensorBounds] | None]:
+    """Compare one group's sensors from their bounds; also return the bounds on the common clock, if any."""
+    bounds = [
+        SensorBounds(
+            start_ns=sensors[name].start_ns,
+            end_ns=sensors[name].end_ns,
+            timestamp_source=sensors[name].timestamp_source,
+            clock=sensors[name].clock,
+            sensor_name=name,
+        )
+        for name in group.sensors
     ]
+    session_source = session_timestamp_source(bound.timestamp_source for bound in bounds)
+    common = _on_common_clock(bounds, clock_mappings) if session_source is SessionTimestampSource.SENSOR else None
+    outcomes: dict[str, Outcome] = {}
+    for spec in group.specs:
+        if spec.requires_sensor_timestamps and common is None:
+            outcomes[spec.name] = NotMeasured(reason_without_sensor_timestamps(session_source))
+            continue
+        metric: _CrossInstrument = spec.build(MetricContext())
+        for bound in bounds if common is None else common[0]:
+            metric.add(bound.start_ns, bound.end_ns)
+        outcomes[spec.name] = metric.measurement()
+    measured = GroupMeasurements(
+        name=group.name,
+        sensors=group.sensors,
+        timestamp_source=session_source,
+        clock=None if common is None else common[1],
+        outcomes=outcomes,
+    )
+    return measured, None if common is None else common[0]
+
+
+def _require_inputs(sensors: Mapping[str, SensorInput], plan: MetricPlan) -> list[str]:
+    """Return the sensors to read, in plan order, after refusing a missing or clock-mapped one."""
+    missing = missing_sensors(plan, sensors)
+    if missing:
+        raise MissingSensorsError(missing)
+    needed = _needed(plan)
+    for name in needed:
+        if sensors[name].time_axis != sensors[name].source_time_axis:
+            msg = (
+                f"sensor {name!r} is clock-mapped; pass it unmapped and declare its clock_mapping "
+                "in the plan, so checks run on its own clock and the mapping is applied once"
+            )
+            raise ValueError(msg)
+        axis = sensors[name].source_time_axis
+        if sensors[name].index is None and axis.field != SENSOR_TIMESTAMP_FIELD:
+            # Checks read each batch's sensor_timestamps_ns, which only an indexed
+            # sensor delivers on an arbitrary axis field.
+            msg = f"sensor {name!r} has no index, so it must be timed on {SENSOR_TIMESTAMP_FIELD!r}, not {axis.field!r}"
+            raise ValueError(msg)
+    return needed
+
+
+def run_metrics(  # noqa: PLR0913 -- the sensors, the plan, and one keyword per optional hook
+    sensors: Mapping[str, SensorInput],
+    plan: MetricPlan,
+    *,
+    batch_size: int = 0,
+    max_workers: int = 1,
+    on_sensor_start: Callable[[int, int, str], None] | None = None,
+    on_sensor_done: Callable[[int, int, SensorMeasurements], None] | None = None,
+    stats: dict[str, dict[str, float]] | None = None,
+) -> SessionMeasurements:
+    """Measure one session: each needed sensor once, then every cross-sensor group.
+
+    One call is one attempt. Odd timestamps are measured; any error reading a sensor
+    propagates, and the caller decides whether to retry. Sensors the plan does not use
+    are ignored.
+
+    Args:
+        sensors: by plan name, sensors opened by the caller and not clock-mapped:
+            checks run on each sensor's own clock, and only the bounds are mapped.
+        plan: which metrics run, and the clock mappings between sensors.
+        batch_size: samples per batch; ``0`` takes :data:`DEFAULT_BATCH_SIZE`.
+        max_workers: sensors read at once; above 1 the hooks run on worker threads.
+        on_sensor_start: called with ``(index, total, sensor_name)`` before each sensor.
+        on_sensor_done: called with ``(index, total, measurements)`` after each sensor.
+        stats: optional out-parameter of read timings, by sensor name.
+
+    Raises:
+        MissingSensorsError: before reading anything, if the plan needs a sensor not in ``sensors``.
+        ValueError: before reading anything, if a sensor is already clock-mapped, or
+            ``batch_size`` / ``max_workers`` is invalid; or if a sensor holds no samples.
+
+    """
+    workers = validate_positive_int("max_workers", max_workers)
+    size = validate_non_negative_int("batch_size", batch_size) or DEFAULT_BATCH_SIZE
+    needed = _require_inputs(sensors, plan)
+    total = len(needed)
+
+    def _measure(numbered: tuple[int, str]) -> SensorMeasurements:
+        index, name = numbered
+        if on_sensor_start is not None:
+            on_sensor_start(index, total, name)
+        sensor_stats: dict[str, float] | None = None if stats is None else {}
+        measured = _measure_sensor(name, sensors[name], plan.sensors[name], batch_size=size, stats=sensor_stats)
+        if stats is not None and sensor_stats is not None:
+            stats[name] = sensor_stats
+        if on_sensor_done is not None:
+            on_sensor_done(index, total, measured)
+        return measured
+
+    work = list(enumerate(needed, start=1))
+    if workers == 1:
+        measured = [_measure(item) for item in work]
+    else:
+        # Threads: the time goes to network waits and decoding, both of which release the GIL.
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="di-sensor") as pool:
+            measured = list(pool.map(_measure, work))
+    by_name = {sensor.sensor_name: sensor for sensor in measured}
+    groups: dict[str, GroupMeasurements] = {}
+    for group in plan.groups:
+        groups[group.name], compared = _measure_group(group, by_name, plan.clock_mappings)
+        for bound in compared or ():
+            assert bound.sensor_name is not None
+            by_name[bound.sensor_name] = attrs.evolve(
+                by_name[bound.sensor_name],
+                compared_clock=bound.clock,
+                compared_start_ns=bound.start_ns,
+                compared_end_ns=bound.end_ns,
+            )
+    return SessionMeasurements(sensors=by_name, groups=groups)

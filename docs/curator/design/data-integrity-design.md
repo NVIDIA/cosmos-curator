@@ -80,7 +80,7 @@ The orchestration that was out of scope for v1 now exists, and lives outside the
 
 `cosmos_curator/next/recipes/data_integrity/`
 
-That package owns the `di` tool and the `data-integrity` pipeline, stream discovery, the concurrent session runner, report rendering and the Lance result store ([store schema](data-integrity-store-schema.md)) — the half that takes URIs, credentials and configs. What remains undecided is the orchestration *above* a single session: declaring checks as data, and driving many metrics from one read — see [Future integration](#future-integration).
+That package owns the `di` tool and the `data-integrity` pipeline, stream discovery, the concurrent session runner, report rendering and the Lance result store ([store schema](data-integrity-store-schema.md)) — the half that takes URIs, credentials and configs. Checks are declared as data in the recipe config: sources, sensors, and the metrics each sensor (or group of sensors) runs — see the pipeline's [Config Contract](data-integrity-pipeline.md#config-contract).
 
 Repo convention note:
 
@@ -93,25 +93,22 @@ Metric logic depends on plain arrays, not on any sensor interface. This keeps
 measurement decoupled from the sensor model and avoids inventing abstractions
 that concrete sensors do not implement.
 
-### Metrics Consume Arrays, Not Sensors
+### Metrics Consume Sensor-Data Batches
 
-A metric is a function of one or more array arguments plus scalar params (its
-constructor). Its signature is the contract, and it knows nothing about sensors.
-The array arguments are not constrained to one dtype or one dimension: often 1-D
-timestamps (`int64`), but a value-domain metric may take a float array, and lidar
-checks may take multi-dimensional arrays (point clouds, range images).
+A per-stream metric's `update(batch)` takes one batch of the sensor library's data class
+(`GpsData`, `CameraData`, …) and reads what it needs from it; its constructor takes scalar
+params. Each registry entry declares the data class it accepts (`input_type`): the timing
+metrics accept any sensor's batch and read `sensor_timestamps_ns`, the capture clock, while
+frame reordering accepts only `CameraData`. The recipe config is checked against that before
+anything is read, so a metric cannot be declared on a sensor whose data it cannot read.
 
 ```python
-RateMetric(expected_hz=...).update(timestamps_ns=ts)        # array arg: timestamps_ns; param: expected_hz
-RangeBoundsMetric(low=..., high=...).update(values=values)  # array arg: values;        params: low, high
+RateMetric(expected_hz=...).update(gps_batch)   # reads gps_batch.sensor_timestamps_ns
+RateMetric(expected_hz=...).fold(timestamps_ns) # the same fold over a bare array
 ```
 
-Resolving each array argument to a concrete array — from whichever sensor
-attribute a caller names — is out of the metric's scope: the metric measures
-whatever `update(...)` hands it. That resolution is exactly what the future
-orchestration and sensor adapters will own (see [Future integration](#future-integration));
-keeping it out of the metric is what lets the same metric run over a recording, a
-sampled payload, or an aligned frame without change.
+A cross-sensor metric's `add(start_ns, end_ns)` takes each finished stream's first and last
+`sensor_timestamps_ns`, which the per-stream read already produced, so it needs no second read.
 
 ## Metrics
 
@@ -142,7 +139,7 @@ class Measurement(Protocol):
 
 # Each metric is a concrete class following this shape:
 metric = RateMetric(expected_hz=30.0)
-metric.update(timestamps_ns=window)   # fold one window (repeatable)
+metric.update(batch)                  # fold one sensor-data batch (repeatable)
 result = metric.measurement()         # finalize the immutable facts
 ```
 
@@ -238,7 +235,7 @@ A sensor recording can be far larger than memory (a lidar file may be tens of GB
 
 A metric is a stateful instrument, so streaming needs no second abstraction: the same object folds windows and produces the measurement.
 
-- `update(**arrays)` — fold one window (the metric's named array arguments)
+- `update(batch)` — fold one sensor-data batch (`add(start_ns, end_ns)` per stream for a cross-sensor metric)
 - `measurement()` — finalize the immutable measurement
 
 The instrument carries whatever **seam state** stitches consecutive windows — most often the previous window's last timestamp, so the step across a window boundary is classified correctly, plus a running sample offset so reported indices stay global. State is O(1) in the stream length for every metric: each keeps only running summaries (counts, extremes, the first offending index), never a per-event log. A one-shot measurement over a whole array is a single `update()` + `measurement()`, so the math has one source of truth.
@@ -249,13 +246,41 @@ A single pass over the windows can feed many instruments at once — a present p
 
 ```text
 metrics = [TimestampOrderingMetric(), RateMetric(expected_hz=...), JitterMetric(expected_hz=...)]
-for window in windows:                 # consecutive, in-order windows over the full data
+for batch in batches:                  # consecutive, in-order sensor-data batches
     for metric in metrics:
-        metric.update(timestamps_ns=window.timestamps_ns)
+        metric.update(batch)
 measurements = [metric.measurement() for metric in metrics]
 ```
 
-What a future orchestration layer would add is not this capability but the automation of it: resolving each metric's array inputs from a sensor (via some source mapping) and packaging the results, instead of hand-writing this loop. The metrics themselves just fold whatever `update(...)` hands them; there is no `metric.inputs` introspection in the code today.
+`engine.run_metrics` runs this loop once per sensor of a session, then compares the
+cross-sensor groups from each sensor's first and last `sensor_timestamps_ns`, so the
+cross-sensor metrics never see a batch. The caller opens the files and passes sensorlib
+`Sensor`s by plan name, unmapped: timing checks run on each sensor's own clock
+(`source_time_axis`), and only the two bounds go through the plan's clock mapping. A group
+whose bounds cannot land on one clock is `NotMeasured(REASON_NO_COMMON_CLOCK)`. A sensor that
+is already clock-mapped is refused, so a mapping is never applied twice. Video facts (codec,
+B-frames, header rate) come from the sensor's MP4 index through `Sensor.index`.
+
+`run_metrics` only measures; `judge.judge` applies a threshold policy afterwards, and
+`instruments.judge_metric` judges one outcome, which is how stored rows are re-judged.
+Scheduling sessions, opening storage and retrying stay with the caller, so the `di` tool,
+the Ray pipeline or an Airflow task can each drive it. One call is one attempt: any error
+reading a sensor propagates.
+
+```python
+plan = MetricPlan(
+    sensors={"front": SensorMetrics("camera", (instrument("timestamp_ordering"), instrument("rate")), expected_hz=30.0),
+             "rear": SensorMetrics("camera", (instrument("timestamp_ordering"),))},
+    groups=(CrossSensorGroup(name="rig", sensors=("front", "rear"), specs=SESSION_INSTRUMENTS),),
+)
+if missing_sensors(plan, files):          # pure; check before opening anything
+    ...                                   # report the session INCOMPLETE
+measurements = run_metrics({name: open_my_sensor(uri) for name, uri in files.items()}, plan)
+verdicts = judge(measurements, thresholds)
+```
+
+A plan sensor missing from the mapping raises `MissingSensorsError` before anything is read;
+it names every missing sensor by the group it blocks.
 
 Where the windows come from is deliberately out of scope here: the data-integrity kernel consumes a stream of consecutive, in-order, full-fidelity windows and does not care how they were produced. Wiring a concrete sensor to *produce* that stream — a full-fidelity read, distinct from lossy sampling — is a separate step, tracked as a sensor-library follow-up (see [Future integration](#future-integration)).
 
@@ -280,13 +305,19 @@ Recommended shape:
 class EvaluationStatus(Enum):
     PASS = "PASS"
     FAIL = "FAIL"
+    SKIPPED = "SKIPPED"
 
 
 @attrs.define(frozen=True)
 class EvaluationResult[T: (int, float)]:
     status: EvaluationStatus
-    margin: T
+    margin: T | None = None
+    threshold: T | None = None
+    reason: str = ""
 ```
+
+`SKIPPED` is for a metric that was not judged: undefined, or not measured at all. `judge_metric` sets it, with a
+reason; evaluators never do.
 
 ### Evaluator Functions
 
@@ -316,8 +347,7 @@ Open problems, in rough dependency order:
 
 - **Full-fidelity sensor input** — producing a stream of consecutive, in-order, full-fidelity windows (distinct from lossy sampling) from a concrete sensor, for the instruments to fold. This is separate sensor-library work, and the prerequisite for any recording-level check.
 - **Composing metrics into runnable units** — how a metric, an evaluator, and a sensor selection combine into something nameable and reusable (a "check").
-- **Declaring and configuring checks** — how checks are described as data and loaded. Format and schema are undecided.
-- **Driving many metrics from one read** — large recordings (a lidar file can be tens of GB) mean a single pass over the windows must feed many instruments at once; how that pass resolves each metric's array inputs from a sensor and packages the results is open.
+- **Time-matched cross-sensor checks** — a cross-sensor metric sees only each sensor's start and end, but checks that pair samples across sensors in time (a GPS fix at every camera frame) need a read that steps the sensors together.
 - **An end-to-end entry point** — running a configured set of checks against a sensor (a CLI, or otherwise).
 
 Constraints any solution must respect:

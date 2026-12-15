@@ -18,6 +18,7 @@ import pytest
 
 from cosmos_curator.sensors.calibration.pose import NCoreEdge
 from cosmos_curator.sensors.containers.mcap.container import McapContainer
+from cosmos_curator.sensors.containers.mp4 import container as mp4_container
 from cosmos_curator.sensors.containers.mp4.container import Mp4Container
 from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4Index, _edit_list_media_time_ticks
 from cosmos_curator.sensors.containers.mp4.indexing import index_video
@@ -140,6 +141,24 @@ def test_packet_selection_survives_caller_mutation(video: tuple[bytes, Mp4Index]
             np.testing.assert_array_equal(pixels, expected)
             with pytest.raises(StopIteration):
                 next(frames)
+
+
+def test_packet_selection_plans_its_decode_only_when_read(
+    video: tuple[bytes, Mp4Index], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A caller that never iterates the packets, such as a timestamps-only reader, never needs a decode plan."""
+    data, index = video
+
+    def _unplannable(*_args: object) -> None:
+        msg = "no preceding keyframe"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(mp4_container, "make_streaming_decode_plan", _unplannable)
+    with _CountingSource(data) as source, Mp4Container(source, index=index) as container:
+        packets = container.packets(track_id=index.video.metadata.track_id).read(np.array([15], dtype=np.int64))
+        with pytest.raises(ValueError, match="no preceding keyframe"):
+            next(iter(packets))
+        assert not source.reads
 
 
 def test_empty_packet_selection_reads_nothing(video: tuple[bytes, Mp4Index]) -> None:

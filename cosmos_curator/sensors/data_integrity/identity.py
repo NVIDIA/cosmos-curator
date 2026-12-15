@@ -119,8 +119,9 @@ def stream_id(
     *,
     selector_type: str = DEFAULT_SELECTOR_TYPE,
     selector_value: str = DEFAULT_SELECTOR_VALUE,
+    sensor_name: str | None = None,
 ) -> str:
-    """Derive the dedup key for one stream: a hash of its normalized source plus selector.
+    """Derive the dedup key for one stream: a hash of its normalized source, selector and sensor.
 
     Args:
         source: local path, ``s3://`` URI, or ``az://`` URI of the containing file.
@@ -128,9 +129,13 @@ def stream_id(
             (:data:`SELECTOR_VIDEO_STREAM` / :data:`SELECTOR_MCAP_TOPIC`).
         selector_value: the selector itself -- a video stream index as a string, or
             an MCAP topic name.
+        sensor_name: the declared sensor reading it, so two sensors on one file are two
+            streams; ``None`` for a stream measured outside a declared config.
 
     """
-    return _digest(normalize_source(source), selector_type, selector_value)
+    if sensor_name is None:
+        return _digest(normalize_source(source), selector_type, selector_value)
+    return _digest(normalize_source(source), selector_type, selector_value, sensor_name)
 
 
 def session_id(session_path: str | None) -> str | None:

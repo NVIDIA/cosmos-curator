@@ -21,73 +21,357 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from cosmos_curator.next.core.config import apply_dotted_overrides
 from cosmos_curator.next.recipes.data_integrity.config import (
     DataIntegrityPipelineConfig,
-    GpsConfig,
+    McapContainerConfig,
+    Mp4ContainerConfig,
     ResolvedDataIntegrityConfig,
 )
 from cosmos_curator.next.recipes.data_integrity.pipeline_kind import PIPELINE_KIND
 from cosmos_curator.next.utils.uris import normalize_location
-from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, MAX_PERCENT
+from cosmos_curator.sensors.data.gps import GpsData
+from cosmos_curator.sensors.data_integrity.instruments import (
+    DEFAULT_THRESHOLDS,
+    INSTRUMENTS,
+    MAX_PERCENT,
+    SESSION_INSTRUMENTS,
+    instrument,
+)
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import declared_checks
 
 
 def _config_data(**overrides: Any) -> dict[str, Any]:  # noqa: ANN401 -- test builder, one block per key
-    """Build the smallest config a test can vary one block of."""
+    """Build the smallest config a test can vary one block of: cameras and GPS, every metric declared."""
     data: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "data-integrity",
         "input": {"sessions": ["/data/clips/one"]},
         "output": {"store_root": "/data/di-store"},
+        **declared_checks(gps_glob="recorder-*/gps.mcap"),
     }
     data.update(overrides)
     return data
 
 
-def test_the_template_leaves_gps_off() -> None:
-    """Camera-only sessions can run the template without a GPS recording."""
-    assert "gps" not in PIPELINE_KIND.template_config()
+def _resolve(data: dict[str, Any]) -> ResolvedDataIntegrityConfig:
+    return ResolvedDataIntegrityConfig.resolve_data(data)
 
 
-@pytest.mark.parametrize("override", ["gps={globs: [recorder-*/gps.mcap]}", "gps.globs=[recorder-*/gps.mcap]"])
-def test_the_template_turns_gps_on_from_the_command_line(override: str) -> None:
-    """Both forms of the override can fill the optional GPS section."""
-    data = PIPELINE_KIND.template_config()
-
-    apply_dotted_overrides(data, [override])
-
-    resolved = ResolvedDataIntegrityConfig.model_validate(data)
-    assert resolved.gps is not None
-    assert resolved.gps.globs == ("recorder-*/gps.mcap",)
+def _refused(data: dict[str, Any], match: str) -> None:
+    with pytest.raises(ValidationError, match=match):
+        _resolve(data)
 
 
-def test_gps_is_off_unless_configured() -> None:
-    """A config without the block checks cameras only, as before."""
-    assert ResolvedDataIntegrityConfig.resolve_data(_config_data()).gps is None
+def test_the_template_resolves() -> None:
+    """The template is a complete v2 config."""
+    resolved = ResolvedDataIntegrityConfig.model_validate(PIPELINE_KIND.template_config())
+    assert set(resolved.sensors) == {"front_camera", "rear_camera", "gps"}
 
 
-def test_a_gps_block_resolves_with_its_defaults() -> None:
-    """Only the globs are required; topic and rate default to the fleet's recordings."""
-    resolved = ResolvedDataIntegrityConfig.resolve_data(_config_data(gps={"globs": ["recorder-*/gps.mcap"]}))
+def test_the_example_config_declares_one_sensor_per_file_and_topic() -> None:
+    """``examples/data-integrity.yaml`` resolves: one sensor per file or topic, and spread in two groups."""
+    example = pathlib.Path(__file__).parents[5] / "examples" / "data-integrity.yaml"
+    resolved = DataIntegrityPipelineConfig.resolve(example)
 
-    assert resolved.gps == GpsConfig(globs=("recorder-*/gps.mcap",), topic="/gps", expected_hz=1.0)
+    for camera in ("front_camera", "rear_camera"):
+        assert [spec.name for spec in resolved.stream_specs(camera)] == [spec.name for spec in INSTRUMENTS]
+    for gps in ("gps", "gps_raw"):
+        assert [spec.name for spec in resolved.stream_specs(gps)] == [
+            spec.name for spec in INSTRUMENTS if spec.accepts(GpsData)
+        ]
+    assert resolved.sensors["gps"].source == resolved.sensors["gps_raw"].source
+    camera_sync, rig_sync = resolved.cross_sensor_groups()
+    assert camera_sync.sensors == ("front_camera", "rear_camera")
+    assert [spec.name for spec in camera_sync.specs] == [spec.name for spec in SESSION_INSTRUMENTS]
+    assert rig_sync.sensors == ("front_camera", "rear_camera", "gps")
+    assert [spec.name for spec in rig_sync.specs] == [SESSION_INSTRUMENTS[0].name]
+
+
+def test_a_v1_config_is_refused() -> None:
+    """A hard break: the declared form replaces the implicit one."""
+    _refused(_config_data(schema_version=1), "schema_version")
+
+
+def test_a_config_must_declare_its_sources_sensors_and_metrics() -> None:
+    """Nothing runs unless it is declared."""
+    for block in ("sources", "sensors", "metrics"):
+        data = _config_data()
+        del data[block]
+        _refused(data, block)
+
+
+def test_each_sensor_gets_its_own_container_options() -> None:
+    """``kind`` picks the container model, so ``topic`` exists only for MCAP."""
+    resolved = _resolve(_config_data())
+
+    assert resolved.sensors["gps"].container == McapContainerConfig(kind="mcap", topic="/gps")
+    camera = resolved.sensors["camera"].container
+    assert isinstance(camera, Mp4ContainerConfig)
+    assert camera.timestamp_fields == ("eof_ns", "edited_pts_ns")
+
+
+def test_a_camera_is_measured_on_the_recorders_eof_clock_by_default() -> None:
+    """The same default as ``multimodal-split``."""
+    indexed = Mp4ContainerConfig(kind="mp4", index_uri="s3://bucket/mp4-index/manifest.lance")
+    assert indexed.timestamp_fields == ("eof_ns",)
+
+
+def test_an_unindexed_camera_must_list_a_clock_the_video_supplies() -> None:
+    """EOF/SOF/MOE exist only in an index, so without one every stream would fail."""
+    with pytest.raises(ValidationError, match=r"need container\.index_uri"):
+        Mp4ContainerConfig(kind="mp4")
+    with pytest.raises(ValidationError, match=r"need container\.index_uri"):
+        Mp4ContainerConfig(kind="mp4", timestamp_fields=("eof_ns", "sof_ns"))
+
+    assert Mp4ContainerConfig(kind="mp4", timestamp_fields=("eof_ns", "edited_pts_ns")).index_uri is None
 
 
 @pytest.mark.parametrize(
-    "gps",
+    ("container", "match"),
     [
-        {},
-        {"globs": []},
-        {"globs": [" "]},
-        {"globs": ["gps.mcap"], "expected_hz": 0},
-        {"globs": ["gps.mcap"], "topic": ""},
-        {"globs": ["gps.mcap"], "unknown": 1},
+        ({"kind": "mp4", "topic": "/gps"}, "topic"),
+        ({"kind": "rosbag"}, "kind"),
+        ({"kind": "mcap"}, "topic"),
     ],
 )
-def test_an_unusable_gps_block_is_rejected(gps: dict[str, Any]) -> None:
-    """A block that could find or judge nothing is refused at load, not mid-run."""
+def test_a_container_option_another_kind_owns_is_refused(container: dict[str, Any], match: str) -> None:
+    """An option for another kind, or an unknown kind, is refused at load."""
+    data = _config_data()
+    data["sensors"]["camera"]["container"] = container
+    _refused(data, match)
+
+
+def test_a_sensor_read_from_the_wrong_container_is_refused() -> None:
+    """A GPS sensor is an MCAP topic."""
+    data = _config_data()
+    data["sensors"]["gps"]["container"] = {"kind": "mp4", "timestamp_fields": ["edited_pts_ns"]}
+    _refused(data, "mcap container")
+
+
+def test_imu_sensors_are_refused_until_they_can_be_read() -> None:
+    """Declared in the schema, refused at load rather than mid-run."""
+    data = _config_data()
+    data["sensors"]["gps"]["type"] = "imu"
+    _refused(data, "imu sensors are not supported yet")
+
+
+@pytest.mark.parametrize(
+    ("fields", "match"),
+    [
+        pytest.param([], "timestamp_fields", id="empty"),
+        pytest.param(["dts_ns"], "timestamp_fields", id="dts-is-not-a-timing-clock"),
+        pytest.param(["eof_ns", "eof_ns"], "more than once", id="repeated"),
+    ],
+)
+def test_an_unusable_clock_preference_is_refused_at_load(fields: list[str], match: str) -> None:
+    """Refused before a run starts, rather than as an error on every stream it measures."""
+    data = _config_data()
+    data["sensors"]["camera"]["container"]["timestamp_fields"] = fields
+    _refused(data, match)
+
+
+def test_an_mp4_index_is_normalized_the_way_mp4_index_normalizes_its_output() -> None:
+    """The two recipes have to arrive at one spelling or the lookup silently misses."""
+    resolved = _resolve(_config_data(**declared_checks(index_uri="~/di_index/smoke/manifest.lance")))
+
+    assert resolved.index_uris() == (normalize_location("~/di_index/smoke/manifest.lance"),)
+
+
+def test_sensors_sharing_an_index_open_it_once() -> None:
+    """Index URIs are deduplicated across sensors."""
+    data = _config_data(**declared_checks(index_uri="s3://bucket/mp4-index/manifest.lance"))
+    data["sensors"]["rear"] = {**data["sensors"]["camera"]}
+    data["metrics"]["rear_timing"] = {"sensor": "rear", "metrics": ["rate"]}
+    assert _resolve(data).index_uris() == ("s3://bucket/mp4-index/manifest.lance",)
+
+
+def test_unknown_references_are_refused() -> None:
+    """A sensor's source and a group's sensors must be declared."""
+    data = _config_data()
+    data["sensors"]["camera"]["source"] = "nowhere"
+    _refused(data, "unknown source 'nowhere'")
+
+    data = _config_data()
+    data["metrics"]["rig"]["sensors"] = ["camera", "lidar"]
+    _refused(data, "unknown sensor 'lidar'")
+
+
+def test_a_sensor_no_group_measures_is_refused() -> None:
+    """A declared sensor is read in every session, so one nothing measures is a config mistake."""
+    data = _config_data()
+    del data["metrics"]["gps_timing"]
+    _refused(data, "sensor 'gps' is declared but no metric group measures it")
+
+
+def test_rate_metrics_on_mcap_need_an_expected_rate() -> None:
+    """MCAP declares no nominal rate, so rate, gap and jitter would always be skipped."""
+    data = _config_data()
+    data["sensors"]["gps"]["expected_hz"] = None
+    _refused(data, "'rate' needs an expected rate, but sensor 'gps' sets no expected_hz")
+
+    data["metrics"]["gps_timing"]["metrics"] = ["timestamp_ordering"]
+    assert _resolve(data).sensors["gps"].expected_hz is None
+
+
+def _rig_with_gps(data: dict[str, Any]) -> dict[str, Any]:
+    data["metrics"]["rig"]["sensors"] = ["camera", "gps"]
+    return data
+
+
+def test_sensors_are_compared_only_on_a_clock_they_declare() -> None:
+    """Two sensors are never assumed to share a clock."""
+    assert _resolve(_config_data()).sensor_clock("gps") == "gps"
+
+    _refused(_rig_with_gps(_config_data()), "compares sensor 'gps', which declares no clock")
+
+    data = _rig_with_gps(_config_data())
+    data["sensors"]["gps"]["clock"] = "gps"
+    _refused(data, "compares sensors on different clocks")
+
+    data["sensors"]["gps"]["clock"] = "vehicle"
+    assert _resolve(data).sensor_clock("gps") == "vehicle"
+
+
+def test_one_sensors_files_are_compared_only_on_a_declared_clock() -> None:
+    """A glob matching several videos does not put them on one clock by naming them ``camera``."""
+    data = _config_data()
+    data["sensors"]["camera"]["clock"] = None
+    _refused(data, "compares sensor 'camera', which declares no clock")
+
+
+def test_a_clock_mapping_joins_two_clocks() -> None:
+    """A mapping from one sensor's clock onto the other's lets a group compare them."""
+    data = _rig_with_gps(_config_data())
+    data["sensors"]["camera"]["clock"] = "vehicle"
+    data["sensors"]["gps"]["clock"] = "gps"
+    data["sensors"]["gps"]["clock_mapping"] = "gps_to_vehicle"
+    data["clock_mappings"] = {
+        "gps_to_vehicle": {
+            "kind": "paired_values",
+            "source_clock": "gps",
+            "target_clock": "vehicle",
+            "source_timestamps_ns": [0, 100],
+            "target_timestamps_ns": [5, 105],
+        }
+    }
+
+    plan = _resolve(data).metric_plan()
+
+    assert set(plan.clock_mappings) == {"gps"}
+    assert plan.clock_mappings["gps"].target_clock == "vehicle"
+
+
+def test_a_clock_mapping_must_start_on_its_sensors_clock() -> None:
+    """A mapping from the wrong clock, or one never declared, is refused at load."""
+    data = _config_data()
+    data["sensors"]["gps"]["clock_mapping"] = "missing"
+    _refused(data, "Unknown or cyclic clock mapping")
+
+    data["clock_mappings"] = {
+        "missing": {
+            "kind": "paired_values",
+            "source_clock": "utc",
+            "target_clock": "camera",
+            "source_timestamps_ns": [0, 100],
+            "target_timestamps_ns": [5, 105],
+        }
+    }
+    _refused(data, "does not match sensor 'gps' clock 'gps'")
+
+
+def test_an_unknown_metric_is_refused() -> None:
+    """Named with the known metrics, so a typo is fixable from the message."""
+    data = _config_data()
+    data["metrics"]["camera_timing"]["metrics"] = ["timestamp_order"]
+    _refused(data, "unknown metric 'timestamp_order'")
+
+
+def test_a_metric_declared_under_the_wrong_key_is_refused() -> None:
+    """Per-stream metrics take one ``sensor``; cross-sensor ones take ``sensors``."""
+    data = _config_data()
+    data["metrics"]["camera_timing"]["metrics"] = ["multi_sensor_spread"]
+    _refused(data, "declare it under 'sensors'")
+
+    data = _config_data()
+    data["metrics"]["rig"]["metrics"] = ["rate"]
+    _refused(data, "declare it under 'sensor'")
+
+
+def test_a_group_names_exactly_one_subject() -> None:
+    """``sensor`` and ``sensors`` are exclusive."""
+    data = _config_data()
+    data["metrics"]["rig"]["sensor"] = "camera"
+    _refused(data, "exactly one of")
+
+
+def test_a_metric_that_cannot_read_the_sensors_data_is_refused() -> None:
+    """Frame reordering reads camera batches; GPS yields GpsData."""
+    data = _config_data()
+    data["metrics"]["gps_timing"]["metrics"] = ["frame_reordering_present"]
+    _refused(data, "reads CameraData batches, but sensor 'gps' yields GpsData")
+
+
+def test_a_metric_is_declared_once_per_sensor() -> None:
+    """The store keys a sensor's rows by metric, so a repeat would overwrite itself."""
+    data = _config_data()
+    data["metrics"]["again"] = {"sensor": "camera", "metrics": ["rate"]}
+    _refused(data, "declared more than once for sensor 'camera'")
+
+
+def test_a_cross_sensor_metric_can_run_in_several_groups() -> None:
+    """The store keys cross-sensor rows by group too, so a cameras-only check can sit beside a rig check."""
+    data = _config_data()
+    data["sensors"]["gps"]["clock"] = "vehicle"
+    data["metrics"]["rig_with_gps"] = {"sensors": ["camera", "gps"], "metrics": ["multi_sensor_spread"]}
+
+    groups = _resolve(data).cross_sensor_groups()
+
+    assert [(group.name, group.sensors) for group in groups] == [
+        ("rig", ("camera",)),
+        ("rig_with_gps", ("camera", "gps")),
+    ]
+
+
+def test_the_plan_carries_each_sensors_declared_type() -> None:
+    """A GPS sensor is measured as GPS, never as a defaulted camera."""
+    plan = _resolve(_config_data()).metric_plan()
+    assert {name: metrics.sensor_type for name, metrics in plan.sensors.items()} == {"camera": "camera", "gps": "gps"}
+
+
+def test_session_attempts_replaces_stream_attempts() -> None:
+    """Retries are per session now, since one attempt reopens every source."""
+    data = _config_data(execution={"session_attempts": 5})
+    assert _resolve(data).execution.session_attempts == 5
+    _refused(_config_data(execution={"stream_attempts": 5}), "stream_attempts")
+    _refused(_config_data(execution={"session_attempts": 0}), "session_attempts")
+
+
+def test_a_source_glob_promises_one_file_per_session() -> None:
+    """The schema tells authors a source resolves to exactly one file."""
+    description = ResolvedDataIntegrityConfig.model_json_schema()["$defs"]["SourceConfig"]["properties"]["glob"][
+        "description"
+    ]
+    assert "exactly one file per session" in description
+
+
+def test_declared_metrics_resolve_in_declaration_order() -> None:
+    """Report order is declaration order, and only declared metrics run."""
+    data = _config_data()
+    data["metrics"]["gps_timing"]["metrics"] = ["rate", "timestamp_ordering"]
+    resolved = _resolve(data)
+
+    assert resolved.stream_specs("gps") == (instrument("rate"), instrument("timestamp_ordering"))
+    (group,) = resolved.cross_sensor_groups()
+    assert (group.name, group.sensors) == ("rig", ("camera",))
+
+
+@pytest.mark.parametrize("source", [{"glob": []}, {"glob": [" "]}, {"glob": ["a"], "exclude_glob": [""]}])
+def test_an_unusable_source_is_refused(source: dict[str, Any]) -> None:
+    """A source that matches nothing by construction is refused at load."""
+    data = _config_data()
+    data["sources"]["cameras"] = source
     with pytest.raises(ValidationError):
-        ResolvedDataIntegrityConfig.resolve_data(_config_data(gps=gps))
+        _resolve(data)
 
 
 def test_thresholds_default_to_the_kernel_policy() -> None:
@@ -132,10 +416,10 @@ def test_dotted_overrides_apply_before_validation() -> None:
     """``--set`` values are validated like any other input rather than trusted."""
     resolved = ResolvedDataIntegrityConfig.resolve_data(
         _config_data(),
-        overrides=["checks.expected_hz=30", "execution.session_concurrency=4"],
+        overrides=["sensors.camera.expected_hz=30", "execution.session_concurrency=4"],
     )
 
-    assert resolved.checks.expected_hz == 30.0
+    assert resolved.sensors["camera"].expected_hz == 30.0
     assert resolved.execution.session_concurrency == 4
 
     with pytest.raises(ValidationError):
@@ -240,57 +524,12 @@ def test_stream_concurrency_is_serial_by_default() -> None:
         ResolvedDataIntegrityConfig.resolve_data(_config_data(), overrides=["execution.stream_concurrency=0"])
 
 
-def test_no_mp4_index_is_the_default() -> None:
-    """Reading from an index is opt-in, so a config that says nothing gets the old behaviour."""
-    assert ResolvedDataIntegrityConfig.resolve_data(_config_data()).input.mp4_index_uri is None
-
-
-def test_an_mp4_index_is_normalized_the_way_mp4_index_normalizes_its_output() -> None:
-    """The two recipes have to arrive at one spelling or the lookup silently misses."""
-    resolved = ResolvedDataIntegrityConfig.resolve_data(_config_data(input={"sessions": ["/data/clips/one"]}))
-    assert resolved.input.mp4_index_uri is None
-
-    named = ResolvedDataIntegrityConfig.resolve_data(
-        _config_data(input={"sessions": ["/data/clips/one"], "mp4_index_uri": "~/di_index/smoke/manifest.lance"})
+def test_the_old_index_input_is_rejected_rather_than_ignored() -> None:
+    """Moved to ``container.index_uri``; an old config must not read as "no index"."""
+    _refused(
+        _config_data(input={"sessions": ["/data/clips/one"], "mp4_index_uri": "s3://bucket/manifest.lance"}),
+        "mp4_index_uri",
     )
-
-    assert named.input.mp4_index_uri == normalize_location("~/di_index/smoke/manifest.lance")
-
-
-def test_an_s3_mp4_index_survives_resolution() -> None:
-    """The shared case: an index built once and read by every machine checking the corpus."""
-    resolved = ResolvedDataIntegrityConfig.resolve_data(
-        _config_data(input={"sessions": ["/data/clips/one"], "mp4_index_uri": "s3://bucket/mp4-index/manifest.lance"})
-    )
-
-    assert resolved.input.mp4_index_uri == "s3://bucket/mp4-index/manifest.lance"
-
-
-def test_the_old_index_manifest_uri_name_is_rejected_rather_than_ignored() -> None:
-    """The rename must not read as "no index configured", which would quietly scan every video."""
-    with pytest.raises(ValidationError, match="index_manifest_uri"):
-        ResolvedDataIntegrityConfig.resolve_data(
-            _config_data(
-                input={"sessions": ["/data/clips/one"], "index_manifest_uri": "s3://bucket/mp4-index/manifest.lance"}
-            )
-        )
-
-
-def test_stream_globs_reach_the_resolved_input_as_a_tuple() -> None:
-    """A YAML list becomes the tuple discovery takes, so the filter survives resolution."""
-    resolved = ResolvedDataIntegrityConfig.resolve_data(
-        _config_data(input={"sessions": ["/data/clips/one"], "stream_globs": ["recorder-*/*"]})
-    )
-
-    assert resolved.input.stream_globs == ("recorder-*/*",)
-
-
-def test_a_blank_stream_glob_is_rejected() -> None:
-    """An empty pattern matches nothing, so it would silently empty every session."""
-    with pytest.raises(ValidationError, match="non-empty"):
-        ResolvedDataIntegrityConfig.resolve_data(
-            _config_data(input={"sessions": ["/data/clips/one"], "stream_globs": [" "]})
-        )
 
 
 def test_the_no_progress_window_defaults_well_past_rays_own() -> None:
@@ -331,34 +570,3 @@ def test_the_underscored_kind_is_not_this_recipe() -> None:
     """``data_integrity`` is not a spelling of ``data-integrity``; it is not a kind at all."""
     with pytest.raises(ValidationError):
         ResolvedDataIntegrityConfig.resolve_data(_config_data(kind="data_integrity"))
-
-
-def test_streams_are_measured_on_the_recorders_eof_clock_by_default() -> None:
-    """The same default as ``multimodal-split``: a camera without EOF is an error until a run opts out."""
-    resolved = ResolvedDataIntegrityConfig.resolve_data(_config_data())
-
-    assert resolved.checks.camera_alignment_fields == ("eof_ns",)
-
-
-def test_a_clock_preference_is_kept_in_the_order_written() -> None:
-    """Order is the preference: the first field a stream can supply is the one it is measured on."""
-    resolved = ResolvedDataIntegrityConfig.resolve_data(
-        _config_data(checks={"camera_alignment_fields": ["eof_ns", "sof_ns", "edited_pts_ns"]})
-    )
-
-    assert resolved.checks.camera_alignment_fields == ("eof_ns", "sof_ns", "edited_pts_ns")
-
-
-@pytest.mark.parametrize(
-    "fields",
-    [
-        pytest.param([], id="empty"),
-        pytest.param(["dts_ns"], id="dts-is-not-a-timing-clock"),
-        pytest.param(["capture_ns"], id="unknown"),
-        pytest.param(["eof_ns", "eof_ns"], id="repeated"),
-    ],
-)
-def test_an_unusable_clock_preference_is_refused_at_load(fields: list[str]) -> None:
-    """Refused before a run starts, rather than as an error on every stream it measures."""
-    with pytest.raises(ValidationError, match="camera_alignment_fields"):
-        ResolvedDataIntegrityConfig.resolve_data(_config_data(checks={"camera_alignment_fields": fields}))

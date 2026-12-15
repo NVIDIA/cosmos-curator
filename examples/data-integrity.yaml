@@ -1,0 +1,74 @@
+# Data-integrity checks: timing and frame reordering on each camera, timing on two GPS topics
+# of one recording, start/stop agreement across the cameras, and across cameras plus GPS once
+# GPS is mapped onto the vehicle clock. Each source matches exactly one file per session; a
+# source matching none or several leaves that session INCOMPLETE.
+schema_version: 2
+kind: data-integrity
+input:
+  sessions: [s3://example-bucket/clips/0a1b2c/]
+sources:
+  front_camera_file:
+    glob: ["recorder-*/front.mp4"]
+  rear_camera_file:
+    glob: ["recorder-*/rear.mp4"]
+  gps_recording:
+    glob: ["recorder-*/gps.mcap"]
+sensors:
+  front_camera:
+    type: camera
+    source: front_camera_file
+    expected_hz: null  # the video's header rate
+    clock: vehicle  # every camera stamps EOF on one clock; camera_sync compares only on a declared clock
+    container:
+      kind: mp4
+      index_uri: s3://example-bucket/mp4-index/manifest.lance
+      timestamp_fields: [eof_ns]  # add edited_pts_ns to measure unindexed videos on container PTS
+  rear_camera:
+    type: camera
+    source: rear_camera_file
+    expected_hz: null
+    clock: vehicle
+    container:
+      kind: mp4
+      index_uri: s3://example-bucket/mp4-index/manifest.lance
+      timestamp_fields: [eof_ns]
+  gps:
+    type: gps
+    source: gps_recording
+    expected_hz: 1.0
+    clock: gps  # the receiver's clock; rig_sync compares it after gps_to_vehicle
+    clock_mapping: gps_to_vehicle
+    container: {kind: mcap, topic: /gps}
+  gps_raw:
+    type: gps
+    source: gps_recording  # a second topic of the same file
+    expected_hz: 1.0
+    container: {kind: mcap, topic: /gps/raw}
+metrics:
+  front_camera_timing:
+    sensor: front_camera
+    metrics: [timestamp_ordering, rate, timestamp_gap, jitter, frame_reordering_present]
+  rear_camera_timing:
+    sensor: rear_camera
+    metrics: [timestamp_ordering, rate, timestamp_gap, jitter, frame_reordering_present]
+  gps_timing:
+    sensor: gps
+    metrics: [timestamp_ordering, rate, timestamp_gap, jitter]
+  gps_raw_timing:
+    sensor: gps_raw
+    metrics: [timestamp_ordering, rate, timestamp_gap, jitter]
+  camera_sync:
+    sensors: [front_camera, rear_camera]
+    metrics: [multi_sensor_spread, multi_sensor_overlap]
+  rig_sync:  # a metric may run in several groups; each group's result is stored under its name
+    sensors: [front_camera, rear_camera, gps]
+    metrics: [multi_sensor_spread]  # no overlap: 1 Hz sampling alone fails the overlap limit
+clock_mappings:
+  gps_to_vehicle:
+    kind: paired_values
+    source_clock: gps
+    target_clock: vehicle
+    source_timestamps_ns: [0, 100000000000]  # the same events, read on the gps clock
+    target_timestamps_ns: [5000000000, 105000000000]  # and on the vehicle clock: GPS reads 5 s behind
+output:
+  store_root: s3://example-bucket/di_store/

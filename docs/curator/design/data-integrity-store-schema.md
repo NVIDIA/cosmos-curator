@@ -112,6 +112,8 @@ one metric's schema needs no number here, because Lance records that table's own
 | 2 | added the three session-grain tables | yes | yes |
 | 3 | added `timestamp_source` to `stream.lance` and to `session.lance` | yes | **no** |
 | 4 | added `num_unreachable` to `session.lance` | **no**, for session rollups | **no** |
+| 5 | never released; ships as part of 6. Added `sensor_name` to `stream.lance` (and to the `stream_id` hash), `timestamp_field` / `clock` to `stream.lance`, and `sensor_names` / `unmeasured_sensor_names` / `timestamp_source` / `clock` to the session-grain metric tables | yes | **no** |
+| 6 | records sensor inputs: `stream.lance` loses `error` and gains `compared_clock` / `compared_start_ns` / `compared_end_ns`; `session.lance` replaces its stream counts with `num_expected_sensor_inputs` / `num_measured_sensor_inputs` / `unresolved_sensor_names` / `unresolved_reasons`; the session-grain metric and verdict tables gain `group_name`, part of their keys, and lose `unmeasured_sensor_names` | **no**, for session rollups | **no** |
 
 Version 2 was additive: a dataset that was never written reads as no rows, so nothing had to change. Version 3 is
 not. Appends go through `lance.write_dataset(..., mode="append")`, which requires the incoming schema to match the
@@ -124,6 +126,14 @@ Version 4 is not additive either, and it reaches reads as well as writes. A root
 rejects new `session.lance` rows for the same reason, and `session_rollup` refuses it: coverage is read from
 `num_unreachable`, which an older session row does not have, so the rollup raises a `ValueError` naming the column and
 asking for a fresh root rather than guessing. Existing v3 session stores need a fresh root.
+
+Version 6 follows the move to one file per sensor name and whole-session measurement: a session is measured through
+or not at all, so per-stream error rows and stream counts give way to coverage on the session row, and one metric may
+run in several cross-sensor groups. `session_rollup` refuses a session row without `num_measured_sensor_inputs`.
+
+Version 5 records which declared sensors produced each row, since the recipe now declares its sensors and metrics
+(see [Config Contract](data-integrity-pipeline.md#config-contract)). It is not additive for appends: a root written at
+version 4 or earlier needs a fresh one.
 
 Version 3 also spans the timestamp-source terminology transition without a version bump: historical rows may contain
 `timestamp_source="capture"`, while current writers emit `"sensor"`. Library readers normalize the historical value to
@@ -140,8 +150,8 @@ example `timestamp_source IN ('sensor', 'capture')`. The accepted vocabulary cha
 | `measurements/<metric>.lance` | (`stream_id`) | `created_at` DESC, then `run_id` DESC |
 | `evaluation.lance` | (`stream_id`, `metric_name`, `policy_id`) | `created_at` DESC, then `run_id` DESC |
 | `session.lance` | (`session_id`) | `created_at` DESC, then `run_id` DESC |
-| `session_measurements/<metric>.lance` | (`session_id`) | `created_at` DESC, then `run_id` DESC |
-| `session_evaluation.lance` | (`session_id`, `metric_name`, `policy_id`) | `created_at` DESC, then `run_id` DESC |
+| `session_measurements/<metric>.lance` | (`session_id`, `group_name`) | `created_at` DESC, then `run_id` DESC |
+| `session_evaluation.lance` | (`session_id`, `group_name`, `metric_name`, `policy_id`) | `created_at` DESC, then `run_id` DESC |
 | `run.lance` | — | `committed_at`, then `run_id` |
 
 The session keys are the per-stream ones with `session_id` substituted, which is the other half of why the two
@@ -173,7 +183,8 @@ addressed by a **file plus a selector**:
 | `selector_type` | `video_stream` | `mcap_topic` |
 | `selector_value` | `0` | `/camera/front` |
 
-`stream_id` is a deterministic hash of the normalized `(source, selector_type, selector_value)` triple. `source` is
+`stream_id` is a deterministic hash of the normalized `(source, selector_type, selector_value, sensor_name)`
+tuple, so two declared sensors reading one file are two streams. `source` is
 demoted to a display column — readable, but not the key.
 
 Deriving the id from the *absolute* source rather than from `(session_id, relative_key, ...)` is deliberate, even
@@ -181,9 +192,9 @@ though the two are equivalent (a session root plus a relative key reconstructs t
 invariant to **how the stream was discovered**: check one video directly with `di`, then check its whole session
 with the pipeline, and both runs produce the same `stream_id` instead of two rows for the same bytes.
 
-For a plain video file there is one stream to address, so `selector_value` is the `--stream-idx` that was opened —
-`0` unless someone asks for another. It's part of the hash rather than a display column because two indices of one
-file are two timelines: without it, `di --stream-idx 1` would overwrite the rows written for index `0`.
+For a video file `selector_value` is the video stream index, always `0` today; for an MCAP file it is the topic.
+It's part of the hash rather than a display column because two streams of one file are two timelines: two sensors
+reading different topics of one MCAP must not overwrite each other's rows.
 
 Normalization is narrow on purpose: lowercase the URI scheme, strip trailing slashes, and make local paths absolute
 (which folds `.` / `..`). Paths and S3 keys are case-sensitive, so case is never touched below the scheme.
@@ -217,6 +228,7 @@ One row per stream a run touched, **including ones that failed to open**.
 | `relative_key` | `string` | yes | normalized path within the session; `null` for a single-video run |
 | `selector_type` | `string` | no | `video_stream` \| `mcap_topic` |
 | `selector_value` | `string` | no | `0` for a single-video-stream file |
+| `sensor_name` | `string` | yes | the declared sensor this stream was read as (schema v5) |
 | `content_etag` | `string` | yes | opaque change token; see below |
 | `content_size_bytes` | `int64` | yes | |
 | `content_last_modified` | `timestamp[us, UTC]` | yes | |
@@ -227,7 +239,10 @@ One row per stream a run touched, **including ones that failed to open**.
 | `expected_hz` | `float64` | yes | the rate we judged against |
 | `expected_hz_source` | `string` | yes | `user` \| `header` \| `unavailable` |
 | `timestamp_source` | `string` | yes | `sensor` \| `container_pts` — which clock the timing columns were measured on |
-| `error` | `string` | yes | if set, the source couldn't be read and has no measurements |
+| `timestamp_field` | `string` | yes | the timestamp field the stream was read on, for example `eof_ns` (schema v5) |
+| `clock` | `string` | yes | the named clock that field is on; container PTS is on `media:<source>` (schema v5) |
+| `compared_clock` | `string` | yes | the clock its bounds were compared on, after its clock mapping; null outside a cross-sensor group or when no common clock was found (schema v6) |
+| `compared_start_ns` / `compared_end_ns` | `int64` | yes | those bounds on `compared_clock` (schema v6) |
 
 `expected_hz` is worked out per stream and saved because it explains the results — if it's `unavailable`, that's
 *why* the rate/gap/jitter checks got skipped.
@@ -363,10 +378,9 @@ If a measurement was undefined or never taken, the row is `SKIPPED` with `margin
 it's structurally impossible to store a verdict for something that was never judged.
 
 **There is deliberately only one verdict column.** An earlier draft also had a `status` column holding the kernel's
-`PASS`/`FAIL`, but the kernel derives `CheckStatus` straight from `EvaluationStatus`, so the two could never
-disagree — `status` was just `check_status` minus the `SKIPPED` case. Two columns meaning the same thing only
-invites the question of which to filter on. **Filter on `check_status`.** The kernel's `EvaluationResult` still
-reconstructs losslessly: `check_status` gives the status and `margin` gives the margin.
+`PASS`/`FAIL`, but that is just `check_status` minus the `SKIPPED` case, so the two could never disagree. Two columns meaning the same thing only
+invites the question of which to filter on. **Filter on `check_status`.** The kernel's `EvaluationResult`
+reconstructs losslessly: `check_status`, `margin`, `threshold` and `reason` are its four fields.
 
 `margin` is an int for ordering/gap/reordering and a float for rate/jitter. We store `float64` and convert back on
 read using the metric registry, rather than adding a column just to say which.
@@ -422,51 +436,28 @@ One row per session per run. Dedup on `session_id` by `(created_at DESC, run_id 
 | `created_at` | `timestamp[us, UTC]` | no | |
 | `session_path` | `string` | no | the session dir / prefix |
 | `locator_namespace` | `string` | no | `local` \| `s3` \| `az` |
-| `num_streams` | `int64` | no | how many streams the run found under it |
-| `num_unreadable` | `int64` | no | how many of those could not be opened |
-| `num_unreachable` | `int64` | no | how many of those this run could not reach, and so left without a row (schema v4) |
-| `timestamp_source` | `string` | yes | `sensor` \| `container_pts` \| `mixed` — the clock rolled up across the session's streams; `null` when none contributed |
-| `error` | `string` | yes | if set, the session itself could not be listed and has no streams and no measurements |
+| `num_expected_sensor_inputs` | `int64` | no | how many sensors the plan needs (schema v6) |
+| `num_measured_sensor_inputs` | `int64` | no | how many were measured: all of them, or 0 (schema v6) |
+| `unresolved_sensor_names` | `list<string>` | no | sensors whose source matched no file or several (schema v6) |
+| `unresolved_reasons` | `list<string>` | no | `missing` \| `ambiguous`, pairwise with the names above (schema v6) |
+| `timestamp_source` | `string` | yes | `sensor` \| `container_pts` \| `mixed` — the clock rolled up across the sensors the groups compared; `null` when nothing was measured |
+| `error` | `string` | yes | if set, the session was not measured through — unlisted, a sensor unresolved, or a read failed — and has no rows in any other dataset |
 
 `timestamp_source` is the session-grain counterpart of the `stream.lance` column, rolled up by one rule: `sensor`
-only when *every* contributing stream reported it, `container_pts` only when every one did, and `mixed` when they
-disagree. A stream that contributed no bounds — unreachable, or read with an empty timeline — belongs to neither
-answer and is left out, so a session no stream contributed to has `null` rather than a name: it was measured on no
-clock, which is not the same as a bad one.
+only when *every* compared sensor reported it, `container_pts` only when every one did, and `mixed` when they
+disagree. Each session-grain metric row carries its own group's `timestamp_source`, which is what `di-reevaluate`
+reads to phrase the reason the original run gave.
 
-The column exists because it is the *only* thing that can explain a skipped session-grain metric. Both session metrics
-declare `requires_sensor_timestamps`, so on anything but `sensor` they never run, and a never-ran row is all nulls
-by construction — it can say the metric did not run but not why. Writing the cause here also makes the fleet
-queryable: "which sessions have real alignment numbers" is a filter on this column rather than a join against every
-camera's row. `di-reevaluate` reads it back to phrase the same reason the original run gave.
-
-`error` is the session-level analogue of `stream.error`, and it settles a question the pipeline review raised: a
-stale path in a thousand-path manifest gets a row saying so, rather than costing the run every measurement already
-taken.
-
-A stream that could not be *reached* — an expired token, a 403 — gets no row anywhere, for the reason in
-[the pipeline doc](data-integrity-pipeline.md): a failure the environment manufactured must not be persisted as a
-finding about the data. So `num_streams` counts what the run *found*, and `num_unreachable` counts how many of those
-it could not reach. That is a fact about the run, which is why it lives on the run's session row and on no stream row.
-
-`session_rollup` reads coverage off the newest session row alone: a row with `num_unreachable` above zero rolls up
-`ERROR`, on the same grounds an errored stream does — the session was not measured through, so there is nothing to
-call a pass. The session-grain verdicts that run wrote are kept, and its `run_id` ties them to the row saying they
-were judged over fewer streams than the session holds.
+`session_rollup` reads coverage off the newest session row alone: a row with `error` set, or with fewer sensors
+measured than expected, rolls up `INCOMPLETE` — the session was not measured through, so there is nothing to call a
+pass, and no re-judge can complete it. A session not measured through writes no sensor rows, so a failure the
+environment manufactured — an expired token, a 403 — never supersedes an earlier healthy measurement.
 
 The session-grain verdicts the rollup reads are paired with that newest row: only verdicts whose
-`measurement_run_id` is the row's `run_id` count, newest per metric and policy. So a complete run's row cannot vouch
-for a partial run's verdicts — say, when the complete run was judged under a different policy than the one asked
-for. A session some run judged under the requested policy, but not the run that wrote its newest row, rolls up
-`ERROR`; one with no verdicts at all under it keeps reading as no claim.
-
-Coverage is deliberately not pieced together across runs. Version 3 counted every stream row a session had ever had,
-so a stream one run could not reach and a later one could completed the session. But a cross-sensor verdict
-describes the streams it was computed from: a re-run that could not reach the late camera judged the others aligned,
-its passing verdicts became the newest, and the late camera's row from the earlier, failing run still counted toward
-coverage — so the store called a failed session `PASS`. Per-row coverage means a session completes when a single run
-measures it through, which writes a newer row with nothing unreachable. The run says so too: the pipeline raises
-`IncompleteRunError` after committing, and its message carries the count.
+`measurement_run_id` is the row's `run_id` count, newest per group, metric and policy. A session some run judged
+under the requested policy, but not the run that wrote its newest row, rolls up `INCOMPLETE`; one with no verdicts
+at all under it keeps reading as no claim. Coverage is deliberately not pieced together across runs, since a
+cross-sensor verdict describes the sensors it was computed from.
 
 ### `session_measurements/<metric>.lance`
 
@@ -481,6 +472,10 @@ The identity prefix is `MEASUREMENT_IDENTITY_FIELDS` with `session_id` where `st
 | `run_id` | `string` | no | links back to `session.lance` |
 | `created_at` | `timestamp[us, UTC]` | no | |
 | `session_path` | `string` | no | for humans, in place of `source` |
+| `group_name` | `string` | no | the cross-sensor group; with `session_id`, the dedup key, so one metric may run in several groups (schema v6) |
+| `sensor_names` | `list<string>` | no | the declared sensors the group compared (schema v5) |
+| `timestamp_source` | `string` | yes | the kind of clock those sensors shared (schema v5) |
+| `clock` | `string` | yes | the clock the bounds were compared on, after each sensor's clock mapping; null when the metric did not run (schema v5) |
 | `instrument_version` | `int32` | no | version of the code that measured this |
 | `is_defined` | `bool` | **yes — 3 states** | as in section 3 |
 
@@ -495,11 +490,12 @@ The identity prefix is `MEASUREMENT_IDENTITY_FIELDS` with `session_id` where `st
 compare, and the count is the whole explanation.
 
 The third `is_defined` state is reachable here too, and by only one route. Both session metrics declare
-`requires_sensor_timestamps`, so unless the session's rolled-up `timestamp_source` is `sensor` they never run and
+`requires_sensor_timestamps`, so unless the compared sensors' rolled-up `timestamp_source` is `sensor` they never run and
 the row is written all-null. That shape is load-bearing rather than incidental: on container PTS the numbers would be
 a zero spread and total overlap that every threshold accepts, and if those were *stored*, `di-reevaluate` would
-rebuild them and produce a `PASS` the rig never earned. There is nothing to rebuild from a null row. The cause is on
-`session.lance.timestamp_source`, since the row itself cannot carry it.
+rebuild them and produce a `PASS` the rig never earned. There is nothing to rebuild from a null row. The cause is the
+row's own `timestamp_source`, the clock of the sensors that metric compared, which `di-reevaluate` uses to explain the
+skip.
 
 Note which skip is which: one camera on sensor times gives `is_defined = false` with `num_sensors = 1` — measured,
 nothing to compare — while one camera on container PTS gives all nulls. The first is a fact a later policy can
@@ -508,8 +504,8 @@ re-judge; the second never was one. See
 
 ### `session_evaluation.lance`
 
-One row per `policy_id` × `session_id` × `metric_name`, mirroring `evaluation.lance` column for column with
-`session_id` in place of `stream_id` and `session_path` in place of `source`. Everything section 4 says about it
+One row per `policy_id` × `session_id` × `group_name` × `metric_name`, mirroring `evaluation.lance` column for column
+with `session_id` and `group_name` in place of `stream_id`, and `session_path` in place of `source`. Everything section 4 says about it
 holds unchanged: one verdict column, `margin` / `threshold` `null` on a `SKIPPED` row, `measurement_run_id`
 separate from `run_id` so a re-judge is distinguishable from an original verdict.
 
@@ -554,22 +550,21 @@ a reader that does not care about sessions never learns these tables exist.
 
 ## 6. Putting it together — every possible state
 
-| Situation | `stream.error` | `is_defined` | metric columns | `check_status` | `margin` / `threshold` |
+| Situation | `session.error` | `is_defined` | metric columns | `check_status` | `margin` / `threshold` |
 |---|---|---|---|---|---|
 | Passed | `null` | `true` | set | `PASS` | set |
 | Failed | `null` | `true` | set | `FAIL` | set |
 | Ran, but undefined (e.g. 1 frame) | `null` | `false` | set — `NaN` for `rate` / `jitter` | `SKIPPED` | `null` |
 | Never ran (no known rate) | `null` | `null` | all `null` | `SKIPPED` | `null` |
-| Source wouldn't open | **set** | *no rows* | *no rows* | *no rows* | — |
+| Session not measured through (a sensor missing, ambiguous or unreadable) | **set** | *no rows* | *no rows* | *no rows* | — |
 
 Only `rate` and `jitter` ever produce `NaN`. The other three carry real values even when undefined: an undefined
 `timestamp_ordering` still has integer counts, `timestamp_gap` has `max_gap_ns = 0`, and `frame_reordering_present`
 has `has_reordering = null`. So `is_defined = false` does not imply `NaN`.
 
-That last row is why `stream.lance` exists.
+That last row is why `session.lance` carries `error` and the coverage counts.
 
-The session-grain tables have the same states with `session.error` in place of `stream.error`, and one difference of
-emphasis: the "ran, but undefined" row is the *common* case rather than an edge one. A session of a single sensor has
+The session-grain tables have the same states, one row per group, and one difference of emphasis: the "ran, but undefined" row is the *common* case rather than an edge one. A session of a single sensor has
 nothing to compare, so both metrics come back `is_defined = false` with `num_sensors = 1` and a `SKIPPED` verdict.
 "Never ran" is unreachable today, since neither session metric needs an expected rate — the shape is the table's,
 not the metric's.
@@ -669,8 +664,8 @@ profile's default region.
 Local + S3 today; Azure is still a follow-up, and `get_lance_storage_options` refuses `az://` explicitly rather
 than writing a store it cannot authenticate.
 
-Sharing a directory with the CLIs doesn't mean depending on them. The types a result is expressed in (`CheckResult`,
-`StreamResult`, the verdict enums) live in a leaf module, `results.py`, which imports only the metric kernel and
+Sharing a directory with the CLIs doesn't mean depending on them. The types a result is expressed in
+(`SessionMeasurements`, `SessionJudgment`, the status enums) live in a leaf module, `results.py`, which imports only the metric kernel and
 stayed with it. The CLIs, the reports and the store all build on that, so the store never imports a CLI module to
 find out what a verdict is — a test asserts this, since it's the kind of thing an import added in a hurry would
 undo.

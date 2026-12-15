@@ -13,141 +13,143 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for re-judging stored measurements under a new policy.
-
-This is the requirement the whole store exists to satisfy: change a threshold, get
-new verdicts, open no source data.
-"""
+"""Unit tests for re-judging stored measurements under a new policy: new verdicts, no source opened."""
 
 import datetime
-from collections.abc import Callable
 from fractions import Fraction
 
 import pytest
 
-from cosmos_curator.next.recipes.data_integrity import reevaluate, store, store_schema
-from cosmos_curator.sensors.contracts import TimestampSource
+from cosmos_curator.next.recipes.data_integrity import reevaluate, store
+from cosmos_curator.next.recipes.data_integrity.session_runner import SessionResult
+from cosmos_curator.sensors.contracts import TimeAxis
 from cosmos_curator.sensors.data_integrity import identity
-from cosmos_curator.sensors.data_integrity.engine import run_session_metrics
-from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, SESSION_INSTRUMENTS, Thresholds
-from cosmos_curator.sensors.data_integrity.results import SensorBounds, StreamResult
+from cosmos_curator.sensors.data_integrity.engine import REASON_NO_COMMON_CLOCK
+from cosmos_curator.sensors.data_integrity.instruments import (
+    DEFAULT_THRESHOLDS,
+    INSTRUMENTS,
+    SESSION_INSTRUMENTS,
+    Thresholds,
+)
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import incomplete_result, make_result
 
-NO_HEADER_RATE = Fraction(0, 1)
 SESSION = "/data/session"
-DRIFT = f"{SESSION}/drift.mp4"
+SPREAD = SESSION_INSTRUMENTS[0].name
 
 #: Tight enough to fail a 1% drift that the default 5% policy passes.
 STRICT = Thresholds(max_rate_deviation_percent=0.1)
-
-#: Tight enough to fail any skew at all, which the one-second default passes.
+#: Tight enough to fail any skew, which the one-second default passes.
 NO_SKEW = Thresholds(max_sensor_spread_ns=0)
 
-_ONE_MINUTE_NS = 60_000_000_000
+_PERIOD_NS = 10_000_000
 _SKEW_NS = 1_000_000
+#: Before any re-judge, which stamps its rows with the current time.
+_EARLIER = datetime.datetime(2020, 1, 1, tzinfo=datetime.UTC)
+_LATER = datetime.datetime(2021, 1, 1, tzinfo=datetime.UTC)
 
 
-def _sensor_bounds(*pairs: tuple[int, int]) -> list[SensorBounds]:
-    """Build bounds on the rigs' own sensor clocks, which is what makes them measurable.
+def _ticks(n: int = 10, *, start: int = 0, period: int = _PERIOD_NS) -> list[int]:
+    return [start + i * period for i in range(n)]
 
-    Every test here is about re-judging *stored numbers*, and a session measured on
-    container PTS stores none: its metrics never run. So these say ``sensor``, and the
-    streams whose rows sit beside them say the same.
-    """
-    return [SensorBounds(start_ns=start, end_ns=end, timestamp_source=TimestampSource.SENSOR) for start, end in pairs]
+
+def _write(root: str, result: SessionResult, *, created_at: datetime.datetime = _EARLIER) -> str:
+    """Write one session run judged under the defaults."""
+    run_id = store.new_run_id()
+    rows = store.session_rows(
+        result.session_path,
+        files=result.inputs.files,
+        selectors=dict.fromkeys(result.inputs.files, (identity.SELECTOR_VIDEO_STREAM, "0")),
+        num_expected_sensor_inputs=result.num_expected_sensor_inputs,
+        unresolved=result.inputs.unresolved,
+        measurements=result.measurements,
+        judgment=result.judgment,
+        error=result.error,
+        thresholds=DEFAULT_THRESHOLDS,
+        run_id=run_id,
+        created_at=created_at,
+    )
+    return store.write_run(
+        root,
+        rows,
+        session_path=result.session_path,
+        thresholds=DEFAULT_THRESHOLDS,
+        tool="di",
+        run_id=run_id,
+        created_at=created_at,
+    )
+
+
+def _drifting() -> SessionResult:
+    return make_result({"front": _ticks(period=int(_PERIOD_NS * 1.01))})
+
+
+def _skewed(**kwargs: object) -> SessionResult:
+    return make_result(
+        {"front": _ticks(), "rear": _ticks(start=_SKEW_NS)},
+        groups={"rig": ["front", "rear"]},
+        **kwargs,  # type: ignore[arg-type]
+    )
 
 
 def _rate_verdicts(root: str) -> dict[str, dict[str, object]]:
-    """Every stored rate verdict, keyed by the policy that produced it."""
+    """Every stored rate verdict, by the policy that produced it."""
     return {str(row["policy_id"]): row for row in store.read_evaluations(root) if row["metric_name"] == "rate"}
 
 
-def _spread_verdicts(root: str) -> dict[str, dict[str, object]]:
-    """Every stored sensor-spread verdict, keyed by the policy that produced it."""
-    spread = SESSION_INSTRUMENTS[0].name
-    return {str(row["policy_id"]): row for row in store.read_session_evaluations(root) if row["metric_name"] == spread}
+def _group_verdicts(root: str, thresholds: Thresholds) -> dict[tuple[str, str], dict[str, object]]:
+    """Every stored group verdict under ``thresholds``, by group and metric."""
+    return {
+        (str(row["group_name"]), str(row["metric_name"])): row
+        for row in store.read_session_evaluations(root)
+        if row["policy_id"] == store.policy_id(thresholds)
+    }
 
 
 @pytest.fixture
-def measured(
-    store_root: str, make_stream: Callable[..., StreamResult], drifting: Callable[..., list[int]]
-) -> tuple[str, str]:
-    """Build a store holding one 1%-drifting stream, measured and judged under the defaults."""
-    run_id = store.write_run(
-        store_root,
-        [make_stream(DRIFT, drifting(percent=1.0))],
-        session_path=SESSION,
-        thresholds=DEFAULT_THRESHOLDS,
-        tool="di",
-    )
-    return store_root, run_id
+def measured(store_root: str) -> tuple[str, str]:
+    """Build a store holding one 1%-drifting sensor, judged under the defaults."""
+    return store_root, _write(store_root, _drifting())
 
 
 @pytest.fixture
-def session_measured(
-    store_root: str, make_stream: Callable[..., StreamResult], perfect: Callable[..., list[int]]
-) -> tuple[str, str]:
-    """Build a store holding two slightly-skewed sensors, with session metrics measured and judged."""
-    streams = [
-        make_stream(DRIFT, perfect(), timestamp_source=TimestampSource.SENSOR),
-        make_stream(f"{SESSION}/rear.mp4", perfect(), timestamp_source=TimestampSource.SENSOR),
-    ]
-    run_id = store.write_run(
-        store_root,
-        streams,
-        session_path=SESSION,
-        thresholds=DEFAULT_THRESHOLDS,
-        tool="di",
-        session_metrics=run_session_metrics(
-            _sensor_bounds((0, _ONE_MINUTE_NS), (_SKEW_NS, _ONE_MINUTE_NS + _SKEW_NS)),
-            thresholds=DEFAULT_THRESHOLDS,
-        ),
-    )
-    return store_root, run_id
+def session_measured(store_root: str) -> tuple[str, str]:
+    """Build a store holding two slightly-skewed sensors compared in one group."""
+    return store_root, _write(store_root, _skewed())
 
 
 def test_tightening_a_threshold_flips_the_verdict(measured: tuple[str, str]) -> None:
-    """The headline case: same facts, stricter policy, different answer."""
+    """Same facts, stricter policy, different answer."""
     root, _ = measured
     assert _rate_verdicts(root)[store.policy_id(DEFAULT_THRESHOLDS)]["check_status"] == "PASS"
-
     reevaluate.reevaluate(root, thresholds=STRICT)
     assert _rate_verdicts(root)[store.policy_id(STRICT)]["check_status"] == "FAIL"
 
 
 def test_re_evaluation_opens_no_source(measured: tuple[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """No I/O against the data itself -- the sources in this store do not even exist."""
+    """Only the metric datasets are read."""
 
     def _explode(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("re-evaluation must not open a source")
+        pytest.fail("re-evaluation tried to look at a source")
 
-    monkeypatch.setattr("cosmos_curator.next.recipes.data_integrity.sources.open_source", _explode)
-    monkeypatch.setattr("cosmos_curator.next.recipes.data_integrity.sources.run_checks", _explode)
-
+    monkeypatch.setattr(store, "content_identity", _explode)
     root, _ = measured
     reevaluate.reevaluate(root, thresholds=STRICT)
     assert store.policy_id(STRICT) in _rate_verdicts(root)
 
 
 def test_a_re_judge_commits_like_any_other_run(measured: tuple[str, str]) -> None:
-    """Uncommitted rows are invisible, so a re-judge that skipped the commit would vanish."""
+    """Its verdicts become visible only through its own commit row."""
     root, measurement_run = measured
     rejudge_run = reevaluate.reevaluate(root, thresholds=STRICT)
-
     assert store.completed_runs(root) == frozenset({measurement_run, rejudge_run})
-    (row,) = [entry for entry in store.read_runs(root) if entry["run_id"] == rejudge_run]
-    assert row["tool"] == "di-reevaluate"
-    assert row["policy_id"] == store.policy_id(STRICT)
-    # A re-judge touches no stream; it re-reads facts that another run measured.
-    assert row["num_streams"] is None
+    row = next(run for run in store.read_runs(root) if run["run_id"] == rejudge_run)
+    assert (row["tool"], row["policy_id"], row["num_streams"]) == ("di-reevaluate", store.policy_id(STRICT), None)
 
 
 def test_a_re_judge_ignores_measurements_that_never_committed(
-    measured: tuple[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    make_stream: Callable[..., StreamResult],
-    drifting: Callable[..., list[int]],
+    measured: tuple[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Facts from a torn write are not facts, so they must not acquire a fresh verdict."""
+    """Facts from a torn write must not acquire a fresh verdict."""
     root, measurement_run = measured
 
     def _boom(*_args: object, **_kwargs: object) -> None:
@@ -156,44 +158,33 @@ def test_a_re_judge_ignores_measurements_that_never_committed(
 
     monkeypatch.setattr(store, "commit_run", _boom)
     with pytest.raises(RuntimeError, match="killed before the commit"):
-        store.write_run(
-            root,
-            [make_stream("/data/session/torn.mp4", drifting(percent=1.0))],
-            session_path="/data/session",
-            thresholds=DEFAULT_THRESHOLDS,
-            tool="di",
-        )
-
+        _write(root, make_result({"torn": _ticks()}), created_at=_LATER)
     monkeypatch.undo()
+
     reevaluate.reevaluate(root, thresholds=STRICT)
     rejudged = [row for row in store.read_evaluations(root) if row["policy_id"] == store.policy_id(STRICT)]
     assert {row["measurement_run_id"] for row in rejudged} == {measurement_run}
 
 
 def test_both_generations_of_verdict_survive(measured: tuple[str, str]) -> None:
-    """A re-judge adds rows beside the originals; nothing is superseded."""
+    """A re-judge adds rows beside the originals."""
     root, _ = measured
     reevaluate.reevaluate(root, thresholds=STRICT)
-    policies = _rate_verdicts(root)
-    assert set(policies) == {store.policy_id(DEFAULT_THRESHOLDS), store.policy_id(STRICT)}
+    assert set(_rate_verdicts(root)) == {store.policy_id(DEFAULT_THRESHOLDS), store.policy_id(STRICT)}
 
 
 def test_re_judged_rows_point_back_at_the_measuring_run(measured: tuple[str, str]) -> None:
-    """`run_id <> measurement_run_id` is what isolates re-evaluated verdicts."""
+    """``run_id <> measurement_run_id`` isolates re-evaluated rows."""
     root, measurement_run = measured
     rejudge_run = reevaluate.reevaluate(root, thresholds=STRICT)
-
-    original = _rate_verdicts(root)[store.policy_id(DEFAULT_THRESHOLDS)]
-    rejudged = _rate_verdicts(root)[store.policy_id(STRICT)]
-
+    verdicts = _rate_verdicts(root)
+    original, rejudged = verdicts[store.policy_id(DEFAULT_THRESHOLDS)], verdicts[store.policy_id(STRICT)]
     assert original["run_id"] == original["measurement_run_id"] == measurement_run
-    assert rejudged["run_id"] == rejudge_run
-    assert rejudged["measurement_run_id"] == measurement_run
-    assert rejudged["run_id"] != rejudged["measurement_run_id"]
+    assert (rejudged["run_id"], rejudged["measurement_run_id"]) == (rejudge_run, measurement_run)
 
 
 def test_re_judged_row_keeps_the_measuring_instrument_version(measured: tuple[str, str]) -> None:
-    """The version records which code produced the *input*; a re-judge does not re-measure."""
+    """A re-judge does not re-measure, so it must not claim the current code measured."""
     root, _ = measured
     (stored,) = store.read_measurements(root, "rate")
     reevaluate.reevaluate(root, thresholds=STRICT)
@@ -201,7 +192,7 @@ def test_re_judged_row_keeps_the_measuring_instrument_version(measured: tuple[st
 
 
 def test_re_judging_under_the_same_policy_supersedes_itself(measured: tuple[str, str]) -> None:
-    """Identical thresholds collide on purpose, so a repeat does not fork the history."""
+    """An unchanged policy lands on the same ``policy_id``, so the newest verdict wins."""
     root, _ = measured
     rerun = reevaluate.reevaluate(root, thresholds=DEFAULT_THRESHOLDS)
     verdicts = _rate_verdicts(root)
@@ -210,276 +201,150 @@ def test_re_judging_under_the_same_policy_supersedes_itself(measured: tuple[str,
 
 
 def test_every_metric_is_re_judged(measured: tuple[str, str]) -> None:
-    """Not just the one whose threshold moved: a policy is judged as a whole."""
+    """A policy is judged as a whole, not just the metric whose threshold moved."""
     root, _ = measured
     reevaluate.reevaluate(root, thresholds=STRICT)
     rejudged = {
         row["metric_name"] for row in store.read_evaluations(root) if row["policy_id"] == store.policy_id(STRICT)
     }
-    assert rejudged == {
-        "timestamp_ordering",
-        "rate",
-        "timestamp_gap",
-        "jitter",
-        "frame_reordering_present",
-    }
+    assert rejudged == {spec.name for spec in INSTRUMENTS}
 
 
-def test_a_metric_that_never_ran_stays_skipped(
-    store_root: str, make_stream: Callable[..., StreamResult], perfect: Callable[..., list[int]]
-) -> None:
+def test_a_metric_that_never_ran_stays_skipped(store_root: str) -> None:
     """A null row has no measurement to rebuild, and no threshold can change that."""
-    stream = make_stream("/data/session/no_rate.mp4", perfect(), expected_hz=None, avg_frame_rate=NO_HEADER_RATE)
-    store.write_run(store_root, [stream], session_path="/data/session", thresholds=DEFAULT_THRESHOLDS, tool="di")
+    _write(store_root, make_result({"front": _ticks()}, expected_hz=None, avg_frame_rate=Fraction(0, 1)))
     reevaluate.reevaluate(store_root, thresholds=STRICT)
-
     rejudged = _rate_verdicts(store_root)[store.policy_id(STRICT)]
-    assert rejudged["check_status"] == "SKIPPED"
-    assert rejudged["margin"] is None
-    assert rejudged["threshold"] is None
+    assert (rejudged["check_status"], rejudged["margin"], rejudged["threshold"]) == ("SKIPPED", None, None)
+    assert rejudged["reason"] == reevaluate.REASON_NEVER_RAN
 
 
-def test_an_undefined_measurement_stays_skipped(
-    store_root: str, make_stream: Callable[..., StreamResult], perfect: Callable[..., list[int]]
-) -> None:
-    """A rebuilt-but-undefined measurement is skipped for the same reason it was the first time."""
-    store.write_run(
-        store_root,
-        [make_stream("/data/session/one_frame.mp4", perfect(1))],
-        session_path="/data/session",
-        thresholds=DEFAULT_THRESHOLDS,
-        tool="di",
-    )
+def test_an_undefined_measurement_stays_skipped(store_root: str) -> None:
+    """A rebuilt-but-undefined measurement is skipped for the same reason as the first time."""
+    _write(store_root, make_result({"front": _ticks(1)}))
     reevaluate.reevaluate(store_root, thresholds=STRICT)
     assert _rate_verdicts(store_root)[store.policy_id(STRICT)]["check_status"] == "SKIPPED"
 
 
-def test_re_evaluating_an_errored_stream_produces_nothing(
-    store_root: str, make_errored_stream: Callable[..., StreamResult]
-) -> None:
-    """An errored stream has no measurements, so there is nothing to re-judge."""
-    store.write_run(
-        store_root,
-        [make_errored_stream("/data/session/broken.mp4")],
-        session_path="/data/session",
-        thresholds=DEFAULT_THRESHOLDS,
-        tool="di",
-    )
+def test_an_incomplete_session_has_nothing_to_re_judge(store_root: str) -> None:
+    """A session not measured through stored no measurements, so a re-judge adds no verdicts."""
+    _write(store_root, incomplete_result(SESSION))
     reevaluate.reevaluate(store_root, thresholds=STRICT)
     assert store.read_evaluations(store_root) == []
+    assert store.read_session_evaluations(store_root) == []
+    assert store.session_rollup(store_root)["status"] == "INCOMPLETE"
 
 
-def test_a_session_verdict_is_re_judged_too(session_measured: tuple[str, str]) -> None:
-    """Session-grain facts are stored to be re-judged; a policy is judged as a whole."""
+# -- group verdicts -------------------------------------------------------------------
+
+
+def test_a_group_verdict_is_re_judged_too(session_measured: tuple[str, str]) -> None:
+    """Tightening the spread policy flips the stored group verdict."""
     root, _ = session_measured
-    assert _spread_verdicts(root)[store.policy_id(DEFAULT_THRESHOLDS)]["check_status"] == "PASS"
-
+    assert _group_verdicts(root, DEFAULT_THRESHOLDS)[("rig", SPREAD)]["check_status"] == "PASS"
     reevaluate.reevaluate(root, thresholds=NO_SKEW)
-    rejudged = _spread_verdicts(root)[store.policy_id(NO_SKEW)]
-    assert rejudged["check_status"] == "FAIL"
-    assert rejudged["threshold"] == 0
+    assert _group_verdicts(root, NO_SKEW)[("rig", SPREAD)]["check_status"] == "FAIL"
 
 
-def test_a_re_judged_session_verdict_points_back_at_the_measuring_run(session_measured: tuple[str, str]) -> None:
-    """The provenance rule holds for session rows: they name the run that measured them."""
+def test_a_re_judged_group_verdict_points_back_at_the_measuring_run(session_measured: tuple[str, str]) -> None:
+    """Same provenance rule as a sensor verdict."""
     root, measurement_run = session_measured
     rejudge_run = reevaluate.reevaluate(root, thresholds=NO_SKEW)
-    rejudged = _spread_verdicts(root)[store.policy_id(NO_SKEW)]
-    assert rejudged["run_id"] == rejudge_run
-    assert rejudged["measurement_run_id"] == measurement_run
-    assert rejudged["session_id"] == identity.session_id(SESSION)
+    rejudged = _group_verdicts(root, NO_SKEW)[("rig", SPREAD)]
+    assert (rejudged["run_id"], rejudged["measurement_run_id"]) == (rejudge_run, measurement_run)
 
 
-def test_a_re_judged_session_verdict_moves_the_rollup(session_measured: tuple[str, str]) -> None:
-    """The point of storing the verdict: a re-judge changes what the store says about the session."""
+def test_a_re_judged_group_verdict_moves_the_rollup(session_measured: tuple[str, str]) -> None:
+    """The rollup under the new policy fails on the re-judged group verdict."""
     root, _ = session_measured
     reevaluate.reevaluate(root, thresholds=NO_SKEW)
     assert store.session_rollup(root, policy=store.policy_id(DEFAULT_THRESHOLDS))["status"] == "PASS"
     assert store.session_rollup(root, policy=store.policy_id(NO_SKEW))["status"] == "FAIL"
 
 
-def test_re_judging_cannot_complete_a_session_a_run_did_not_measure_through(
-    session_measured: tuple[str, str],
-) -> None:
-    """A re-judge writes verdicts, never session rows, so it cannot undo a partial run.
-
-    The newest session row says its run could not reach one of the two streams. Its
-    verdicts are re-judged under any policy asked for, and the session stays ERROR under
-    every one of them until a run measures it through.
-    """
-    root, _ = session_measured
-    run_id = store.new_run_id()
-    created_at = datetime.datetime(2099, 1, 1, tzinfo=datetime.UTC)
-    store.append_rows(
-        [
-            store.session_row(
-                session_id=store.session_key(SESSION),
-                run_id=run_id,
-                created_at=created_at,
-                session_path=SESSION,
-                num_streams=2,
-                num_unreadable=0,
-                num_unreachable=1,
-            )
-        ],
-        store.join(root, store_schema.SESSION_DATASET),
-        store_schema.SESSION_SCHEMA,
-        None,
-    )
-    store.commit_run(
-        root,
-        run_id=run_id,
-        created_at=created_at,
-        tool="data-integrity",
-        session_path=None,
-        thresholds=DEFAULT_THRESHOLDS,
-        num_streams=1,
-        storage_options=None,
-    )
-
-    reevaluate.reevaluate(root, thresholds=NO_SKEW)
-    assert store.session_rollup(root, policy=store.policy_id(DEFAULT_THRESHOLDS))["status"] == "ERROR"
-    assert store.session_rollup(root, policy=store.policy_id(NO_SKEW))["status"] == "ERROR"
-
-
-def test_every_session_metric_is_re_judged(session_measured: tuple[str, str]) -> None:
-    """Every session metric that was measured gets a fresh verdict, not just the one that moved."""
+def test_every_group_metric_is_re_judged(session_measured: tuple[str, str]) -> None:
+    """Both cross-sensor metrics, for every group."""
     root, _ = session_measured
     reevaluate.reevaluate(root, thresholds=NO_SKEW)
-    rejudged = {
-        row["metric_name"]
-        for row in store.read_session_evaluations(root)
-        if row["policy_id"] == store.policy_id(NO_SKEW)
-    }
-    assert rejudged == {spec.name for spec in SESSION_INSTRUMENTS}
+    assert set(_group_verdicts(root, NO_SKEW)) == {("rig", spec.name) for spec in SESSION_INSTRUMENTS}
 
 
-def test_an_undefined_session_measurement_stays_skipped(
-    store_root: str, make_stream: Callable[..., StreamResult], perfect: Callable[..., list[int]]
-) -> None:
-    """A session metric needs two sensors, and no policy can supply the second one.
-
-    The session-grain twin of :func:`test_an_undefined_measurement_stays_skipped`, and
-    the shape a single-sensor session has: the facts are stored and rebuilt, they are
-    simply undefined, so the re-judge has to leave the verdict ``SKIPPED`` with nothing
-    to compare rather than invent a threshold and a margin for a measurement that has
-    no value. Distinct from the "never ran" shape below it -- ``is_defined`` null --
-    which the same metric reaches when its sensors were not on sensor times; see
-    :func:`test_a_session_metric_that_never_ran_names_the_clock_instead`.
-    """
-    store.write_run(
-        store_root,
-        [make_stream(DRIFT, perfect(), timestamp_source=TimestampSource.SENSOR)],
-        session_path=SESSION,
-        thresholds=DEFAULT_THRESHOLDS,
-        tool="di",
-        session_metrics=run_session_metrics(_sensor_bounds((0, _ONE_MINUTE_NS)), thresholds=DEFAULT_THRESHOLDS),
+def test_one_metric_in_two_groups_is_re_judged_per_group(store_root: str) -> None:
+    """The group is part of the verdict key, so neither group's re-judge replaces the other's."""
+    result = make_result(
+        {"front": _ticks(), "rear": _ticks(), "gps": _ticks(start=_SKEW_NS)},
+        groups={"camera_sync": ["front", "rear"], "rig_sync": ["front", "rear", "gps"]},
     )
+    _write(store_root, result)
     reevaluate.reevaluate(store_root, thresholds=NO_SKEW)
-
-    rejudged = _spread_verdicts(store_root)[store.policy_id(NO_SKEW)]
-    assert rejudged["check_status"] == "SKIPPED"
-    assert rejudged["margin"] is None
-    assert rejudged["threshold"] is None
-    # Every session metric, not just the one this test reads back by name.
-    assert {
-        row["check_status"]
-        for row in store.read_session_evaluations(store_root)
-        if row["policy_id"] == store.policy_id(NO_SKEW)
-    } == {"SKIPPED"}
+    verdicts = _group_verdicts(store_root, NO_SKEW)
+    assert verdicts[("camera_sync", SPREAD)]["check_status"] == "PASS"
+    assert verdicts[("rig_sync", SPREAD)]["check_status"] == "FAIL"
 
 
-def test_a_session_metric_that_never_ran_names_the_clock_instead(
-    store_root: str, make_stream: Callable[..., StreamResult], perfect: Callable[..., list[int]]
-) -> None:
-    """The payoff for storing the clock on the session row.
+def test_re_judging_cannot_complete_a_session_a_run_did_not_measure_through(store_root: str) -> None:
+    """The newest session row is incomplete, so no policy turns the older verdicts into a pass."""
+    _write(store_root, _skewed(), created_at=_EARLIER)
+    _write(store_root, incomplete_result(SESSION, expected=2), created_at=_LATER)
+    reevaluate.reevaluate(store_root, thresholds=Thresholds(max_sensor_spread_ns=10 * _SKEW_NS))
+    (session,) = store.session_rollup(store_root)["sessions"]  # type: ignore[misc]
+    assert session["status"] == "INCOMPLETE"
 
-    Two aligned sensors on container PTS store a never-ran row: all nulls, nothing to
-    rebuild, so no policy can produce a verdict from it -- which is the point, since
-    the numbers it would have stored were the mux's. What the null row cannot do is
-    explain itself, so the re-judge reads the cause off ``session.lance`` and reports
-    the clock rather than the rate-shaped wording, which would name the wrong thing.
-    """
-    streams = [
-        make_stream(DRIFT, perfect(), timestamp_source=TimestampSource.CONTAINER_PTS),
-        make_stream(f"{SESSION}/rear.mp4", perfect(), timestamp_source=TimestampSource.CONTAINER_PTS),
-    ]
-    store.write_run(
-        store_root,
-        streams,
-        session_path=SESSION,
-        thresholds=DEFAULT_THRESHOLDS,
-        tool="di",
-        session_metrics=run_session_metrics(
-            [
-                SensorBounds(start_ns=0, end_ns=_ONE_MINUTE_NS, timestamp_source=TimestampSource.CONTAINER_PTS)
-                for _ in range(2)
-            ],
-            thresholds=DEFAULT_THRESHOLDS,
-        ),
-    )
+
+def test_an_undefined_group_measurement_stays_skipped(store_root: str) -> None:
+    """A one-sensor group is measured and undefined, and stays skipped under any policy."""
+    _write(store_root, make_result({"front": _ticks()}, groups={"rig": ["front"]}))
     reevaluate.reevaluate(store_root, thresholds=NO_SKEW)
-
-    rejudged = _spread_verdicts(store_root)[store.policy_id(NO_SKEW)]
+    rejudged = _group_verdicts(store_root, NO_SKEW)[("rig", SPREAD)]
     assert rejudged["check_status"] == "SKIPPED"
-    assert rejudged["margin"] is None
-    assert rejudged["threshold"] is None
+    assert "num_sensors=1" in str(rejudged["reason"])
+
+
+def test_a_group_metric_that_never_ran_names_the_clock_instead(store_root: str) -> None:
+    """A never-ran row on container PTS re-judges to the clock, not the rate-shaped wording."""
+    pts = {"front": TimeAxis("pts_ns", "media:a"), "rear": TimeAxis("pts_ns", "media:b")}
+    _write(store_root, _skewed(axes=pts))
+    reevaluate.reevaluate(store_root, thresholds=NO_SKEW)
+    rejudged = _group_verdicts(store_root, NO_SKEW)[("rig", SPREAD)]
+    assert (rejudged["check_status"], rejudged["margin"], rejudged["threshold"]) == ("SKIPPED", None, None)
     assert "container PTS" in str(rejudged["reason"])
     assert reevaluate.REASON_NEVER_RAN not in str(rejudged["reason"])
 
 
-def test_a_never_ran_row_is_explained_by_the_run_that_measured_it(
-    store_root: str, make_stream: Callable[..., StreamResult], perfect: Callable[..., list[int]]
-) -> None:
-    """A later run that records a session without measuring it must not re-explain it.
-
-    A session that could not be listed writes its ``session.lance`` row and nothing
-    else, so the newest row for that session names no clock while the stored
-    measurement still belongs to the run before it. Read per session, the re-judge
-    would take that newer null and report "no sensor reported a clock" over a session
-    whose sensors did report one; read per measuring run, it reports what was true
-    when the numbers were taken.
-    """
-    measured_at = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
-    store.write_run(
-        store_root,
-        [
-            make_stream(DRIFT, perfect(), timestamp_source=TimestampSource.CONTAINER_PTS),
-            make_stream(f"{SESSION}/rear.mp4", perfect(), timestamp_source=TimestampSource.CONTAINER_PTS),
-        ],
-        session_path=SESSION,
-        thresholds=DEFAULT_THRESHOLDS,
-        tool="di",
-        created_at=measured_at,
-        session_metrics=run_session_metrics(
-            [
-                SensorBounds(start_ns=0, end_ns=_ONE_MINUTE_NS, timestamp_source=TimestampSource.CONTAINER_PTS)
-                for _ in range(2)
-            ],
-            thresholds=DEFAULT_THRESHOLDS,
-        ),
-    )
-    store.write_run(
-        store_root,
-        [],
-        session_path=SESSION,
-        thresholds=DEFAULT_THRESHOLDS,
-        tool="di",
-        created_at=measured_at + datetime.timedelta(hours=1),
-    )
-    # The precondition the test turns on: the session's newest row names no clock, so
-    # anything still reading it per session would have the wrong cause to hand.
+def test_a_never_ran_row_is_explained_by_the_run_that_measured_it(store_root: str) -> None:
+    """A later incomplete row for the session names no clock; the measurement's own row still does."""
+    pts = {"front": TimeAxis("pts_ns", "media:a"), "rear": TimeAxis("pts_ns", "media:b")}
+    _write(store_root, _skewed(axes=pts), created_at=_EARLIER)
+    _write(store_root, incomplete_result(SESSION, expected=2), created_at=_LATER)
     assert [row["timestamp_source"] for row in store.read_sessions(store_root)] == [None]
-
     reevaluate.reevaluate(store_root, thresholds=NO_SKEW)
-
-    rejudged = _spread_verdicts(store_root)[store.policy_id(NO_SKEW)]
-    assert rejudged["check_status"] == "SKIPPED"
-    assert "container PTS" in str(rejudged["reason"])
+    assert "container PTS" in str(_group_verdicts(store_root, NO_SKEW)[("rig", SPREAD)]["reason"])
 
 
-def test_a_store_holding_no_session_measurements_re_judges_none(measured: tuple[str, str]) -> None:
-    """The per-stream loop must not invent session verdicts out of an older store."""
+def test_a_rejudged_skip_names_its_own_groups_clock(store_root: str) -> None:
+    """Each group row keeps the clock of its own sensors, not the whole session's mix."""
+    pts = TimeAxis("pts_ns", "media:a")
+    result = make_result(
+        {"front": _ticks(), "rear": _ticks(), "gps": _ticks(start=_SKEW_NS)},
+        axes={"front": pts, "rear": TimeAxis("pts_ns", "media:b")},
+        groups={"cameras": ["front", "rear"], "rig": ["gps"]},
+    )
+    _write(store_root, result)
+    reevaluate.reevaluate(store_root, thresholds=NO_SKEW)
+    verdicts = _group_verdicts(store_root, NO_SKEW)
+    assert "container PTS" in str(verdicts[("cameras", SPREAD)]["reason"])
+    assert "num_sensors=1" in str(verdicts[("rig", SPREAD)]["reason"])
+
+
+def test_a_rejudged_skip_without_a_common_clock_says_so(store_root: str) -> None:
+    """Sensor timestamps on two clocks re-judge to the same reason the run gave."""
+    _write(store_root, _skewed(axes={"rear": TimeAxis("eof_ns", "gps")}))
+    reevaluate.reevaluate(store_root, thresholds=NO_SKEW)
+    assert {str(row["reason"]) for row in _group_verdicts(store_root, NO_SKEW).values()} == {REASON_NO_COMMON_CLOCK}
+
+
+def test_a_store_holding_no_group_measurements_re_judges_none(measured: tuple[str, str]) -> None:
+    """The per-sensor loop must not invent group verdicts."""
     root, _ = measured
     reevaluate.reevaluate(root, thresholds=NO_SKEW)
     assert store.read_session_evaluations(root) == []

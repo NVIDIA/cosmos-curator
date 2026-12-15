@@ -13,100 +13,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared fixtures for the data-integrity store tests.
+"""Shared fixtures for the data-integrity recipe tests.
 
-These build results by running the *real* engine over a synthetic timeline rather
-than hand-assembling measurements. Half of what the store tests assert is that a
-value survives the trip from the kernel through Arrow and back, so a faked
-measurement would fake the thing under test.
-
-Exposed as fixtures because the test tree is not a package (pytest runs with
-``--import-mode=importlib``), so one test module cannot import another's helpers.
+Synthetic sessions are built by running the *real* engine (see
+``_engine_fixtures.make_result``) rather than hand-assembling measurements: half of
+what the store tests assert is that a value survives the trip from the kernel through
+Arrow and back, so a faked measurement would fake the thing under test.
 """
 
 import io
 import os
 import pathlib
-from collections.abc import Callable, Iterator
-from fractions import Fraction
+from collections.abc import Callable
 
 import av
 import numpy as np
 import pytest
-from numpy.typing import NDArray
 
 from cosmos_curator.next.recipes.mp4_index.config import ResolvedMp4IndexConfig
 from cosmos_curator.next.recipes.mp4_index.contracts import CONTAINER_KIND_NONFRAGMENTED, make_video_id
 from cosmos_curator.next.recipes.mp4_index.processing import process_one_video
-from cosmos_curator.sensors.contracts import TimestampSource
-from cosmos_curator.sensors.data_integrity import identity
-from cosmos_curator.sensors.data_integrity.engine import run_metrics
-from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
-from cosmos_curator.sensors.data_integrity.results import (
-    CheckResult,
-    ResolvedConfig,
-    StreamResult,
-    VideoInfo,
-    stream_result,
-)
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import expanded_row, write_index_rows
 from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as real_mp4
 
 HZ_100_PERIOD_NS = 10_000_000  # one sample every 10 ms at 100 Hz
-
-#: A header rate of zero is the sentinel for "the container declares nothing", which
-#: is what makes rate / gap / jitter never run at all.
-NO_HEADER_RATE = Fraction(0, 1)
-
-
-class FakeSensor:
-    """Minimal stand-in satisfying the shared engine's ``IntegritySensor`` surface."""
-
-    def __init__(
-        self,
-        timestamps: list[int],
-        *,
-        has_bframes: bool = False,
-        codec_name: str = "h264",
-        avg_frame_rate: Fraction = Fraction(100, 1),
-        timestamp_source: TimestampSource = TimestampSource.CONTAINER_PTS,
-    ) -> None:
-        """Hold a synthetic timeline and the container facts the engine reads off it."""
-        self._ts = np.array(timestamps, dtype=np.int64)
-        self.has_bframes = has_bframes
-        self.codec_name = codec_name
-        self.avg_frame_rate = avg_frame_rate
-        self._timestamp_source = timestamp_source
-
-    @property
-    def timestamps_ns(self) -> NDArray[np.int64]:
-        """The full synthetic timeline."""
-        return self._ts
-
-    @property
-    def timestamp_source(self) -> TimestampSource:
-        """Which clock the synthetic timeline stands for.
-
-        Defaults to the container's, which is what a bare list of integers honestly
-        is: a timeline given no provenance. A test about sensor timestamps says so.
-        """
-        return self._timestamp_source
-
-    @property
-    def start_ns(self) -> int:
-        """First timestamp, or zero for an empty timeline."""
-        return int(self._ts[0]) if len(self._ts) else 0
-
-    @property
-    def end_ns(self) -> int:
-        """Last timestamp, or zero for an empty timeline."""
-        return int(self._ts[-1]) if len(self._ts) else 0
-
-    def stream_timestamps(self, batch_size: int = 0) -> Iterator[NDArray[np.int64]]:
-        """Yield the timeline in ``batch_size`` windows (``0`` = one window)."""
-        step = batch_size or len(self._ts) or 1
-        for start in range(0, len(self._ts), step):
-            yield self._ts[start : start + step]
 
 
 @pytest.fixture
@@ -126,80 +56,6 @@ def drifting() -> Callable[..., list[int]]:
     def _make(n: int = 10, *, percent: float = 1.0) -> list[int]:
         period = int(HZ_100_PERIOD_NS * (1.0 + percent / 100.0))
         return [i * period for i in range(n)]
-
-    return _make
-
-
-@pytest.fixture
-def make_stream() -> Callable[..., StreamResult]:
-    """Run the real engine over a synthetic timeline and package the result."""
-
-    def _make(
-        source: str,
-        timestamps: list[int],
-        *,
-        expected_hz: float | None = 100.0,
-        thresholds: Thresholds = DEFAULT_THRESHOLDS,
-        avg_frame_rate: Fraction = Fraction(100, 1),
-        has_bframes: bool = False,
-        selector_value: str = identity.DEFAULT_SELECTOR_VALUE,
-        timestamp_source: TimestampSource = TimestampSource.CONTAINER_PTS,
-    ) -> StreamResult:
-        sensor = FakeSensor(
-            timestamps,
-            avg_frame_rate=avg_frame_rate,
-            has_bframes=has_bframes,
-            timestamp_source=timestamp_source,
-        )
-        metrics, info, resolved = run_metrics(sensor, expected_hz=expected_hz, thresholds=thresholds)
-        return stream_result(source, metrics, info, resolved, selector_value=selector_value)
-
-    return _make
-
-
-@pytest.fixture
-def run_engine() -> Callable[..., tuple[list[CheckResult], VideoInfo, ResolvedConfig]]:
-    """Run the engine and return its output unpackaged, the shape ``run_checks`` returns.
-
-    :func:`make_stream` packages the same run; this returns it unpackaged, for tests
-    that stand in for ``run_checks`` itself.
-    """
-
-    def _make(
-        timestamps: list[int],
-        *,
-        expected_hz: float | None = 100.0,
-        thresholds: Thresholds = DEFAULT_THRESHOLDS,
-        avg_frame_rate: Fraction = Fraction(100, 1),
-        timestamp_source: TimestampSource = TimestampSource.CONTAINER_PTS,
-    ) -> tuple[list[CheckResult], VideoInfo, ResolvedConfig]:
-        sensor = FakeSensor(timestamps, avg_frame_rate=avg_frame_rate, timestamp_source=timestamp_source)
-        return run_metrics(sensor, expected_hz=expected_hz, thresholds=thresholds)
-
-    return _make
-
-
-@pytest.fixture
-def make_errored_stream() -> Callable[..., StreamResult]:
-    """Build a stream that could not be opened at all -- no metrics, no measurements."""
-
-    def _make(
-        source: str,
-        message: str = "moov atom not found",
-        *,
-        selector_value: str = identity.DEFAULT_SELECTOR_VALUE,
-    ) -> StreamResult:
-        return StreamResult(
-            source=source,
-            codec_name=None,
-            has_bframes=None,
-            num_samples=None,
-            start_ns=None,
-            end_ns=None,
-            metrics=[],
-            error=message,
-            selector_value=selector_value,
-        )
 
     return _make
 
@@ -320,10 +176,9 @@ def unreachable_video(h264_video: Callable[..., bytes]) -> Callable[[pathlib.Pat
     """Write a real video that cannot be read, the local stand-in for an expired token.
 
     A mode-000 file lists like any other and then fails on open with ``PermissionError``,
-    which ``session_runner`` classifies as unreachable rather than unreadable. That makes
-    "the listing worked and the read did not" reachable without patching anything --
-    which matters most for the pipeline tests, where the read happens in a Ray worker
-    that a driver-side monkeypatch would never touch.
+    which leaves its session INCOMPLETE. That makes "the listing worked and the read did
+    not" reachable without patching anything -- which matters most for the pipeline
+    tests, where the read happens in a Ray worker a driver-side monkeypatch never touches.
     """
     if os.geteuid() == 0:
         pytest.skip("root reads a mode-000 file regardless, so the stream would be reachable")

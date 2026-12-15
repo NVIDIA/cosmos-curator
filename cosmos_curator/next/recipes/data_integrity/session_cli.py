@@ -32,10 +32,8 @@ report, one session at a time and no cluster. That is the whole of its reason to
 exist -- it is how a scan is iterated on and profiled, and how a single file is
 checked, with Ray and Lance out of the picture.
 
-A *session* is one recording, typically a ``clips/<uuid>/`` directory or cloud prefix
-holding one video per camera. A lone video file is a session of one stream, which is
-why there is no separate single-video tool: :func:`~.discovery.discover_streams`
-already resolves a file, a directory and a prefix the same way.
+A *session* is one recording, typically a ``clips/<uuid>/`` directory or cloud prefix.
+Its streams are whatever the config's declared sensors match under it.
 
 Settings come from the config file rather than from flags
 (:mod:`.config`), so the two executors cannot drift apart, and so a config iterated on
@@ -64,29 +62,28 @@ from cosmos_curator.next.recipes.data_integrity.cli_support import (
     FAIL_EXIT_CODE,
     PASS_EXIT_CODE,
     interrupt_guard,
-    non_negative_int,
-    open_index_manifest,
+    open_index_manifests,
     raise_if_interrupted,
     report_error,
     report_interrupted,
 )
 from cosmos_curator.next.recipes.data_integrity.config import ResolvedDataIntegrityConfig
 from cosmos_curator.next.recipes.data_integrity.report import render_text, to_json
-from cosmos_curator.next.recipes.data_integrity.session_runner import run_session
+from cosmos_curator.next.recipes.data_integrity.session_runner import SessionResult, run_session
 from cosmos_curator.next.recipes.data_integrity.sessions import single_session
 from cosmos_curator.next.recipes.data_integrity.store_cli import persist_run
-from cosmos_curator.sensors.data_integrity.results import SENSOR_TYPE_CAMERA, OverallStatus, SessionReport, StreamResult
+from cosmos_curator.sensors.data_integrity.results import SENSOR_TYPE_CAMERA, OverallStatus
 
 #: What the store records as the writer of this tool's rows. Write-only and
 #: unvalidated, so rows written by another entry point keep their own value.
 TOOL = "di"
 
 # Session verdict -> process exit code. Uses the shared CLI exit-code contract:
-# PASS = 0, FAIL = 1, and anything that could not be checked (ERROR) = 2.
+# PASS = 0, FAIL = 1, and a session not measured through (INCOMPLETE) = 2.
 _EXIT_CODES = {
     OverallStatus.PASS: PASS_EXIT_CODE,
     OverallStatus.FAIL: FAIL_EXIT_CODE,
-    OverallStatus.ERROR: ERROR_EXIT_CODE,
+    OverallStatus.INCOMPLETE: ERROR_EXIT_CODE,
 }
 
 
@@ -98,9 +95,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             "then the session-grain metrics across its streams."
         ),
         epilog=(
-            "Exit codes: 0 = everything PASS; 1 = at least one FAIL, of a stream or of the session itself; "
-            "2 = an error occurred; 130 = interrupted with Ctrl-C. "
-            "A stream that could not be measured outranks a FAIL, since the session verdict stays incomplete."
+            "Exit codes: 0 = everything PASS; 1 = at least one FAIL, of a sensor or of a cross-sensor group; "
+            "2 = the session is INCOMPLETE (a sensor matched no file or several, or a read failed) or an error "
+            "occurred; 130 = interrupted with Ctrl-C."
         ),
     )
     parser.add_argument(
@@ -117,19 +114,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="append",
         metavar="PATH=VALUE",
         help=(
-            "Override one config setting, e.g. --set checks.expected_hz=30. Repeatable. "
+            "Override one config setting, e.g. --set sensors.front_camera.expected_hz=30. Repeatable. "
             "VALUE is parsed as YAML, so `null`, numbers, booleans and JSON lists all work."
-        ),
-    )
-    parser.add_argument(
-        "--stream-idx",
-        type=non_negative_int,
-        default=0,
-        metavar="N",
-        help=(
-            "Video stream index to open inside each container (default: 0). For reaching a secondary "
-            "track of one file; a session normally holds one video per file. The store keys on it, so "
-            "index 0 and index 1 of a file are two streams rather than one overwriting the other."
         ),
     )
     parser.add_argument("--json", action="store_true", help="Emit the JSON report to stdout.")
@@ -314,7 +300,7 @@ class _Progress:
 
         return _wrap
 
-    def finish(self, index: int, total: int, result: StreamResult) -> None:
+    def finish(self, index: int, total: int, source: str, status: OverallStatus) -> None:  # noqa: ARG002
         if not self._shows(total):
             return
         mb = self._bytes.get(index, 0) / 1e6
@@ -322,12 +308,12 @@ class _Progress:
         # Leading \r + trailing pad overwrite the in-place byte counter on this line;
         # with no counter drawn there is nothing to overwrite.
         prefix, pad = ("\r", "          ") if self._live_byte_counter else ("", "")
-        self._write(f"{prefix}[{index}/{total}] -> {result.status.value}{tail}{pad}\n")
+        self._write(f"{prefix}[{index}/{total}] -> {status.value}{tail}{pad}\n")
 
 
 def _render_perf(  # noqa: PLR0913 -- one argument per thing measured, all independent
     stats: dict[str, dict[str, float]],
-    report: SessionReport,
+    result: SessionResult,
     *,
     batch_size: int,
     stream_concurrency: int,
@@ -337,47 +323,35 @@ def _render_perf(  # noqa: PLR0913 -- one argument per thing measured, all indep
     """Format per-phase wall-clock timings for stderr.
 
     One ``key = value`` line per field, greppable and stable for scripting. Timing keys
-    are milliseconds. Emitted on stderr so ``--json`` stdout stays a clean
-    single-document payload.
-
-    The phases are per stream because that is the grain they are measured at, and a
-    single sum across them would be the one number a profile must not report above
-    concurrency 1: concurrent streams overlap, so their phases add up to more than the
-    session took. ``total_ms`` is the session's own elapsed time instead, which is
-    true at any concurrency. ``render_ms`` is session-grain for the plainer reason that
-    one report is rendered, not one per stream.
+    are milliseconds. Per sensor, because concurrent reads overlap and their sum would
+    exceed the session's own elapsed time, which ``total_ms`` reports instead.
     """
     lines = [
         f"  batch_size         = {batch_size}",
         f"  stream_concurrency = {stream_concurrency}",
     ]
     if stream_concurrency > 1:
-        lines.append("  (streams overlap: the per-stream phases below do not sum to total_ms)")
-    for index, stream in enumerate(report.streams, start=1):
-        lines.append(f"  [{index}/{len(report.streams)}] {stream.source}")
-        stream_stats = stats.get(stream.source)
-        if stream_stats is None:
-            # Only a measured stream is timed, so say so rather than printing zeros that
-            # would read as a stream that was instant.
-            lines.append(f"    not measured  = {stream.status.value}")
+        lines.append("  (sensors overlap: the per-sensor phases below do not sum to total_ms)")
+    measured = {} if result.measurements is None else result.measurements.sensors
+    for index, (name, source) in enumerate(result.inputs.files.items(), start=1):
+        lines.append(f"  [{index}/{len(result.inputs.files)}] {name}: {source}")
+        sensor = measured.get(name)
+        if sensor is None or name not in stats:
+            # Only a measured sensor is timed, so say so rather than printing zeros.
+            lines.append(f"    not measured  = {result.status.value}")
             continue
         lines.extend(
             [
-                f"    sensor_init_ms = {stream_stats.get('sensor_init_ms', 0.0):.3f}",
-                f"    stream_ms      = {stream_stats.get('stream_ms', 0.0):.3f}",
-                f"    evaluate_ms    = {stream_stats.get('evaluate_ms', 0.0):.3f}",
-                f"    num_samples    = {stream.num_samples}",
+                f"    read_ms        = {stats[name].get('read_ms', 0.0):.3f}",
+                f"    num_samples    = {sensor.num_samples}",
             ]
         )
-        if stream.sensor_type == SENSOR_TYPE_CAMERA:
-            lines.extend([f"    has_bframes    = {stream.has_bframes}", f"    codec          = {stream.codec_name}"])
+        if sensor.sensor_type == SENSOR_TYPE_CAMERA:
+            lines.extend([f"    has_bframes    = {sensor.has_bframes}", f"    codec          = {sensor.codec_name}"])
         else:
-            lines.extend(
-                [f"    sensor         = {stream.sensor_type}", f"    topic          = {stream.selector_value}"]
-            )
+            lines.append(f"    sensor         = {sensor.sensor_type}")
     lines.extend([f"  render_ms          = {render_ms:.3f}", f"  total_ms           = {total_ms:.3f}"])
-    # Leading newline so the block visually separates from the report above (which ends
-    # with "Session overall: <status>\n" in human mode or the closing "}\n" in JSON mode).
+    # Leading newline so the block visually separates from the report above.
     return "\nPer-phase performance stats:\n" + "\n".join(lines) + "\n"
 
 
@@ -404,7 +378,6 @@ def main(argv: list[str] | None = None) -> int:
         return storage_io.object_stat(
             source,
             s3_profile_name=config.execution.s3_profile_name,
-            azure_profile_name=config.execution.azure_profile_name,
             endpoint_url=endpoint_url,
         )
 
@@ -439,35 +412,22 @@ def _run(  # noqa: PLR0913 -- the resolved config plus the per-process concerns 
             abort as a decode error. :func:`main` turns it into the exit code.
 
     """
-    thresholds = config.checks.thresholds.to_thresholds()
     stats: dict[str, dict[str, float]] | None = {} if args.perf_profile else None
     started = time.perf_counter()
     try:
-        index_lookup = open_index_manifest(
-            config.input.mp4_index_uri,
+        index_lookups = open_index_manifests(
+            config.index_uris(),
             s3_profile_name=config.execution.s3_profile_name,
             endpoint_url=endpoint_url,
         )
-        report = run_session(
+        result = run_session(
             session_path,
-            expected_hz=config.checks.expected_hz,
-            thresholds=thresholds,
-            batch_size=config.checks.batch_size,
-            # The config spells "no cap" as null and the runner as 0.
-            limit=config.input.limit or 0,
-            stream_globs=config.input.stream_globs,
-            s3_profile_name=config.execution.s3_profile_name,
-            azure_profile_name=config.execution.azure_profile_name,
+            config,
             endpoint_url=endpoint_url,
-            stream_idx=args.stream_idx,
-            index_lookup=index_lookup,
-            alignment_fields=config.checks.camera_alignment_fields,
-            gps=config.gps,
-            max_workers=config.execution.stream_concurrency,
-            max_attempts=config.execution.stream_attempts,
+            index_lookups=index_lookups,
             cancel=interrupted,
-            on_stream_start=progress.start,
-            on_stream_finish=progress.finish,
+            on_sensor_start=progress.start,
+            on_sensor_done=progress.finish,
             make_stream_wrapper=progress.make_wrapper,
             stats=stats,
         )
@@ -480,7 +440,7 @@ def _run(  # noqa: PLR0913 -- the resolved config plus the per-process concerns 
         # (non-finite measurements) and so can the write itself (a closed pipe), and both
         # owe the caller exit code 2 rather than a traceback.
         render_started = time.perf_counter()
-        output = (to_json(report) if args.json else render_text(report)) + "\n"
+        output = (to_json(result) if args.json else render_text(result)) + "\n"
         render_ms = (time.perf_counter() - render_started) * 1000
         sys.stdout.write(output)
         if stats is not None:
@@ -489,7 +449,7 @@ def _run(  # noqa: PLR0913 -- the resolved config plus the per-process concerns 
             sys.stderr.write(
                 _render_perf(
                     stats,
-                    report,
+                    result,
                     batch_size=config.checks.batch_size,
                     stream_concurrency=config.execution.stream_concurrency,
                     render_ms=render_ms,
@@ -501,23 +461,18 @@ def _run(  # noqa: PLR0913 -- the resolved config plus the per-process concerns 
             # fails -- but a failure is still exit code 2, because saving the results
             # was part of what was asked for.
             try:
+                # The same verdicts the report printed, so what this exited on is what reads back.
                 persist_run(
                     config.output.store_root,
-                    report.streams,
-                    session_path=report.session_path,
-                    thresholds=thresholds,
+                    result,
+                    config=config,
                     tool=TOOL,
-                    # The same verdicts the report printed, so what this exited on is
-                    # what reads back.
-                    session_metrics=report.metrics,
                     storage_stats=progress.stats,
-                    s3_profile_name=config.execution.s3_profile_name,
-                    azure_profile_name=config.execution.azure_profile_name,
                     endpoint_url=endpoint_url,
                 )
             except Exception as e:  # noqa: BLE001 - the store can fail in as many ways as its backend
                 return report_error(f"checked session {session_path!r} but could not write the store: {e}")
-        return _EXIT_CODES[report.status]
+        return _EXIT_CODES[result.status]
     except (StorageCliError, FileNotFoundError) as e:
         return report_error(str(e))
     except Exception as e:  # noqa: BLE001

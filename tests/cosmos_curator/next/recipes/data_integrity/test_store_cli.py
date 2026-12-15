@@ -18,9 +18,6 @@
 The tool is stubbed at its I/O seam only -- ``run_session`` -- so the rows under test
 are produced by the real engine and the real store, with nothing faked but the source
 data.
-
-Whether a store root is *shaped* correctly is ``test_config.py``'s subject now that the
-validation lives on the config model. What is left here is what a run actually writes.
 """
 
 import pathlib
@@ -35,18 +32,49 @@ from cosmos_curator.next.recipes.data_integrity.cli_support import (
     FAIL_EXIT_CODE,
     PASS_EXIT_CODE,
 )
-from cosmos_curator.sensors.contracts import TimestampSource
-from cosmos_curator.sensors.data_integrity.engine import run_session_metrics
-from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
-from cosmos_curator.sensors.data_integrity.results import CheckResult, SensorBounds, SessionReport, StreamResult
+from cosmos_curator.next.recipes.data_integrity.session_runner import SessionResult
+from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, INSTRUMENTS, Thresholds
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import (
+    CAMERA_METRICS,
+    SENSOR_NAME,
+    SESSION_METRICS,
+    declared_checks,
+    incomplete_result,
+    make_result,
+)
 
 SESSION = "/data/session"
-
-#: A session-grain measurement needs sensors that differ, so these name a session whose
-#: two sensors started a millisecond apart.
-NO_SKEW = Thresholds(max_sensor_spread_ns=0)
-_ONE_MINUTE_NS = 60_000_000_000
+FRONT = f"{SESSION}/front.mp4"
+_PERIOD_NS = 10_000_000
 _SKEW_NS = 1_000_000
+
+#: Two cameras compared in one group, for the tests about group verdicts.
+_RIG = {
+    "sources": {"front": {"glob": ["front.mp4"]}, "rear": {"glob": ["rear.mp4"]}},
+    "sensors": {
+        name: {
+            "type": "camera",
+            "source": name,
+            "clock": "vehicle",
+            "container": {"kind": "mp4", "timestamp_fields": ["eof_ns", "edited_pts_ns"]},
+        }
+        for name in ("front", "rear")
+    },
+    "metrics": {
+        "front_timing": {"sensor": "front", "metrics": CAMERA_METRICS},
+        "rear_timing": {"sensor": "rear", "metrics": CAMERA_METRICS},
+        "rig": {"sensors": ["front", "rear"], "metrics": SESSION_METRICS},
+    },
+}
+
+
+def _ticks(n: int = 10, *, start: int = 0, period: int = _PERIOD_NS) -> list[int]:
+    return [start + i * period for i in range(n)]
+
+
+def _camera(**kwargs: object) -> SessionResult:
+    """Build a session of the config's one camera."""
+    return make_result({SENSOR_NAME: _ticks()}, session_path=SESSION, sources={SENSOR_NAME: FRONT}, **kwargs)  # type: ignore[arg-type]
 
 
 @pytest.fixture
@@ -55,10 +83,11 @@ def argv(tmp_path: pathlib.Path) -> Callable[..., list[str]]:
 
     def _write(store_root: str | None = None, **blocks: object) -> list[str]:
         data: dict[str, object] = {
-            "schema_version": 1,
+            "schema_version": 2,
             "kind": "data-integrity",
             "input": {"sessions": [SESSION]},
             "output": {"store_root": store_root},
+            **declared_checks(),
             **blocks,
         }
         path = tmp_path / "di.yaml"
@@ -69,27 +98,19 @@ def argv(tmp_path: pathlib.Path) -> Callable[..., list[str]]:
 
 
 @pytest.fixture
-def stub_session(
-    monkeypatch: pytest.MonkeyPatch,
-    make_stream: Callable[..., StreamResult],
-    perfect: Callable[..., list[int]],
-) -> Callable[..., SessionReport]:
-    """Make the tool return a prepared report instead of discovering real streams."""
+def stub_session(monkeypatch: pytest.MonkeyPatch) -> Callable[..., SessionResult]:
+    """Make the tool return a prepared result instead of discovering real files."""
 
-    def _install(streams: list[StreamResult] | None = None, metrics: list[CheckResult] | None = None) -> SessionReport:
-        report = SessionReport(
-            session_path=SESSION,
-            streams=[make_stream(f"{SESSION}/front.mp4", perfect())] if streams is None else streams,
-            metrics=[] if metrics is None else metrics,
-        )
-        monkeypatch.setattr(session_cli, "run_session", lambda *_args, **_kwargs: report)
-        return report
+    def _install(result: SessionResult | None = None) -> SessionResult:
+        prepared = _camera() if result is None else result
+        monkeypatch.setattr(session_cli, "run_session", lambda *_args, **_kwargs: prepared)
+        return prepared
 
     return _install
 
 
 def test_a_null_store_root_writes_nothing(
-    stub_session: Callable[..., SessionReport], monkeypatch: pytest.MonkeyPatch, argv: Callable[..., list[str]]
+    stub_session: Callable[..., SessionResult], monkeypatch: pytest.MonkeyPatch, argv: Callable[..., list[str]]
 ) -> None:
     """Persisting is opt-in, and the store pulls in lance, so a plain check must not reach it."""
     stub_session()
@@ -101,23 +122,22 @@ def test_a_null_store_root_writes_nothing(
     assert session_cli.main(argv()) == PASS_EXIT_CODE
 
 
-def test_a_run_persists_the_session_and_its_streams(
-    stub_session: Callable[..., SessionReport], store_root: str, argv: Callable[..., list[str]]
+def test_a_run_persists_the_session_and_its_sensors(
+    stub_session: Callable[..., SessionResult], store_root: str, argv: Callable[..., list[str]]
 ) -> None:
     """One run writes a full set of rows, keyed to the session it measured."""
     stub_session()
     assert session_cli.main(argv(store_root)) == PASS_EXIT_CODE
 
     (row,) = store.read_streams(store_root)
-    assert row["source"] == f"{SESSION}/front.mp4"
-    assert row["session_path"] == SESSION
-    assert row["relative_key"] == "front.mp4"
-    assert len(store.read_evaluations(store_root)) == len(store.INSTRUMENTS)
+    assert (row["source"], row["session_path"], row["relative_key"]) == (FRONT, SESSION, "front.mp4")
+    assert row["sensor_name"] == SENSOR_NAME
+    assert len(store.read_evaluations(store_root)) == len(INSTRUMENTS)
     assert store.read_manifest(store_root)["tool"] == "di"
 
 
 def test_a_run_persists_the_session_itself(
-    stub_session: Callable[..., SessionReport], store_root: str, argv: Callable[..., list[str]]
+    stub_session: Callable[..., SessionResult], store_root: str, argv: Callable[..., list[str]]
 ) -> None:
     """The session's own row, which is what a reader rolls a verdict up from."""
     stub_session()
@@ -125,13 +145,12 @@ def test_a_run_persists_the_session_itself(
 
     (row,) = store.read_sessions(store_root)
     assert row["session_path"] == SESSION
-    assert row["num_streams"] == 1
-    assert row["num_unreadable"] == 0
+    assert (row["num_expected_sensor_inputs"], row["num_measured_sensor_inputs"]) == (1, 1)
     assert row["error"] is None
 
 
 def test_a_run_stores_the_policy_it_applied(
-    stub_session: Callable[..., SessionReport], store_root: str, argv: Callable[..., list[str]]
+    stub_session: Callable[..., SessionResult], store_root: str, argv: Callable[..., list[str]]
 ) -> None:
     """The stored policy has to be the run's, not the registry default."""
     stub_session()
@@ -140,7 +159,7 @@ def test_a_run_stores_the_policy_it_applied(
 
 
 def test_a_run_stores_the_defaults_when_the_config_states_no_policy(
-    stub_session: Callable[..., SessionReport], store_root: str, argv: Callable[..., list[str]]
+    stub_session: Callable[..., SessionResult], store_root: str, argv: Callable[..., list[str]]
 ) -> None:
     """An omitted thresholds block stores the documented defaults, not an empty policy."""
     stub_session()
@@ -148,88 +167,70 @@ def test_a_run_stores_the_defaults_when_the_config_states_no_policy(
     assert store.read_manifest(store_root)["policy_id"] == store.policy_id(DEFAULT_THRESHOLDS)
 
 
-def test_a_stream_that_could_not_be_opened_is_persisted_with_its_reason(
-    stub_session: Callable[..., SessionReport],
-    make_errored_stream: Callable[..., StreamResult],
-    store_root: str,
-    argv: Callable[..., list[str]],
+def test_an_incomplete_session_is_persisted_with_its_reason(
+    stub_session: Callable[..., SessionResult], store_root: str, argv: Callable[..., list[str]]
 ) -> None:
-    """An unreadable stream is the case worth keeping: the row records why."""
-    stub_session([make_errored_stream(f"{SESSION}/broken.mp4")])
+    """A session not measured through is the case worth keeping: its row records why."""
+    stub_session(incomplete_result(SESSION, unresolved={SENSOR_NAME: "missing"}, error="sensor 'camera': missing"))
     assert session_cli.main(argv(store_root)) == ERROR_EXIT_CODE
 
-    (row,) = store.read_streams(store_root)
-    assert row["error"] == "moov atom not found"
-    assert store.read_evaluations(store_root) == []
+    (row,) = store.read_sessions(store_root)
+    assert row["error"] == "sensor 'camera': missing"
+    assert (row["unresolved_sensor_names"], row["unresolved_reasons"]) == ([SENSOR_NAME], ["missing"])
+    assert row["num_measured_sensor_inputs"] == 0
+    assert store.read_streams(store_root) == []
+    assert store.session_rollup(store_root)["status"] == "INCOMPLETE"
 
 
 def test_two_runs_share_one_store(
-    stub_session: Callable[..., SessionReport],
-    make_stream: Callable[..., StreamResult],
-    perfect: Callable[..., list[int]],
-    store_root: str,
-    argv: Callable[..., list[str]],
+    stub_session: Callable[..., SessionResult], store_root: str, argv: Callable[..., list[str]]
 ) -> None:
     """The second run appends to the first rather than replacing it."""
-    stub_session([make_stream(f"{SESSION}/front.mp4", perfect())])
+    stub_session(_camera())
     session_cli.main(argv(store_root))
-    stub_session([make_stream(f"{SESSION}/rear.mp4", perfect())])
+    rear = f"{SESSION}/rear.mp4"
+    stub_session(make_result({SENSOR_NAME: _ticks()}, session_path=SESSION, sources={SENSOR_NAME: rear}))
     session_cli.main(argv(store_root))
 
-    assert sorted(str(row["source"]) for row in store.read_streams(store_root)) == [
-        f"{SESSION}/front.mp4",
-        f"{SESSION}/rear.mp4",
-    ]
+    assert sorted(str(row["source"]) for row in store.read_streams(store_root)) == [FRONT, rear]
+    assert len(store.read_runs(store_root)) == 2
 
 
 def test_exit_code_still_reflects_the_verdict_when_persisting(
-    stub_session: Callable[..., SessionReport],
-    make_stream: Callable[..., StreamResult],
-    drifting: Callable[..., list[int]],
-    store_root: str,
-    argv: Callable[..., list[str]],
+    stub_session: Callable[..., SessionResult], store_root: str, argv: Callable[..., list[str]]
 ) -> None:
     """Persisting changes what is kept, not what is reported."""
     strict = Thresholds(max_rate_deviation_percent=0.5)
-    stub_session([make_stream(f"{SESSION}/front.mp4", drifting(percent=3.0), thresholds=strict)])
-    config = argv(store_root, checks={"thresholds": {"max_rate_deviation_percent": 0.5}})
-    assert session_cli.main(config) == FAIL_EXIT_CODE
-
+    drifting = make_result(
+        {SENSOR_NAME: _ticks(period=int(_PERIOD_NS * 1.03))},
+        session_path=SESSION,
+        sources={SENSOR_NAME: FRONT},
+        thresholds=strict,
+    )
+    stub_session(drifting)
+    assert session_cli.main(argv(store_root, checks={"thresholds": {"max_rate_deviation_percent": 0.5}})) == (
+        FAIL_EXIT_CODE
+    )
     rate = next(row for row in store.read_evaluations(store_root) if row["metric_name"] == "rate")
     assert rate["check_status"] == "FAIL"
 
 
 def test_what_the_tool_exited_on_is_what_reads_back(
-    stub_session: Callable[..., SessionReport],
-    make_stream: Callable[..., StreamResult],
-    perfect: Callable[..., list[int]],
+    stub_session: Callable[..., SessionResult],
     capsys: pytest.CaptureFixture[str],
     store_root: str,
     argv: Callable[..., list[str]],
 ) -> None:
-    """The regression this table exists to prevent.
-
-    Every stream passes and the session does not, so before session verdicts were
-    stored the store read back ``PASS`` for a run the tool exited ``1`` on.
-    """
-    # On sensor times, because a session on container PTS never reaches a verdict at
-    # all -- and it is the verdict, not the skip, that this table exists to record.
-    streams = [
-        make_stream(f"{SESSION}/front.mp4", perfect(), timestamp_source=TimestampSource.SENSOR),
-        make_stream(f"{SESSION}/rear.mp4", perfect(), timestamp_source=TimestampSource.SENSOR),
-    ]
-    stub_session(
-        streams,
-        run_session_metrics(
-            [
-                SensorBounds(start_ns=start, end_ns=end, timestamp_source=TimestampSource.SENSOR)
-                for start, end in ((0, _ONE_MINUTE_NS), (_SKEW_NS, _ONE_MINUTE_NS))
-            ],
-            thresholds=NO_SKEW,
-        ),
+    """Every sensor passes and the group does not, so the stored rollup has to fail too."""
+    no_skew = Thresholds(max_sensor_spread_ns=0)
+    result = make_result(
+        {"front": _ticks(), "rear": _ticks(start=_SKEW_NS)},
+        session_path=SESSION,
+        groups={"rig": ["front", "rear"]},
+        thresholds=no_skew,
     )
-
-    config = argv(store_root, checks={"thresholds": {"max_sensor_spread_ns": 0}})
+    stub_session(result)
+    config = argv(store_root, checks={"thresholds": {"max_sensor_spread_ns": 0}}, **_RIG)
     assert session_cli.main(config) == FAIL_EXIT_CODE
     assert "Session overall: FAIL" in capsys.readouterr().out
 
@@ -237,22 +238,18 @@ def test_what_the_tool_exited_on_is_what_reads_back(
     verdict = next(
         row for row in store.read_session_evaluations(store_root) if row["metric_name"] == "multi_sensor_spread"
     )
-    assert verdict["check_status"] == "FAIL"
+    assert (verdict["group_name"], verdict["check_status"]) == ("rig", "FAIL")
     assert store.session_rollup(store_root)["status"] == "FAIL"
 
 
 def test_the_report_survives_a_store_that_could_not_be_written(
-    stub_session: Callable[..., SessionReport],
+    stub_session: Callable[..., SessionResult],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     store_root: str,
     argv: Callable[..., list[str]],
 ) -> None:
-    """The verdict is the primary output and survives a store failure.
-
-    The exit code does not: saving the results was part of what was asked for, so a
-    run that could not save them did not finish.
-    """
+    """The verdict survives a store failure; the exit code does not."""
 
     def _boom(*_args: object, **_kwargs: object) -> str:
         msg = "bucket denied"
@@ -270,12 +267,7 @@ def test_the_report_survives_a_store_that_could_not_be_written(
 def test_a_store_root_the_config_rejects_costs_no_reads(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: Callable[..., list[str]]
 ) -> None:
-    """The store is written last, so validating it late means paying for the whole run first.
-
-    Catching it while the config resolves is what turns a typo from a wasted session
-    into a usage error -- the same guarantee the old parse-time ``type=`` gave, now
-    covering the pipeline as well because it moved onto the shared model.
-    """
+    """A store root rejected while the config resolves costs no session read."""
     monkeypatch.setattr(session_cli, "run_session", lambda *_a, **_k: pytest.fail("read a source anyway"))
 
     assert session_cli.main(argv("az://container/store")) == ERROR_EXIT_CODE

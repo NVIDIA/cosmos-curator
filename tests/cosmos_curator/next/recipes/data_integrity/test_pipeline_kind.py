@@ -23,8 +23,9 @@ import yaml
 from pydantic import ValidationError
 
 from cosmos_curator.next.recipes.data_integrity import pipeline
-from cosmos_curator.next.recipes.data_integrity.config import DataIntegrityPipelineConfig
+from cosmos_curator.next.recipes.data_integrity.config import DataIntegrityPipelineConfig, Mp4ContainerConfig
 from cosmos_curator.next.recipes.data_integrity.pipeline_kind import PIPELINE_KIND
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import declared_checks
 
 
 #: What the config operations and preparing a run must not load: only the run itself
@@ -36,10 +37,11 @@ def _write_config(tmp_path: pathlib.Path, store_root: str | None = "/data/di-sto
     path.write_text(
         yaml.safe_dump(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "kind": "data-integrity",
                 "input": {"sessions": ["/data/clips/one"]},
                 "output": {"store_root": store_root},
+                **declared_checks(),
             }
         )
     )
@@ -50,12 +52,17 @@ def test_template_can_measure_cameras_without_an_mp4_index() -> None:
     """A first run can use container timestamps when there is no recorder index."""
     config = yaml.safe_load(PIPELINE_KIND.template_yaml())
     resolved = DataIntegrityPipelineConfig.resolve_data(config)
-    assert resolved.input.mp4_index_uri is None
-    assert resolved.checks.camera_alignment_fields == ("eof_ns", "edited_pts_ns")
+    assert resolved.index_uris() == ()
+    camera = resolved.sensors["front_camera"].container
+    assert isinstance(camera, Mp4ContainerConfig)
+    assert camera.timestamp_fields == ("eof_ns", "edited_pts_ns")
     assert [field["path"] for field in PIPELINE_KIND.template_payload()["required_fields"]] == [
         "schema_version",
         "kind",
         "input.sessions|input.session_list_uri|input.session_roots",
+        "sources",
+        "sensors",
+        "metrics",
         "output.store_root",
     ]
 
@@ -97,13 +104,24 @@ def test_the_schema_it_publishes_names_every_block() -> None:
     """``pipeline schema`` is what an agent reads to write a config."""
     schema = json.loads(PIPELINE_KIND.schema_json())
 
-    assert set(schema["properties"]) == {"schema_version", "kind", "input", "checks", "output", "execution", "gps"}
+    assert set(schema["properties"]) == {
+        "schema_version",
+        "kind",
+        "input",
+        "sources",
+        "sensors",
+        "metrics",
+        "clock_mappings",
+        "checks",
+        "output",
+        "execution",
+    }
 
 
 def test_preparing_a_run_resolves_the_config_before_starting_ray(tmp_path: pathlib.Path) -> None:
     """A typo'd config must fail while the CLI is still the thing reporting errors."""
     bad = tmp_path / "bad.yaml"
-    bad.write_text(yaml.safe_dump({"schema_version": 1, "kind": "data-integrity", "input": {}}))
+    bad.write_text(yaml.safe_dump({"schema_version": 2, "kind": "data-integrity", "input": {}}))
 
     with pytest.raises(ValidationError):
         PIPELINE_KIND.prepare_run(bad, set_overrides=[])

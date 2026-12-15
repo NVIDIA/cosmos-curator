@@ -65,6 +65,10 @@ The skip is recorded as *never ran* — `is_defined` null with every metric colu
 
 Two skips have to be told apart, and the provenance check runs first for that reason. One camera measured on sensor times is a session that *was* measured and had nothing to compare, so it stores real numbers with `is_defined = false` and `num_sensors = 1`. One camera on container PTS was never measurable, so it stores nulls. The distinction matters downstream: only the first is a fact a later policy can re-judge.
 
+Sensor timestamps on every stream are still not enough when they are on different clocks. Each stream carries the named clock it was read on, and a group compares bounds only when all of them land on one clock, after any declared clock mapping; otherwise it skips the same way, recorded as never ran with the reason that the sensors share no common clock. See [Which clock sensors are compared on](data-integrity-pipeline.md#which-clock-sensors-are-compared-on).
+
+A group is never judged on the sensors that happened to finish: a session with a sensor missing, ambiguous or unreadable is not measured at all, and is reported INCOMPLETE with the reason.
+
 This is honest about the tool's reach rather than a limitation to route around. Sensor timestamps have no cross-vendor standard, and indexed recorder clocks are the source this recipe can read, so skipping says "this dataset cannot answer the cross-sensor question" instead of answering it wrong.
 
 ## TimestampOrderingMetric
@@ -93,7 +97,7 @@ Classifies how a timestamp stream steps — increasing, equal, or decreasing —
 - indices point at the offending sample, not the interval
 - `duplicate_count` is adjacent-only; a global duplicate census on *unordered* data is a different, non-streamable problem
 
-**Streaming:** the metric instrument itself folds the stream — feed successive windows with `update(timestamps_ns=...)` and call `measurement()` to finalize. It carries only the previous window's last timestamp (to classify the step across the window boundary) plus a running index offset, so its state is O(1) regardless of stream length. A one-shot measurement over a whole array is a single `update()` + `measurement()`.
+**Streaming:** the metric instrument itself folds the stream — feed successive sensor-data batches with `update(batch)` (or bare arrays with `fold(timestamps_ns)`) and call `measurement()` to finalize. It carries only the previous window's last timestamp (to classify the step across the window boundary) plus a running index offset, so its state is O(1) regardless of stream length. A one-shot measurement over a whole array is a single `update()` + `measurement()`.
 
 ## RateMetric
 
@@ -135,7 +139,7 @@ Flags inter-sample intervals large enough to imply missing samples — *inferred
 - `max_gap_ns` is the raw gap interval (later − earlier timestamp); the excess over one period is derivable as `interval − expected_period_ns`
 - the measurement is an O(1) summary, not a per-event log: `first_gap_index` locates only the *first* gap and `max_gap_ns` sizes only the *largest*, so the individual middle gaps are counted but not otherwise described. This mirrors `TimestampOrderingMetric` (which reports `first_decreasing_index`, not every backward step) and keeps space bounded on pathological input; a full per-event log can be added later if a consumer needs one.
 
-**Streaming:** the metric instrument folds the stream — feed successive windows with `update(timestamps_ns=...)` and call `measurement()` to finalize. It carries only the previous window's last timestamp (to check the interval across a window boundary) plus the O(1) running summary, so its state is bounded regardless of how many gaps the stream contains.
+**Streaming:** the metric instrument folds the stream — feed successive sensor-data batches with `update(batch)` (or bare arrays with `fold(timestamps_ns)`) and call `measurement()` to finalize. It carries only the previous window's last timestamp (to check the interval across a window boundary) plus the O(1) running summary, so its state is bounded regardless of how many gaps the stream contains.
 
 ## JitterMetric
 

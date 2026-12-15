@@ -44,7 +44,6 @@ def object_stat(
     *,
     client: StorageClient | None = None,
     s3_profile_name: str | None = None,
-    azure_profile_name: str = "default",
     endpoint_url: str | None = None,
 ) -> StorageStat | None:
     """Return what one metadata lookup learned about ``source``, or ``None`` if nothing.
@@ -67,7 +66,6 @@ def object_stat(
         source: ``s3://`` or ``az://`` URI of the object.
         client: Pre-built storage client (overrides the profile arguments).
         s3_profile_name: Optional AWS profile used when ``client`` is absent.
-        azure_profile_name: Azure profile used when ``client`` is absent.
         endpoint_url: Optional S3 endpoint override used when ``client`` is absent.
 
     """
@@ -78,7 +76,6 @@ def object_stat(
             client = storage_cli.make_storage_client(
                 source,
                 s3_profile_name=s3_profile_name,
-                azure_profile_name=azure_profile_name,
                 endpoint_url=endpoint_url,
             )
         stat = client.stat(storage_cli.storage_prefix(source))

@@ -21,8 +21,8 @@ knowledge would otherwise be spelled out once per metric by each entry point, ag
 by the store and again by re-evaluation. Here it is declared
 once, so a new metric is a new :class:`InstrumentSpec` rather than a new branch in
 three places -- and so a re-evaluated verdict is produced by exactly the same code
-that produced the original: :func:`evaluate_metric`, the tool's one path from a
-measurement to a verdict.
+that produced the original: :func:`judge_metric`, the tool's one path from an
+outcome to a verdict.
 
 Two registries, because a metric's *subject* is part of its shape:
 :data:`INSTRUMENTS` judges one stream, :data:`SESSION_INSTRUMENTS` judges a whole
@@ -44,22 +44,29 @@ from typing import Any, cast
 
 import attrs
 
+from cosmos_curator.sensors.data.camera import CameraData
 from cosmos_curator.sensors.data_integrity.evaluation import EvaluationResult, EvaluationStatus, below_threshold
 from cosmos_curator.sensors.data_integrity.metrics import (
     FrameReorderingPresentMeasurement,
+    FrameReorderingPresentMetric,
     JitterMeasurement,
+    JitterMetric,
     Measurement,
     MultiSensorOverlapMeasurement,
+    MultiSensorOverlapMetric,
     MultiSensorSpreadMeasurement,
+    MultiSensorSpreadMetric,
     RateMeasurement,
+    RateMetric,
+    SensorBatch,
     TimestampGapMeasurement,
+    TimestampGapMetric,
     TimestampOrderingMeasurement,
+    TimestampOrderingMetric,
 )
 from cosmos_curator.sensors.data_integrity.results import (
-    CheckResult,
-    CheckStatus,
-    evaluation_to_dict,
-    measurement_to_dict,
+    NotMeasured,
+    Outcome,
 )
 
 # Metric identifiers used verbatim in the human and JSON reports, and as the
@@ -90,7 +97,7 @@ MAX_PERCENT = 100.0
 
 @attrs.define(frozen=True)
 class Thresholds:
-    """Pass/fail policy applied by ``run_metrics``.
+    """Pass/fail policy applied by the engine.
 
     Defaults are neutral, first-principles limits (an ideal stream is strictly
     increasing, on-cadence, gap-free), not values tuned on any dataset.
@@ -160,6 +167,20 @@ class FieldSpec:
 
 
 @attrs.define(frozen=True)
+class MetricContext:
+    """What building one metric instance may read.
+
+    Attributes:
+        expected_hz: the resolved expected rate, or ``None`` when unavailable.
+        has_bframes: the video's frame-reordering flag; ``None`` for a sensor that is not video.
+
+    """
+
+    expected_hz: float | None = None
+    has_bframes: bool | None = None
+
+
+@attrs.define(frozen=True)
 class InstrumentSpec:
     """Everything outside the kernel that one metric needs, declared once.
 
@@ -185,6 +206,12 @@ class InstrumentSpec:
         accessor: reads the judged value out of a measurement.
         reason: renders the one-line summary the CLI prints, from the measurement
             and the applied threshold.
+        input_type: the sensor-data class ``update`` accepts; :class:`SensorBatch`
+            accepts every sensor.
+        build: makes a fresh instrument for one stream (or one cross-sensor group),
+            or ``None`` when it cannot run, e.g. no expected rate.
+        cross_sensor: whether the metric compares several streams, fed each one's
+            bounds with ``add(start_ns, end_ns)``, rather than one stream with ``update(batch)``.
         margin_is_int: whether the judged value (and so the margin) is an integer.
             Kept explicit because the store's ``margin`` column is ``float64`` for
             every metric, and reads have to restore the integer-ness rather than
@@ -202,6 +229,13 @@ class InstrumentSpec:
     accessor: Callable[[Any], Any]
     reason: Callable[[Any, Any], str]
     margin_is_int: bool
+    input_type: type
+    build: Callable[[MetricContext], Any]
+    cross_sensor: bool = False
+
+    def accepts(self, data_type: type) -> bool:
+        """Whether ``update`` takes batches of ``data_type``."""
+        return self.input_type is SensorBatch or issubclass(data_type, self.input_type)
 
     @property
     def field_names(self) -> tuple[str, ...]:
@@ -242,7 +276,7 @@ class InstrumentSpec:
 
         Precondition: ``measurement.is_defined``. An undefined measurement has no
         honest margin and the kernel refuses to judge it; callers check first (see
-        :func:`evaluate_metric`).
+        :func:`judge_metric`).
         """
         threshold = self.threshold(thresholds)
         if self.margin_is_int:
@@ -275,6 +309,13 @@ def _coerce(value: object, kind: FieldKind) -> object:
             return bool(value)
 
 
+def _reordering(*, has_bframes: bool | None) -> FrameReorderingPresentMetric:
+    metric = FrameReorderingPresentMetric()
+    if has_bframes is not None:
+        metric.record(has_reordering=has_bframes)
+    return metric
+
+
 _ORDERING_SPEC = InstrumentSpec(
     name=NAME_ORDERING,
     version=1,
@@ -292,6 +333,8 @@ _ORDERING_SPEC = InstrumentSpec(
     accessor=lambda m: m.strict_violation_count,
     reason=lambda m, threshold: f"strict_violation_count={m.strict_violation_count} (threshold={threshold})",
     margin_is_int=True,
+    input_type=SensorBatch,
+    build=lambda _ctx: TimestampOrderingMetric(),
 )
 
 _RATE_SPEC = InstrumentSpec(
@@ -316,6 +359,8 @@ _RATE_SPEC = InstrumentSpec(
         lambda m, threshold: f"period_deviation_percent={m.period_deviation_percent:.4f} (threshold={threshold:.4f}%)"
     ),
     margin_is_int=False,
+    input_type=SensorBatch,
+    build=lambda ctx: None if ctx.expected_hz is None else RateMetric(expected_hz=ctx.expected_hz),
 )
 
 _GAP_SPEC = InstrumentSpec(
@@ -336,6 +381,8 @@ _GAP_SPEC = InstrumentSpec(
     accessor=lambda m: m.num_gaps,
     reason=lambda m, threshold: f"num_gaps={m.num_gaps} (threshold={threshold})",
     margin_is_int=True,
+    input_type=SensorBatch,
+    build=lambda ctx: None if ctx.expected_hz is None else TimestampGapMetric(expected_hz=ctx.expected_hz),
 )
 
 _JITTER_SPEC = InstrumentSpec(
@@ -355,6 +402,8 @@ _JITTER_SPEC = InstrumentSpec(
     accessor=lambda m: m.jitter_percent,
     reason=lambda m, threshold: f"jitter_percent={m.jitter_percent:.4f} (threshold={threshold:.4f}%)",
     margin_is_int=False,
+    input_type=SensorBatch,
+    build=lambda ctx: None if ctx.expected_hz is None else JitterMetric(expected_hz=ctx.expected_hz),
 )
 
 _REORDERING_SPEC = InstrumentSpec(
@@ -369,6 +418,8 @@ _REORDERING_SPEC = InstrumentSpec(
     accessor=lambda m: int(bool(m.has_reordering)),
     reason=lambda m, threshold: f"has_reordering={bool(m.has_reordering)} (threshold={threshold})",
     margin_is_int=True,
+    input_type=CameraData,
+    build=lambda ctx: _reordering(has_bframes=ctx.has_bframes),
 )
 
 _SENSOR_SPREAD_SPEC = InstrumentSpec(
@@ -388,6 +439,9 @@ _SENSOR_SPREAD_SPEC = InstrumentSpec(
     accessor=lambda m: m.max_spread_ns,
     reason=lambda m, threshold: f"max_spread_ns={m.max_spread_ns} over {m.num_sensors} sensors (threshold={threshold})",
     margin_is_int=True,
+    input_type=SensorBatch,
+    build=lambda _ctx: MultiSensorSpreadMetric(),
+    cross_sensor=True,
 )
 
 _SENSOR_OVERLAP_SPEC = InstrumentSpec(
@@ -413,28 +467,13 @@ _SENSOR_OVERLAP_SPEC = InstrumentSpec(
         )
     ),
     margin_is_int=False,
-)
-
-#: The metrics a camera stream runs, in report order: the timeline's own correctness
-#: first, then the three checks that need a rate to judge, then the codec-level flag.
-CAMERA_INSTRUMENTS: tuple[InstrumentSpec, ...] = (
-    _ORDERING_SPEC,
-    _RATE_SPEC,
-    _GAP_SPEC,
-    _JITTER_SPEC,
-    _REORDERING_SPEC,
-)
-
-#: The metrics a GPS stream runs: the timing metrics, without the codec-level flag.
-GPS_INSTRUMENTS: tuple[InstrumentSpec, ...] = (
-    _ORDERING_SPEC,
-    _RATE_SPEC,
-    _GAP_SPEC,
-    _JITTER_SPEC,
+    input_type=SensorBatch,
+    build=lambda _ctx: MultiSensorOverlapMetric(),
+    cross_sensor=True,
 )
 
 #: Every per-stream metric of any sensor type, for the store and re-evaluation.
-INSTRUMENTS: tuple[InstrumentSpec, ...] = tuple(dict.fromkeys((*CAMERA_INSTRUMENTS, *GPS_INSTRUMENTS)))
+INSTRUMENTS: tuple[InstrumentSpec, ...] = (_ORDERING_SPEC, _RATE_SPEC, _GAP_SPEC, _JITTER_SPEC, _REORDERING_SPEC)
 
 #: Every session-grain metric, whose subject is a whole session rather than one stream.
 #:
@@ -483,42 +522,28 @@ def instrument_versions() -> dict[str, int]:
     return {spec.name: spec.version for spec in (*INSTRUMENTS, *SESSION_INSTRUMENTS)}
 
 
-def evaluate_metric(spec: InstrumentSpec, measurement: Measurement, thresholds: Thresholds) -> CheckResult:
-    """Judge one finalized measurement under ``thresholds`` and package the verdict.
+def judge_metric(metric: str, outcome: Outcome, thresholds: Thresholds) -> EvaluationResult[Any]:
+    """Judge one metric's outcome under ``thresholds``.
 
-    The single evaluation path for the whole tool: every entry point and re-evaluation of a
-    stored measurement come through here, so a re-judged verdict cannot drift from
-    the original by running slightly different policy code. It lives with the registry
-    for that reason -- policy and wording are declared here, and re-evaluation needs
-    them without needing anything a CLI owns.
+    The single evaluation path for the whole tool, a fresh run and a re-judge of stored
+    rows alike, so the two cannot drift. A :class:`NotMeasured` outcome is SKIPPED with
+    its reason, and so is an undefined measurement, which the kernel refuses to judge.
 
-    SKIPPED when the measurement is undefined -- the kernel refuses to judge one,
-    having no honest margin to report. The detail names whichever count the metric
-    counts, falling back to ``insufficient data`` for a metric that counts nothing
-    (:class:`FrameReorderingPresentMeasurement`).
+    Raises:
+        KeyError: if ``metric`` is not a registered metric.
+
     """
-    if not measurement.is_defined:
+    spec = instrument(metric)
+    if isinstance(outcome, NotMeasured):
+        return EvaluationResult(status=EvaluationStatus.SKIPPED, reason=outcome.reason)
+    if not outcome.is_defined:
         detail = "insufficient data"
         for counted in ("num_samples", "num_sensors"):
-            n = getattr(measurement, counted, None)
+            n = getattr(outcome, counted, None)
             if n is not None:
                 detail = f"{counted}={n}"
                 break
-        return CheckResult(
-            name=spec.name,
-            status=CheckStatus.SKIPPED,
-            reason=f"measurement undefined ({detail})",
-            measurement=measurement_to_dict(measurement),
-            evaluation=None,
-            raw_measurement=measurement,
-        )
-    result = spec.evaluate(measurement, thresholds)
-    status = CheckStatus.PASS if result.status is EvaluationStatus.PASS else CheckStatus.FAIL
-    return CheckResult(
-        name=spec.name,
-        status=status,
-        reason=spec.reason(measurement, spec.threshold(thresholds)),
-        measurement=measurement_to_dict(measurement),
-        evaluation=evaluation_to_dict(result),
-        raw_measurement=measurement,
-    )
+        return EvaluationResult(status=EvaluationStatus.SKIPPED, reason=f"measurement undefined ({detail})")
+    threshold = spec.threshold(thresholds)
+    result = spec.evaluate(outcome, thresholds)
+    return attrs.evolve(result, threshold=threshold, reason=spec.reason(outcome, threshold))

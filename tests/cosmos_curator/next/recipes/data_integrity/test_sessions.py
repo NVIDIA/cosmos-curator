@@ -26,6 +26,8 @@ from cosmos_curator.next.recipes.data_integrity.config import (
     DataIntegrityExecutionConfig,
     DataIntegrityInputConfig,
 )
+from cosmos_curator.next.recipes.data_integrity.session_runner import plan_session
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import SENSOR_NAME, resolved_config
 
 EXECUTION = DataIntegrityExecutionConfig()
 
@@ -134,10 +136,27 @@ def test_a_json_session_list_of_the_wrong_shape_is_rejected(tmp_path: pathlib.Pa
         _expand(session_list_uri=str(listing))
 
 
-def test_a_session_list_on_an_unsupported_scheme_is_rejected() -> None:
-    """Only local files and s3:// objects can be read; az:// lists are not supported."""
-    with pytest.raises(ValueError, match="local path or an s3:// object"):
-        _expand(session_list_uri="az://container/sessions.txt")
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"session_list_uri": "az://container/sessions.txt"},
+        {"session_roots": ["az://container/clips/"]},
+        {"sessions": ["az://container/clips/one"]},
+    ],
+)
+def test_azure_session_inputs_are_rejected(block: dict[str, object]) -> None:
+    """Data integrity reads local paths and s3:// only."""
+    with pytest.raises(ValueError, match="az:// is not supported"):
+        _expand(**block)
+
+
+def test_an_azure_session_inside_a_session_list_is_rejected(tmp_path: pathlib.Path) -> None:
+    """A listed session on az:// is refused at expansion, like a configured one."""
+    listing = tmp_path / "sessions.txt"
+    listing.write_text("az://container/clips/one\n")
+
+    with pytest.raises(ValueError, match="az:// is not supported"):
+        _expand(session_list_uri=str(listing))
 
 
 def test_a_local_root_expands_to_its_child_directories(tmp_path: pathlib.Path) -> None:
@@ -164,12 +183,6 @@ def test_an_s3_root_expands_through_the_shared_lister(monkeypatch: pytest.Monkey
 
     assert expanded == ("s3://bucket/clips/one", "s3://bucket/clips/two")
     assert seen == ["s3://bucket/clips/"]
-
-
-def test_an_azure_root_is_rejected_with_a_workaround() -> None:
-    """Sessions may live on az://; only expanding a root needs a delimited listing."""
-    with pytest.raises(ValueError, match="list the sessions explicitly"):
-        _expand(session_roots=["az://container/clips/"])
 
 
 def test_an_unsupported_root_scheme_is_rejected() -> None:
@@ -201,36 +214,51 @@ def test_the_three_forms_are_unioned_and_deduplicated(tmp_path: pathlib.Path, mo
     )
 
 
-def test_a_session_named_inside_another_is_dropped() -> None:
-    """Listing recurses, so the nested session's streams are already covered.
+def test_a_session_named_inside_another_is_kept() -> None:
+    """Both are measured; the enclosing one leaves the nested one's files to it."""
+    expanded = _expand(sessions=["s3://bucket/clips/a", "s3://bucket/clips/a/inner"])
 
-    Measured on its own as well it would produce a second row for each of those
-    streams, carrying the same ``stream_id`` under the same ``run_id``.
-    """
-    assert _expand(sessions=["s3://bucket/clips/a", "s3://bucket/clips/a/inner"]) == ("s3://bucket/clips/a",)
+    assert expanded == ("s3://bucket/clips/a", "s3://bucket/clips/a/inner")
+    assert sessions.nested_sessions(expanded) == {"s3://bucket/clips/a": ("s3://bucket/clips/a/inner",)}
 
 
-def test_a_root_named_alongside_its_children_swallows_them() -> None:
-    """The enclosing path is the one kept, because dropping it would lose coverage."""
-    assert _expand(sessions=["s3://bucket/clips", "s3://bucket/clips/a", "s3://bucket/clips/b"]) == (
-        "s3://bucket/clips",
-    )
+def test_a_root_named_alongside_its_children_lists_every_descendant() -> None:
+    """Every session under a parent is left out of the parent's listing, however deep."""
+    nested = sessions.nested_sessions(["s3://bucket/clips", "s3://bucket/clips/a", "s3://bucket/clips/a/b"])
+    assert nested == {
+        "s3://bucket/clips": ("s3://bucket/clips/a", "s3://bucket/clips/a/b"),
+        "s3://bucket/clips/a": ("s3://bucket/clips/a/b",),
+    }
 
 
 def test_a_session_sharing_a_name_prefix_is_not_nested() -> None:
     """Only whole path segments nest: ``clips/a`` does not contain ``clips/ab``."""
-    assert _expand(sessions=["s3://bucket/clips/a", "s3://bucket/clips/ab"]) == (
-        "s3://bucket/clips/a",
-        "s3://bucket/clips/ab",
-    )
+    assert sessions.nested_sessions(["s3://bucket/clips/a", "s3://bucket/clips/ab"]) == {}
 
 
 def test_nesting_is_found_past_a_sibling_that_sorts_between() -> None:
     """``-`` sorts before ``/``, so ``clips/a-b`` lands between ``clips/a`` and its children."""
-    assert _expand(sessions=["s3://bucket/clips/a", "s3://bucket/clips/a-b", "s3://bucket/clips/a/inner"]) == (
-        "s3://bucket/clips/a",
-        "s3://bucket/clips/a-b",
-    )
+    nested = sessions.nested_sessions(["s3://bucket/clips/a", "s3://bucket/clips/a-b", "s3://bucket/clips/a/inner"])
+    assert nested == {"s3://bucket/clips/a": ("s3://bucket/clips/a/inner",)}
+
+
+def test_a_parent_and_its_nested_session_each_measure_only_their_own_files(tmp_path: pathlib.Path) -> None:
+    """The parent's ``**`` glob would match the child's video too; it is left to the child."""
+    parent = tmp_path / "clips"
+    child = parent / "session-a"
+    (parent / "recorder-00").mkdir(parents=True)
+    (child / "recorder-00").mkdir(parents=True)
+    (parent / "recorder-00" / "front.mp4").write_bytes(b"parent")
+    (child / "recorder-00" / "front.mp4").write_bytes(b"child")
+    config = resolved_config(str(parent), camera_glob="**/front.mp4")
+
+    outer = plan_session(str(parent), config, nested=sessions.nested_sessions([str(parent), str(child)])[str(parent)])
+    inner = plan_session(str(child), config)
+
+    assert outer.files == {SENSOR_NAME: str(parent / "recorder-00" / "front.mp4")}
+    assert inner.files == {SENSOR_NAME: str(child / "recorder-00" / "front.mp4")}
+    # Without the exclusion the parent's glob matches both videos, which is ambiguous.
+    assert plan_session(str(parent), config).unresolved == {SENSOR_NAME: "ambiguous"}
 
 
 def test_an_input_that_expands_to_nothing_is_an_error(tmp_path: pathlib.Path) -> None:

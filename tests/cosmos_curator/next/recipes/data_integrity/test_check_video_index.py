@@ -124,4 +124,4 @@ def test_main_refuses_a_short_mov_mp4_header(
     assert captured.err == ""
     assert "FAIL: the embedded header index ends before the video does." in captured.out
     assert "ffmpeg -i input.mp4 -c copy output.mp4" in captured.out
-    assert "input.mp4_index_uri" in captured.out
+    assert "container.index_uri" in captured.out

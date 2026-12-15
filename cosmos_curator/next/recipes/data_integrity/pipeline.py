@@ -19,15 +19,15 @@ The only module in the recipe that imports Ray, so
 ``python -m cosmos_curator.next.recipes.data_integrity.session_cli --help`` stays Ray-free.
 
 One stage, one commit. Each task takes one session, lists it and measures every
-stream in it, and every Lance write stays on the driver -- concurrent ``append_rows``
+sensor in it, and every Lance write stays on the driver -- concurrent ``append_rows``
 from many workers would race on create-or-append, which is a problem worth not
 having.
 
 Nothing a session hits fails the run before the commit. A session that could not be
-listed comes back as its own ``session.lance`` error row, a stream that could not be
-reached as a count on that session's record; either way the driver commits what was
-measured and only then raises :class:`IncompleteRunError`, so short coverage costs the
-run its exit status but not its rows.
+listed or measured through comes back as an INCOMPLETE ``session.lance`` row saying
+why; the driver commits what was measured and only then raises
+:class:`IncompleteRunError`, so short coverage costs the run its exit status but not
+its rows.
 
 Usage::
 
@@ -53,9 +53,9 @@ from cosmos_curator.next.core.ray_runtime import (
     configure_ray_data_stability,
     ensure_ray_initialized,
 )
-from cosmos_curator.next.recipes.data_integrity import processing, store
+from cosmos_curator.next.recipes.data_integrity import processing, store, store_schema
 from cosmos_curator.next.recipes.data_integrity.config import TOOL_NAME, DataIntegrityPipelineConfig
-from cosmos_curator.next.recipes.data_integrity.sessions import expand_sessions
+from cosmos_curator.next.recipes.data_integrity.sessions import expand_sessions, nested_sessions
 
 
 class IncompleteRunError(RuntimeError):
@@ -82,22 +82,21 @@ def run_config(config: DataIntegrityPipelineConfig) -> dict[str, object]:
         config: the resolved config.
 
     Returns:
-        The run summary: ``run_id``, the session and stream counts, how many streams
-        were unreadable or unreachable, how many sessions could not be listed or held
-        nothing, how many per-stream and session-grain metric verdicts failed, and the
-        store root.
+        The run summary: ``run_id``, the session and sensor-input counts, how many
+        sessions could not be listed or were not measured through, how many per-sensor
+        and cross-sensor verdicts failed, and the store root.
 
     Raises:
-        ValueError: if a configured ``input.mp4_index_uri`` cannot be opened, if
+        ValueError: if a configured ``container.index_uri`` cannot be opened, if
             the input expands to no sessions, or if nothing at all was measured. The
             first two are mistakes in the config, caught before anything is measured.
             The last means the run has no answer to record, and is only knowable once
             every session has been listed, so it is raised after the appends and
             before the commit -- leaving rows that no reader believes, which is the
             same outcome as any other run that does not reach its commit.
-        IncompleteRunError: if some sessions could not be listed, or some streams could
-            not be reached, while others were measured. Raised after the commit, so
-            the measurements survive the nonzero exit.
+        IncompleteRunError: if some sessions could not be listed or measured through,
+            while others were measured. Raised after the commit, so the measurements
+            survive the nonzero exit.
 
     """
     root = config.output.store_root
@@ -105,7 +104,7 @@ def run_config(config: DataIntegrityPipelineConfig) -> dict[str, object]:
     # Opened here only to fail early; the lookup is discarded because each worker opens
     # its own. Without this, the first worker to hit an unusable index raises mid-run,
     # and past the first batch that discards every session already measured.
-    processing.open_mp4_index(config)
+    processing.open_mp4_indexes(config)
 
     sessions = expand_sessions(config.input, execution=config.execution)
     logger.info("data-integrity: {} session(s) to check", len(sessions))
@@ -128,63 +127,40 @@ def run_config(config: DataIntegrityPipelineConfig) -> dict[str, object]:
     # the commit comes last, so a timeout discards every session already measured.
     configure_ray_data_stability(no_progress_timeout_s=config.execution.no_progress_timeout_s)
 
-    num_streams = 0
-    unreadable = 0
-    unreachable = 0
+    num_sensor_inputs = 0
     failed_metrics = 0
     failed_session_metrics = 0
-    empty_sessions = 0
     unlisted: list[str] = []
+    incomplete: list[str] = []
     for batch in _measured_batches(sessions, config, run_id=run_id, created_at=created_at):
         pending: dict[str, list[dict[str, object]]] = {}
         for record in batch:
             session_path = str(record["session_path"])
-            # Drained before the unlisted check below, not after it: a session that
-            # could not be listed still carries a session.lance row saying so, and
-            # that row is the only record the store will hold of the gap.
-            #
             # Not untrusted input: the payload was pickled by this run's own workers,
             # a few lines of Ray plumbing away. See processing.check_session for why the
             # rows cannot travel as typed Arrow columns.
             for dataset, rows in pickle.loads(record["rows"]).items():  # noqa: S301
                 pending.setdefault(dataset, []).extend(rows)
-            if record["listing_error"]:
-                # Already logged in the worker, where the exception was live.
+            # Already logged in the worker, where the cause was live.
+            if record["listing_failed"]:
                 unlisted.append(session_path)
-                continue
-            found = int(record["streams"])
-            missed = int(record["unreachable"])
-            # Rows written, not streams found: an unreachable stream produced none, and
-            # num_streams is what the run row will claim is in the store.
-            num_streams += found - missed
-            unreachable += missed
-            unreadable += int(record["unreadable"])
+            elif record["incomplete"]:
+                incomplete.append(session_path)
+            measured = int(record["measured_sensor_inputs"])
+            num_sensor_inputs += measured
             failed_metrics += int(record["failed_metrics"])
             failed_session_metrics += int(record["failed_session_metrics"])
-            empty_sessions += int(not found)
-            logger.info("session {}: {} stream(s)", session_path, found)
+            logger.info("session {}: {}/{} sensor input(s)", session_path, measured, record["expected_sensor_inputs"])
         for dataset, rows in pending.items():
-            store.append_rows(rows, store.join(root, dataset), processing.DATASET_SCHEMAS[dataset], storage_options)
-        logger.info(
-            "appended {} session(s), {} stream(s) so far; {} unreadable",
-            len(batch),
-            num_streams,
-            unreadable,
-        )
+            store.append_rows(rows, store.join(root, dataset), store_schema.DATASET_SCHEMAS[dataset], storage_options)
+        logger.info("appended {} session(s), {} sensor input(s) so far", len(batch), num_sensor_inputs)
 
-    if not num_streams:
-        raise ValueError(
-            _nothing_measured(
-                len(sessions),
-                unreachable=unreachable,
-                unlisted=len(unlisted),
-                empty=empty_sessions,
-            )
-        )
+    if not num_sensor_inputs:
+        raise ValueError(_nothing_measured(len(sessions), unlisted=len(unlisted), incomplete=len(incomplete)))
 
     # Last, and deliberately so: nothing appended above is visible to a reader until
     # this row lands. session_path is null because this run describes many sessions --
-    # the per-stream rows keep their own.
+    # the per-sensor rows keep their own.
     store.commit_run(
         root,
         run_id=run_id,
@@ -192,7 +168,7 @@ def run_config(config: DataIntegrityPipelineConfig) -> dict[str, object]:
         tool=TOOL_NAME,
         session_path=None,
         thresholds=thresholds,
-        num_streams=num_streams,
+        num_streams=num_sensor_inputs,
         storage_options=storage_options,
     )
     store.write_manifest(
@@ -202,7 +178,7 @@ def run_config(config: DataIntegrityPipelineConfig) -> dict[str, object]:
         session_path=None,
         thresholds=thresholds,
         tool=TOOL_NAME,
-        num_streams=num_streams,
+        num_streams=num_sensor_inputs,
         s3_profile_name=config.execution.s3_profile_name,
         endpoint_url=config.execution.endpoint_url,
     )
@@ -210,66 +186,62 @@ def run_config(config: DataIntegrityPipelineConfig) -> dict[str, object]:
     summary: dict[str, object] = {
         "run_id": run_id,
         "sessions": len(sessions),
-        "streams": num_streams,
-        "unreadable": unreadable,
-        "unreachable": unreachable,
+        "sensor_inputs": num_sensor_inputs,
         "unlisted_sessions": len(unlisted),
-        "empty_sessions": empty_sessions,
+        "incomplete_sessions": len(incomplete),
         "failed_metrics": failed_metrics,
         "failed_session_metrics": failed_session_metrics,
         "store_root": root,
     }
     logger.info(
-        "committed run {} over {} stream(s) in {} session(s): "
-        "{} unreadable, {} failed metric(s), {} failed session metric(s)",
+        "committed run {} over {} sensor input(s) in {} session(s): {} incomplete, "
+        "{} failed metric(s), {} failed session metric(s)",
         run_id,
-        num_streams,
+        num_sensor_inputs,
         len(sessions),
-        unreadable,
+        len(unlisted) + len(incomplete),
         failed_metrics,
         failed_session_metrics,
     )
-    if unlisted or unreachable:
+    if unlisted or incomplete:
         raise IncompleteRunError(
-            _incomplete_run(run_id, root, streams=num_streams, unreachable=unreachable, unlisted=unlisted)
+            _incomplete_run(run_id, root, sensor_inputs=num_sensor_inputs, unlisted=unlisted, incomplete=incomplete)
         )
     return summary
 
 
-def _nothing_measured(num_sessions: int, *, unreachable: int, unlisted: int, empty: int) -> str:
+def _nothing_measured(num_sessions: int, *, unlisted: int, incomplete: int) -> str:
     """Explain a run that reached its commit with nothing to commit.
 
-    Every cause it hit, not the first one found: a run can arrive here by more than one
-    road at once, and each asks a different thing of an operator -- a fix to the paths, a
-    fix to the credentials, or nothing at all if the sessions really are empty. Naming
-    one would send them after the wrong thing, and this message is the whole diagnosis:
-    the run raises before its commit, so there is no summary and no readable row behind
-    it.
-
-    At least one cause is always named. Nothing was stored, so every session either could
-    not be listed, held no streams, or held only streams that could not be reached; and
-    ``expand_sessions`` has already rejected an input naming no sessions at all.
+    Every cause it hit, not the first one found: each asks a different thing of an
+    operator, and this message is the whole diagnosis, since the run raises before its
+    commit. The session rows say why each session was incomplete.
     """
     parts = [f"nothing measured across {num_sessions} session(s)"]
     if unlisted:
         parts.append(f"{unlisted} session(s) could not be listed (check the session paths and credentials)")
-    if unreachable:
-        parts.append(f"{unreachable} stream(s) could not be reached (check the credentials and the endpoint)")
-    if empty:
-        parts.append(f"{empty} session(s) held no video streams (check the session paths and input.limit)")
+    if incomplete:
+        parts.append(
+            f"{incomplete} session(s) were incomplete: a sensor matched no file or several, or a read failed "
+            "(check the source globs, credentials and endpoint)"
+        )
     return "; ".join(parts)
 
 
-def _incomplete_run(run_id: str, root: str, *, streams: int, unreachable: int, unlisted: list[str]) -> str:
+def _named(paths: list[str]) -> str:
+    named = ", ".join(paths[:_PATHS_NAMED])
+    rest = f" (+{len(paths) - _PATHS_NAMED} more)" if len(paths) > _PATHS_NAMED else ""
+    return named + rest
+
+
+def _incomplete_run(run_id: str, root: str, *, sensor_inputs: int, unlisted: list[str], incomplete: list[str]) -> str:
     """Say what the run did record, and what it was asked for and did not."""
-    parts = [f"run {run_id} committed {streams} stream(s) to {root} but did not cover its whole input"]
+    parts = [f"run {run_id} committed {sensor_inputs} sensor input(s) to {root} but did not cover its whole input"]
     if unlisted:
-        named = ", ".join(unlisted[:_PATHS_NAMED])
-        rest = f" (+{len(unlisted) - _PATHS_NAMED} more)" if len(unlisted) > _PATHS_NAMED else ""
-        parts.append(f"{len(unlisted)} session(s) could not be listed: {named}{rest}")
-    if unreachable:
-        parts.append(f"{unreachable} stream(s) could not be reached, so they were not recorded")
-    parts.append("the committed rows stand; re-run to cover the rest")
+        parts.append(f"{len(unlisted)} session(s) could not be listed: {_named(unlisted)}")
+    if incomplete:
+        parts.append(f"{len(incomplete)} session(s) were not measured through: {_named(incomplete)}")
+    parts.append("the committed rows stand, and each session row says why; re-run to cover the rest")
     return "; ".join(parts)
 
 
@@ -292,9 +264,12 @@ def _measured_batches(
     even without a finer record: a rig carries the same sensor suite between sessions, so
     stream counts are similar, and Ray hands the next session to whichever worker frees up.
     """
-    # Wrapped in single-key dicts because from_items on bare strings names the column
-    # "item"; from_items also spreads the sessions across blocks on its own.
-    measured: ray.data.Dataset = ray.data.from_items([{"session_path": path} for path in sessions]).map(
+    # Dicts because from_items on bare strings names the column "item"; from_items also
+    # spreads the sessions across blocks on its own. Each carries the run's sessions
+    # nested under it, whose files it leaves to them.
+    nested = nested_sessions(sessions)
+    records = [{"session_path": path, "nested": list(nested.get(path, ()))} for path in sessions]
+    measured: ray.data.Dataset = ray.data.from_items(records).map(
         cast("Any", processing.check_session),
         fn_kwargs={"config": config, "run_id": run_id, "created_at": created_at},
         compute=TaskPoolStrategy(size=config.execution.session_concurrency),

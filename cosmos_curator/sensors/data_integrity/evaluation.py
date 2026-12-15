@@ -35,32 +35,36 @@ from cosmos_curator.sensors.data_integrity.metrics import Measurement
 
 
 class EvaluationStatus(Enum):
-    """Outcome of evaluating a measurement — always ``PASS`` or ``FAIL``.
+    """Outcome of judging one metric.
 
-    There is no ``UNDEFINED`` here: an undefined measurement is never evaluated
-    (evaluators would have no honest margin for it). Callers must check
-    ``is_defined`` and skip evaluation when it is False; see
-    ``docs/curator/design/data-integrity-design.md``.
+    Evaluators only return ``PASS`` or ``FAIL``. ``SKIPPED`` is for a metric that was
+    not judged: an undefined measurement, which is never evaluated (there is no honest
+    margin for it), or one that was not measured at all.
     """
 
     PASS = "PASS"  # noqa: S105
     FAIL = "FAIL"
+    SKIPPED = "SKIPPED"
 
 
 @attrs.define(frozen=True)
 class EvaluationResult[T: (int, float)]:
-    """Result of evaluating a metric against a policy.
+    """Result of judging a metric against a policy.
 
     Attributes:
-        status: pass or fail
+        status: pass, fail, or skipped.
         margin: signed distance from the threshold — positive means headroom
             (passing with room to spare), negative means the amount by which the
-            value exceeded the limit.
+            value exceeded the limit; ``None`` when skipped.
+        threshold: the limit applied; ``None`` when skipped or not recorded.
+        reason: one-line summary: value and threshold, or why it was skipped.
 
     """
 
     status: EvaluationStatus
-    margin: T
+    margin: T | None = None
+    threshold: T | None = None
+    reason: str = ""
 
 
 def below_threshold[T: (int, float), M: Measurement](

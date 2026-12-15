@@ -13,587 +13,374 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the session runner (run_stream + run_session)."""
+"""Unit tests for the session runner: resolving one file per sensor, measuring, and retrying sessions."""
 
 import io
 import pathlib
-import re
 import threading
 import time
-from collections.abc import Callable, Iterator
-from fractions import Fraction
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from types import SimpleNamespace
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
-import numpy as np
+import attrs
 import pytest
-from numpy.typing import NDArray
+from foxglove_schemas_protobuf.LocationFix_pb2 import LocationFix
+from mcap.writer import CompressionType, Writer
 
-from cosmos_curator.core.utils.storage_cli import StorageCliError
-from cosmos_curator.next.recipes.data_integrity import session_runner
+from cosmos_curator.next.recipes.data_integrity import session_runner, sources
+from cosmos_curator.next.recipes.data_integrity.config import ResolvedDataIntegrityConfig
 from cosmos_curator.next.recipes.data_integrity.session_runner import (
-    is_infrastructure_error,
+    AMBIGUOUS,
+    MISSING,
+    SessionInputs,
+    SessionResult,
+    measure_session,
+    plan_session,
     run_session,
-    run_stream,
-    session_metrics,
+    sensor_selector,
 )
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from cosmos_curator.sensors.contracts import TimestampSource
-from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS
+from cosmos_curator.sensors.data_integrity.evaluation import EvaluationStatus
+from cosmos_curator.sensors.data_integrity.identity import SELECTOR_MCAP_TOPIC, SELECTOR_VIDEO_STREAM
 from cosmos_curator.sensors.data_integrity.results import (
-    CheckResult,
-    CheckStatus,
-    ExpectedHzSource,
     OverallStatus,
-    StreamResult,
+)
+from tests.cosmos_curator.core.sensors.test_utils import location_fix_descriptor_set
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import (
+    CAMERA_METRICS,
+    SENSOR_NAME,
+    SESSION_METRICS,
+    FakeSensor,
+    declared_checks,
 )
 
-HZ_100_PERIOD_NS = 10_000_000  # one sample every 10 ms at 100 Hz
-
-#: Sensor timeline when present, else container PTS: the opt-in for tests about sessions
-#: measured on the container clock, which the default ``("eof_ns",)`` refuses.
-_EOF_OR_PTS = ("eof_ns", "edited_pts_ns")
+#: One frame at 30 fps, the rate every camera here declares.
+_PERIOD_NS = 33_333_333
 
 
-class _FakeSensor:
-    """Minimal stand-in satisfying the shared engine's IntegritySensor surface."""
-
-    def __init__(
-        self,
-        timestamps: list[int],
-        *,
-        has_bframes: bool = False,
-        codec_name: str = "h264",
-        avg_frame_rate: Fraction = Fraction(100, 1),
-        timestamp_source: TimestampSource = TimestampSource.CONTAINER_PTS,
-    ) -> None:
-        self._ts = np.array(timestamps, dtype=np.int64)
-        self.has_bframes = has_bframes
-        self.codec_name = codec_name
-        self.avg_frame_rate = avg_frame_rate
-        self._timestamp_source = timestamp_source
-
-    @property
-    def timestamps_ns(self) -> NDArray[np.int64]:
-        return self._ts
-
-    @property
-    def timestamp_source(self) -> TimestampSource:
-        return self._timestamp_source
-
-    @property
-    def start_ns(self) -> int:
-        return int(self._ts[0]) if len(self._ts) else 0
-
-    @property
-    def end_ns(self) -> int:
-        return int(self._ts[-1]) if len(self._ts) else 0
-
-    def stream_timestamps(self, batch_size: int = 0) -> Iterator[NDArray[np.int64]]:
-        step = batch_size or len(self._ts) or 1
-        for start in range(0, len(self._ts), step):
-            yield self._ts[start : start + step]
+def _checks(
+    names: Sequence[str] = ("front", "rear"),
+    *,
+    expected_hz: float | None = 30.0,
+    timestamp_fields: tuple[str, ...] = ("eof_ns", "edited_pts_ns"),
+    index_uri: str | None = None,
+    group: bool = True,
+    metrics: Sequence[str] = CAMERA_METRICS,
+) -> dict[str, Any]:
+    """Declare one camera per name, each reading ``<name>.mp4``, and optionally a group over them all."""
+    container: dict[str, Any] = {"kind": "mp4", "timestamp_fields": list(timestamp_fields)}
+    if index_uri is not None:
+        container["index_uri"] = index_uri
+    checks: dict[str, Any] = {
+        "sources": {f"{name}_files": {"glob": [f"{name}.mp4"]} for name in names},
+        "sensors": {
+            name: {
+                "type": "camera",
+                "source": f"{name}_files",
+                "expected_hz": expected_hz,
+                "clock": "vehicle",
+                "container": container,
+            }
+            for name in names
+        },
+        "metrics": {f"{name}_timing": {"sensor": name, "metrics": list(metrics)} for name in names},
+    }
+    if group:
+        checks["metrics"]["rig"] = {"sensors": list(names), "metrics": SESSION_METRICS}
+    return checks
 
 
-def _perfect_cadence(n: int = 10) -> list[int]:
-    return [i * HZ_100_PERIOD_NS for i in range(n)]
-
-
-def _statuses(result: StreamResult) -> dict[str, CheckStatus]:
-    return {m.name: m.status for m in result.metrics}
-
-
-def test_run_stream_perfect_cadence_all_pass() -> None:
-    """A strictly-increasing, on-cadence, B-frame-free stream passes every metric."""
-    sensor = _FakeSensor(_perfect_cadence(), has_bframes=False)
-    result = run_stream(sensor, source="x", expected_hz=100.0)
-    assert result.num_samples == 10
-    assert result.status is OverallStatus.PASS
-    assert set(_statuses(result).values()) == {CheckStatus.PASS}
-
-
-def test_run_stream_records_user_supplied_expected_hz() -> None:
-    """An explicit rate is carried onto the result so the session report can show its origin."""
-    result = run_stream(_FakeSensor(_perfect_cadence()), source="x", expected_hz=100.0)
-    assert result.expected_hz == 100.0
-    assert result.expected_hz_source is ExpectedHzSource.USER
-
-
-def test_run_stream_records_header_expected_hz() -> None:
-    """With no explicit rate, the stream's own header rate is resolved and recorded."""
-    sensor = _FakeSensor(_perfect_cadence(), avg_frame_rate=Fraction(100, 1))
-    result = run_stream(sensor, source="x")
-    assert result.expected_hz == 100.0
-    assert result.expected_hz_source is ExpectedHzSource.HEADER
-
-
-def test_run_stream_records_unavailable_expected_hz() -> None:
-    """A stream with no usable header rate records UNAVAILABLE, explaining the SKIPs."""
-    sensor = _FakeSensor(_perfect_cadence(), avg_frame_rate=Fraction(0, 1))
-    result = run_stream(sensor, source="x")
-    assert result.expected_hz is None
-    assert result.expected_hz_source is ExpectedHzSource.UNAVAILABLE
-    assert _statuses(result)["rate"] is CheckStatus.SKIPPED
-
-
-@pytest.mark.parametrize("source", list(TimestampSource))
-def test_run_stream_records_the_clock_it_measured_on(source: TimestampSource) -> None:
-    """Provenance travels sensor -> engine -> result, beside the rate's own provenance.
-
-    Read off the sensor rather than defaulted anywhere along the way: a default would
-    report container PTS as though the sensor had said so, which is the one answer a
-    reader must be able to trust here.
-    """
-    result = run_stream(
-        _FakeSensor(_perfect_cadence(), timestamp_source=source),
-        source="x",
-        expected_hz=100.0,
-    )
-    assert result.timestamp_source is source
-
-
-def test_a_stream_that_could_not_be_opened_claims_no_clock() -> None:
-    """An errored stream has no provenance, for the same reason it has no bounds.
-
-    Nothing was measured, so naming a clock would describe a measurement that does
-    not exist.
-    """
-    errored = StreamResult(
-        source="x",
-        codec_name=None,
-        has_bframes=None,
-        num_samples=None,
-        start_ns=None,
-        end_ns=None,
-        metrics=[],
-        error="moov atom not found",
-    )
-    assert errored.timestamp_source is None
-
-
-def test_run_stream_bframes_fail_the_stream() -> None:
-    """A frame-reordering flag fails the frame-reordering metric and the stream."""
-    sensor = _FakeSensor(_perfect_cadence(), has_bframes=True)
-    result = run_stream(sensor, source="x", expected_hz=100.0)
-    assert _statuses(result)["frame_reordering_present"] is CheckStatus.FAIL
-    assert result.status is OverallStatus.FAIL
-
-
-def test_run_stream_single_sample_marks_timing_metrics_skipped() -> None:
-    """One timestamp cannot define any timing metric; they are SKIPPED, not evaluated."""
-    sensor = _FakeSensor([0], has_bframes=False)
-    result = run_stream(sensor, source="x", expected_hz=100.0)
-    statuses = _statuses(result)
-    for name in ("timestamp_ordering", "rate", "timestamp_gap", "jitter"):
-        assert statuses[name] is CheckStatus.SKIPPED
-    # Frame reordering only needs the flag, so it is still defined and passes.
-    assert statuses["frame_reordering_present"] is CheckStatus.PASS
-    # Skipped metrics do not fail the stream.
-    assert result.status is OverallStatus.PASS
-
-
-def test_run_stream_falls_back_to_avg_frame_rate() -> None:
-    """With no explicit expected_hz, the nominal avg_frame_rate drives the cadence metrics."""
-    sensor = _FakeSensor(_perfect_cadence(), avg_frame_rate=Fraction(100, 1))
-    result = run_stream(sensor, source="x")
-    assert _statuses(result)["rate"] is CheckStatus.PASS
-
-
-def test_run_stream_no_rate_leaves_cadence_metrics_skipped() -> None:
-    """Without an explicit or nominal rate, cadence metrics are SKIPPED but ordering still runs."""
-    sensor = _FakeSensor(_perfect_cadence(), avg_frame_rate=Fraction(0, 1))
-    result = run_stream(sensor, source="x")
-    statuses = _statuses(result)
-    assert statuses["rate"] is CheckStatus.SKIPPED
-    assert statuses["timestamp_gap"] is CheckStatus.SKIPPED
-    assert statuses["jitter"] is CheckStatus.SKIPPED
-    assert statuses["timestamp_ordering"] is CheckStatus.PASS
-
-
-def test_run_stream_batched_matches_one_shot() -> None:
-    """Streaming in small batches yields the same verdict as one batch."""
-    sensor = _FakeSensor(_perfect_cadence(), has_bframes=False)
-    result = run_stream(sensor, source="x", expected_hz=100.0, batch_size=3)
-    assert result.num_samples == 10
-    assert result.status is OverallStatus.PASS
-
-
-def _canned(
-    source: str, status: CheckStatus, *, timestamp_source: TimestampSource = TimestampSource.SENSOR
-) -> StreamResult:
-    """Build a finished per-stream result, on sensor times unless a test says otherwise.
-
-    ``sensor`` rather than the ``StreamResult`` default of ``None`` because these
-    stand in for streams that *were* measured, and a stream reporting no clock at all
-    contributes nothing to a session verdict -- which would leave the session tests
-    below asserting a skip they did not mean to arrange.
-    """
-    return StreamResult(
-        source=source,
-        codec_name="h264",
-        has_bframes=False,
-        num_samples=10,
-        start_ns=0,
-        end_ns=1,
-        metrics=[CheckResult("m", status, "m=ok", measurement=None, evaluation=None)],
-        timestamp_source=timestamp_source,
+def _config(
+    names: Sequence[str] = ("front", "rear"),
+    *,
+    session: str = "sess",
+    workers: int = 1,
+    attempts: int = 1,
+    checks: dict[str, Any] | None = None,
+    **declared: Any,  # noqa: ANN401 -- forwarded to _checks
+) -> ResolvedDataIntegrityConfig:
+    """Resolve a ``di`` config over *session*; ``checks`` replaces the declared cameras outright."""
+    return ResolvedDataIntegrityConfig.resolve_data(
+        {
+            "schema_version": 2,
+            "kind": "data-integrity",
+            "input": {"sessions": [session]},
+            "execution": {"stream_concurrency": workers, "session_attempts": attempts},
+            **(checks or _checks(names, **declared)),
+        }
     )
 
 
-def test_run_session_aggregates_streams(monkeypatch: pytest.MonkeyPatch) -> None:
-    """run_session preserves discovery order and rolls the per-stream verdicts up."""
-    monkeypatch.setattr(session_runner, "discover_streams", lambda *_a, **_k: ["x", "y"])
-    canned = {"x": _canned("x", CheckStatus.PASS), "y": _canned("y", CheckStatus.FAIL)}
-    monkeypatch.setattr(session_runner, "run_one_stream", lambda source, **_k: canned[source])
-
-    report = run_session("sess")
-
-    assert report.session_path == "sess"
-    assert [s.source for s in report.streams] == ["x", "y"]
-    assert report.status is OverallStatus.FAIL
+def _inputs(config: ResolvedDataIntegrityConfig) -> SessionInputs:
+    """Resolve every declared sensor to ``s3://b/<name>.mp4`` without listing anything."""
+    return SessionInputs(files={name: f"s3://b/{name}.mp4" for name in config.sensors})
 
 
-def test_run_session_forwards_the_retry_budget_to_each_stream(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Retries are decided per stream, so the session has to hand the budget down.
-
-    Without this hop a configured budget stops at the session boundary and every stream
-    quietly runs with the one-attempt default.
-    """
-    captured: list[object] = []
-    monkeypatch.setattr(session_runner, "discover_streams", lambda *_a, **_k: ["x", "y"])
-
-    def _one(source: str, **kwargs: object) -> StreamResult:
-        captured.append(kwargs["max_attempts"])
-        return _canned(source, CheckStatus.PASS)
-
-    monkeypatch.setattr(session_runner, "run_one_stream", _one)
-
-    run_session("sess", max_attempts=4)
-
-    assert captured == [4, 4]
+def _frames(n: int = 10, start: int = 0) -> list[int]:
+    return [start + i * _PERIOD_NS for i in range(n)]
 
 
-def test_a_stream_that_failed_midway_publishes_no_timings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Timings are published per verdict, not per phase that happened to complete.
+@attrs.define
+class _Sensor(FakeSensor):
+    """A fake sensor that runs ``on_read`` when it is read."""
 
-    ``run_checks`` records ``sensor_init_ms`` before handing off to the measurement
-    phase, so a decode failure leaves a non-empty dict for a stream that has no result.
-    Publishing it would defeat the one thing the stats map is for -- telling a stream
-    that was never measured from one measured at zero.
-    """
-    monkeypatch.setattr(session_runner, "discover_streams", lambda *_a, **_k: ["bad", "good"])
+    on_read: Callable[[], None] | None = None
 
-    def _fail_after_sensor_init(source: str, *_a: object, **kwargs: object) -> tuple[object, object, object]:
-        kwargs["stats"]["sensor_init_ms"] = 12.5
-        if source == "bad":
-            msg = "Invalid data found when processing input"
-            raise ValueError(msg)
-        kwargs["stats"]["stream_ms"] = 30.0
-        return [], SimpleNamespace(), SimpleNamespace()
+    def iter_batches(self, batch_size: int = 1) -> list[Any]:
+        if self.on_read is not None:
+            self.on_read()
+        return super().iter_batches(batch_size)
 
-    monkeypatch.setattr(session_runner, "run_checks", _fail_after_sensor_init)
-    monkeypatch.setattr(session_runner, "stream_result", lambda source, *_a, **_k: _canned(source, CheckStatus.PASS))
 
+def _open_with(monkeypatch: pytest.MonkeyPatch, opener: Callable[..., AbstractContextManager[Any]]) -> list[str]:
+    """Open every sensor through ``opener(source, **kwargs)``; returns the sources opened, in order."""
+    opened: list[str] = []
+
+    def _open(source: str, _sensor: object, **kwargs: object) -> AbstractContextManager[Any]:
+        opened.append(source)
+        return opener(source, **kwargs)
+
+    monkeypatch.setattr(session_runner, "open_sensor", _open)
+    return opened
+
+
+@contextmanager
+def _ok(_source: str = "", **_kwargs: object) -> Iterator[FakeSensor]:
+    yield FakeSensor(_frames())
+
+
+def _measure(config: ResolvedDataIntegrityConfig, **kwargs: Any) -> SessionResult:  # noqa: ANN401
+    return measure_session("sess", _inputs(config), config, **kwargs)
+
+
+# -- planning ---------------------------------------------------------------------------
+
+
+def _touch(root: pathlib.Path, *names: str) -> None:
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(b"")
+
+
+def test_each_sensor_resolves_to_the_one_file_its_source_matches(tmp_path: pathlib.Path) -> None:
+    """A sensor with one match has a file; one with none is missing, and the session is not empty."""
+    _touch(tmp_path, "recorder-00/front.mp4", "notes.txt")
+    config = _config(checks=declared_checks(camera_glob="recorder-*/front.mp4", gps_glob="recorder-*/gps.mcap"))
+
+    inputs = plan_session(str(tmp_path), config)
+
+    assert inputs.files == {SENSOR_NAME: str(tmp_path / "recorder-00" / "front.mp4")}
+    assert inputs.unresolved == {"gps": MISSING}
+    assert not inputs.empty
+
+
+def test_a_source_matching_two_files_is_ambiguous(tmp_path: pathlib.Path) -> None:
+    """Two matches are never two results under one name: the sensor has no file."""
+    _touch(tmp_path, "recorder-00/front.mp4", "recorder-01/front.mp4")
+
+    inputs = plan_session(str(tmp_path), _config(checks=declared_checks(camera_glob="recorder-*/front.mp4")))
+
+    assert inputs.files == {}
+    assert inputs.unresolved == {SENSOR_NAME: AMBIGUOUS}
+
+
+def test_two_sensors_may_read_one_file(tmp_path: pathlib.Path) -> None:
+    """Separate sensor names can select different topics of the same MCAP."""
+    _touch(tmp_path, "rig.mcap")
+
+    inputs = plan_session(str(tmp_path), _two_topic_config(str(tmp_path)))
+
+    assert inputs.files == {"gps_fix": str(tmp_path / "rig.mcap"), "gps_raw": str(tmp_path / "rig.mcap")}
+    assert inputs.unresolved == {}
+
+
+def test_an_empty_session_is_empty_rather_than_every_sensor_missing(tmp_path: pathlib.Path) -> None:
+    """A wrong session path reads as empty."""
+    assert plan_session(str(tmp_path), _config(checks=declared_checks(gps_glob="gps.mcap"))) == SessionInputs(
+        files={}, empty=True
+    )
+
+
+def test_a_cloud_session_with_files_but_no_match_is_missing_its_sensor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The suffix-filtered listing is empty, yet the session holds files, so the sensor is missing."""
+
+    def _list(_prefix: str, *, suffixes: tuple[str, ...] | None = None, **_k: object) -> list[str]:
+        return [] if suffixes else ["s3://b/clips/x/notes.json"]
+
+    monkeypatch.setattr("cosmos_curator.next.recipes.data_integrity.discovery.list_storage_objects", _list)
+
+    inputs = plan_session(
+        "s3://b/clips/x", _config(session="s3://b/clips/x", checks=declared_checks(camera_glob="*.mp4"))
+    )
+
+    assert (inputs.files, inputs.unresolved, inputs.empty) == ({}, {SENSOR_NAME: MISSING}, False)
+
+
+def test_an_empty_cloud_session_stays_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing at all under the prefix reads as an empty session."""
+    monkeypatch.setattr(
+        "cosmos_curator.next.recipes.data_integrity.discovery.list_storage_objects", lambda *_a, **_k: []
+    )
+
+    inputs = plan_session(
+        "s3://b/clips/x", _config(session="s3://b/clips/x", checks=declared_checks(camera_glob="*.mp4"))
+    )
+
+    assert inputs.empty
+
+
+def test_an_azure_session_is_refused_even_when_called_directly() -> None:
+    """Data integrity reads local paths and s3:// only, through every entry point."""
+    with pytest.raises(ValueError, match="az:// is not supported"):
+        plan_session("az://container/clips/x", _config())
+
+
+@pytest.mark.parametrize(
+    ("sensor", "selector"),
+    [("gps_fix", (SELECTOR_MCAP_TOPIC, "/gps/fix")), ("gps_raw", (SELECTOR_MCAP_TOPIC, "/gps/raw"))],
+)
+def test_a_sensor_names_the_stream_inside_its_file(sensor: str, selector: tuple[str, str]) -> None:
+    """The store keys a sensor input on its file and the stream inside it."""
+    assert sensor_selector(_two_topic_config("sess"), sensor) == selector
+    assert sensor_selector(_config(), "front") == (SELECTOR_VIDEO_STREAM, "0")
+
+
+# -- an unresolved session is never opened ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("unresolved", "empty", "reason"),
+    [
+        ({"rear": MISSING}, False, "sensor 'rear': missing"),
+        ({"rear": AMBIGUOUS}, False, "sensor 'rear': ambiguous"),
+        ({}, True, "the session holds no files"),
+    ],
+)
+def test_a_session_without_every_input_is_incomplete_and_opens_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    unresolved: dict[str, str],
+    empty: bool,  # noqa: FBT001 -- a parametrized case
+    reason: str,
+) -> None:
+    """Missing, ambiguous and empty all leave the session INCOMPLETE, saying why, before any read."""
+    opened = _open_with(monkeypatch, _ok)
+    files = {} if empty else {"front": "s3://b/front.mp4"}
+
+    result = measure_session("sess", SessionInputs(files, unresolved, empty=empty), _config())
+
+    assert result.status is OverallStatus.INCOMPLETE
+    assert result.error == reason
+    assert (result.measurements, result.judgment, result.num_measured_sensor_inputs) == (None, None, 0)
+    assert result.num_expected_sensor_inputs == 2
+    assert opened == []
+
+
+# -- measuring ----------------------------------------------------------------------------------
+
+
+def test_a_session_measures_every_sensor_and_judges_its_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every sensor once, then the group over their bounds; the hooks name files, not sensors."""
+    _open_with(monkeypatch, _ok)
+    started: list[tuple[int, int, str]] = []
+    done: list[tuple[int, int, str, OverallStatus]] = []
     stats: dict[str, dict[str, float]] = {}
-    report = run_session("sess", stats=stats)
 
-    assert report.streams[0].error is not None, "the stub was supposed to fail the first stream"
-    assert set(stats) == {"good"}, "published timings for a stream with no measurement"
-
-
-def test_run_session_forwards_the_stream_globs_to_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The globs decide which streams a session even has, so dropping them changes its verdict."""
-    captured: dict[str, object] = {}
-
-    def _discover(session_path: str, **kwargs: object) -> list[str]:
-        captured["session_path"] = session_path
-        captured.update(kwargs)
-        return ["x"]
-
-    monkeypatch.setattr(session_runner, "discover_streams", _discover)
-    monkeypatch.setattr(session_runner, "run_one_stream", lambda source, **_k: _canned(source, CheckStatus.PASS))
-
-    run_session("sess", stream_globs=("recorder-*/*",))
-
-    assert captured["stream_globs"] == ("recorder-*/*",)
-
-
-def test_run_session_defaults_to_discovering_every_stream(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Omitting the globs must mean no filter rather than a filter that matches nothing."""
-    captured: dict[str, object] = {}
-
-    def _discover(_session_path: str, **kwargs: object) -> list[str]:
-        captured.update(kwargs)
-        return ["x"]
-
-    monkeypatch.setattr(session_runner, "discover_streams", _discover)
-    monkeypatch.setattr(session_runner, "run_one_stream", lambda source, **_k: _canned(source, CheckStatus.PASS))
-
-    run_session("sess")
-
-    assert captured["stream_globs"] == ()
-
-
-def test_run_session_judges_the_session_as_well_as_its_streams(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-    sensor_timeline: Callable[..., pathlib.Path],
-) -> None:
-    """A session whose sensors stopped at different times fails on the session's own verdict.
-
-    Real indexes carry the recorded bounds a session metric compares. Without those
-    clocks the cameras are on container PTS, where a ragged session is unmeasurable
-    rather than failing.
-    """
-    for name, frames in (("front.mp4", 30), ("rear.mp4", 15)):
-        (tmp_path / name).write_bytes(h264_video(frames=frames))
-        manifest = sensor_timeline(tmp_path / name, frames=frames)
-
-    report = run_session(str(tmp_path), index_lookup=Mp4IndexLookup.open_required(str(manifest)), expected_hz=30.0)
-
-    assert {s.status for s in report.streams} == {OverallStatus.PASS}, "each stream is fine on its own"
-    overlap = next(m for m in report.metrics if m.name == "multi_sensor_overlap")
-    assert overlap.status is CheckStatus.FAIL
-    assert report.status is OverallStatus.FAIL, "a session verdict has to be able to fail a passing set of streams"
-
-
-def test_session_metrics_are_skipped_for_a_session_of_one_stream(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-) -> None:
-    """The common case for a single-camera clip, and it must not read as agreement."""
-    (tmp_path / "only.mp4").write_bytes(h264_video())
-
-    report = run_session(str(tmp_path), expected_hz=30.0, alignment_fields=_EOF_OR_PTS)
-
-    assert {m.status for m in report.metrics} == {CheckStatus.SKIPPED}
-    assert report.status is OverallStatus.PASS, "a skipped session metric is not a finding"
-
-
-def test_only_streams_with_bounds_are_folded_into_the_sessions_verdict() -> None:
-    """An errored stream has no bounds, so the session is judged on the sensors that reported.
-
-    The stream's own ERROR already outranks the session verdict, so what this pins is
-    that the error does not corrupt the measurement of everything alongside it.
-    """
-    aligned = [_canned("x", CheckStatus.PASS), _canned("y", CheckStatus.PASS)]
-    errored = StreamResult(
-        source="z",
-        codec_name=None,
-        has_bframes=None,
-        num_samples=None,
-        start_ns=None,
-        end_ns=None,
-        metrics=[],
-        error="moov atom not found",
+    result = _measure(
+        _config(),
+        on_sensor_start=lambda *args: started.append(args),
+        on_sensor_done=lambda *args: done.append(args),
+        stats=stats,
     )
 
-    assert session_metrics(aligned) == session_metrics([*aligned, errored])
+    assert result.status is OverallStatus.PASS
+    assert result.num_measured_sensor_inputs == result.num_expected_sensor_inputs == 2
+    assert result.measurements is not None
+    assert result.judgment is not None
+    assert list(result.measurements.sensors) == ["front", "rear"]
+    assert set(result.judgment.groups["rig"]) == set(SESSION_METRICS)
+    assert started == [(1, 2, "s3://b/front.mp4"), (2, 2, "s3://b/rear.mp4")]
+    assert done == [(1, 2, "s3://b/front.mp4", OverallStatus.PASS), (2, 2, "s3://b/rear.mp4", OverallStatus.PASS)]
+    assert set(stats) == {"front", "rear"}
+    assert all("read_ms" in timing for timing in stats.values())
 
 
-def test_a_session_of_one_readable_stream_has_nothing_to_compare() -> None:
-    """Two streams, one unreadable, leaves one set of bounds -- which is not a session measurement."""
-    metrics = session_metrics(
-        [
-            _canned("x", CheckStatus.PASS),
-            StreamResult(
-                source="y",
-                codec_name=None,
-                has_bframes=None,
-                num_samples=None,
-                start_ns=None,
-                end_ns=None,
-                metrics=[],
-                error="moov atom not found",
-            ),
-        ]
-    )
-    assert {m.status for m in metrics} == {CheckStatus.SKIPPED}
+def test_a_sensor_without_samples_leaves_the_session_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Otherwise every check would skip and the session would pass."""
 
+    @contextmanager
+    def _empty(source: str, **_kwargs: object) -> Iterator[FakeSensor]:
+        yield FakeSensor([] if source.endswith("rear.mp4") else _frames())
 
-def test_a_session_without_sensor_timelines_is_skipped_rather_than_passed(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-) -> None:
-    """Clips with no indexed recorded clock can only supply container PTS.
+    _open_with(monkeypatch, _empty)
 
-    Two cameras, both muxed at a constant frame rate, so their container timelines
-    agree perfectly and the session would report a flawless rig. The whole session
-    grain is skipped instead, which is what makes the tool honest about a dataset it
-    cannot say anything about -- and the reason names the clock, so an operator knows
-    what to supply rather than that "something" was insufficient.
-    """
-    for name in ("front.mp4", "rear.mp4"):
-        (tmp_path / name).write_bytes(h264_video(frames=30))
+    result = _measure(_config())
 
-    report = run_session(str(tmp_path), expected_hz=30.0, alignment_fields=_EOF_OR_PTS)
-
-    assert {s.status for s in report.streams} == {OverallStatus.PASS}, "the per-stream grain is unaffected"
-    assert {m.status for m in report.metrics} == {CheckStatus.SKIPPED}
-    assert all("container PTS" in m.reason for m in report.metrics)
-    assert report.status is OverallStatus.PASS, "a skipped session metric is not a finding"
-
-
-def test_by_default_a_camera_without_sensor_timestamps_is_an_error_and_the_rest_still_run(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-    sensor_timeline: Callable[..., pathlib.Path],
-) -> None:
-    """The default clock is EOF, so a camera that cannot supply it fails alone.
-
-    Its sibling is still measured on its own sensor timeline: one camera missing the
-    requested clock is a finding about that camera, not a reason to abandon the session.
-    """
-    for name in ("front.mp4", "rear.mp4"):
-        (tmp_path / name).write_bytes(h264_video(frames=30))
-    manifest = sensor_timeline(tmp_path / "front.mp4", frames=30)
-
-    report = run_session(str(tmp_path), index_lookup=Mp4IndexLookup.open_required(str(manifest)), expected_hz=30.0)
-
-    by_name = {pathlib.Path(s.source).name: s for s in report.streams}
-    assert by_name["front.mp4"].status is OverallStatus.PASS
-    assert by_name["front.mp4"].timestamp_source is TimestampSource.SENSOR
-    assert by_name["rear.mp4"].status is OverallStatus.ERROR
-    assert by_name["rear.mp4"].error is not None
-    assert "no requested camera timestamps" in by_name["rear.mp4"].error
-    assert report.status is OverallStatus.ERROR
-
-
-def test_a_session_where_only_some_cameras_have_sensor_timelines_is_skipped_too(
-    tmp_path: pathlib.Path,
-    h264_video: Callable[..., bytes],
-    sensor_timeline: Callable[..., pathlib.Path],
-) -> None:
-    """Half a rig's real clock is not half an answer: the comparison needs one clock, not a better one."""
-    for name in ("front.mp4", "rear.mp4"):
-        (tmp_path / name).write_bytes(h264_video(frames=30))
-    manifest = sensor_timeline(tmp_path / "front.mp4", frames=30)
-
-    report = run_session(
-        str(tmp_path),
-        index_lookup=Mp4IndexLookup.open_required(str(manifest)),
-        expected_hz=30.0,
-        alignment_fields=_EOF_OR_PTS,
-    )
-
-    assert {m.status for m in report.metrics} == {CheckStatus.SKIPPED}
-    assert all("disagree" in m.reason for m in report.metrics)
-
-
-def test_run_session_captures_open_errors(tmp_path: pathlib.Path) -> None:
-    """A file that is not a decodable video becomes a per-stream ERROR, not a crash."""
-    (tmp_path / "a.mp4").write_bytes(b"not a real video")
-    report = run_session(str(tmp_path))
-    assert len(report.streams) == 1
-    assert report.streams[0].status is OverallStatus.ERROR
-    assert report.streams[0].error is not None
-    assert report.status is OverallStatus.ERROR
-
-
-def test_run_session_records_short_header_remediation(tmp_path: pathlib.Path, short_header_video: bytes) -> None:
-    """An edited-PTS short-header refusal records the mp4-index and remux remedies."""
-    (tmp_path / "dash.mp4").write_bytes(short_header_video)
-
-    (stream,) = run_session(str(tmp_path), alignment_fields=("edited_pts_ns",)).streams
-
-    assert stream.status is OverallStatus.ERROR
-    assert stream.error is not None
-    assert "input.mp4_index_uri for stream 0" in stream.error
-    assert "stream-copy remux" in stream.error
-
-
-def test_run_session_empty_dir_is_error(tmp_path: pathlib.Path) -> None:
-    """A session with no discoverable streams reports ERROR and no streams."""
-    report = run_session(str(tmp_path))
-    assert report.streams == []
-    assert report.status is OverallStatus.ERROR
-
-
-@pytest.mark.parametrize("bad_hz", [0.0, -1.0, float("nan"), float("inf")])
-def test_run_stream_rejects_invalid_expected_hz(bad_hz: float) -> None:
-    """run_stream fails fast on a non-positive / non-finite expected_hz."""
-    sensor = _FakeSensor(_perfect_cadence())
-    with pytest.raises(ValueError, match="expected_hz"):
-        run_stream(sensor, source="x", expected_hz=bad_hz)
-
-
-def test_run_stream_rejects_negative_batch_size() -> None:
-    """run_stream fails fast on a negative batch_size."""
-    sensor = _FakeSensor(_perfect_cadence())
-    with pytest.raises(ValueError, match="batch_size"):
-        run_stream(sensor, source="x", expected_hz=100.0, batch_size=-1)
-
-
-def test_run_session_rejects_invalid_expected_hz_before_io(tmp_path: pathlib.Path) -> None:
-    """run_session validates expected_hz at the boundary, even for an empty session (no I/O)."""
-    with pytest.raises(ValueError, match="expected_hz"):
-        run_session(str(tmp_path), expected_hz=-5.0)
-
-
-def test_run_session_rejects_negative_batch_size_before_io(tmp_path: pathlib.Path) -> None:
-    """run_session validates batch_size at the boundary, even for an empty session (no I/O)."""
-    with pytest.raises(ValueError, match="batch_size"):
-        run_session(str(tmp_path), batch_size=-1)
-
-
-@pytest.mark.parametrize("bad_workers", [0, -1])
-def test_run_session_rejects_non_positive_max_workers_before_io(tmp_path: pathlib.Path, bad_workers: int) -> None:
-    """run_session validates max_workers at the boundary, even for an empty session (no I/O)."""
-    with pytest.raises(ValueError, match="max_workers"):
-        run_session(str(tmp_path), max_workers=bad_workers)
+    assert result.status is OverallStatus.INCOMPLETE
+    assert result.error == "sensor 'rear' holds no samples"
 
 
 @pytest.mark.parametrize("max_workers", [1, 4])
-def test_run_session_keeps_discovery_order_regardless_of_completion_order(
+def test_sensors_keep_plan_order_regardless_of_completion_order(
     monkeypatch: pytest.MonkeyPatch, max_workers: int
 ) -> None:
-    """Concurrency must not reorder the report: slow streams still land in discovery order."""
-    sources = ["a", "b", "c", "d"]
-    monkeypatch.setattr(session_runner, "discover_streams", lambda *_a, **_k: sources)
+    """Concurrency must not reorder the result: slow sensors still land in plan order."""
+    names = ["a", "b", "c", "d"]
 
-    def _one(source: str, **_kwargs: object) -> StreamResult:
-        # Reverse the completion order relative to submission.
-        time.sleep(0.02 * (len(sources) - sources.index(source)))
-        return _canned(source, CheckStatus.PASS)
+    @contextmanager
+    def _slow(source: str, **_kwargs: object) -> Iterator[FakeSensor]:
+        rank = names.index(pathlib.PurePosixPath(source).stem)
+        yield _Sensor(_frames(), on_read=lambda: time.sleep(0.02 * (len(names) - rank)))
 
-    monkeypatch.setattr(session_runner, "run_one_stream", _one)
+    _open_with(monkeypatch, _slow)
 
-    report = run_session("sess", max_workers=max_workers)
+    result = _measure(_config(names, group=False), max_workers=max_workers)
 
-    assert [s.source for s in report.streams] == sources
+    assert result.measurements is not None
+    assert list(result.measurements.sensors) == names
 
 
-def test_run_session_overlaps_streams_when_given_workers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Streams genuinely run at the same time, rather than merely reporting as if they had.
+def test_sensors_are_read_together_when_given_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A barrier that only trips once all four are inside it: four are genuinely in flight together."""
+    names = ["a", "b", "c", "d"]
+    barrier = threading.Barrier(len(names), timeout=30)
 
-    Each stream waits on a barrier that only trips once all four are inside it, so this
-    cannot pass unless four are in flight together.
-    """
-    workers = 4
-    monkeypatch.setattr(session_runner, "discover_streams", lambda *_a, **_k: ["a", "b", "c", "d"])
-    barrier = threading.Barrier(workers, timeout=30)
+    @contextmanager
+    def _together(_source: str, **_kwargs: object) -> Iterator[FakeSensor]:
+        def _wait() -> None:
+            barrier.wait()
 
-    def _one(source: str, **_kwargs: object) -> StreamResult:
-        barrier.wait()
-        return _canned(source, CheckStatus.PASS)
+        yield _Sensor(_frames(), on_read=_wait)
 
-    monkeypatch.setattr(session_runner, "run_one_stream", _one)
+    _open_with(monkeypatch, _together)
 
-    report = run_session("sess", max_workers=workers)
+    result = _measure(_config(names, group=False), max_workers=len(names))
 
-    assert report.status is OverallStatus.PASS
-    assert len(report.streams) == workers
+    assert result.status is OverallStatus.PASS
+
+
+def test_a_serial_session_reads_on_the_callers_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default keeps the work on the caller's thread, so hooks stay where callers expect."""
+    threads: list[str] = []
+
+    @contextmanager
+    def _here(_source: str, **_kwargs: object) -> Iterator[FakeSensor]:
+        yield _Sensor(_frames(), on_read=lambda: threads.append(threading.current_thread().name))
+
+    _open_with(monkeypatch, _here)
+
+    _measure(_config(["front"], group=False))
+
+    assert threads == [threading.current_thread().name]
+
+
+# -- cancellation ---------------------------------------------------------------------------
 
 
 def test_cancelling_aborts_in_flight_reads_instead_of_waiting_for_them(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A cancelled session stops at its next read boundary, not at the end of the download.
-
-    A thread inside libav cannot be preempted, so without a check on the read path the
-    pool's shutdown waits for every stream in flight -- on a wide session that is the
-    whole tail of a dozen large downloads, arriving long after the operator asked to
-    stop. The reader wrapper is what bounds that wait to one read.
-    """
-    monkeypatch.setattr(session_runner, "discover_streams", lambda *_a, **_k: ["a", "b", "c", "d"])
+    """A cancelled session stops at its next read boundary, not at the end of the download."""
     cancel = threading.Event()
     reads_after_cancel = 0
 
@@ -609,30 +396,29 @@ def test_cancelling_aborts_in_flight_reads_instead_of_waiting_for_them(monkeypat
         def readable(self) -> bool:
             return True
 
-    def _one(source: str, *, stream_wrapper: object = None, **_kwargs: object) -> StreamResult:
-        assert callable(stream_wrapper), "run_session must install a cancellation wrapper"
-        reader = stream_wrapper(_Endless())  # type: ignore[operator]
-        assert reader.read(4096) != b"", "reads must pass through until cancelled"
-        cancel.set()  # stand in for the SIGINT landing mid-read
-        # EOF, rather than an exception, is what stops the demuxer quietly.
-        assert reader.read(4096) == b""
-        return _canned(source, CheckStatus.PASS)
+    @contextmanager
+    def _read(_source: str, *, stream_wrapper: Any = None, **_kwargs: object) -> Iterator[FakeSensor]:  # noqa: ANN401
+        assert callable(stream_wrapper), "the runner must install a cancellation wrapper"
+        reader = stream_wrapper(_Endless())
 
-    monkeypatch.setattr(session_runner, "run_one_stream", _one)
+        def _download() -> None:
+            assert reader.read(4096) != b"", "reads must pass through until cancelled"
+            cancel.set()  # stands in for the SIGINT landing mid-read
+            # EOF, rather than an exception, is what stops the demuxer quietly.
+            assert reader.read(4096) == b""
+
+        yield _Sensor(_frames(), on_read=_download)
+
+    _open_with(monkeypatch, _read)
 
     with pytest.raises(KeyboardInterrupt):
-        run_session("sess", max_workers=2, cancel=cancel)
+        _measure(_config(), cancel=cancel, max_workers=2)
 
     assert reads_after_cancel == 0, "kept reading the source after the cancellation"
 
 
 def test_cancelling_wraps_the_callers_own_stream_wrapper(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cancellation composes with a caller's wrapper rather than displacing it.
-
-    The session CLI supplies a byte-counting reader for its progress display, so a
-    wrapper that replaced it would silently drop the download counter.
-    """
-    monkeypatch.setattr(session_runner, "discover_streams", lambda *_a, **_k: ["a"])
+    """Cancellation composes with a caller's wrapper rather than displacing it."""
     counted: list[int] = []
 
     def _make_counter(_index: int, _total: int, _source: str) -> Callable[[BinaryIO], BinaryIO]:
@@ -642,115 +428,92 @@ def test_cancelling_wraps_the_callers_own_stream_wrapper(monkeypatch: pytest.Mon
 
         return _wrap
 
-    def _one(source: str, *, stream_wrapper: object = None, **_kwargs: object) -> StreamResult:
+    @contextmanager
+    def _read(_source: str, *, stream_wrapper: Any = None, **_kwargs: object) -> Iterator[FakeSensor]:  # noqa: ANN401
         assert callable(stream_wrapper)
-        stream_wrapper(io.BytesIO(b"x"))  # type: ignore[operator]
-        return _canned(source, CheckStatus.PASS)
+        stream_wrapper(io.BytesIO(b"x"))
+        yield FakeSensor(_frames())
 
-    monkeypatch.setattr(session_runner, "run_one_stream", _one)
+    _open_with(monkeypatch, _read)
 
-    run_session("sess", cancel=threading.Event(), make_stream_wrapper=_make_counter)
+    _measure(_config(["front"], group=False), cancel=threading.Event(), make_stream_wrapper=_make_counter)
 
     assert len(counted) == 1, "the caller's wrapper was not applied"
 
 
-def test_a_cancelled_stream_is_not_logged_as_a_failed_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An aborted read propagates instead of being diagnosed as this stream's failure.
+def test_cancelling_while_preparing_inputs_opens_nothing_more(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Ctrl-C during one input's metadata request stops before that input or any other is opened."""
+    cancel = threading.Event()
+    prepared: list[str] = []
 
-    Cancelling makes the reader report EOF, which libav raises as a decode error, so
-    without this every stream still in flight logs an annotated traceback and buries the
-    interrupt message: a real Ctrl-C on a 12-stream session produced ~450 lines of them.
+    def _make_wrapper(_index: int, _total: int, source: str) -> Callable[[BinaryIO], BinaryIO]:
+        prepared.append(source)
+        cancel.set()  # stands in for the SIGINT landing during this input's HEAD
+        return lambda stream: stream
+
+    opened = _open_with(monkeypatch, _ok)
+
+    with pytest.raises(KeyboardInterrupt):
+        _measure(_config(["a", "b", "c"]), cancel=cancel, make_stream_wrapper=_make_wrapper)
+
+    assert prepared == ["s3://b/a.mp4"]
+    assert opened == []
+
+
+def test_an_interrupt_stops_starting_queued_sensors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An interrupt propagates and the pool abandons its backlog rather than draining it."""
+    names = ["boom", *[f"s{i}" for i in range(39)]]
+    started: list[str] = []
+    lock = threading.Lock()
+
+    @contextmanager
+    def _read(source: str, **_kwargs: object) -> Iterator[FakeSensor]:
+        name = pathlib.PurePosixPath(source).stem
+
+        def _go() -> None:
+            with lock:
+                started.append(name)
+            if name == "boom":
+                raise KeyboardInterrupt
+            time.sleep(0.05)
+
+        yield _Sensor(_frames(), on_read=_go)
+
+    _open_with(monkeypatch, _read)
+
+    with pytest.raises(KeyboardInterrupt):
+        _measure(_config(names, group=False), max_workers=2)
+
+    assert len(started) <= 10, f"kept starting sensors after the interrupt: {started}"
+
+
+def test_a_cancelled_session_is_not_logged_as_a_failed_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An aborted read propagates instead of being diagnosed as the session's failure.
+
+    Cancelling makes the reader report EOF, which libav raises as a decode error.
     """
     cancel = threading.Event()
-    cancel.set()
     logged: list[str] = []
+    monkeypatch.setattr(session_runner.logger, "opt", lambda **_k: SimpleNamespace(debug=logged.append))
 
-    def _explode(*_a: object, **_k: object) -> tuple[object, object, object]:
+    def _abort() -> None:
+        cancel.set()
         msg = "Invalid data found when processing input"
         raise ValueError(msg)
 
-    monkeypatch.setattr(session_runner, "run_checks", _explode)
-    monkeypatch.setattr(session_runner.logger, "opt", lambda **_k: SimpleNamespace(debug=logged.append))
+    @contextmanager
+    def _read(_source: str, **_kwargs: object) -> Iterator[FakeSensor]:
+        yield _Sensor(_frames(), on_read=_abort)
+
+    _open_with(monkeypatch, _read)
 
     with pytest.raises(KeyboardInterrupt):
-        session_runner.run_one_stream(
-            "s3://b/k.mp4",
-            expected_hz=None,
-            thresholds=DEFAULT_THRESHOLDS,
-            batch_size=0,
-            s3_profile_name=None,
-            azure_profile_name="default",
-            endpoint_url=None,
-            cancel=cancel,
-        )
+        _measure(_config(["front"], group=False, attempts=3), cancel=cancel)
 
     assert logged == [], "diagnosed an operator abort as a failed run"
 
 
-@pytest.mark.parametrize("stream_idx", [0, 1])
-def test_an_errored_stream_is_filed_against_the_index_it_asked_for(
-    monkeypatch: pytest.MonkeyPatch, stream_idx: int
-) -> None:
-    """A failure on stream 1 must not be recorded as stream 0's.
-
-    The store keys on the selector and serves the newest row per key, so an error left
-    at the default would both claim stream 0's identity and, being newer, bury whatever
-    stream 0 really measured. Parametrized over the default too, since the point is that
-    the error and the success agree on identity, not that index 1 is special.
-    """
-
-    def _explode(*_a: object, **_k: object) -> tuple[object, object, object]:
-        msg = "Invalid data found when processing input"
-        raise ValueError(msg)
-
-    monkeypatch.setattr(session_runner, "run_checks", _explode)
-
-    result = session_runner.run_one_stream(
-        "s3://b/k.mp4",
-        expected_hz=None,
-        thresholds=DEFAULT_THRESHOLDS,
-        batch_size=0,
-        s3_profile_name=None,
-        azure_profile_name="default",
-        endpoint_url=None,
-        stream_idx=stream_idx,
-    )
-
-    assert result.error is not None, "the stub was supposed to fail"
-    assert result.selector_value == str(stream_idx)
-
-
-def test_interrupt_stops_starting_queued_streams(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An interrupt propagates and the pool abandons its backlog rather than draining it.
-
-    This is a property of ``Executor.map``, which cancels its outstanding futures as it
-    unwinds; pinning it here guards the behaviour operators actually feel, since
-    dispatching the same work by hand (``submit`` plus ``as_completed``) would instead
-    download the entire backlog before exiting and look like a hang.
-    """
-    sources = ["boom", *[f"s{i}" for i in range(199)]]
-    monkeypatch.setattr(session_runner, "discover_streams", lambda *_a, **_k: sources)
-    started: list[str] = []
-    lock = threading.Lock()
-
-    def _one(source: str, **_kwargs: object) -> StreamResult:
-        with lock:
-            started.append(source)
-        if source == "boom":
-            raise KeyboardInterrupt
-        # Slow enough that burning through the backlog would take far longer than the
-        # microseconds the caller needs to flag the cancellation.
-        time.sleep(0.05)
-        return _canned(source, CheckStatus.PASS)
-
-    monkeypatch.setattr(session_runner, "run_one_stream", _one)
-
-    with pytest.raises(KeyboardInterrupt):
-        run_session("sess", max_workers=2)
-
-    # Only streams already running when the interrupt landed may have started; the
-    # remaining ~190 are cancelled while still queued.
-    assert len(started) <= 10, f"kept starting streams after the interrupt: {started}"
+# -- retrying the whole session -----------------------------------------------------------------
 
 
 def _count_attempts(
@@ -759,289 +522,343 @@ def _count_attempts(
     *,
     max_attempts: int,
     succeed_after: int = 0,
-    raise_infrastructure_errors: bool = False,
-) -> tuple[StreamResult | None, int]:
-    """Run one stream whose first attempts raise ``exc``, and count the attempts.
-
-    A ``None`` result means the failure was classified as unreachable and left as an
-    ``InfrastructureError`` -- which only happens with ``raise_infrastructure_errors``,
-    and is what the pipeline sees instead of a verdict.
-    """
+    names: Sequence[str] = ("front", "rear"),
+) -> tuple[SessionResult, int, list[str]]:
+    """Measure a session whose reads raise ``exc`` until attempt ``succeed_after``; count attempts and opens."""
     attempts = 0
 
-    def _flaky(*_a: object, **_k: object) -> tuple[object, object, object]:
-        nonlocal attempts
-        attempts += 1
-        if succeed_after and attempts > succeed_after:
-            return [], SimpleNamespace(), SimpleNamespace()
-        raise exc
+    @contextmanager
+    def _flaky(source: str, **_kwargs: object) -> Iterator[FakeSensor]:
+        def _read() -> None:
+            nonlocal attempts
+            # The first sensor read starts an attempt; the rest of it shares the count.
+            if source.endswith(f"{names[0]}.mp4"):
+                attempts += 1
+            if not succeed_after or attempts <= succeed_after:
+                raise exc
 
-    monkeypatch.setattr(session_runner, "run_checks", _flaky)
-    monkeypatch.setattr(session_runner, "stream_result", lambda source, *_a, **_k: _canned(source, CheckStatus.PASS))
+        yield _Sensor(_frames(), on_read=_read)
+
+    opened = _open_with(monkeypatch, _flaky)
     monkeypatch.setattr(session_runner.time, "sleep", lambda _s: None)
 
-    try:
-        result = session_runner.run_one_stream(
-            "s3://b/k.mp4",
-            expected_hz=None,
-            thresholds=DEFAULT_THRESHOLDS,
-            batch_size=0,
-            s3_profile_name=None,
-            azure_profile_name="default",
-            endpoint_url=None,
-            max_attempts=max_attempts,
-            raise_infrastructure_errors=raise_infrastructure_errors,
-        )
-    except session_runner.InfrastructureError:
-        return None, attempts
-    return result, attempts
+    result = _measure(_config(names, attempts=max_attempts))
+    return result, attempts, opened
 
 
 def test_a_budget_of_one_attempt_does_not_retry(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A budget of one is a budget, not a floor: one attempt, then the errored result."""
-    result, attempts = _count_attempts(monkeypatch, TimeoutError("read timed out"), max_attempts=1)
+    """A budget of one is a budget, not a floor: one attempt, then INCOMPLETE with the cause."""
+    result, attempts, _ = _count_attempts(monkeypatch, TimeoutError("read timed out"), max_attempts=1)
 
     assert attempts == 1
-    assert result.error == "read timed out"
+    assert (result.status, result.error) == (OverallStatus.INCOMPLETE, "read timed out")
 
 
-def test_a_transport_hiccup_is_retried_until_it_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Over thousands of cloud streams, a read timeout is not a data-quality finding."""
-    result, attempts = _count_attempts(
-        monkeypatch,
-        TimeoutError("read timed out"),
-        max_attempts=3,
-        succeed_after=2,
+def test_a_transport_hiccup_retries_the_whole_session_reopening_every_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Over thousands of cloud sessions, a read timeout is not a data-quality finding."""
+    result, attempts, opened = _count_attempts(
+        monkeypatch, ConnectionResetError("reset"), max_attempts=3, succeed_after=2
     )
 
     assert attempts == 3
-    assert result.error is None
+    assert opened == ["s3://b/front.mp4", "s3://b/rear.mp4"] * 3
+    assert result.status is OverallStatus.PASS
+    assert result.num_measured_sensor_inputs == 2
 
 
-def test_a_bad_stream_fails_on_its_first_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A malformed file is not a transport problem, and re-reading it wastes the budget."""
-    result, attempts = _count_attempts(
-        monkeypatch,
+def test_an_exhausted_retry_budget_leaves_the_session_incomplete_with_the_cause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The last attempt's failure is reported, so the session is never silently dropped."""
+    result, attempts, _ = _count_attempts(monkeypatch, TimeoutError("read timed out"), max_attempts=3)
+
+    assert attempts == 3
+    assert (result.status, result.error, result.measurements) == (OverallStatus.INCOMPLETE, "read timed out", None)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
         ValueError("Invalid data found when processing input"),
-        max_attempts=3,
-    )
+        FileNotFoundError("no such object"),
+        PermissionError("access denied"),
+    ],
+)
+def test_a_failure_that_is_not_transport_is_not_retried(monkeypatch: pytest.MonkeyPatch, exc: BaseException) -> None:
+    """A malformed or missing file is not a transport problem, and re-reading it wastes the budget."""
+    result, attempts, _ = _count_attempts(monkeypatch, exc, max_attempts=3)
 
     assert attempts == 1
-    assert result.error == "Invalid data found when processing input"
+    assert result.status is OverallStatus.INCOMPLETE
+    assert result.error == str(exc)
 
 
-def test_a_missing_file_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``OSError`` is deliberately not on the transient list; a missing path stays missing."""
-    _, attempts = _count_attempts(monkeypatch, FileNotFoundError("no such object"), max_attempts=3)
+def test_a_failure_while_opening_is_retried_like_one_while_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opening a source is part of the attempt: a transport error there reopens the session too."""
+    calls = 0
 
-    assert attempts == 1
+    def _open(source: str, **_kwargs: object) -> AbstractContextManager[FakeSensor]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            msg = "connect timeout"
+            raise TimeoutError(msg)
+        return _ok(source)
 
+    opened = _open_with(monkeypatch, _open)
+    monkeypatch.setattr(session_runner.time, "sleep", lambda _s: None)
 
-def test_an_exhausted_retry_budget_still_returns_the_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The last attempt's failure is recorded, so the stream is never silently dropped."""
-    result, attempts = _count_attempts(monkeypatch, TimeoutError("read timed out"), max_attempts=3)
+    result = _measure(_config(attempts=2))
 
-    assert attempts == 3
-    assert result.error == "read timed out"
+    assert result.status is OverallStatus.PASS
+    assert opened == ["s3://b/front.mp4", "s3://b/front.mp4", "s3://b/rear.mp4"]
 
 
 def test_an_interrupt_during_the_backoff_is_not_held_for_the_whole_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A cancel landing mid-backoff ends the stream at once, and buys it no further attempt.
-
-    The wait is on the cancel event rather than the clock, so an operator's Ctrl-C is not
-    held for the remaining backoff -- which, on a wide session, would be paid once per
-    stream still in flight.
-    """
+    """A cancel landing mid-backoff ends the session at once, and buys it no further attempt."""
     cancel = threading.Event()
     attempts = 0
-    # Long enough that a plain sleep would dominate this test, so passing it means the
-    # wait really was interruptible.
     backoff_s = 30.0
     monkeypatch.setattr(session_runner, "_RETRY_BACKOFF_FACTOR", backoff_s)
     monkeypatch.setattr(session_runner, "_RETRY_MAX_WAIT_S", backoff_s)
 
-    def _timeout(*_a: object, **_k: object) -> tuple[object, object, object]:
+    def _timeout() -> None:
         nonlocal attempts
         attempts += 1
         threading.Timer(0.05, cancel.set).start()  # stands in for the SIGINT landing
         msg = "read timed out"
         raise TimeoutError(msg)
 
-    monkeypatch.setattr(session_runner, "run_checks", _timeout)
+    @contextmanager
+    def _read(_source: str, **_kwargs: object) -> Iterator[FakeSensor]:
+        yield _Sensor(_frames(), on_read=_timeout)
+
+    _open_with(monkeypatch, _read)
 
     started = time.monotonic()
     with pytest.raises(KeyboardInterrupt):
-        session_runner.run_one_stream(
-            "s3://b/k.mp4",
-            expected_hz=None,
-            thresholds=DEFAULT_THRESHOLDS,
-            batch_size=0,
-            s3_profile_name=None,
-            azure_profile_name="default",
-            endpoint_url=None,
-            cancel=cancel,
-            max_attempts=2,
-        )
+        _measure(_config(["front"], group=False, attempts=2), cancel=cancel)
     elapsed = time.monotonic() - started
 
     assert attempts == 1, "an interrupt bought the aborted read another attempt"
     assert elapsed < backoff_s / 2, f"waited out the backoff before noticing the interrupt ({elapsed:.1f}s)"
 
 
-class NoCredentialsError(Exception):
-    """Stands in for botocore's, which the classifier matches by class name.
-
-    The spelling is therefore load-bearing: this is why it is not prefixed like the
-    other helpers here.
-    """
-
-    def __init__(self) -> None:
-        """Carry botocore's own wording, so a message assertion means something."""
-        super().__init__("Unable to locate credentials")
+# -- real files -------------------------------------------------------------------------------
 
 
-class _ClientError(Exception):
-    """Stands in for botocore's ``ClientError``, whose ``response`` carries the verdict.
-
-    Deliberately not named after botocore's class: ``ClientError`` is the base of every
-    AWS HTTP response, 4xx included, so the classifier has to reach the error code and
-    the status rather than the class name -- which is what this exercises.
-    """
-
-    def __init__(self, code: str, status: int) -> None:
-        super().__init__(f"An error occurred ({code}) when calling the GetObject operation")
-        self.response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+def _lookups(config: ResolvedDataIntegrityConfig) -> dict[str, Mp4IndexLookup]:
+    return {uri: Mp4IndexLookup.open_required(uri) for uri in config.index_uris()}
 
 
-def _raise(exc: BaseException) -> Callable[..., tuple[object, object, object]]:
-    """Build a ``run_checks`` stand-in that always fails with ``exc``."""
-
-    def _always(*_a: object, **_k: object) -> tuple[object, object, object]:
-        raise exc
-
-    return _always
-
-
-@pytest.mark.parametrize(
-    ("exc", "why"),
-    [
-        (NoCredentialsError(), "a dropped profile"),
-        (_ClientError("ExpiredToken", 400), "a session token that expired mid-run"),
-        (_ClientError("AccessDenied", 403), "a prefix we were never allowed to read"),
-        (_ClientError("ServiceUnavailable", 503), "the service having a bad minute"),
-    ],
-)
-def test_an_unreachable_stream_is_not_given_a_verdict(
-    monkeypatch: pytest.MonkeyPatch, exc: BaseException, why: str
+def test_a_session_verdict_can_fail_a_set_of_passing_sensors(
+    tmp_path: pathlib.Path,
+    h264_video: Callable[..., bytes],
+    sensor_timeline: Callable[..., pathlib.Path],
 ) -> None:
-    """None of these say anything about the data, so none may be recorded as if they did.
+    """Sensors that stopped at different times fail on the group's own verdict."""
+    for name, frames in (("front", 30), ("rear", 15)):
+        (tmp_path / f"{name}.mp4").write_bytes(h264_video(frames=frames))
+        manifest = sensor_timeline(tmp_path / f"{name}.mp4", frames=frames)
+    config = _config(session=str(tmp_path), index_uri=str(manifest), timestamp_fields=("eof_ns",))
 
-    A row here would outlive the run that manufactured it: readers resolve to the newest
-    row per ``stream_id``, so it would supersede a healthy measurement.
-    """
-    result, attempts = _count_attempts(monkeypatch, exc, max_attempts=1, raise_infrastructure_errors=True)
+    result = run_session(str(tmp_path), config, index_lookups=_lookups(config))
 
-    assert result is None, f"{why} was recorded as this stream's verdict"
-    assert attempts == 1
+    assert result.judgment is not None
+    assert {verdict.status for by_metric in result.judgment.sensors.values() for verdict in by_metric.values()} <= {
+        EvaluationStatus.PASS,
+        EvaluationStatus.SKIPPED,
+    }, "each sensor is fine on its own"
+    assert result.judgment.groups["rig"]["multi_sensor_overlap"].status is EvaluationStatus.FAIL
+    assert result.status is OverallStatus.FAIL
 
 
-@pytest.mark.parametrize(
-    ("exc", "message"),
-    [
-        (_ClientError("NoSuchKey", 404), "NoSuchKey"),
-        (FileNotFoundError("no such object"), "no such object"),
-        (ValueError("Invalid data found when processing input"), "Invalid data"),
-    ],
-)
-def test_a_stream_that_is_genuinely_gone_or_broken_still_gets_one(
-    monkeypatch: pytest.MonkeyPatch, exc: BaseException, message: str
+def test_a_one_camera_group_has_nothing_to_compare(tmp_path: pathlib.Path, h264_video: Callable[..., bytes]) -> None:
+    """The common case for a single-camera clip, and it must not read as agreement."""
+    (tmp_path / "front.mp4").write_bytes(h264_video())
+
+    result = run_session(str(tmp_path), _config(["front"], session=str(tmp_path)))
+
+    assert result.judgment is not None
+    assert {verdict.status for verdict in result.judgment.groups["rig"].values()} == {EvaluationStatus.SKIPPED}
+    assert result.status is OverallStatus.PASS
+
+
+def test_a_rig_on_container_pts_is_skipped_rather_than_passed(
+    tmp_path: pathlib.Path, h264_video: Callable[..., bytes]
 ) -> None:
-    """An object that is missing or malformed is a fact about the dataset, and belongs in a row."""
-    result, _ = _count_attempts(monkeypatch, exc, max_attempts=1, raise_infrastructure_errors=True)
+    """Two cameras on container PTS agree by construction, so the group is skipped, naming the clock."""
+    for name in ("front", "rear"):
+        (tmp_path / f"{name}.mp4").write_bytes(h264_video(frames=30))
 
-    assert result is not None
+    result = run_session(str(tmp_path), _config(session=str(tmp_path)))
+
+    assert result.measurements is not None
+    assert result.judgment is not None
+    assert {sensor.timestamp_source for sensor in result.measurements.sensors.values()} == {
+        TimestampSource.CONTAINER_PTS
+    }
+    rig = result.judgment.groups["rig"]
+    assert {verdict.status for verdict in rig.values()} == {EvaluationStatus.SKIPPED}
+    assert all("container PTS" in verdict.reason for verdict in rig.values())
+    assert result.status is OverallStatus.PASS
+
+
+def test_a_rig_where_only_some_cameras_have_sensor_timelines_is_skipped_too(
+    tmp_path: pathlib.Path,
+    h264_video: Callable[..., bytes],
+    sensor_timeline: Callable[..., pathlib.Path],
+) -> None:
+    """Half a rig's real clock is not half an answer: the comparison needs one clock."""
+    for name in ("front", "rear"):
+        (tmp_path / f"{name}.mp4").write_bytes(h264_video(frames=30))
+    manifest = sensor_timeline(tmp_path / "front.mp4", frames=30)
+    config = _config(session=str(tmp_path), index_uri=str(manifest))
+
+    result = run_session(str(tmp_path), config, index_lookups=_lookups(config))
+
+    assert result.judgment is not None
+    assert all("disagree" in verdict.reason for verdict in result.judgment.groups["rig"].values())
+
+
+def test_a_camera_without_its_sensor_clock_leaves_the_whole_session_incomplete(
+    tmp_path: pathlib.Path,
+    h264_video: Callable[..., bytes],
+    sensor_timeline: Callable[..., pathlib.Path],
+) -> None:
+    """EOF only: a camera that cannot supply it is a read error, and a read error stops the session."""
+    for name in ("front", "rear"):
+        (tmp_path / f"{name}.mp4").write_bytes(h264_video(frames=30))
+    manifest = sensor_timeline(tmp_path / "front.mp4", frames=30)
+    config = _config(session=str(tmp_path), index_uri=str(manifest), timestamp_fields=("eof_ns",))
+
+    result = run_session(str(tmp_path), config, index_lookups=_lookups(config))
+
+    assert result.status is OverallStatus.INCOMPLETE
     assert result.error is not None
-    assert message in result.error
+    assert "no requested camera timestamps" in result.error
+    assert result.num_measured_sensor_inputs == 0
 
 
-def test_the_same_failure_stays_a_verdict_for_a_single_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Off by default: the operator is watching, and wants the line in the report."""
-    result, _ = _count_attempts(monkeypatch, NoCredentialsError(), max_attempts=1)
+def test_a_corrupt_file_leaves_the_session_incomplete_without_a_retry(
+    tmp_path: pathlib.Path, h264_video: Callable[..., bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that is not a decodable video is a finding, not a transport hiccup."""
+    (tmp_path / "front.mp4").write_bytes(h264_video())
+    (tmp_path / "rear.mp4").write_bytes(b"not a real video")
+    opened: list[str] = []
+    real_open = sources.open_sensor
 
-    assert result is not None
-    assert result.error == "Unable to locate credentials"
+    def _counting(source: str, *args: object, **kwargs: object) -> AbstractContextManager[Any]:
+        opened.append(pathlib.Path(source).name)
+        return real_open(source, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(session_runner, "open_sensor", _counting)
+
+    result = run_session(str(tmp_path), _config(session=str(tmp_path), attempts=3))
+
+    assert result.status is OverallStatus.INCOMPLETE
+    assert result.error is not None
+    assert "could not be read as MP4/MOV" in result.error
+    assert opened == ["front.mp4", "rear.mp4"]
 
 
-def test_an_exhausted_transport_budget_is_not_a_verdict_either(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The retry exists because a timeout is not evidence about the file; exhausting it does not make it one."""
-    result, attempts = _count_attempts(
-        monkeypatch,
-        TimeoutError("read timed out"),
-        max_attempts=3,
-        raise_infrastructure_errors=True,
+def test_an_unreadable_file_leaves_the_session_incomplete(
+    tmp_path: pathlib.Path,
+    h264_video: Callable[..., bytes],
+    unreachable_video: Callable[[pathlib.Path], pathlib.Path],
+) -> None:
+    """A file the run cannot open says nothing about the data, and nothing is measured."""
+    (tmp_path / "front.mp4").write_bytes(h264_video())
+    unreachable_video(tmp_path / "rear.mp4")
+
+    result = run_session(str(tmp_path), _config(session=str(tmp_path)))
+
+    assert result.status is OverallStatus.INCOMPLETE
+    assert result.error is not None
+    assert "Permission denied" in result.error
+
+
+def test_a_session_missing_a_declared_sensor_is_incomplete(tmp_path: pathlib.Path) -> None:
+    """A declared sensor with no file leaves the session INCOMPLETE, so it cannot pass without it."""
+    (tmp_path / "rig_meta.json").write_bytes(b"{}")
+    (tmp_path / "front.mp4").write_bytes(b"")
+
+    result = run_session(str(tmp_path), _config(session=str(tmp_path)))
+
+    assert result.inputs.unresolved == {"rear": MISSING}
+    assert (result.status, result.error) == (OverallStatus.INCOMPLETE, "sensor 'rear': missing")
+
+
+_SECOND = 1_000_000_000
+_GPS_ORIGIN_NS = 9_552_949_023_997
+
+
+def _two_topic_config(session: str) -> ResolvedDataIntegrityConfig:
+    """Two GPS sensors reading two topics of one ``rig.mcap``."""
+    sensors = {
+        name: {
+            "type": "gps",
+            "source": "rig",
+            "expected_hz": 1.0,
+            "container": {"kind": "mcap", "topic": topic},
+        }
+        for name, topic in (("gps_fix", "/gps/fix"), ("gps_raw", "/gps/raw"))
+    }
+    return ResolvedDataIntegrityConfig.resolve_data(
+        {
+            "schema_version": 2,
+            "kind": "data-integrity",
+            "input": {"sessions": [session]},
+            "sources": {"rig": {"glob": ["rig.mcap"]}},
+            "sensors": sensors,
+            "metrics": {
+                f"{name}_timing": {"sensor": name, "metrics": ["timestamp_ordering", "rate"]} for name in sensors
+            },
+        }
     )
 
-    assert attempts == 3
-    assert result is None
 
-
-def test_an_unreachable_stream_names_itself_and_keeps_its_cause(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The message reaches an operator through the run's summary, so it has to say which stream."""
-    cause = NoCredentialsError()
-    monkeypatch.setattr(session_runner, "run_checks", _raise(cause))
-
-    with pytest.raises(session_runner.InfrastructureError, match=re.escape("s3://b/k.mp4")) as raised:
-        session_runner.run_one_stream(
-            "s3://b/k.mp4",
-            expected_hz=None,
-            thresholds=DEFAULT_THRESHOLDS,
-            batch_size=0,
-            s3_profile_name=None,
-            azure_profile_name="default",
-            endpoint_url=None,
-            raise_infrastructure_errors=True,
+def _write_two_topics(path: pathlib.Path, counts: dict[str, int]) -> None:
+    """Write 1 Hz ``foxglove.LocationFix`` fixes on each topic of *counts*, interleaved, into one MCAP."""
+    with path.open("wb") as out:
+        writer = Writer(out, compression=CompressionType.ZSTD)
+        writer.start(library="data-integrity test")
+        schema_id = writer.register_schema(
+            name="foxglove.LocationFix",
+            encoding="protobuf",
+            data=location_fix_descriptor_set().SerializeToString(),
         )
-
-    assert raised.value.__cause__ is cause
-
-
-def test_a_nonpositive_attempt_budget_is_rejected() -> None:
-    """Zero attempts would return nothing at all, so it cannot mean "no retries"."""
-    with pytest.raises(ValueError, match="max_attempts"):
-        session_runner.run_one_stream(
-            "s3://b/k.mp4",
-            expected_hz=None,
-            thresholds=DEFAULT_THRESHOLDS,
-            batch_size=0,
-            s3_profile_name=None,
-            azure_profile_name="default",
-            endpoint_url=None,
-            max_attempts=0,
-        )
-
-
-def test_run_session_serial_does_not_use_worker_threads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The default keeps the work on the caller's thread, so hooks stay where callers expect."""
-    monkeypatch.setattr(session_runner, "discover_streams", lambda *_a, **_k: ["a"])
-    threads: list[str] = []
-
-    def _one(source: str, **_kwargs: object) -> StreamResult:
-        threads.append(threading.current_thread().name)
-        return _canned(source, CheckStatus.PASS)
-
-    monkeypatch.setattr(session_runner, "run_one_stream", _one)
-
-    run_session("sess")
-
-    assert threads == [threading.current_thread().name]
+        channels = {
+            topic: writer.register_channel(schema_id=schema_id, topic=topic, message_encoding="protobuf")
+            for topic in counts
+        }
+        for i in range(max(counts.values())):
+            for topic, count in counts.items():
+                if i >= count:
+                    continue
+                log_time = _GPS_ORIGIN_NS + i * _SECOND
+                message = LocationFix(latitude=37.4, longitude=-122.26, altitude=150.0)
+                message.timestamp.seconds, message.timestamp.nanos = divmod(log_time, _SECOND)
+                writer.add_message(
+                    channel_id=channels[topic],
+                    log_time=log_time,
+                    publish_time=log_time,
+                    data=message.SerializeToString(),
+                )
+        writer.finish()  # type: ignore[no-untyped-call]
 
 
-def test_our_own_credential_error_is_classified_as_infrastructure() -> None:
-    """Raise the real class, because the classifier matches class names as strings.
+def test_two_sensors_read_two_topics_of_one_mcap(tmp_path: pathlib.Path) -> None:
+    """One file, two sensor inputs, each measured on its own topic."""
+    _write_two_topics(tmp_path / "rig.mcap", {"/gps/fix": 20, "/gps/raw": 12})
 
-    ``_INFRASTRUCTURE_ERRORS`` holds names rather than types, so renaming the exception
-    drops it from the set with nothing failing to say so -- and a credential failure
-    demoted to a finding about the data is the failure this classification exists to
-    prevent: one expired token would record every stream after it as broken.
-    """
-    assert is_infrastructure_error(StorageCliError("could not configure S3 access")) is True
+    result = run_session(str(tmp_path), _two_topic_config(str(tmp_path)))
+
+    assert result.status is OverallStatus.PASS
+    assert result.measurements is not None
+    assert {name: sensor.num_samples for name, sensor in result.measurements.sensors.items()} == {
+        "gps_fix": 20,
+        "gps_raw": 12,
+    }
+    assert set(result.inputs.files.values()) == {str(tmp_path / "rig.mcap")}

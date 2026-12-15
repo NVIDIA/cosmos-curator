@@ -15,8 +15,8 @@
 
 """Data-integrity metrics.
 
-A metric is a stateful measuring *instrument*. Feed it successive windows of a
-stream with ``update(**inputs)`` and finalize an immutable ``Measurement`` with
+A metric is a stateful measuring *instrument*. Feed it successive batches of a
+stream with ``update(...)`` and finalize an immutable ``Measurement`` with
 ``measurement()``. The instrument is mutable (that is what carries the running
 state); the measurement it produces is frozen and carries the measured facts only
 -- it holds no pass/fail policy (that is the evaluators' job). See
@@ -29,10 +29,9 @@ bounded regardless of stream length -- no metric grows its output with the numbe
 events found. A one-shot measurement over a whole array is a single ``update()``
 followed by ``measurement()``.
 
-What a metric folds is its own business. Most fold windows of one stream's timeline;
-the multi-sensor metrics at the end of this module fold one *sensor's* recording
-bounds per ``update()``, which is what lets a caller measuring a whole session feed
-each stream as it finishes.
+Per-stream metrics take ``update(batch)`` with one sensor-data batch and read its
+``sensor_timestamps_ns``; :meth:`fold` takes the bare array. The multi-sensor metrics
+at the end of this module take ``add(start_ns, end_ns)``, once per finished stream.
 
 Time-domain values are nanoseconds in the ``int64`` range, matching ``core.sensors``:
 array fields are ``np.int64``, while scalar discrete fields (``expected_period_ns``,
@@ -116,6 +115,20 @@ def _expected_period_ns(expected_hz: float) -> int:
     return period
 
 
+class SensorBatch(Protocol):  # pragma: no cover
+    """Read-only view of any sensor-data batch (``GpsData``, ``CameraData``, ...)."""
+
+    @property
+    def align_timestamps_ns(self) -> NDArray[np.int64]:
+        """Timeline each row is aligned to."""
+        ...
+
+    @property
+    def sensor_timestamps_ns(self) -> NDArray[np.int64]:
+        """The sensor's own capture timestamps."""
+        ...
+
+
 class Measurement(Protocol):
     """Common protocol for the immutable facts a metric produces.
 
@@ -197,7 +210,11 @@ class TimestampOrderingMetric:
         self._num_samples = 0
         self._last_ts: int | None = None
 
-    def update(self, *, timestamps_ns: NDArray[np.int64]) -> None:
+    def update(self, batch: SensorBatch) -> None:
+        """Fold one batch's ``sensor_timestamps_ns`` into the running state."""
+        self.fold(batch.sensor_timestamps_ns)
+
+    def fold(self, timestamps_ns: NDArray[np.int64]) -> None:
         """Fold one window of nanosecond timestamps into the running state."""
         _validate_timestamps(timestamps_ns)
         window_len = len(timestamps_ns)
@@ -302,7 +319,11 @@ class RateMetric:
         self._num_samples = 0
         self._last_ts: int | None = None
 
-    def update(self, *, timestamps_ns: NDArray[np.int64]) -> None:
+    def update(self, batch: SensorBatch) -> None:
+        """Fold one batch's ``sensor_timestamps_ns`` into the running state."""
+        self.fold(batch.sensor_timestamps_ns)
+
+    def fold(self, timestamps_ns: NDArray[np.int64]) -> None:
         """Fold one window of nanosecond timestamps into the running state."""
         _validate_timestamps(timestamps_ns)
         window_len = len(timestamps_ns)
@@ -426,7 +447,11 @@ class TimestampGapMetric:
         self._max_gap_ns = 0
         self._first_gap_index: int | None = None
 
-    def update(self, *, timestamps_ns: NDArray[np.int64]) -> None:
+    def update(self, batch: SensorBatch) -> None:
+        """Fold one batch's ``sensor_timestamps_ns`` into the running state."""
+        self.fold(batch.sensor_timestamps_ns)
+
+    def fold(self, timestamps_ns: NDArray[np.int64]) -> None:
         """Fold one window of nanosecond timestamps into the running state."""
         _validate_timestamps(timestamps_ns)
         window_len = len(timestamps_ns)
@@ -531,7 +556,11 @@ class JitterMetric:
         self._num_filtered = 0
         self._last_ts: int | None = None
 
-    def update(self, *, timestamps_ns: NDArray[np.int64]) -> None:
+    def update(self, batch: SensorBatch) -> None:
+        """Fold one batch's ``sensor_timestamps_ns`` into the running state."""
+        self.fold(batch.sensor_timestamps_ns)
+
+    def fold(self, timestamps_ns: NDArray[np.int64]) -> None:
         """Fold one window of nanosecond timestamps into the running state."""
         _validate_timestamps(timestamps_ns)
         window_len = len(timestamps_ns)
@@ -624,7 +653,10 @@ class FrameReorderingPresentMetric:
         """Initialize with no input consumed yet."""
         self._has_reordering: bool | None = None
 
-    def update(self, *, has_reordering: bool) -> None:
+    def update(self, batch: SensorBatch) -> None:
+        """Ignore frame batches: reordering is a per-stream fact, supplied by :meth:`record`."""
+
+    def record(self, *, has_reordering: bool) -> None:
         """Record the header frame-reordering flag (B-frame presence for H.264)."""
         # Guard the runtime input even though the type says bool: a caller bypassing the
         # type checker could pass the None sentinel, which would silently look like "no
@@ -634,7 +666,7 @@ class FrameReorderingPresentMetric:
             msg = f"has_reordering must be a bool, got {type(flag).__name__}"
             raise TypeError(msg)
         if self._has_reordering is not None:
-            msg = "FrameReorderingPresentMetric consumes a single video's flag; call update() once"
+            msg = "FrameReorderingPresentMetric consumes a single video's flag; call record() once"
             raise RuntimeError(msg)
         # Coerce numpy bools to the Python singleton so the stored fact is a real bool.
         self._has_reordering = bool(flag)
@@ -755,30 +787,28 @@ class MultiSensorSpreadMeasurement:
 class MultiSensorSpreadMetric:
     """Instrument for :class:`MultiSensorSpreadMeasurement`.
 
-    Takes bounds rather than timelines: ``update(start_ns=..., end_ns=...)`` once per
-    sensor. A sensor with no timestamps has no bounds to compare and is simply not
-    folded in, which is the caller's call to make -- an absent sensor is a different
-    finding from a late one, and belongs to whoever knows which sensors were expected.
+    ``add(start_ns, end_ns)`` folds one finished stream's bounds; each call counts as one sensor.
     """
 
     def __init__(self) -> None:
         """Initialize with no sensor folded in."""
         self._bounds = _SensorBounds()
 
-    def update(self, *, start_ns: int, end_ns: int) -> None:
-        """Fold one sensor's recording bounds into the running state."""
+    def add(self, start_ns: int, end_ns: int) -> None:
+        """Fold one stream's first and last sensor timestamp."""
         self._bounds.add(start_ns, end_ns)
 
     def measurement(self) -> MultiSensorSpreadMeasurement:
         """Finalize the immutable spread measurement."""
-        extremes = self._bounds.extremes()
+        bounds = self._bounds
+        extremes = bounds.extremes()
         if extremes is None:
             return MultiSensorSpreadMeasurement(start_spread_ns=0, stop_spread_ns=0, num_sensors=0)
         min_start, max_start, min_stop, max_stop = extremes
         return MultiSensorSpreadMeasurement(
             start_spread_ns=max_start - min_start,
             stop_spread_ns=max_stop - min_stop,
-            num_sensors=self._bounds.count,
+            num_sensors=bounds.count,
         )
 
 
@@ -835,22 +865,22 @@ class MultiSensorOverlapMeasurement:
 class MultiSensorOverlapMetric:
     """Instrument for :class:`MultiSensorOverlapMeasurement`.
 
-    Takes bounds rather than timelines: ``update(start_ns=..., end_ns=...)`` once per
-    sensor, on the same terms as :class:`MultiSensorSpreadMetric`.
+    Fed like :class:`MultiSensorSpreadMetric`: ``add(start_ns, end_ns)``, once per stream.
     """
 
     def __init__(self) -> None:
         """Initialize with no sensor folded in."""
         self._bounds = _SensorBounds()
 
-    def update(self, *, start_ns: int, end_ns: int) -> None:
-        """Fold one sensor's recording bounds into the running state."""
+    def add(self, start_ns: int, end_ns: int) -> None:
+        """Fold one stream's first and last sensor timestamp."""
         self._bounds.add(start_ns, end_ns)
 
     def measurement(self) -> MultiSensorOverlapMeasurement:
         """Finalize the immutable overlap measurement."""
-        extremes = self._bounds.extremes()
-        count = self._bounds.count
+        bounds = self._bounds
+        extremes = bounds.extremes()
+        count = bounds.count
         if extremes is None or count < MultiSensorOverlapMeasurement.MIN_SENSORS:
             # Durations of zero rather than of one sensor's own span: with nothing to
             # compare against, reporting its length would look like a measured overlap.
