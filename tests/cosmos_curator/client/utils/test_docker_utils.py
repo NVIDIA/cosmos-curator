@@ -292,7 +292,7 @@ def test_normal_full_dockerfile_uses_root_pixi_media_stack(
     assert "AS ffmpeg-builder" not in contents
     assert "AS pyav-builder" not in contents
     assert "AS opencv-builder" not in contents
-    assert "ARG PIXI_VERSION=v0.86.0" in contents
+    assert "ARG PIXI_VERSION=v0.87.0" in contents
     assert "/opt/cosmos-curator-wheelhouse" not in contents
     assert "file:///opt/cosmos-curator-wheelhouse/" not in contents
     assert "COPY --chown=1000:1000 pixi.toml pixi.lock conda-pypi-map.json" in contents
