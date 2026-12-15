@@ -13,6 +13,7 @@ from cosmos_curator.sensors.clock_config import (
     validate_clock_mappings,
     validate_sensor_clock_mapping,
 )
+from cosmos_curator.sensors.data.pps import ClockReadings, PpsData
 
 
 def _pairs(source: str, target: str, origin: int) -> ClockMappingConfig:
@@ -142,8 +143,60 @@ def test_evidence_declarations_share_clock_validation(kind: str) -> None:
     )
     assert clock_mapping_endpoints({"to_utc": spec}, "to_utc") == ("gps", "utc")
     validate_clock_mappings({"to_utc": spec})
-    with pytest.raises(ValueError, match="unsupported by this consumer"):
+    with pytest.raises(ValueError, match=r"to_utc.*missing evidence.*evidence"):
         build_clock_mappings({"to_utc": spec})
+
+
+@pytest.fixture
+def pps_evidence() -> PpsData:
+    """Supply mixed-unit readings with one unavailable PTP value."""
+    return PpsData(
+        "recorder",
+        {
+            "host": ClockReadings(np.array([1, 2, 3], dtype=np.int64), np.ones(3, dtype=bool), 1000),
+            "ptp": ClockReadings(np.array([1200, 0, 3200], dtype=np.int64), np.array([True, False, True]), 1),
+        },
+    )
+
+
+def _pps_mapping(**options: object) -> ClockMappingConfig:
+    return ClockMappingConfig.model_validate(
+        {"kind": "paired_readings", "sensor": "pulses", "source_clock": "host", "target_clock": "ptp", **options}
+    )
+
+
+def test_configured_pps_uses_qualified_pairs_and_bounded_extrapolation(pps_evidence: PpsData) -> None:
+    """Use the direct API's qualified pairs and accept an interval at the limit."""
+    spec = _pps_mapping(max_gap_ns=2_000, max_extrapolation_ns=10)
+    mapping = build_clock_mappings({"host_to_ptp": spec}, evidence={"pulses": pps_evidence})["host_to_ptp"]
+    direct = pps_evidence.clock_map("host", "ptp")
+    np.testing.assert_array_equal(mapping.source_timestamps_ns, direct.source_timestamps_ns)
+    np.testing.assert_array_equal(mapping.target_timestamps_ns, direct.target_timestamps_ns)
+    np.testing.assert_array_equal(mapping.map(np.array([990, 2_000, 3_010], dtype=np.int64)), [1190, 2200, 3210])
+    with pytest.raises(ValueError, match="support"):
+        mapping.map(np.array([989], dtype=np.int64))
+
+
+@pytest.mark.parametrize("limit", [float("nan"), float("inf"), True, 2000.0, 0, 2**63])
+def test_direct_pps_rejects_invalid_gap_limits(pps_evidence: PpsData, limit: float) -> None:
+    """The direct API requires a positive integer duration for a configured gap limit."""
+    with pytest.raises(ValueError, match="max_gap_ns"):
+        pps_evidence.clock_map("host", "ptp", max_gap_ns=limit)
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"target_clock": "utc"}, "missing clock.*utc"),
+        ({"max_gap_ns": 1_999}, "maximum clock correspondence gap"),
+    ],
+)
+def test_configured_pps_errors_identify_the_mapping(
+    pps_evidence: PpsData, options: dict[str, object], error: str
+) -> None:
+    """Report clock columns and invalid or exceeded gap limits against the named map."""
+    with pytest.raises(ValueError, match=f"host_to_ptp.*{error}"):
+        build_clock_mappings({"host_to_ptp": _pps_mapping(**options)}, evidence={"pulses": pps_evidence})
 
 
 @pytest.mark.parametrize(
@@ -152,8 +205,11 @@ def test_evidence_declarations_share_clock_validation(kind: str) -> None:
         {"sensor": None},
         {"source_timestamps_ns": [1, 2]},
         {"target_clock": "ptp"},
-        {"max_gap_s": float("inf")},
-        {"max_gap_s": float("nan")},
+        {"max_gap_s": 2.0},
+        {"max_gap_ns": True},
+        {"max_gap_ns": 2_000.0},
+        {"max_gap_ns": 0},
+        {"max_gap_ns": 2**63},
     ],
 )
 def test_invalid_evidence_declarations_are_rejected(change: dict) -> None:

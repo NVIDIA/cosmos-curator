@@ -4,6 +4,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import pairwise
 from types import MappingProxyType
 
 import numpy as np
@@ -80,8 +81,26 @@ class PpsData:
         """Return the number of recorded correlations."""
         return len(next(iter(self.clocks.values())).values)
 
-    def clock_map(self, source_clock: str, target_clock: str) -> ClockMap:
-        """Use valid pairs only, retaining ClockMap's ordering and support checks."""
+    def clock_map(
+        self,
+        source_clock: str,
+        target_clock: str,
+        *,
+        max_gap_ns: int | None = None,
+        max_extrapolation_ns: int = 0,
+    ) -> ClockMap:
+        """Build a map from valid pairs with optional source-clock gap and extrapolation limits."""
+        if max_gap_ns is not None and (
+            isinstance(max_gap_ns, bool) or not isinstance(max_gap_ns, int) or not 0 < max_gap_ns < 2**63
+        ):
+            msg = "max_gap_ns must be a positive signed int64 integer in nanoseconds"
+            raise ValueError(msg)
         before, after = self.clocks[source_clock], self.clocks[target_clock]
         valid = before.valid & after.valid
-        return ClockMap(source_clock, target_clock, before.timestamps_ns(valid), after.timestamps_ns(valid))
+        source_ns = before.timestamps_ns(valid)
+        if max_gap_ns is not None and any(int(b) - int(a) > max_gap_ns for a, b in pairwise(source_ns)):
+            msg = "PPS readings exceed maximum clock correspondence gap"
+            raise ValueError(msg)
+        return ClockMap(
+            source_clock, target_clock, source_ns, after.timestamps_ns(valid), max_extrapolation_ns=max_extrapolation_ns
+        )

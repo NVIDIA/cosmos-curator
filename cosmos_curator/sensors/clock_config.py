@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 if TYPE_CHECKING:
-    from cosmos_curator.sensors.clocks import ClockMapping
+    from cosmos_curator.sensors.clocks import ClockMap, ClockMapping
+    from cosmos_curator.sensors.data.novatel import NovatelTimeData
+    from cosmos_curator.sensors.data.pps import PpsData
 
 _MIN_CLOCK_PAIRS = 2
 
@@ -25,7 +27,7 @@ class ClockMappingStep(BaseModel):
 class ClockMappingConfig(BaseModel):
     """Explicit pairs, references to clock evidence, or a connected sequence of maps."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, validate_default=True, allow_inf_nan=False)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, validate_default=True)
     kind: Literal["paired_values", "paired_readings", "novatel_time", "chain"] = Field(
         description="Explicit pairs, PPS readings, NovAtel TIME evidence, or an ordered chain."
     )
@@ -40,7 +42,12 @@ class ClockMappingConfig(BaseModel):
         le=2**63 - 1,
         description="Maximum source-clock ns beyond either recorded endpoint; zero forbids extrapolation.",
     )
-    max_gap_s: float = Field(default=2.0, gt=0, description="Largest supported gap between evidence readings.")
+    max_gap_ns: int = Field(
+        default=2_000_000_000,
+        gt=0,
+        le=2**63 - 1,
+        description="Maximum source-clock gap between qualified evidence readings in nanoseconds.",
+    )
     steps: tuple[ClockMappingStep, ...] = Field(default=(), description="Named mapping steps, in application order.")
 
     @field_validator("source_timestamps_ns", "target_timestamps_ns", "steps", mode="before")
@@ -156,13 +163,53 @@ def validate_sensor_clock_mapping(
     return effective_clock
 
 
-def build_clock_mappings(specs: Mapping[str, ClockMappingConfig]) -> dict[str, "ClockMapping"]:
-    """Construct numerical maps, rejecting chains without representable common support."""
+def _build_evidence_mapping(spec: ClockMappingConfig, batch: "PpsData | NovatelTimeData") -> "ClockMap":
+    assert spec.source_clock is not None
+    assert spec.target_clock is not None
+
+    if spec.kind == "paired_readings":
+        from cosmos_curator.sensors.data.pps import PpsData  # noqa: PLC0415 -- Only needed for PPS evidence.
+
+        if not isinstance(batch, PpsData):
+            msg = "paired_readings requires PpsData"
+            raise TypeError(msg)
+        return batch.clock_map(
+            spec.source_clock,
+            spec.target_clock,
+            max_gap_ns=spec.max_gap_ns,
+            max_extrapolation_ns=spec.max_extrapolation_ns,
+        )
+    from cosmos_curator.sensors.data.novatel import NovatelTimeData  # noqa: PLC0415 -- Only needed for TIME evidence.
+
+    if not isinstance(batch, NovatelTimeData):
+        msg = "novatel_time requires NovatelTimeData"
+        raise TypeError(msg)
+    if batch.clock != spec.source_clock:
+        msg = f"source clock {spec.source_clock!r} does not match the TIME batch clock {batch.clock!r}"
+        raise ValueError(msg)
+    return batch.utc_clock_map(
+        source_clock=spec.source_clock,
+        target_clock=spec.target_clock,
+        max_gap_ns=spec.max_gap_ns,
+        max_extrapolation_ns=spec.max_extrapolation_ns,
+    )
+
+
+def build_clock_mappings(
+    specs: Mapping[str, ClockMappingConfig],
+    *,
+    evidence: "Mapping[str, PpsData | NovatelTimeData] | None" = None,
+) -> dict[str, "ClockMapping"]:
+    """Construct numerical maps from explicit pairs or caller-decoded evidence keyed by sensor name.
+
+    Evidence batches are borrowed. Chains require representable common support.
+    """
     import numpy as np  # noqa: PLC0415 -- config inspection does not need NumPy.
 
     from cosmos_curator.sensors.clocks import ClockMap, ClockMapChain, ClockMapping  # noqa: PLC0415
 
-    validate_clock_mappings(specs, supported_kinds={"paired_values", "chain"})
+    validate_clock_mappings(specs)
+    evidence_by_sensor = evidence if evidence is not None else {}
     result: dict[str, ClockMapping] = {}
 
     def resolve(name: str) -> ClockMapping:
@@ -179,13 +226,27 @@ def build_clock_mappings(specs: Mapping[str, ClockMappingConfig]) -> dict[str, "
                 np.asarray(spec.target_timestamps_ns, dtype=np.int64),
                 max_extrapolation_ns=spec.max_extrapolation_ns,
             )
-        else:
+        elif spec.kind == "chain":
             edges: list[ClockMap] = []
             for step in spec.steps:
                 item = resolve(step.mapping)
                 parts = item.maps if isinstance(item, ClockMapChain) else (item,)
                 edges.extend(tuple(edge.inverse() for edge in reversed(parts)) if step.inverse else parts)
             result[name] = ClockMapChain(tuple(edges))
+        else:
+            assert spec.sensor is not None
+            batch = evidence_by_sensor.get(spec.sensor)
+            if batch is None:
+                msg = f"Clock mapping {name!r} is missing evidence for sensor {spec.sensor!r}"
+                raise ValueError(msg)
+            try:
+                result[name] = _build_evidence_mapping(spec, batch)
+            except KeyError as exc:
+                msg = f"Clock mapping {name!r} has a missing clock {exc} in evidence from sensor {spec.sensor!r}"
+                raise ValueError(msg) from exc
+            except (TypeError, ValueError, OverflowError) as exc:
+                msg = f"Clock mapping {name!r} using evidence from sensor {spec.sensor!r}: {exc}"
+                raise ValueError(msg) from exc
         return result[name]
 
     for name in specs:

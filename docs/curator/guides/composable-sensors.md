@@ -140,6 +140,39 @@ or import their decoders. It checks references and clock connections; numerical 
 `ClockMap` and `ClockMapChain` are constructed from the actual readings. Connected declarations can therefore pass
 configuration validation but fail construction if their supported intervals do not overlap.
 
+For configured PPS and NovAtel TIME maps, `sensor` names an evidence batch supplied by the caller.
+
+```yaml
+clock_mappings:
+  recorder_to_ptp:
+    kind: paired_readings
+    sensor: recorder_pps
+    source_clock: recorder_host
+    target_clock: ptp
+    max_extrapolation_ns: 100000000
+  gps_to_utc:
+    kind: novatel_time
+    sensor: receiver_time
+    source_clock: novatel_gps
+    target_clock: utc
+```
+
+With the YAML parsed and both evidence batches decoded, build the named maps or construct the same two maps directly.
+
+```python
+from cosmos_curator.sensors.clock_config import ClockMappingConfig, build_clock_mappings
+
+specs = {name: ClockMappingConfig.model_validate(fields) for name, fields in config["clock_mappings"].items()}
+mappings = build_clock_mappings(specs, evidence={"recorder_pps": pps_batch, "receiver_time": time_batch})
+
+recorder_to_ptp = pps_batch.clock_map("recorder_host", "ptp", max_gap_ns=2_000_000_000, max_extrapolation_ns=100_000_000)
+gps_to_utc = time_batch.utc_clock_map(source_clock="novatel_gps")
+```
+
+`max_gap_ns` limits the source-clock gap between eligible readings and defaults to two seconds.
+The configured TIME map uses the qualification defaults of `utc_clock_map()`
+and requires the declared source clock to match `time_batch.clock`.
+
 `ClockMap` describes measured integer-nanosecond correspondences between two named clocks. It interpolates within
 the recorded interval using integer arithmetic and half-even rounding. Extrapolation is disabled by default.
 `max_extrapolation_ns` explicitly permits extending the first and last segments by a bounded duration in the

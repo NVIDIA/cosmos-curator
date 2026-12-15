@@ -400,12 +400,13 @@ class NovatelTimeData:
         """Return the number of native observations."""
         return len(self.sensor_timestamps_ns)
 
-    def utc_clock_map(
+    def utc_clock_map(  # noqa: PLR0913 -- Explicit gap, extrapolation, and qualification policies.
         self,
         *,
         source_clock: str,
         target_clock: str = "utc",
         max_gap_ns: int = 2_000_000_000,
+        max_extrapolation_ns: int = 0,
         accepted_header_time_statuses: Collection[int] = (160, 170, 180),
         allow_missing_header_time_status: bool = False,
     ) -> ClockMap:
@@ -422,6 +423,7 @@ class NovatelTimeData:
         FINESTEERING (180), a library policy callers can override with byte codes.
         Short headers qualify only with allow_missing_header_time_status=True.
         Exclusions affect mapping support/count/gaps without altering this batch.
+        Extrapolation is disabled by default and bounded in source-clock ns when enabled.
         """
         if max_gap_ns <= 0:
             msg = "TIME maximum correspondence gap must be positive"
@@ -479,7 +481,7 @@ class NovatelTimeData:
             row = np.flatnonzero(valid)[index]
             msg = f"TIME UTC calendar disagrees with corrected header time at row {row} by {distance_ns[index]} ns"
             raise ValueError(msg)
-        return ClockMap(source_clock, target_clock, times, utc)
+        return ClockMap(source_clock, target_clock, times, utc, max_extrapolation_ns=max_extrapolation_ns)
 
 
 def _time_calendar_ns(source: NovatelTimeData, selected: npt.NDArray[np.bool_]) -> npt.NDArray[np.int64]:

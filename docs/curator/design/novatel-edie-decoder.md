@@ -335,10 +335,11 @@ count and maximum-gap checks, and exclusions can reduce mapping support.
 This header-status policy applies to TIME evidence. GPS, IMU and trajectory
 validity flags describe the measurements and do not certify timestamp quality.
 
-Load TIME records as a `NovatelTimeData` batch and call `utc_clock_map()` directly.
-`ClockMappingConfig` can describe a `novatel_time` mapping, but
-`build_clock_mappings()` does not resolve the evidence sensor. The direct
-Python API takes the maximum evidence gap as `max_gap_ns`, in nanoseconds.
+For a configured `novatel_time` mapping, decode a `NovatelTimeData` batch and
+pass it to `build_clock_mappings()` in `evidence` under the configured `sensor`
+name. [Configured clock maps](../guides/composable-sensors.md#clock-mapped-sensor-views)
+
+Call `utc_clock_map()` directly to customize header qualification.
 
 ```python
 mapping = time_records.utc_clock_map(

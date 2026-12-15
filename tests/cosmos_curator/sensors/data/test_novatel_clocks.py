@@ -7,8 +7,11 @@ from dataclasses import fields
 import numpy as np
 import pytest
 
+from cosmos_curator.sensors.clock_config import ClockMappingConfig, ClockMappingStep, build_clock_mappings
+from cosmos_curator.sensors.clocks import ClockMap
 from cosmos_curator.sensors.contracts import Packet, StreamMetadata, TimeAxis
 from cosmos_curator.sensors.data.novatel import NovatelTimeData
+from cosmos_curator.sensors.data.pps import ClockReadings, PpsData
 from cosmos_curator.sensors.decoders.novatel import NovatelEdieDecoder
 from tests.cosmos_curator.sensors.decoders.novatel_fixtures import build_time_message
 
@@ -23,6 +26,84 @@ def evidence(*packets: bytes) -> NovatelTimeData:
         )
     )
     return decoder.batch(observations, time_axis=axis)
+
+
+def test_configured_time_and_pps_compose_with_explicit_pairs() -> None:
+    """Use qualified TIME records, a reversed PPS map, and a file-relative clock."""
+    time = evidence(
+        build_time_message(ms=1000),
+        build_time_message(ms=2000, header_time_status=None),
+        build_time_message(ms=3000),
+    )
+    direct = time.utc_clock_map(source_clock="novatel")
+    pts_ns = (0, 2_000_000_000)
+    ptp_readings = np.array([10, 2_000_000_010], dtype=np.int64)
+    valid = np.ones(2, dtype=bool)
+    pps = PpsData(
+        "recorder",
+        {"ptp": ClockReadings(ptp_readings, valid, 1), "utc": ClockReadings(direct.target_timestamps_ns, valid, 1)},
+    )
+    specs = {
+        "novatel_to_pts": ClockMappingConfig(
+            kind="chain",
+            steps=(
+                ClockMappingStep(mapping="novatel_to_utc"),
+                ClockMappingStep(mapping="ptp_to_utc", inverse=True),
+                ClockMappingStep(mapping="ptp_to_pts"),
+            ),
+        ),
+        "novatel_to_utc": ClockMappingConfig(
+            kind="novatel_time", sensor="time", source_clock="novatel", target_clock="utc", max_extrapolation_ns=10
+        ),
+        "ptp_to_utc": ClockMappingConfig(kind="paired_readings", sensor="pps", source_clock="ptp", target_clock="utc"),
+        "ptp_to_pts": ClockMappingConfig(
+            kind="paired_values",
+            source_clock="ptp",
+            target_clock="pts",
+            source_timestamps_ns=(10, 2_000_000_010),
+            target_timestamps_ns=pts_ns,
+        ),
+    }
+    mappings = build_clock_mappings(specs, evidence={"time": time, "pps": pps})
+    configured = mappings["novatel_to_utc"]
+    assert isinstance(configured, ClockMap)
+    np.testing.assert_array_equal(configured.source_timestamps_ns, direct.source_timestamps_ns)
+    np.testing.assert_array_equal(configured.target_timestamps_ns, direct.target_timestamps_ns)
+    assert configured.source_support_ns == (
+        int(direct.source_timestamps_ns[0]) - 10,
+        int(direct.source_timestamps_ns[1]) + 10,
+    )
+    mapped = mappings["novatel_to_pts"]
+    assert mapped.source_support_ns == direct.source_support_ns
+    np.testing.assert_array_equal(mapped.map(time.sensor_timestamps_ns), [0, 1_000_000_000, 2_000_000_000])
+
+
+@pytest.mark.parametrize(
+    ("source_clock", "max_gap_ns", "message_options", "error"),
+    [
+        ("wrong", 2_000_000_000, {}, "does not match.*clock.*novatel"),
+        ("novatel", 999_999_999, {}, "maximum clock correspondence gap"),
+        ("novatel", 2_000_000_000, {"utc_calendar": (2023, 3, 5, 22, 47, 33200)}, "calendar disagrees"),
+    ],
+)
+def test_configured_time_preserves_evidence_checks(
+    source_clock: str, max_gap_ns: int, message_options: dict, error: str
+) -> None:
+    """Conflicting clocks and invalid or insufficient TIME evidence identify the named map."""
+    time = evidence(build_time_message(ms=1000), build_time_message(ms=2000, **message_options))
+    spec = ClockMappingConfig(
+        kind="novatel_time", sensor="time", source_clock=source_clock, target_clock="utc", max_gap_ns=max_gap_ns
+    )
+    with pytest.raises(ValueError, match=f"to_utc.*{error}"):
+        build_clock_mappings({"to_utc": spec}, evidence={"time": time})
+
+
+def test_configured_time_rejects_the_wrong_batch_type() -> None:
+    """An evidence reference must resolve to a batch of the requested kind."""
+    spec = ClockMappingConfig(kind="novatel_time", sensor="time", source_clock="novatel", target_clock="utc")
+    pps = PpsData("recorder", {"novatel": ClockReadings(np.array([1]), np.array([True]), 1)})
+    with pytest.raises(ValueError, match=r"to_utc.*NovatelTimeData"):
+        build_clock_mappings({"to_utc": spec}, evidence={"time": pps})
 
 
 @pytest.mark.parametrize(
