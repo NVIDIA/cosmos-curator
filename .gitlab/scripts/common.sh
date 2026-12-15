@@ -94,6 +94,51 @@ get_image_tag() {
     echo "${branch_prefix}_${CI_COMMIT_TIMESTAMP%%T*}_${CI_COMMIT_SHORT_SHA}"
 }
 
+get_jet_test_image() {
+    local image
+    if [[ "${RUN_JET_SLURM_TESTS:-}" == True && "${CI_PIPELINE_SOURCE:-}" =~ ^(web|schedule)$ ]]; then
+        image="${JET_SLURM_TEST_IMAGE:-${STAGING_IMAGE:-}}"
+        if [[ ! "${image}" =~ ^[[:alnum:]_./:@-]+$ ]]; then
+            echo "Expected JET_SLURM_TEST_IMAGE or a resolved staging image" >&2
+            return 1
+        fi
+        if [[ "${image}" != */* && "${image}" != *:* ]]; then
+            image="${CURATOR_SLIM_IMAGE}:${image}"
+        fi
+        printf '%s\n' "${image}"
+    else
+        printf '%s:%s\n' "${CURATOR_SLIM_IMAGE}" "$(get_image_tag)"
+    fi
+}
+
+# Keep the registry credentials on the filesystem shared with the compute node.
+setup_jet_enroot_config() {
+    local project_dir
+    project_dir="$(realpath -- "${CI_PROJECT_DIR}")"
+    ENROOT_CONFIG_PATH="$(mktemp -d "$(dirname -- "${project_dir}")/.curator-enroot.XXXXXX")"
+    export ENROOT_CONFIG_PATH
+    trap 'stop_slurm_log_tail; rm -rf -- "${ENROOT_CONFIG_PATH}"' EXIT
+}
+
+write_jet_enroot_credentials() (
+    set +x
+    umask 077
+    exec > "${ENROOT_CONFIG_PATH}/.credentials"
+    if [[ "${1}" == nvcr.io ]]; then
+        : "${NGC_REGISTRY_KEY:?Vault did not provide the NGC registry key}"
+        printf 'machine %s login $oauthtoken password %s\n' \
+            nvcr.io "${NGC_REGISTRY_KEY}" authn.nvidia.com "${NGC_REGISTRY_KEY}"
+    else
+        printf 'machine %s login gitlab-ci-token password %s\n' "${CI_REGISTRY/:5005/}" "${CI_JOB_TOKEN}"
+    fi
+)
+
+setup_jet_enroot_credentials() {
+    setup_jet_enroot_config
+    write_jet_enroot_credentials "${1:-gitlab}" || return 1
+    unset CI_JOB_TOKEN JET_JWT_TOKEN
+}
+
 # Compute buildx registry cache references for --cache-from / --cache-to.
 # Used by .build_curator_arch template in .gitlab-ci.yml.
 #
@@ -169,6 +214,23 @@ setup_ngc_model_download() {
     export NGC_NVCF_ORG="${NGC_ORG}"
     echo "NGC model download configured (org: ${NGC_ORG})"
 }
+
+# Stage a suite on the login node before acquiring a Slurm allocation.
+stage_slurm_ngc_models() (
+    set +x
+    local pixi_env=$1 cache_dir=$2 models_dir=$3
+    shift 3
+    export NGC_NVCF_API_KEY="${NGC_NVCF_API_KEY:-${NVCF_KEY:?Vault did not provide the NGC model registry key}}"
+    export NVCF_MODEL_CACHE_DIR="${cache_dir}"
+    export COSMOS_CURATOR_CODE_DIR="${CI_PROJECT_DIR}"
+    export PYTHONPATH="${CI_PROJECT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+    export CONDA_OVERRIDE_CUDA="${CONDA_OVERRIDE_CUDA:-13.2.1}"
+    TIMEFORMAT="Pixi login-node ${pixi_env} environment install took %3R s"
+    time "${CI_PIXI_BIN:-pixi}" install --frozen -e "${pixi_env}"
+    TIMEFORMAT='NGC model staging took %3R s'
+    time "${CI_PIXI_BIN:-pixi}" run --as-is -e "${pixi_env}" python \
+        "${CI_PROJECT_DIR}/.gitlab/scripts/stage_ngc_model.py" --models-dir "${models_dir}" "$@"
+)
 
 # Wait for S3 file to appear
 # Args: s3_path, max_attempts (default: 10), sleep_seconds (default: 5)

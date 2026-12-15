@@ -239,7 +239,7 @@ class NvcfModelManager:
             raise RuntimeError(error_msg)
 
 
-def get_nvcf_download_manager() -> NvcfModelManager:
+def get_nvcf_download_manager(*, cache_dir: str | None = None) -> NvcfModelManager:
     """Build an NvcfModelManager from the NVCF secret store, falling back to the environment.
 
     Lives here rather than in ``nvcf_utils`` so that callers can construct a downloader
@@ -267,5 +267,5 @@ def get_nvcf_download_manager() -> NvcfModelManager:
         raise ValueError(error_msg)
 
     team = data.get("NGC_NVCF_TEAM") or os.getenv("NGC_NVCF_TEAM") or "no-team"
-    cache_dir = os.getenv("NVCF_MODEL_CACHE_DIR")
+    cache_dir = cache_dir or os.getenv("NVCF_MODEL_CACHE_DIR")
     return NvcfModelManager(api_key=api_key, org=org, team=team, cache_dir=cache_dir)

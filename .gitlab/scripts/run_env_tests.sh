@@ -18,7 +18,7 @@ fi
 ENV_ARGS=()
 for e in "${ENVS[@]}"; do ENV_ARGS+=(-e "$e"); done
 echo "Installing pixi environments: ${ENVS[*]}"
-pixi install --frozen "${ENV_ARGS[@]}"
+(TIMEFORMAT='Pixi GPU test container environment install took %3R s'; time pixi install --frozen "${ENV_ARGS[@]}")
 
 # If the build_xenna_wheels CI job uploaded a wheel artifact, override the
 # pixi-installed cosmos-xenna in each env with the locally-built wheel. The

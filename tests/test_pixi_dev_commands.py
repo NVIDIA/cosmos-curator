@@ -669,22 +669,37 @@ def test_slurm_end_to_end_uses_pixi_cluster_for_submit_cli() -> None:
     assert "uv venv" not in commands
     assert '--pixi-envs "default,cuml,legacy-transformers,model-download"' in submit_script
 
-    smoke_job = _read_ci_job("slurm_distributable_media_smoke")
-    smoke_commands = "\n".join(_script_lines(smoke_job["before_script"]))
-    smoke_after_script = _script_lines(smoke_job["after_script"])
     gpu_tests_job = _read_ci_job("gpu_tests")
-
-    assert smoke_job["variables"]["CI_PIXI_BIN"] == "/lustre/fsw/coreai_dlalgo_ci/nemo_video_curator/pixi/bin/pixi"
-    assert smoke_job["variables"]["PIXI_CACHE_DIR"] == slurm_job["variables"]["SLURM_E2E_PIXI_CACHE_DIR"]
-    assert "CI_PIXI_BIN does not point to an executable Pixi binary" in smoke_commands
-    assert "pixi.sh/install.sh" not in smoke_commands
-    assert "pixi install --frozen -e cluster" in smoke_commands
-    assert 'rm -rf "${CI_PROJECT_DIR}/.pixi"' in smoke_after_script
-    for job in (slurm_job, smoke_job, gpu_tests_job):
+    assert _read_ci_job("jet_gpu_tests")["retry"] == gpu_tests_job["retry"] == {"max": 2, "when": "always"}
+    assert _read_ci_job("jet_extra_env_gpu_tests")["extends"] == "jet_gpu_tests"
+    assert _read_ci_job("jet_slurm_end_to_end")["retry"] == slurm_job["retry"] == gpu_tests_job["retry"]
+    for job in (slurm_job, gpu_tests_job):
         assert job["variables"]["CI_BUILDS_DIR"] == "${NEMO_CI_PATH}/.config/project-${CI_PROJECT_ID}-job-${CI_JOB_ID}"
         assert "timeout --kill-after=5s 2m .gitlab/scripts/cleanup_stale_slurm_ci_builds.sh" in _script_lines(
             job["after_script"]
         )
+
+
+def test_slurm_distributable_media_smoke_uses_runner_profile_for_pixi() -> None:
+    """Resolve host-side Pixi settings from the runner profile before cluster setup."""
+    smoke_job = _read_ci_job("slurm_distributable_media_smoke")
+    e2e_job = _read_ci_job("jet_slurm_end_to_end")
+    assert all("CURATOR_SLURM_BACKEND" not in rule.get("if", "") for rule in smoke_job["rules"])
+    batch_template = smoke_job["extends"]
+    assert isinstance(batch_template, str)
+    assert e2e_job["extends"] == batch_template
+    batch_job = _read_ci_job(batch_template)
+    before_script = _script_lines(batch_job["before_script"])
+    profile_setup = next(command for command in before_script if 'source "${profile}"' in command)
+    pixi_setup = next(command for command in before_script if "pixi install --frozen -e cluster" in command)
+
+    assert before_script.index(profile_setup) < before_script.index(pixi_setup)
+    assert 'CI_PIXI_BIN="${CI_PIXI_BIN:-$(command -v pixi || true)}"' in profile_setup
+    assert profile_setup in _script_lines(_read_ci_job("jet_gpu_tests")["before_script"])
+    assert "${HOME}/.config/curator/runners/${CI_RUNNER_ID}.env" in profile_setup
+    assert "${HOME}/.config/curator/cluster.env" in profile_setup
+    assert ".gitlab/scripts/slurm_distributable_media_smoke.sh" in _script_lines(smoke_job["script"])
+    assert 'rm -rf "${CI_PROJECT_DIR}/.pixi"' in _script_lines(batch_job["after_script"])
 
 
 def test_nvcf_split_benchmark_runs_as_package_module() -> None:

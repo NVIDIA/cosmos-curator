@@ -49,6 +49,23 @@ variables:
   # Pytest configuration
   PYTEST_XDIST_WORKERS: 4
 
+  CURATOR_SLURM_BACKEND:
+    description: >-
+      Backend for GPU tests and Slurm E2E. Select legacy for EOS. Redistributable media smokes stay on JET.
+      RUN_JET_SLURM_TESTS=True explicitly selects JET for web and scheduled pipelines.
+    value: jet
+    options: [jet, legacy]
+  RUN_JET_SLURM_TESTS:
+    description: "Run only the JET Slurm test jobs in a web or scheduled pipeline using a published image"
+    value: "False"
+    options: ["False", "True"]
+  JET_SLURM_TEST_IMAGE:
+    description: >-
+      Optional full image reference or curator-slim tag for RUN_JET_SLURM_TESTS. Leave empty for current staging.
+      The image supplies the runtime and tests. The selected branch or Git tag supplies the model revisions
+      and suite definitions used for staging. Choose a ref that matches the image to avoid staging the wrong weights.
+    value: ""
+
   NGC_NVCF_ORG: "$NVCF_ORG_ID"  # Fallback to PERF_NGC_NVCF_ORG_ID if needed manually
   # This happens later in the login script, after the value secrets are sourced
   # NGC_NVCF_API_KEY: "$PERF_NGC_NVCF_API_KEY"  # override of $NVCF_KEY if needed
@@ -234,9 +251,26 @@ stages:
 
 # Reusable snippets (anchors)
 .snippets:
-  # Single-purpose web pipelines should not fan out into default web jobs.
+  skip_jet_test_pipeline: &skip_jet_test_pipeline
+    if: &jet_test_pipeline_if '($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule") && $RUN_JET_SLURM_TESTS == "True"'
+    when: never
+  jet_test_web_entry: &jet_test_web_entry
+    if: '$CI_PIPELINE_SOURCE == "web" && $RUN_JET_SLURM_TESTS == "True"'
+    when: manual
+    allow_failure: true
+    needs: &jet_existing_image_needs
+      - job: resolve_version
+        artifacts: true
+      - job: resolve_nvcf_staging_tag
+        optional: true
+        artifacts: true
+  jet_test_schedule_entry: &jet_test_schedule_entry
+    if: '$CI_PIPELINE_SOURCE == "schedule" && $RUN_JET_SLURM_TESTS == "True"'
+    needs: *jet_existing_image_needs
+
+  # Keep single-purpose web runs and JET test schedules from fanning out.
   skip_single_purpose_web_rule: &skip_single_purpose_web_rule
-    if: '$CI_PIPELINE_SOURCE == "web" && ($REFRESH_CI_BUILDER_IMAGE == "True" || $RUN_BENCHMARK == "True")'
+    if: '($CI_PIPELINE_SOURCE == "web" && ($REFRESH_CI_BUILDER_IMAGE == "True" || $RUN_BENCHMARK == "True" || $RUN_JET_SLURM_TESTS == "True")) || ($CI_PIPELINE_SOURCE == "schedule" && $RUN_JET_SLURM_TESTS == "True")'
     when: never
 
   # Rules for pre-merge jobs
@@ -297,7 +331,16 @@ stages:
     if: &slurm_optional_if '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)optional-slurm-tests($|,)/'
     when: manual
     allow_failure: true
+  skip_legacy_slurm_backend: &skip_legacy_slurm_backend
+    if: '$CURATOR_SLURM_BACKEND == "legacy"'
+    when: never
+  skip_jet_slurm_backend: &skip_jet_slurm_backend
+    if: '$CURATOR_SLURM_BACKEND != "legacy"'
+    when: never
   slurm_e2e_rules: &slurm_e2e_rules
+    - *jet_test_web_entry
+    - *jet_test_schedule_entry
+    - *skip_legacy_slurm_backend
     - *skip_single_purpose_web_rule
     - *slurm_optional_entry
     - *e2e_merge_train_entry
@@ -347,12 +390,16 @@ stages:
   # regular MR turns it into an optional MANUAL job ("play" button), so it does
   # not run by default or block the MR.
   gpu_tests_rules: &gpu_tests_rules
+    - *jet_test_web_entry
+    - *jet_test_schedule_entry
+    - *skip_legacy_slurm_backend
     - *skip_single_purpose_web_rule
     - *slurm_optional_entry
     - *gpu_post_merge_push_entry
     - *gpu_e2e_trigger_entry
     - *e2e_merge_train_entry
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)optional-gpu-tests($|,)/'
+    - &gpu_optional_entry
+      if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_LABELS =~ /(^|,)optional-gpu-tests($|,)/'
       when: manual
       allow_failure: true
     - *gpu_mr_default_entry
@@ -404,6 +451,7 @@ stages:
 
   # Rules for scheduled promote/package jobs
   schedule_rules_promote: &schedule_rules_promote
+    - *skip_jet_test_pipeline
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $RUN_PROMOTE_TO_PROD == "True"'
     - when: never
 
@@ -462,6 +510,7 @@ stages:
 
   # Rules for ci-builder image refresh jobs
   ci_builder_refresh_rules: &ci_builder_refresh_rules
+    - *skip_jet_test_pipeline
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $REFRESH_CI_BUILDER_IMAGE == "True"'
     - if: '$CI_PIPELINE_SOURCE == "web" && $REFRESH_CI_BUILDER_IMAGE == "True"'
     - when: never
@@ -508,6 +557,28 @@ stages:
     pixi install --frozen -e dev
     eval "$(pixi shell-hook -e dev -s bash)"
 
+  setup_jet_runner: &setup_jet_runner |
+    set +x
+    profile="${HOME}/.config/curator/runners/${CI_RUNNER_ID}.env"
+    if [[ ! -r "${profile}" ]]; then
+      profile="${HOME}/.config/curator/cluster.env"
+    fi
+    if [[ ! -r "${profile}" ]]; then
+      echo "Curator cluster profile is missing on the runner login account" >&2
+      exit 1
+    fi
+    source "${profile}"
+    CI_PIXI_BIN="${CI_PIXI_BIN:-$(command -v pixi || true)}"
+    if [[ ! -x "${CI_PIXI_BIN}" ]]; then
+      echo "Install Pixi on the runner login host or set CI_PIXI_BIN in the cluster profile" >&2
+      exit 1
+    fi
+    export CI_PIXI_BIN
+    : "${WORKSPACE_DIR:?Set WORKSPACE_DIR in the cluster profile}"
+    : "${CURATOR_PACKAGE_CACHE_DIR:?Set CURATOR_PACKAGE_CACHE_DIR in the cluster profile}"
+    export PIXI_CACHE_DIR="${PIXI_CACHE_DIR:-${CURATOR_PACKAGE_CACHE_DIR}/rattler/cache}"
+    mkdir -p -- "${WORKSPACE_DIR}" "${CURATOR_PACKAGE_CACHE_DIR}" "${PIXI_CACHE_DIR}"
+
   # Install and activate the Pixi cluster environment on shell runners.
   setup_pixi_cluster: &setup_pixi_cluster |
     : "${CI_PIXI_BIN:?CI_PIXI_BIN must point to an executable Pixi binary}"
@@ -527,7 +598,7 @@ stages:
     export PYTHONNOUSERSITE=1
     git config --global --add safe.directory "${CI_PROJECT_DIR:-$(pwd)}"
     : "${SETUPTOOLS_SCM_PRETEND_VERSION_FOR_COSMOS_CURATOR:?resolve_version did not provide the package version}"
-    pixi install --frozen -e cluster
+    (TIMEFORMAT='Pixi login-node cluster environment install took %3R s'; time pixi install --frozen -e cluster)
     mkdir -p "${CI_PROJECT_DIR}/.pixi"
     pixi shell-hook -e cluster -s bash > "${CI_PROJECT_DIR}/.pixi/cluster-shell-hook.sh"
     source "${CI_PROJECT_DIR}/.pixi/cluster-shell-hook.sh"
@@ -680,6 +751,7 @@ resolve_version:
     GIT_SUBMODULE_STRATEGY: none
     GIT_DEPTH: "0"
   rules:
+    - if: *jet_test_pipeline_if
     - if: '$CI_PIPELINE_SOURCE == "web" && $REFRESH_CI_BUILDER_IMAGE == "True"'
       when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || $TEST_END_TO_END == "True"'
@@ -1176,12 +1248,21 @@ integration_tests:
 # Run GPU tests on SLURM cluster
 gpu_tests:
   stage: end-to-end
-  rules: *gpu_tests_rules
+  rules:
+    - *skip_jet_slurm_backend
+    - *skip_single_purpose_web_rule
+    - *slurm_optional_entry
+    - *gpu_post_merge_push_entry
+    - *gpu_e2e_trigger_entry
+    - *e2e_merge_train_entry
+    - *gpu_optional_entry
+    - *gpu_mr_default_entry
+    - when: never
   # `build_xenna_wheels` is `optional: true` so the job runs unchanged when
   # the 'use-local-xenna-build' MR label is absent. When the artifact is
   # present, run_env_tests.sh inside the container overrides the
   # pixi-installed cosmos-xenna with the locally-built wheel before tests run.
-  needs:
+  needs: &gpu_test_needs
     - job: resolve_version
       artifacts: true
     - job: build_deploy_curator_slim
@@ -1229,10 +1310,10 @@ gpu_tests:
       || (sleep 900 && false)
   after_script:
     - *cleanup_stale_slurm_ci_builds
-  retry:
+  retry: &slurm_test_retry
     max: 2
     when: always
-  artifacts:
+  artifacts: &gpu_test_artifacts
     when: always
     reports:
       junit:
@@ -1244,22 +1325,57 @@ gpu_tests:
       - ".coverage.gpu_*"
     expire_in: 1 week
 
+# Run GPU tests on the JET Slurm runner.
+jet_gpu_tests:
+  stage: end-to-end
+  timeout: 3 hours
+  needs: *gpu_test_needs
+  artifacts: *gpu_test_artifacts
+  tags:
+    - slurm-ci
+  id_tokens:
+    JET_JWT_TOKEN:
+      aud: ${JET_JWT_AUDIENCE}
+    VAULT_JWT_TOKEN:
+      aud: ${VAULT_ADDR}
+  rules: *gpu_tests_rules
+  before_script:
+    - *setup_jet_runner
+  script:
+    - bash .gitlab/scripts/jet_gpu_tests.sh
+  after_script:
+    - rm -rf "${CI_PROJECT_DIR}/.pixi"
+  retry: *slurm_test_retry
+
 # Additional pixi envs, not part of every merge request. Manual on a merge request
 # (the "play" button) and never blocking: `when: manual` inside `rules` defaults to
 # allow_failure: false, so it is set explicitly. Deliberately not on the merge train.
 # gpu_tests stays default and legacy-transformers.
+jet_extra_env_gpu_tests:
+  extends: jet_gpu_tests
+  rules:
+    - *jet_test_web_entry
+    - *jet_test_schedule_entry
+    - *skip_legacy_slurm_backend
+    - *skip_single_purpose_web_rule
+    - &skip_extra_env_merge_train
+      if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"'
+      when: never
+    - *e2e_mr_manual_entry
+    - when: never
+  variables:
+    GPU_TEST_ENVS: &extra_gpu_test_envs style-transfer paddle-ocr
+
 extra_env_gpu_tests:
   extends: gpu_tests
   rules:
+    - *skip_jet_slurm_backend
     - *skip_single_purpose_web_rule
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_EVENT_TYPE == "merge_train"'
-      when: never
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      when: manual
-      allow_failure: true
+    - *skip_extra_env_merge_train
+    - *e2e_mr_manual_entry
     - when: never
   variables:
-    GPU_TEST_ENVS: style-transfer paddle-ocr
+    GPU_TEST_ENVS: *extra_gpu_test_envs
 
 # Run end-to-end pipelines on SLURM cluster
 #
@@ -1272,14 +1388,17 @@ slurm_end_to_end:
   id_tokens:
     VAULT_JWT_TOKEN:
       aud: ${VAULT_ADDR}
-  needs:
-    - job: resolve_version
-      artifacts: true
-    - job: build_deploy_curator_slim
-    - job: build_xenna_wheels
-      optional: true
-      artifacts: true
-  rules: *slurm_e2e_rules
+  needs: *gpu_test_needs
+  rules:
+    - *skip_jet_slurm_backend
+    - *skip_single_purpose_web_rule
+    - *slurm_optional_entry
+    - *e2e_merge_train_entry
+    - *e2e_label_entry
+    - *e2e_mr_manual_entry
+    - *e2e_web_strict_entry
+    - *e2e_web_entry
+    - when: never
   tags:
     - ${SLURM_RUNNER_TAG}
   variables:
@@ -1297,21 +1416,45 @@ slurm_end_to_end:
   after_script:
     - rm -rf "${CI_PROJECT_DIR}/.pixi"
     - *cleanup_stale_slurm_ci_builds
-  retry:
-    max: 2
-    when: always
-  artifacts:
+  retry: *slurm_test_retry
+  artifacts: &slurm_e2e_artifacts
     when: always
     paths:
       - slurm_logs/
       - slurm_remote_files/
       - slurm_submit.log
 
-slurm_distributable_media_smoke:
+.jet_slurm_batch_job:
   stage: end-to-end
+  tags:
+    - slurm-ci
   id_tokens:
+    JET_JWT_TOKEN:
+      aud: ${JET_JWT_AUDIENCE}
     VAULT_JWT_TOKEN:
       aud: ${VAULT_ADDR}
+  before_script:
+    - *setup_jet_runner
+    - source .gitlab/vault/vault-auth.sh
+    - *setup_pixi_cluster
+  after_script:
+    - rm -rf "${CI_PROJECT_DIR}/.pixi"
+
+jet_slurm_end_to_end:
+  extends: .jet_slurm_batch_job
+  timeout: 4 hours
+  needs: *gpu_test_needs
+  rules: *slurm_e2e_rules
+  variables:
+    SLURM_E2E_USE_JET: "1"
+  script:
+    - .gitlab/scripts/slurm_end_to_end.sh
+  retry: *slurm_test_retry
+  artifacts: *slurm_e2e_artifacts
+
+slurm_distributable_media_smoke:
+  extends: .jet_slurm_batch_job
+  timeout: 3 hours
   needs:
     - job: resolve_version
       artifacts: true
@@ -1321,22 +1464,8 @@ slurm_distributable_media_smoke:
     matrix:
       - DISTRIBUTABLE_SMOKE_MODE: "bare"
       - DISTRIBUTABLE_SMOKE_MODE: "mounted-ffmpeg"
-  tags:
-    - ${SLURM_RUNNER_TAG}
-  variables:
-    CI_BUILDS_DIR: *slurm_ci_builds_dir
-    CI_PIXI_BIN: "/lustre/fsw/coreai_dlalgo_ci/nemo_video_curator/pixi/bin/pixi"
-    ENROOT_CONFIG_PATH: "${CI_BUILDS_DIR}/.enroot"
-    DISTRIBUTABLE_FFMPEG_PREFIX: "/lustre/fsw/coreai_dlalgo_ci/nemo_video_curator/ffmpeg/.pixi/envs/default"
-    PIXI_CACHE_DIR: "/lustre/fsw/coreai_dlalgo_ci/nemo_video_curator/pixi/cache"
-  before_script:
-    - source .gitlab/vault/vault-auth.sh
-    - *setup_pixi_cluster
   script:
     - .gitlab/scripts/slurm_distributable_media_smoke.sh
-  after_script:
-    - rm -rf "${CI_PROJECT_DIR}/.pixi"
-    - *cleanup_stale_slurm_ci_builds
   retry:
     max: 2
     when: always
@@ -1351,14 +1480,20 @@ slurm_distributable_media_smoke:
 # This job runs after all three suites complete, combining coverage data from:
 # - unit_tests: .coverage.unit_tests
 # - integration_tests: .coverage.integration_tests
-# - gpu_tests: .coverage.gpu_*
+# - jet_gpu_tests or gpu_tests: .coverage.gpu_*
 # This provides a complete picture of test coverage across all test suites and environments.
 # The coverage badge and MR coverage stats will use data from this job.
 combine_coverage:
   variables:
     GIT_SUBMODULE_STRATEGY: none
   stage: end-to-end
-  needs: ["unit_tests", "integration_tests", "gpu_tests"]
+  needs:
+    - unit_tests
+    - integration_tests
+    - job: gpu_tests
+      optional: true
+    - job: jet_gpu_tests
+      optional: true
   rules: *combine_coverage_rules
   image: ${CI_BUILDER_IMAGE}
   tags:
@@ -1519,6 +1654,9 @@ resolve_nvcf_staging_tag:
     - job: resolve_version
       artifacts: true
   rules:
+    - if: '($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule") && $RUN_JET_SLURM_TESTS == "True" && $JET_SLURM_TEST_IMAGE != ""'
+      when: never
+    - if: *jet_test_pipeline_if
     - if: '$CI_PIPELINE_SOURCE == "web" && $RUN_BENCHMARK == "True" && $NVCF_SPLIT_BENCHMARK_SOURCE_REF != ""'
       when: never
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $RUN_BENCHMARK == "True" && $NVCF_SPLIT_BENCHMARK_SOURCE_REF != "" && $RUN_PROMOTE_TO_PROD != "True"'
@@ -1619,6 +1757,7 @@ nvcf_split_benchmark:
       artifacts: true
       optional: true
   rules:
+    - *skip_jet_test_pipeline
     - if: '($CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web") && $RUN_BENCHMARK == "True"'
     - when: never   # fallback: never run otherwise
   id_tokens:

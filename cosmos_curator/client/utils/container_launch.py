@@ -23,7 +23,8 @@ _MAX_MOUNT_PARTS = 3
 SLIM_IMAGE_WARMUP_COMMAND = (
     'if [ -n "${COSMOS_CURATOR_SLIM_ENVS:-}" ]; then '
     'echo "Installing pixi environments: ${COSMOS_CURATOR_SLIM_ENVS}" && '
-    "pixi install --frozen -e ${COSMOS_CURATOR_SLIM_ENVS//,/ -e }; "
+    "(TIMEFORMAT='Pixi slim container environment install took %3R s'; "
+    "time pixi install --frozen -e ${COSMOS_CURATOR_SLIM_ENVS//,/ -e }); "
     "fi"
 )
 
