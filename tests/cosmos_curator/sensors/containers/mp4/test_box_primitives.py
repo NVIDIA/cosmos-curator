@@ -105,6 +105,23 @@ def test_iter_child_boxes_stops_before_a_header_shorter_than_standard_header_byt
     assert [c[0] for c in children] == ["free"]
 
 
+@pytest.mark.parametrize("following", [b"", _box("cccc", b"333")], ids=["last child", "followed by a sibling"])
+def test_a_nested_size_zero_child_spans_the_rest_of_its_parent(following: bytes) -> None:
+    """A nested size-0 child ends at its parent's end, as libav reads it, so a following sibling is its content."""
+    size_zero = struct.pack(">I", 0) + b"bbbb" + b"22"
+    parent = _box("prnt", _box("aaaa", b"1") + size_zero + following)
+    buf = parent + _box("cccc", b"outside the parent")
+
+    children = bp.iter_child_boxes(buf, 8, len(parent))
+
+    assert [(box_type, buf[start:end]) for box_type, start, end in children] == [
+        ("aaaa", b"1"),
+        ("bbbb", b"22" + following),
+    ]
+    assert bp.find_box_bytes(buf, "bbbb", 8, len(parent)) == size_zero + following
+    assert bp.find_box_bytes(buf, "cccc", 8, len(parent)) is None
+
+
 def test_find_box_descends_a_path() -> None:
     """A multi-segment path descends through nested boxes."""
     inner = _box("mdhd", b"target")

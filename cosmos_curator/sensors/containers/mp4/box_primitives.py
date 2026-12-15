@@ -116,8 +116,10 @@ def require_entries_within_box(entry_count: int, entry_bytes: int, header_bytes:
 def read_box_header(buf: bytes, offset: int, end: int) -> tuple[str, int, int]:
     """Return ``(box_type, box_size, header_len)`` for the box starting at *offset*.
 
-    ``box_size`` is the box's total size, header included. Callers must have at least
-    ``EXTENDED_HEADER_BYTES`` buffered whenever the box might use the extended-size form --
+    ``box_size`` is the box's total size, header included. A size field of 0 extends the box to
+    *end*: the file's end for a top-level box, its parent's end for a nested one, as libav reads
+    both. Callers must have at least ``EXTENDED_HEADER_BYTES`` buffered whenever the box might use
+    the extended-size form --
     underbuffering raises an uncaught ``struct.error``, not :class:`MalformedBoxHeaderError`.
 
     Raises:

@@ -171,8 +171,8 @@ def get_moov_tail_guess(
     return get_moov_full_walk(file_size, fetch_range)
 
 
-def _find_leading_moov_in_head(head: bytes) -> tuple[int, int] | None:
-    """Find ``moov`` by walking top-level box headers from offset 0 within *head*.
+def _find_leading_moov_in_head(head: bytes, file_size: int) -> tuple[int, int] | None:
+    """Find ``moov`` by walking top-level box headers from offset 0 within *head*, the first bytes of the file.
 
     Returns ``None`` (not raising) when the walk can't complete within *head*'s own bytes --
     ``moov`` may be further in, or the file may trail it instead.
@@ -183,7 +183,8 @@ def _find_leading_moov_in_head(head: bytes) -> tuple[int, int] | None:
         header_bytes_needed = EXTENDED_HEADER_BYTES if size32 == EXTENDED_SIZE_MARKER else STANDARD_HEADER_BYTES
         if position + header_bytes_needed > len(head):
             return None  # extended-size box's header isn't fully buffered yet -- inconclusive
-        box_type, box_size, _header_len = read_box_header(head, position, len(head))
+        # Bounded by file_size, not len(head), so a size-0 box extends to the file's end, not the fetch's.
+        box_type, box_size, _header_len = read_box_header(head, position, file_size)
         if box_size <= 0:
             return None  # malformed -- don't guess further
         if box_type == "moov":
@@ -223,7 +224,7 @@ def get_moov_head_guess(
     for attempt in range(2):
         head_bytes = min(head_bytes, file_size)
         head = fetch_range(0, head_bytes)
-        found = _find_leading_moov_in_head(head)
+        found = _find_leading_moov_in_head(head, file_size)
         if found is not None:
             box_start, box_end = found
             if attempt > 0:

@@ -270,6 +270,16 @@ def test_get_moov_head_guess_returns_none_for_a_trailing_box() -> None:
     assert result is None
 
 
+def test_get_moov_head_guess_stays_inconclusive_for_a_size_zero_moov_extending_past_the_head() -> None:
+    """A trailing size-0 moov extends to the file's end, so a head that stops short of it holds only part of it."""
+    moov = struct.pack(">I", 0) + b"moov" + b"p" * 100
+    buf = _box("ftyp", b"isom") + moov
+    fetcher = _CountingFetcher(buf)
+
+    assert bl.get_moov_head_guess(len(buf), fetcher, initial_head_bytes=32, retry_multiplier=1) is None
+    assert bl.get_moov_head_guess(len(buf), fetcher, initial_head_bytes=32, retry_multiplier=8) == moov
+
+
 def test_get_moov_head_guess_returns_none_rather_than_raising_when_absent_everywhere() -> None:
     """No matching box anywhere still returns None -- this function never raises, unlike get_moov_tail_guess."""
     buf = _box("ftyp", b"isom") + _box("mdat", b"data")

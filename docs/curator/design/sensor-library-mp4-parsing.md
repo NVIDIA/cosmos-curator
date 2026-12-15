@@ -338,6 +338,13 @@ Presentation-time interpretation supports a single edit-list entry at normal pla
 nonnegative `media_time`. It applies that shift but does not trim samples using `segment_duration`.
 Multiple entries, empty edits, and other playback rates are rejected.
 
+### Size-0 boxes
+
+A box size of 0 extends the box to the end of the file at the top level and to its parent's end
+when nested, matching how libav (`mov_read_default`) reads both, so both indexers agree with the
+decoder on box extents. `stsd` sample entries are the exception: libav refuses a size-0 entry, and
+the box walker raises `MalformedBoxHeaderError`.
+
 ## Errors
 
 Source-format errors use `UnindexableVideoError` subclasses, including missing boxes, malformed
