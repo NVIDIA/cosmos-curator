@@ -80,7 +80,9 @@ and center crop to transport 224 × 224 RGB frames. The actor loads the register
 CLIP and aesthetic adapters keep their own copies of the resize and center crop, the normalization constants and the
 head. A CPU test checks the resize and crop against the legacy transforms, a second CPU test checks the vision tower
 and its normalization against the full CLIP model's image features, and a GPU test checks the head on real weights end
-to end. Preflight requires `model.safetensors` at the root of the staged `aesthetic_scorer`
+to end, giving the legacy scorer the same CPU crops. Legacy resizes on the GPU, where a pixel can round one level apart
+from the CPU result, and a second GPU test bounds that difference to one level. Preflight requires `model.safetensors`
+at the root of the staged `aesthetic_scorer`
 directory, the file the head loader opens. The score is bound to both checkpoint revisions. The Next frame grid defines
 which frames are scored; it need not pick the same frames as the legacy pipeline.
 

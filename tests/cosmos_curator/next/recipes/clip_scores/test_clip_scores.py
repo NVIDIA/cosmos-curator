@@ -21,6 +21,7 @@ import torch
 from pydantic import ValidationError
 
 from cosmos_curator.models.clip_aesthetics import CLIPAestheticScorer
+from cosmos_curator.models.clip_preprocessing import clip_resize_and_crop
 from cosmos_curator.next.enrichment.execution import ProcessingScope
 from cosmos_curator.next.filters.aesthetic import plugin as aesthetic_plugin
 from cosmos_curator.next.filters.aesthetic.config import AestheticFilterConfig
@@ -346,7 +347,7 @@ def test_cpu_and_aesthetic_share_decode_and_keep_the_minimum(
 def test_real_aesthetic_minimum_published_to_lance(
     mixed_scorers: ResolvedClipScoresConfig, aesthetic_clip: dict[str, Any]
 ) -> None:
-    """Compare the published minimum with reference scores that also resize and crop the clip frames."""
+    """Compare the published minimum with reference scores of the same CPU crops of the clip frames."""
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA and staged clip_vit and aesthetic_scorer weights in the default runtime")
     uri = mixed_scorers.input.clips_lance_uri
@@ -363,9 +364,12 @@ def test_real_aesthetic_minimum_published_to_lance(
             [frame.to_ndarray(format="rgb24") for i, frame in enumerate(container.decode(video=0)) if i % 2 == 0]
         )
     assert sampled.shape == (3, 240, 320, 3)
+    # Legacy resizes on the GPU and the filter on the CPU, and a resized pixel can round one level apart between them,
+    # so the reference scores the filter's 224 x 224 crops, which legacy's own resize and crop leave unchanged.
+    crops = clip_resize_and_crop(torch.from_numpy(sampled).permute(0, 3, 1, 2)).permute(0, 2, 3, 1).numpy()
     model = CLIPAestheticScorer()
     model.setup()
-    frame_scores = model(sampled).cpu().numpy()
+    frame_scores = model(crops).cpu().numpy()
     expected = float(frame_scores.min())
     assert float(frame_scores.max()) > expected + 1e-3
     (row,) = lance.dataset(uri).to_table().to_pylist()
