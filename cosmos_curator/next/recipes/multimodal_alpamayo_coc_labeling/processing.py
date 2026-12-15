@@ -36,7 +36,6 @@ from .contracts import (
     sampling_params_for,
     terminal_metadata,
     verify_component,
-    verify_vllm_runtime,
 )
 from .labeling import LabelingMode, event_messages
 from .model_profiles import load_processor
@@ -327,7 +326,6 @@ def build_processor(
     """Build shared vLLM with an event-work bound and the pinned media/generation profile."""
     import ray  # noqa: PLC0415
 
-    verify_vllm_runtime()
     profile = config["model_profile"]
     ex = config["execution"]
     concurrency = replica_range(

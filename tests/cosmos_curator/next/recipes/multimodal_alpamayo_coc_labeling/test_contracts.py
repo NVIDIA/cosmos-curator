@@ -29,11 +29,10 @@ from tests.cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.conftest
 
 
 @pytest.mark.parametrize("directory", ["", "distributable"])
-def test_component_and_engine_pins_match_installed_lock_selection(repo_root: Path, directory: str) -> None:
-    """Check default/dev wheel pins and default engine pins in the applicable manifests and locks."""
+def test_component_pin_matches_installed_lock_selection(repo_root: Path, directory: str) -> None:
+    """Check default/dev component wheel pins in the applicable manifests and locks."""
     root = repo_root / directory
     manifest = tomllib.loads((root / "pixi.toml").read_text())
-    assert manifest["feature"]["vllm"]["pypi-dependencies"]["vllm"] == f"=={contracts.VLLM_VERSION}"
     component = manifest["feature"]["alpamayo-coc"]["pypi-dependencies"]["coc-autolabeling"]
     assert component == f"=={contracts.COMPONENT_VERSION}"
     lock = yaml.safe_load((root / "pixi.lock").read_text())
@@ -41,9 +40,6 @@ def test_component_and_engine_pins_match_installed_lock_selection(repo_root: Pat
     for environment in ("default", "dev") if not directory else ("default",):
         for references in lock["environments"][environment]["packages"].values():
             selected = [packages[reference["pypi"]] for reference in references if "pypi" in reference]
-            if environment == "default":
-                (engine,) = [package for package in selected if package["name"] == "vllm"]
-                assert engine["version"] == contracts.VLLM_VERSION
             (installed,) = [package for package in selected if package["name"] == "coc-autolabeling"]
             assert installed["version"] == contracts.COMPONENT_VERSION
             assert re.fullmatch(r"[0-9a-f]{64}", installed["sha256"])
@@ -161,7 +157,7 @@ def test_template_policy_is_derived_from_messages(config: ResolvedConfig, model_
     """Admission and inference derive continuation from the request, without independent profile flags."""
     values = {**config.model_dump(), "model": {"variant": model_key}}
     model = contracts.result_contract(resolve_runtime(ResolvedConfig.resolve_data(values)))["model"]
-    assert not {"template_source", "add_generation_prompt", "continue_final_message"} & model.keys()
+    assert not {"template_source", "add_generation_prompt", "continue_final_message", "vllm_version"} & model.keys()
 
 
 def test_effective_context_limit(config: ResolvedConfig) -> None:
@@ -364,7 +360,7 @@ def test_default_coc_identity_is_preserved(config: ResolvedConfig) -> None:
     assert config.context.camera_max_delta_s == 0.017
     assert config.context.ego.max_delta_s == 0.02
     assert canonical_digest(contracts.result_contract(resolve_runtime(config))) == (
-        "07c2805c91bc65c2f759100a21c5ab56556036fb0319154683b1940e10e8015c"
+        "611e6dd1505a647be068bf8601cc3c6de4529d770b0c8e738b4de8cad41128e1"
     )
     changed = config.model_dump()
     changed["context"]["camera_max_delta_s"] = 0.03

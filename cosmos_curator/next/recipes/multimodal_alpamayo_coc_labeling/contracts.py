@@ -28,7 +28,6 @@ TICK_NS = 1_000_000_000 // MOTION_HZ
 MIN_FORWARD_PROJECTION = 1e-6
 COMPONENT_VERSION = "2.0.0"
 COMPONENT_SOURCE_SHA256 = "4d03210aa1bbb575f4f710bd6cc0a9891e4e196c423dce3ddd77cf7ee0313124"
-VLLM_VERSION = "0.34.0"
 MARKER_BYPASS = "coc_episode_marker"
 EVENT_ID_VERSION = 1
 EVENT_VIDEO: dict[str, Any] = {
@@ -157,18 +156,6 @@ def installed_component_identity() -> dict[str, Any]:
     }
 
 
-def verify_vllm_runtime() -> None:
-    """Reject a missing or unsupported engine installation before constructing inference."""
-    try:
-        installed = metadata.version("vllm")
-    except metadata.PackageNotFoundError as exc:
-        msg = f"CoC inference requires vLLM {VLLM_VERSION}; use the default environment"
-        raise RuntimeError(msg) from exc
-    if installed != VLLM_VERSION:
-        msg = f"CoC requires vLLM {VLLM_VERSION}, found {installed}"
-        raise RuntimeError(msg)
-
-
 def result_contract(config: dict[str, Any]) -> dict[str, Any]:
     """Bind every result-defining adapter, media and effective model setting."""
     component = installed_component_identity()
@@ -227,8 +214,6 @@ def result_contract(config: dict[str, Any]) -> dict[str, Any]:
                 "max_model_len": profile["max_model_len"],
             },
             "sampling_params": sampling_params_for(config["labeling_mode"], max_tokens=profile["max_tokens"]),
-            # The exact runtime version is checked before inference and bound to result identity.
-            "vllm_version": VLLM_VERSION,
             "effective_greedy_top_k": 0,
         },
         "budget": "effective_processor_apply_chat_template_tokenize_capped_frames_before_encoding_v1",

@@ -8,7 +8,6 @@ import hashlib
 import io
 import json
 from collections.abc import Generator, Iterator
-from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -498,20 +497,6 @@ def test_wheel_identity_and_worker_mismatch(monkeypatch: pytest.MonkeyPatch) -> 
             contracts.verify_component({**identity, **change})
 
 
-def test_unsupported_vllm_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reject an engine version differing from the supported pin before model construction."""
-    monkeypatch.setattr(contracts.metadata, "version", lambda _name: "0.33.0")
-    with pytest.raises(RuntimeError, match=r"0.34.0.*0.33.0"):
-        contracts.verify_vllm_runtime()
-
-
-def test_missing_vllm_names_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing engine points operators to the runtime environment."""
-    monkeypatch.setattr(contracts.metadata, "version", Mock(side_effect=metadata.PackageNotFoundError("vllm")))
-    with pytest.raises(RuntimeError, match=r"requires vLLM.*default environment"):
-        contracts.verify_vllm_runtime()
-
-
 @pytest.mark.parametrize("digest", [None, "", "f" * 64])
 def test_unqualified_installed_component_digest_is_rejected(
     monkeypatch: pytest.MonkeyPatch, digest: str | None
@@ -555,7 +540,6 @@ def test_model_binding_is_shared_and_default_replica_bound(
     validate = Mock(return_value=Path("/bound/model"))
     build = Mock(return_value=Mock())
     monkeypatch.setattr(processing, "validate_model_directory", validate)
-    monkeypatch.setattr(processing, "verify_vllm_runtime", Mock())
     monkeypatch.setattr(processing, "build_vllm_transform", build)
     monkeypatch.setattr(ray, "available_resources", lambda: {"GPU": 1.0})
     assert runtime["execution"]["inference_concurrency"] == "auto"

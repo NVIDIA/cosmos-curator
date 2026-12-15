@@ -376,11 +376,11 @@ from PyPI, without upstream extras. The recipe requires the qualified component 
 driver and workers must match that build.
 The manifests pin the version and the lockfiles record the wheel URL and artifact hash.
 
-The recipe requires shared vLLM **0.34.0** and registry-pinned model weights and processor assets staged locally;
-it performs no runtime model downloads. Use the default runtime image with `libopenh264` for event preparation.
-The `tools` environment can template, validate and render configuration without the component.
+The recipe requires the shared vLLM inference runtime and registry-pinned model weights and processor assets staged
+locally; it performs no runtime model downloads. Use the default runtime image with `libopenh264` for event
+preparation. The `tools` environment can template, validate and render configuration without the component.
 See the [recipe README](../../../cosmos_curator/next/recipes/multimodal_alpamayo_coc_labeling/README.md)
-for installation and execution instructions. Component, model and runtime identities are bound to results.
+for installation and execution instructions. Component and model identities are bound to results.
 
 Preparation and inference workers must run compatible `default` environments and access the same staged
 model path, including processor/tokenizer files. Missing worker-local assets abort the attempt;
