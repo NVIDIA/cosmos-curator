@@ -35,13 +35,13 @@ import os
 import sys
 import threading
 import time
+import weakref
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import attrs
 import nvtx  # type: ignore[import-untyped]
 import psutil
 import ray
-import tenacity
 from loguru import logger
 
 from cosmos_curator.core.interfaces.model_interface import ModelInterface
@@ -80,6 +80,9 @@ if pixi_utils.is_running_in_env("default"):
     if TYPE_CHECKING:
         from transformers import AutoProcessor
         from vllm import LLM, SamplingParams
+        from vllm.v1.engine.core_client import SyncMPClient
+
+    from vllm.v1.engine.exceptions import EngineDeadError
 
     from cosmos_curator.core.utils.misc.memfd import buffer_as_memfd_path
     from cosmos_curator.models.vllm_interface import (
@@ -110,6 +113,11 @@ if pixi_utils.is_running_in_env("default"):
             return FrameRenderContext.normalized_float(OPENAI_CLIP_MEAN, OPENAI_CLIP_STD)
         return FrameRenderContext.display_uint8()
 
+else:
+
+    class EngineDeadError(Exception):  # type: ignore[no-redef]
+        """Fallback EngineDeadError when vLLM is not installed."""
+
 
 T = TypeVar("T", bound=PipelineTask)
 
@@ -127,14 +135,7 @@ _VLLM_GRACEFUL_SHUTDOWN_S = 20.0
 # internal shutdown. Anything that reaches SIGKILL here is expected to leak.
 _VLLM_SIGTERM_GRACE_S = 10.0
 
-# How often the background watchdog polls for ``VLLM::EngineCore`` subprocess
-# liveness. The watchdog exists to catch the case where EngineCore exits cleanly
-# (e.g. SIGTERM from the OOM-killer) while a ``process_data`` call is mid-flight
-# inside ``llm.generate()`` - the pre-call ``_engine_core_is_alive()`` check
-# cannot run for an already-running call, so the slot stays wedged on a closed
-# IPC pipe forever. 10 s is a balance between detection latency (worst case ~10 s
-# of stale-slot occupancy before we hand off to xenna) and overhead (a single
-# ``psutil.Process.children()`` walk on a quiet actor).
+# Poll vLLM's engine monitor even while a call to ``llm.generate()`` is blocked.
 _ENGINE_CORE_WATCHDOG_INTERVAL_S = 10.0
 
 
@@ -569,11 +570,7 @@ class VllmCaptionStage(SingleInferenceCaptionStage):
         self._caption_single_top_k = caption_single_options.top_k
         self._caption_single_max_tokens = caption_single_options.max_tokens
         self._caption_single_sampling_params: SamplingParams | None = None
-        # Background watchdog state. Both must stay None here so the stage instance
-        # remains picklable - xenna deepcopies the pipeline spec before sending it to
-        # remote actors, and ``threading.Event`` contains a ``_thread.lock`` that is
-        # not picklable. The real ``Event`` is created lazily by
-        # ``_start_engine_core_watchdog`` on the remote actor in ``stage_setup``.
+        # Create the thread and event only on the worker so Xenna can pickle the stage.
         self._watchdog_thread: threading.Thread | None = None
         self._watchdog_stop_event: threading.Event | None = None
 
@@ -755,54 +752,22 @@ class VllmCaptionStage(SingleInferenceCaptionStage):
 
     @staticmethod
     def _in_ray_actor_context() -> bool:
-        """Return True iff currently executing inside a Ray actor worker.
+        """Check for an actor without letting get_runtime_context() initialize Ray."""
+        return ray.is_initialized() and ray.get_runtime_context().get_actor_id() is not None
 
-        ``ray.actor.exit_actor()`` raises ``TypeError`` when invoked from a non-actor
-        context (driver, unit test, etc.), which would mask the underlying recovery
-        intent. Call this guard before any ``exit_actor`` invocation so callers can
-        fall back to ordinary exception handling in tests / driver code.
+    @classmethod
+    def _exit_actor(cls, reason: str) -> None:
+        """Exit a Ray actor so Xenna requeues its tasks. Direct callers propagate the error.
+
+        In Xenna's asyncio StageWorker, ray.actor.exit_actor() can surface as a
+        RayTaskError. os._exit(1) produces ActorDiedError even from the watchdog.
         """
-        try:
-            # ``ray._private.worker`` is the only documented way to introspect actor
-            # context; Ray itself recommends this attribute access in its own examples.
-            # Lazy import so the dependency is local to this function.
-            import ray._private.worker as _ray_worker_internal  # noqa: PLC0415
-
-            worker = _ray_worker_internal.global_worker
-            return worker.mode == ray.WORKER_MODE and not worker.actor_id.is_nil()
-        except Exception:  # noqa: BLE001 - any Ray internals access can fail; treat as "not actor"
-            return False
-
-    @staticmethod
-    def _is_live_engine_core(child: psutil.Process) -> bool:
-        """Return True if ``child`` is a live (non-zombie/dead) ``VLLM::EngineCore`` process."""
-        try:
-            cmdline = " ".join(child.cmdline())
-            status = child.status()
-        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-            return False
-        return "EngineCore" in cmdline and status not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
-
-    def _engine_core_is_alive(self) -> bool:
-        """Return True if at least one live ``VLLM::EngineCore`` subprocess is present.
-
-        Catches clean shutdowns of the GPU-resident EngineCore subprocess (e.g. SIGTERM
-        from ``systemd-oomd``, a container's signal-propagation chain, or vLLM's own
-        engine-side watchdog) that don't surface as exceptions in the parent process.
-
-        Returns ``True`` when the underlying ``psutil`` call cannot enumerate children
-        (e.g. macOS sandbox blocks ``sysctl()``, kernel-level ``EPERM`` on hardened
-        containers): we cannot prove the engine is dead, so do *not* trigger a false
-        positive recovery. Production Linux workers always succeed.
-        """
-        try:
-            children = psutil.Process().children(recursive=True)
-        except psutil.NoSuchProcess:
-            return False
-        except (psutil.AccessDenied, PermissionError, OSError) as exc:
-            logger.debug(f"psutil children() unavailable ({exc!r}); assuming EngineCore alive.")
-            return True
-        return any(self._is_live_engine_core(child) for child in children)
+        if not cls._in_ray_actor_context():
+            return
+        logger.error(f"{reason}. Exiting actor so Xenna can replace this worker group.")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
 
     def _kill_orphan_engine_cores(self) -> None:
         """SIGKILL any orphan ``VLLM::EngineCore`` processes from prior dead actors.
@@ -863,21 +828,18 @@ class VllmCaptionStage(SingleInferenceCaptionStage):
             logger.info(f"Reaped {len(gone)} orphan VLLM::EngineCore process(es).")
 
     def _start_engine_core_watchdog(self) -> None:
-        """Start the background EngineCore liveness watchdog (idempotent).
-
-        Installs a *fresh* ``self._watchdog_stop_event`` on every start to avoid
-        stale thread resurrection.
-
-        The event is created here (lazily, on the remote actor) rather than in
-        ``__init__`` so the stage instance stays picklable for xenna's pre-launch
-        ``deepcopy`` of the pipeline spec - ``threading.Event`` holds a
-        ``_thread.lock`` which is not picklable.
-        """
+        """Watch the current multiprocessing client without keeping its engine alive."""
+        if self._llm is None:
+            return
         if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            return
+        engine_core = self._llm.llm_engine.engine_core
+        if not hasattr(engine_core, "ensure_alive"):
             return
         self._watchdog_stop_event = threading.Event()
         self._watchdog_thread = threading.Thread(
             target=self._engine_core_watchdog_loop,
+            args=(self._watchdog_stop_event, weakref.ref(engine_core)),
             name="VllmCaptionStage-EngineCoreWatchdog",
             daemon=True,
         )
@@ -896,66 +858,30 @@ class VllmCaptionStage(SingleInferenceCaptionStage):
         if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
             self._watchdog_thread.join(timeout=2.0)
             if self._watchdog_thread.is_alive():
-                # Thread still running past the join deadline: ``_terminate_vllm_subprocesses``
-                # is about to kill EngineCore, and a still-active watchdog could observe that
-                # kill as a failure and ``os._exit`` mid-teardown. Risk is small and harmless
-                # but worth surfacing if it ever happens.
                 logger.warning("VllmCaptionStage: watchdog thread did not exit within 2s; proceeding with teardown.")
         self._watchdog_thread = None
+        self._watchdog_stop_event = None
 
-    def _engine_core_watchdog_loop(self) -> None:
-        """Periodically check EngineCore liveness; ``os._exit`` the actor if it's gone.
-
-        Complements the pre-call ``_engine_core_is_alive()`` check in ``process_data``,
-        which can only fire on a *new* ``process_data`` call. The pre-call check misses
-        the case where SIGTERM (or any clean-shutdown signal) lands on EngineCore while
-        ``process_data`` is mid-flight inside ``llm.generate()``: vLLM's IPC layer
-        blocks on ``recv()`` against the now-closed pipe forever, so the slot's
-        ``process_data`` never returns and the next call (where our pre-check would
-        run) never happens.
-
-        Implementation notes:
-            - Uses ``os._exit(1)`` rather than ``ray.actor.exit_actor()`` because the
-              latter raises ``SystemExit`` and from a non-main thread only kills the
-              calling thread, leaving the actor (and its wedged slots) alive. ``os._exit``
-              terminates the whole process unconditionally, which Ray observes as
-              ``ActorDiedError`` and xenna's ``_handle_actor_death`` recovers from
-              normally.
-            - Reads stdout/stderr are flushed first because ``os._exit`` skips Python's
-              normal interpreter shutdown (including buffered I/O flushing), so the
-              "exiting actor" log line could otherwise be lost.
-            - Stops cleanly when ``destroy()`` sets the stop event - the loop's
-              ``Event.wait(timeout=...)`` returns True on signal, breaking the loop.
-        """
-        # Snapshot the event reference. ``_start_engine_core_watchdog`` always assigns
-        # a non-None Event before spawning this thread, but the type checker can't see
-        # that invariant - this snapshot both narrows the type and avoids re-reading
-        # the attribute across iterations (cheap defensive practice).
-        stop_event = self._watchdog_stop_event
-        if stop_event is None:
-            return
+    @classmethod
+    def _engine_core_watchdog_loop(
+        cls, stop_event: threading.Event, client_ref: weakref.ReferenceType["SyncMPClient"]
+    ) -> None:
+        """Catch engine exits that leave synchronous generation blocked on the output queue."""
         while not stop_event.wait(timeout=_ENGINE_CORE_WATCHDOG_INTERVAL_S):
-            # Defense-in-depth against stale-thread resurrection: if a newer watchdog
-            # has taken over (our snapshot is no longer the instance's active event),
-            # exit quietly. ``_start_engine_core_watchdog`` always installs a fresh
-            # Event, so this only ever fires for an orphaned thread from a prior setup
-            # whose teardown ``join`` timed out.
-            if stop_event is not self._watchdog_stop_event:
+            client = client_ref()
+            if client is None:
                 return
-            if self._llm is None:
-                # Actor is being torn down through the normal path; let it proceed.
+            try:
+                client.ensure_alive()
+            except EngineDeadError:
+                if stop_event.is_set():
+                    return
+                cls._exit_actor("Watchdog detected that vLLM EngineCore died")
+                # For direct callers, wake SyncMPClient.get_output() the same way vLLM's
+                # output thread does when it receives an explicit engine death message.
+                client.outputs_queue.put_nowait(EngineDeadError())
                 return
-            if self._engine_core_is_alive():
-                continue
-            logger.error(
-                "vLLM EngineCore subprocess died (watchdog detected after no in-band "
-                "exception); exiting actor so xenna can replace this worker group."
-            )
-            sys.stdout.flush()
-            sys.stderr.flush()
-            # Must be os._exit (not sys.exit / ray.actor.exit_actor) to escape a wedged
-            # actor from a daemon thread - see this method's docstring for the rationale.
-            os._exit(1)
+            del client  # Release the strong reference before sleeping between polls.
 
     def _drop_vllm_refs(self) -> None:
         """Release Python-side references to vLLM and force a GC pass.
@@ -1144,11 +1070,15 @@ class VllmCaptionStage(SingleInferenceCaptionStage):
             msg = "make_model_inputs produced no inputs for caption_single."
             raise RuntimeError(msg)
 
-        outputs = self._llm.generate(
-            llm_inputs,  # type: ignore[arg-type]
-            sampling_params=self._caption_single_sampling_params,
-            use_tqdm=False,
-        )
+        try:
+            outputs = self._llm.generate(
+                llm_inputs,  # type: ignore[arg-type]
+                sampling_params=self._caption_single_sampling_params,
+                use_tqdm=False,
+            )
+        except EngineDeadError:
+            self._exit_actor("vLLM EngineCore died during caption generation")
+            raise
         if not outputs or not outputs[0].outputs:
             msg = "vLLM engine returned no outputs for caption_single."
             raise RuntimeError(msg)
@@ -1159,113 +1089,57 @@ class VllmCaptionStage(SingleInferenceCaptionStage):
             raise RuntimeError(msg)
         return str(text).strip()
 
-    def _require_ready(self) -> tuple["LLM", "SamplingParams", "AutoProcessor"]:
-        """Return the vLLM trio narrowed to non-None, or raise.
-
-        Called on every tenacity retry inside ``_vllm_caption`` so a retry after
-        ``_reset()`` picks up the rebuilt engine (or fails fast if
-        ``stage_setup()`` couldn't rebuild it).
-        """
-        if self._llm is None or self._sampling_params is None or self._processor is None:
-            msg = "vLLM engine unavailable (stage_setup not run or _reset rebuild failed)"
-            raise RuntimeError(msg)
-        return self._llm, self._sampling_params, self._processor
-
-    @nvtx.annotate("VllmCaptionStage")  # type: ignore[untyped-decorator]
-    def process_data(self, tasks: list[T]) -> list[T]:  # noqa: C901, PLR0915
-        """Process the data for the vLLM caption stage.
-
-        Args:
-            tasks: The tasks to process.
-
-        Returns:
-            The processed tasks.
-
-        """
-        if self._llm is None:
-            # Reaching this point with no engine means a prior batch's retry path called
-            # ``_reset()`` (which nulls ``self._llm`` via ``destroy()``) and the subsequent
-            # ``stage_setup()`` failed to rebuild it - usually because the GPU is contaminated
-            # with leaked memory from a dead EngineCore subprocess. Raising RuntimeError here
-            # would surface as RayTaskError on the driver (not in xenna's _ACTOR_DEATH_ERRORS),
-            # killing the whole pipeline. Instead, exit the actor cleanly: xenna catches
-            # ActorDiedError, requeues in-flight tasks, and replaces this worker group.
-            msg = "vLLM engine unavailable after retry/recovery"
-            logger.error(f"{msg}; exiting actor so xenna can replace this worker group.")
-            if self._in_ray_actor_context():
-                ray.actor.exit_actor()  # type: ignore[no-untyped-call]  # never returns
-            # Driver / unit-test fallback: surface as a normal exception so the caller sees it.
-            raise RuntimeError(msg)
-
-        if not self._engine_core_is_alive():
-            # The vLLM ``LLM`` wrapper still looks healthy from Python's perspective, but
-            # its GPU-resident ``VLLM::EngineCore`` subprocess has exited (e.g. SIGTERM from
-            # the OOM-killer or a container shutdown signal). The next vLLM call would
-            # block forever in an IPC ``recv()`` against the closed pipe, leaving xenna
-            # unable to detect or recover the worker. Hand off to xenna proactively.
-            logger.error(
-                "vLLM EngineCore subprocess unavailable; exiting actor so xenna can replace this worker group."
-            )
-            if self._in_ray_actor_context():
-                ray.actor.exit_actor()  # type: ignore[no-untyped-call]  # never returns
-            # Driver / unit-test fallback: tests with mocked ``_llm`` won't have a real
-            # EngineCore subprocess - skip the exit and let the mocked ``generate`` path run.
-
-        if self._sampling_params is None:
-            msg = "Sampling parameters not initialized, call stage_setup() first"
-            raise RuntimeError(msg)
-
-        if self._processor is None:
-            msg = "Processor not initialized, call stage_setup() first"
-            raise RuntimeError(msg)
-
-        major_size = sum(task.get_major_size() for task in tasks)
-        self._timer.reinit(self, major_size)
-
-        @tenacity.retry(
-            stop=tenacity.stop_after_attempt(self._vllm_config.max_retries),
-            reraise=True,
-            retry=tenacity.retry_if_not_exception_type(FatalVllmDecodeError),
-        )
-        def _vllm_caption(
-            model_inputs: list[dict[str, Any]], stage2_prompts: list[str | None]
-        ) -> list["VllmWindowResult"]:
-            # Re-read the trio each attempt so a retry after ``_reset()`` sees the
-            # rebuilt engine instead of the destroyed one. ``self._*`` are the only
-            # long-lived refs, so ``self._llm = None`` in ``_drop_vllm_refs`` is enough
-            # to let ``LLM.__del__`` fire during ``destroy()``'s graceful-shutdown wait.
-            llm, sampling_params, processor = self._require_ready()
+    def _caption_with_retries(
+        self, tasks: list[T], model_inputs: list[dict[str, Any]], stage2_prompts: list[str | None]
+    ) -> list["VllmWindowResult"]:
+        """Retry ordinary generation errors locally and let Xenna recover a dead engine."""
+        attempts = max(1, self._vllm_config.max_retries)
+        for _ in range(attempts):
+            if self._llm is None or self._sampling_params is None or self._processor is None:
+                msg = "vLLM engine not initialized, call stage_setup() first"
+                raise RuntimeError(msg)
             try:
-                results = vllm_caption(
+                return vllm_caption(
                     model_inputs,
-                    llm,
-                    processor,
-                    sampling_params,
+                    self._llm,
+                    self._processor,
+                    self._sampling_params,
                     self._vllm_config,
                     inflight_batching=self._inflight_batching,
                     max_inflight_requests=self._max_inflight_requests,
                     stage2_prompts=stage2_prompts,
                 )
+            except EngineDeadError:
+                self._exit_actor("vLLM EngineCore died during caption generation")
+                raise
             except FatalVllmDecodeError:
                 raise
-            except Exception as e:
-                input_videos = [str(get_video_from_task(t).input_video) for t in tasks]
-                input_videos_str = ", ".join(input_videos)
-                logger.exception(f"Error generating captions for video {input_videos_str}, trying again")
-                for task in tasks:
-                    video = get_video_from_task(task)
-                    video.errors["captioning"] = f"vLLM captioning error: {e}"
+            except Exception as exc:  # noqa: BLE001 - retry recoverable generation errors
+                input_videos = ", ".join(str(get_video_from_task(t).input_video) for t in tasks)
+                logger.exception(f"Error generating captions for video {input_videos}")
+                last_error = f"vLLM captioning error: {exc}"
 
-                del llm, sampling_params, processor
-                e.__traceback__ = None
+            # Leave the exception handler first so the traceback releases its engine references.
+            try:
                 self._reset()
+            except Exception as exc:
+                self._exit_actor(f"vLLM engine rebuild failed: {exc}")
                 raise
-            else:
-                for task in tasks:
-                    video = get_video_from_task(task)
-                    video.errors.pop("captioning", None)
 
-                return results
+        logger.error("Captioning failed after exhausting local retries")
+        for task in tasks:
+            get_video_from_task(task).errors["captioning"] = last_error
+        return [VllmWindowResult(text="", finish_reason=None, token_counts=TokenCounts()) for _ in model_inputs]
+
+    @nvtx.annotate("VllmCaptionStage")  # type: ignore[untyped-decorator]
+    def process_data(self, tasks: list[T]) -> list[T]:
+        """Process the data for the vLLM caption stage."""
+        if self._llm is None or self._sampling_params is None or self._processor is None:
+            msg = "vLLM engine not initialized, call stage_setup() first"
+            raise RuntimeError(msg)
+
+        major_size = sum(task.get_major_size() for task in tasks)
+        self._timer.reinit(self, major_size)
 
         with self._timer.time_process():
             # Gather model inputs and clip uuids
@@ -1278,16 +1152,7 @@ class VllmCaptionStage(SingleInferenceCaptionStage):
             # Set up stage 2 prompts if enabled
             stage2_prompts = _get_stage2_prompts(self._vllm_config, len(windows))
 
-            # Generate captions
-            try:
-                results = _vllm_caption(model_inputs, stage2_prompts)
-            except FatalVllmDecodeError:
-                raise
-            except Exception:  # noqa: BLE001
-                logger.error(f"All {self._vllm_config.max_retries} retry attempts exhausted; captioning failed")
-                results = [
-                    VllmWindowResult(text="", finish_reason=None, token_counts=TokenCounts()) for _ in model_inputs
-                ]
+            results = self._caption_with_retries(tasks, model_inputs, stage2_prompts)
 
             # Scatter captions back to windows
             _scatter_captions(windows, results, clip_uuids, self._vllm_config.model_variant, verbose=self._verbose)

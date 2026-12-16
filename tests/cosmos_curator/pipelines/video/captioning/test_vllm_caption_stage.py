@@ -15,14 +15,16 @@
 """Test vllm_caption_stage.py."""
 
 import threading
+import weakref
 from contextlib import AbstractContextManager, nullcontext
+from functools import partial
 from pathlib import Path
-from typing import Any
+from queue import Queue
+from typing import Any, Never
 from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 import attrs
-import psutil
 import pytest
 
 from cosmos_curator.core.utils.model import pixi_utils
@@ -545,7 +547,6 @@ def test_process_data_reraises_fatal_decode_errors(monkeypatch: pytest.MonkeyPat
     stage._llm = object()  # type: ignore[attr-defined]
     stage._sampling_params = object()  # type: ignore[attr-defined]
     stage._processor = object()  # type: ignore[attr-defined]
-    monkeypatch.setattr(stage, "_engine_core_is_alive", lambda: True)
     monkeypatch.setattr(stage, "_reset", lambda: pytest.fail("fatal decode errors must not reset/retry"))
 
     calls = 0
@@ -732,95 +733,178 @@ def test_setup_on_node_handles_copy_failure(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # EngineCore liveness / orphan-reaper / watchdog helpers.
 #
-# These exercise the actor-death recovery hardening added alongside the
-# xenna 0.4.3 bump. They are intentionally CPU-only (no ``env`` marker): every
-# path is driven through mocked ``psutil`` / ``threading`` primitives, so no
-# GPU, vLLM, or real subprocess is required.
+# Mock the vLLM client and process operations so these tests can run on CPU.
 # ---------------------------------------------------------------------------
 
 
 def _make_watchdog_stage() -> "vllm_caption_stage.VllmCaptionStage":
-    """Construct a bare ``VllmCaptionStage`` for liveness/watchdog unit tests.
-
-    Construction is cheap on CPU (matches the other non-env tests above) and the
-    watchdog/liveness helpers only touch ``_watchdog_thread``, ``_watchdog_stop_event``,
-    and ``_llm`` plus the (mocked) ``psutil`` surface.
-    """
+    """Construct a bare caption stage without starting vLLM."""
     return vllm_caption_stage.VllmCaptionStage(vllm_config=VllmConfig(model_variant="qwen"))
 
 
-def _fake_proc(cmdline: list[str], status: str = psutil.STATUS_RUNNING) -> MagicMock:
-    """Return a ``psutil.Process``-like mock with the given cmdline/status."""
-    proc = MagicMock()
-    proc.cmdline.return_value = cmdline
-    proc.status.return_value = status
-    return proc
-
-
-def test_is_live_engine_core_detects_running_engine_core() -> None:
-    """A running process whose cmdline mentions EngineCore is reported live."""
-    proc = _fake_proc(["python", "-c", "from vllm ... VLLM::EngineCore"])
-    assert vllm_caption_stage.VllmCaptionStage._is_live_engine_core(proc) is True
-
-
-def test_is_live_engine_core_ignores_non_engine_core() -> None:
-    """A process without EngineCore in its cmdline is not a live EngineCore."""
-    proc = _fake_proc(["bash", "-c", "sleep"])
-    assert vllm_caption_stage.VllmCaptionStage._is_live_engine_core(proc) is False
-
-
-def test_is_live_engine_core_treats_zombie_as_dead() -> None:
-    """A zombie/dead EngineCore must not count as live."""
-    zombie = _fake_proc(["VLLM::EngineCore"], status=psutil.STATUS_ZOMBIE)
-    assert vllm_caption_stage.VllmCaptionStage._is_live_engine_core(zombie) is False
-
-
-def test_is_live_engine_core_handles_vanished_process() -> None:
-    """If the process vanishes mid-inspection, treat it as not-live (no raise)."""
-    proc = MagicMock()
-    proc.cmdline.side_effect = psutil.NoSuchProcess(1234)
-    assert vllm_caption_stage.VllmCaptionStage._is_live_engine_core(proc) is False
-
-
-def test_engine_core_is_alive_true_when_child_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    """At least one live EngineCore child => alive."""
+@pytest.fixture
+def ready_stage() -> vllm_caption_stage.VllmCaptionStage:
+    """Prepare a caption stage for mocked batch and single generation."""
     stage = _make_watchdog_stage()
-    parent = MagicMock()
-    parent.children.return_value = [_fake_proc(["bash"]), _fake_proc(["VLLM::EngineCore"])]
-    monkeypatch.setattr(vllm_caption_stage.psutil, "Process", lambda: parent)
-    assert stage._engine_core_is_alive() is True
+    stage._llm = MagicMock()
+    stage._sampling_params = MagicMock()
+    stage._caption_single_sampling_params = MagicMock()
+    stage._processor = MagicMock()
+    return stage
 
 
-def test_engine_core_is_alive_false_when_no_engine_core(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Children present but none are EngineCore => dead."""
+def test_process_data_raises_when_not_initialized() -> None:
+    """An uninitialized stage raises RuntimeError instead of exiting the actor."""
     stage = _make_watchdog_stage()
-    parent = MagicMock()
-    parent.children.return_value = [_fake_proc(["bash"]), _fake_proc(["python", "other"])]
-    monkeypatch.setattr(vllm_caption_stage.psutil, "Process", lambda: parent)
-    assert stage._engine_core_is_alive() is False
+    with (
+        patch.object(type(stage), "_in_ray_actor_context", return_value=True),
+        patch.object(vllm_caption_stage.os, "_exit") as os_exit,
+        pytest.raises(RuntimeError, match="call stage_setup"),
+    ):
+        stage.process_data([])
+    os_exit.assert_not_called()
 
 
-def test_engine_core_is_alive_false_on_no_such_process(monkeypatch: pytest.MonkeyPatch) -> None:
-    """If our own process record vanishes, report dead."""
-    stage = _make_watchdog_stage()
-    parent = MagicMock()
-    parent.children.side_effect = psutil.NoSuchProcess(1)
-    monkeypatch.setattr(vllm_caption_stage.psutil, "Process", lambda: parent)
-    assert stage._engine_core_is_alive() is False
+@pytest.mark.parametrize("in_actor", [True, False], ids=["actor", "direct"])
+@pytest.mark.parametrize("single", [True, False], ids=["single", "batch"])
+def test_engine_death_during_generation_bypasses_retries_and_fallback(
+    ready_stage: vllm_caption_stage.VllmCaptionStage, capfd: pytest.CaptureFixture[str], *, in_actor: bool, single: bool
+) -> None:
+    """Let Xenna requeue the current task or propagate the engine error to a direct caller."""
+    task = _make_caption_stage_task()
+    run = (
+        partial(ready_stage.caption_single, "describe", b"video")
+        if single
+        else partial(ready_stage.process_data, [task])
+    )
+    generate = MagicMock(side_effect=vllm_caption_stage.EngineDeadError())
+    ready_stage._llm.generate = generate
+    with (
+        patch.object(type(ready_stage), "_in_ray_actor_context", return_value=in_actor),
+        patch.object(vllm_caption_stage.os, "_exit", side_effect=SystemExit) as os_exit,
+        patch.object(ready_stage, "_reset") as reset,
+        patch.object(ready_stage, "_decode_video_for_caption_single", return_value=(None, {})),
+        patch.object(vllm_caption_stage, "make_model_inputs", return_value=[{}], create=True),
+        patch.object(vllm_caption_stage, "vllm_caption", generate, create=True),
+        pytest.raises(SystemExit if in_actor else vllm_caption_stage.EngineDeadError),
+    ):
+        run()
+    generate.assert_called_once()
+    reset.assert_not_called()
+    assert task.video.clips[0].windows[0].caption_status is None
+    if in_actor:
+        os_exit.assert_called_once_with(1)
+        assert "EngineCore died" in capfd.readouterr().err
+    else:
+        os_exit.assert_not_called()
 
 
-def test_engine_core_is_alive_fails_open_on_access_denied(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When psutil cannot enumerate children, assume alive (no false-positive recovery)."""
-    stage = _make_watchdog_stage()
-    parent = MagicMock()
-    parent.children.side_effect = psutil.AccessDenied()
-    monkeypatch.setattr(vllm_caption_stage.psutil, "Process", lambda: parent)
-    assert stage._engine_core_is_alive() is True
+def test_rebuild_failure_exits_actor_before_returning_empty_captions(
+    ready_stage: vllm_caption_stage.VllmCaptionStage, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A failed local recovery must hand the same batch back to Xenna."""
+    task = _make_caption_stage_task()
+    with (
+        patch.object(type(ready_stage), "_in_ray_actor_context", return_value=True),
+        patch.object(vllm_caption_stage.os, "_exit", side_effect=SystemExit) as os_exit,
+        patch.object(vllm_caption_stage, "vllm_caption", side_effect=ValueError("generation failed"), create=True),
+        patch.object(ready_stage, "_reset", side_effect=RuntimeError("rebuild failed")) as reset,
+        pytest.raises(SystemExit),
+    ):
+        ready_stage.process_data([task])
+    reset.assert_called_once()
+    os_exit.assert_called_once_with(1)
+    assert "rebuild failed" in capfd.readouterr().err
+    assert task.video.clips[0].windows[0].caption_status is None
+    assert "captioning" not in task.video.errors
 
 
-def test_in_ray_actor_context_false_outside_actor() -> None:
-    """Outside a Ray actor (i.e. under pytest) the guard must report False."""
-    assert vllm_caption_stage.VllmCaptionStage._in_ray_actor_context() is False
+@pytest.mark.parametrize("prior_error", [None, "earlier filter failed"])
+def test_generation_error_retries_with_rebuilt_engine(
+    ready_stage: vllm_caption_stage.VllmCaptionStage, capfd: pytest.CaptureFixture[str], prior_error: str | None
+) -> None:
+    """A successful retry leaves the video error state from earlier stages intact."""
+    replacement = MagicMock()
+    task = _make_caption_stage_task()
+    if prior_error is not None:
+        task.video.errors["captioning"] = prior_error
+    result = VllmWindowResult("successful retry", "stop", TokenCounts())
+
+    def reset_engine() -> None:
+        assert task.video.errors.get("captioning") == prior_error
+        ready_stage._llm = replacement
+
+    with (
+        patch.object(ready_stage, "_reset", side_effect=reset_engine) as reset,
+        patch.object(
+            vllm_caption_stage, "vllm_caption", side_effect=[ValueError("generation failed"), [result]], create=True
+        ) as generate,
+    ):
+        ready_stage.process_data([task])
+    reset.assert_called_once()
+    assert generate.call_args.args[1] is replacement
+    assert "generation failed" in capfd.readouterr().err
+    assert task.video.clips[0].windows[0].caption["qwen"] == "successful retry"
+    assert task.video.errors.get("captioning") == prior_error
+
+
+@pytest.mark.parametrize(("max_retries", "attempts"), [(0, 1), (2, 2)])
+def test_generation_error_falls_back_after_attempt_limit(
+    ready_stage: vllm_caption_stage.VllmCaptionStage, capfd: pytest.CaptureFixture[str], max_retries: int, attempts: int
+) -> None:
+    """Keep the existing attempt budget and window error for repeated ordinary failures."""
+    ready_stage._vllm_config.max_retries = max_retries
+    task = _make_caption_stage_task()
+    failures = [ValueError(f"generation failed on attempt {i + 1}") for i in range(attempts)]
+    with (
+        patch.object(ready_stage, "_reset"),
+        patch.object(vllm_caption_stage, "VllmWindowResult", VllmWindowResult, create=True),
+        patch.object(vllm_caption_stage, "vllm_caption", side_effect=failures, create=True) as generate,
+    ):
+        ready_stage.process_data([task])
+    assert generate.call_count == attempts
+    assert "Captioning failed" in capfd.readouterr().err
+    assert task.video.clips[0].windows[0].caption_status == "error"
+    assert str(failures[-1]) in task.video.errors["captioning"]
+
+
+def test_watchdog_wakes_direct_generation_without_ray(ready_stage: vllm_caption_stage.VllmCaptionStage) -> None:
+    """A silent engine exit must unblock the direct caller without starting Ray or killing the driver."""
+    client = ready_stage._llm.llm_engine.engine_core
+    client.outputs_queue = Queue()
+
+    def wait_for_output(*_args: object, **_kwargs: object) -> Never:
+        # The monitor detects the exit but vLLM receives no final message to put on the queue.
+        client.ensure_alive.side_effect = vllm_caption_stage.EngineDeadError()
+        raise client.outputs_queue.get(timeout=5)
+
+    with (
+        patch.object(vllm_caption_stage, "_ENGINE_CORE_WATCHDOG_INTERVAL_S", 0.01),
+        patch.object(vllm_caption_stage.ray, "is_initialized", return_value=False),
+        patch.object(vllm_caption_stage.ray, "get_runtime_context") as get_context,
+        patch.object(vllm_caption_stage.os, "_exit") as os_exit,
+        patch.object(vllm_caption_stage, "vllm_caption", wait_for_output, create=True),
+        patch.object(ready_stage, "_reset", side_effect=AssertionError("unexpected retry")),
+    ):
+        ready_stage._start_engine_core_watchdog()
+        try:
+            with pytest.raises(vllm_caption_stage.EngineDeadError):
+                ready_stage.process_data([_make_caption_stage_task()])
+        finally:
+            ready_stage._stop_engine_core_watchdog()
+    os_exit.assert_not_called()
+    get_context.assert_not_called()
+
+
+@pytest.mark.parametrize("actor_id", [None, "actor-id"])
+def test_in_ray_actor_context(actor_id: str | None) -> None:
+    """A connected driver or task has no actor ID."""
+    with (
+        patch.object(vllm_caption_stage.ray, "is_initialized", return_value=True),
+        patch.object(vllm_caption_stage.ray, "get_runtime_context") as get_context,
+    ):
+        get_context.return_value.get_actor_id.return_value = actor_id
+        assert vllm_caption_stage.VllmCaptionStage._in_ray_actor_context() is (actor_id is not None)
 
 
 def test_kill_orphan_engine_cores_skips_when_actor_is_pid_1(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -859,79 +943,92 @@ def test_kill_orphan_engine_cores_kills_only_reparented_orphans(monkeypatch: pyt
     unrelated_orphan.kill.assert_not_called()
 
 
-def test_watchdog_start_is_idempotent_and_stops_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A second start while alive reuses the running thread; stop joins and clears it."""
-    stage = _make_watchdog_stage()
-    stage._llm = object()  # keep the loop from early-returning on ``_llm is None``
-    monkeypatch.setattr(vllm_caption_stage, "_ENGINE_CORE_WATCHDOG_INTERVAL_S", 0.01)
-    monkeypatch.setattr(stage, "_engine_core_is_alive", lambda: True)
+def test_watchdog_skips_in_process_client(ready_stage: vllm_caption_stage.VllmCaptionStage) -> None:
+    """The in-process client has no subprocess or ensure_alive method."""
+    ready_stage._llm.llm_engine.engine_core = object()
+    ready_stage._start_engine_core_watchdog()
+    assert ready_stage._watchdog_thread is None
 
-    stage._start_engine_core_watchdog()
-    first_thread = stage._watchdog_thread
+
+def test_watchdog_start_is_idempotent_and_stops_cleanly(ready_stage: vllm_caption_stage.VllmCaptionStage) -> None:
+    """A second start while alive reuses the running thread; stop joins and clears it."""
+    ready_stage._start_engine_core_watchdog()
+    first_thread = ready_stage._watchdog_thread
     assert first_thread is not None
     assert first_thread.is_alive()
 
-    stage._start_engine_core_watchdog()
-    assert stage._watchdog_thread is first_thread  # no second thread spawned
+    ready_stage._start_engine_core_watchdog()
+    assert ready_stage._watchdog_thread is first_thread
 
-    stage._stop_engine_core_watchdog()
-    assert stage._watchdog_thread is None
+    ready_stage._stop_engine_core_watchdog()
+    assert ready_stage._watchdog_thread is None
     first_thread.join(timeout=5.0)
     assert not first_thread.is_alive()
 
 
-def test_watchdog_is_not_resurrected_after_stop_then_start(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Regression test for the watchdog resurrection bug.
+def test_watchdog_exits_actor_when_engine_dies(
+    ready_stage: vllm_caption_stage.VllmCaptionStage, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """An active watchdog recovers an actor even without a new process_data call."""
+    client = ready_stage._llm.llm_engine.engine_core
+    client.ensure_alive.side_effect = vllm_caption_stage.EngineDeadError()
+    stop_event = MagicMock()
+    stop_event.wait.side_effect = [False, True]
+    stop_event.is_set.return_value = False
+    with (
+        patch.object(type(ready_stage), "_in_ray_actor_context", return_value=True),
+        patch.object(vllm_caption_stage.os, "_exit", side_effect=SystemExit) as os_exit,
+        pytest.raises(SystemExit),
+    ):
+        ready_stage._engine_core_watchdog_loop(stop_event, weakref.ref(client))
+    os_exit.assert_called_once_with(1)
+    assert "Watchdog detected" in capfd.readouterr().err
+    client.outputs_queue.put_nowait.assert_not_called()
 
-    If ``_stop_engine_core_watchdog`` cannot join the thread within its deadline (the
-    thread is wedged mid liveness check), it nulls ``_watchdog_thread`` while the old
-    thread is still alive. The previous implementation reused and ``clear()``-ed the
-    shared stop ``Event`` on the next start, which un-signalled the stale thread's
-    ``wait()`` and resurrected it -- leaving two live watchdogs. The fix installs a
-    fresh ``Event`` per start (plus an identity guard in the loop), so the stale thread
-    observes its own already-``set()`` event and exits.
-    """
-    stage = _make_watchdog_stage()
-    stage._llm = object()
+
+@pytest.mark.parametrize("alive", [True, False])
+def test_watchdog_is_not_resurrected_after_stop_then_start(
+    ready_stage: vllm_caption_stage.VllmCaptionStage,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    *,
+    alive: bool,
+) -> None:
+    """A delayed check must neither keep polling nor terminate a replacement engine."""
+    stage = ready_stage
+    old_client = stage._llm.llm_engine.engine_core
     monkeypatch.setattr(vllm_caption_stage, "_ENGINE_CORE_WATCHDOG_INTERVAL_S", 0.01)
-
+    exit_actor = MagicMock()
+    monkeypatch.setattr(type(stage), "_exit_actor", exit_actor)
     call_started = threading.Event()
     release_gate = threading.Event()
 
-    def gated_alive() -> bool:
-        # Mark that a watchdog iteration reached the liveness check, then block until
-        # the test releases it. Returning True prevents the loop from calling os._exit.
+    def gated_alive() -> None:
         call_started.set()
         release_gate.wait(timeout=10.0)
-        return True
+        if not alive:
+            raise vllm_caption_stage.EngineDeadError
 
-    monkeypatch.setattr(stage, "_engine_core_is_alive", gated_alive)
-
-    # Start the first watchdog and wait until it is wedged inside the gated check.
+    old_client.ensure_alive.side_effect = gated_alive
     stage._start_engine_core_watchdog()
     old_thread = stage._watchdog_thread
     assert old_thread is not None
     assert call_started.wait(timeout=5.0)
 
-    # Stop it: the thread is blocked in the gated check, so join() times out and
-    # ``_watchdog_thread`` is reset to None while the old thread is still alive.
-    stage._stop_engine_core_watchdog()
-    assert old_thread.is_alive()
-
-    # Start a replacement. With the fix this installs a brand-new Event.
+    # Simulate a join timeout while the old check is still in flight.
+    with patch.object(old_thread, "join"):
+        stage._stop_engine_core_watchdog()
+    assert "watchdog thread did not exit" in capfd.readouterr().err
+    stage._llm = MagicMock()
     stage._start_engine_core_watchdog()
-    new_thread = stage._watchdog_thread
-    assert new_thread is not None
-    assert new_thread is not old_thread
-
-    # Release the gate: the stale thread must observe its own already-set() event
-    # (and the identity guard) and exit instead of looping forever.
-    release_gate.set()
-    old_thread.join(timeout=5.0)
-    assert not old_thread.is_alive(), "stale watchdog thread was resurrected"
-    assert new_thread.is_alive()
-
-    # Cleanup the replacement watchdog.
-    stage._stop_engine_core_watchdog()
-    new_thread.join(timeout=5.0)
-    assert not new_thread.is_alive()
+    try:
+        release_gate.set()
+        old_thread.join(timeout=5.0)
+        assert not old_thread.is_alive()
+        assert stage._watchdog_thread is not None
+        assert stage._watchdog_thread.is_alive()
+        exit_actor.assert_not_called()
+        old_client.outputs_queue.put_nowait.assert_not_called()
+        stage._llm.llm_engine.engine_core.outputs_queue.put_nowait.assert_not_called()
+    finally:
+        stage._stop_engine_core_watchdog()

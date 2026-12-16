@@ -25,7 +25,6 @@ platforms = ["linux-64", "linux-aarch64"]
 aiohttp = ">=3.14.4" # CVE remediation: 3.14.4 fixes CVE-2026-111064, CVE-2026-111066, GHSA-2g87-pp6c-29x5; conda dep (not pypi) so the conda solve doesn't pin a lower version out from under it; also keeps the conda solve compatible with ray[default] 2.60+
 astral = "*"
 attrs = "*"
-azure-identity = "*"
 azure-storage-blob = "*"
 boto3 = "*"
 brotli-python = ">=1.2.1" # CVE remediation: 1.2.1 fixes CVE-2026-111497; conda name for pypi "brotli" (pulled in by urllib3's conda recipe); conda dep so the conda solve doesn't pin a lower version out from under it
@@ -67,6 +66,7 @@ virtualenv = ">=21.14.9" # CVE remediation: highest floor needed across CVE-2026
 websockets = "<16" # google-genai requires websockets<16
 
 [feature.core.pypi-dependencies]
+azure-identity = "*" # conda-forge's msal_extensions pins portalocker<4, conflicting with vLLM 0.35's flashinfer-python>=0.7.6.post1 (portalocker>=4.4.2); PyPI msal-extensions leaves portalocker as an unused extra
 cosmos-xenna = "==0.6.0"
 foxglove-schemas-protobuf = "*"
 google-genai = ">=1.59.0" # conda-forge package is too old
@@ -154,7 +154,7 @@ mypy = "==2.1.0"
 openai = "*"
 pandas-stubs = "*"
 torch = { version = "==2.14.0+cu132", index = "https://download.pytorch.org/whl/cu132" } # match the default environment's vLLM-pinned torch
-torchvision = { version = "==0.29.0+cu132", index = "https://download.pytorch.org/whl/cu132" }
+torchvision = "==0.29.2"
 twine = "==6.1.0"
 types-aiofiles = "*"
 types-boto3 = "*"
@@ -191,7 +191,7 @@ cuda-bindings = "==13.2.*"
 cuda-python = "==13.2.*"
 nvidia-cuda-cccl = "==13.2.*"
 nvidia-cuda-crt = "==13.2.*"
-PyNvVideoCodec = ">=2.0.4" # not available on conda-forge. Floor only: vLLM pins ==2.0.4 (through 0.34.0), so vLLM envs resolve to 2.0.4; no upper bound so anything without that pin, and future vLLM releases, pick up newer versions. NVIDIA versions are not date-ordered (2.1.0 predates 2.0.4).
+PyNvVideoCodec = ">=2.2.4" # not available on conda-forge; floor matches vLLM 0.35.0+ (resolves FFmpeg CVEs in 2.0.4) with no upper bound. NVIDIA versions are not date-ordered (2.1.0 predates 2.0.4).
 timm = "*" # conda-forge package pulls in torchvision, which is behind; torch is pinned by vllm/vllm-omni
 paddlepaddle = { version = "==3.2.*", index = "https://www.paddlepaddle.org.cn/packages/stable/cpu/"} # CPU-only; no CUDA runtime conflict with torch (unlike paddlepaddle-gpu)
 paddleocr = "==2.10.*"
@@ -232,38 +232,45 @@ nvidia-nvtx = "*"
 # feature pins the torch stack and Hugging Face floors its vLLM release requires instead of
 # the shared runtime feature.
 [feature.vllm.dependencies]
-huggingface_hub = ">=2.0.0" # vLLM 0.34.0 requires this floor; keep the conda solve compatible
-setuptools = "<81" # vLLM 0.34.0 requires setuptools<81 on Python 3.12+; keep conda pycountry's setuptools compatible
-transformers = ">=5.16.1,<5.23.0" # keep the conda solve within vLLM's supported range
+huggingface_hub = ">=2.0.0" # vLLM 0.35.0 requires this floor; keep the conda solve compatible
+setuptools = "<81" # vLLM 0.35.0 requires setuptools<81 on Python 3.12+; keep conda pycountry's setuptools compatible
+transformers = ">=5.16.1,<5.26.0" # keep the conda solve within vLLM's supported range
 
 [feature.vllm.pypi-dependencies]
-torch = { version = "==2.14.0+cu132", index = "https://download.pytorch.org/whl/cu132" } # vLLM 0.34.0 requires torch==2.14.0; remove cu132 index override once vLLM adopts torch>=2.15.0
-torchaudio = { version = "==2.11.0+cpu", index = "https://download.pytorch.org/whl/cpu" } # PyPI torchaudio==2.11.0 (cu130) fails import-time CUDA version check against torch+cu132, and no 2.11.0+cu132 wheel exists; remove once vLLM bumps torchaudio>=2.11.1
-torchvision = { version = "==0.29.0+cu132", index = "https://download.pytorch.org/whl/cu132" }
-vllm = "==0.34.0" # not available on conda-forge
+torch = { version = "==2.14.0+cu132", index = "https://download.pytorch.org/whl/cu132" } # vLLM 0.35.0 requires torch==2.14.0; remove cu132 index override once vLLM adopts torch>=2.15.0
+torchvision = "==0.29.2"
+vllm = "==0.35.0" # not available on conda-forge
+
+[feature.vllm.activation.env]
+# vLLM 0.35 rewrites AITER_SITUV2_* even on CUDA. Rewriting the first entry in Pixi's
+# sorted environment breaks setproctitle in spawned EngineCore processes. a16w4 leaves
+# both variables unset. Remove once vLLM limits this setup to ROCm.
+VLLM_ROCM_USE_AITER_MOE_SITUV2 = "a16w4"
 
 # Cosmos3 Generator Transfer runs in-process through vLLM-Omni's offline `Omni`
 # API. Keep it out of the shared runtime feature: its large, transfer-specific
 # dependency tree (including openai-whisper) is needed only by StyleTransferStage.
 # Pin its matching vLLM here so regular inference upgrades do not change this pair.
 [feature.vllm-omni.dependencies]
-huggingface_hub = ">=2.0.0" # vLLM 0.34.0 requires this floor; keep the conda solve compatible
-setuptools = "<81" # vLLM 0.34.0 requires setuptools<81 on Python 3.12+; keep conda pycountry's setuptools compatible
-transformers = ">=5.16.1,<5.23.0" # keep the conda solve within Omni's supported range
+huggingface_hub = ">=2.0.0" # vLLM 0.35.0 requires this floor; keep the conda solve compatible
+setuptools = "<81" # vLLM 0.35.0 requires setuptools<81 on Python 3.12+; keep conda pycountry's setuptools compatible
+transformers = ">=5.16.1,<5.26.0" # keep the conda solve within Omni's supported range
 
 [feature.vllm-omni.pypi-dependencies]
-torch = { version = "==2.14.0+cu132", index = "https://download.pytorch.org/whl/cu132" } # vLLM 0.34.0 requires torch==2.14.0; remove cu132 index override once vLLM adopts torch>=2.15.0
-torchaudio = { version = "==2.11.0+cpu", index = "https://download.pytorch.org/whl/cpu" } # PyPI torchaudio==2.11.0 (cu130) fails import-time CUDA version check against torch+cu132, and no 2.11.0+cu132 wheel exists; remove once vLLM-Omni bumps torchaudio>=2.11.1
-torchvision = { version = "==0.29.0+cu132", index = "https://download.pytorch.org/whl/cu132" }
-vllm = "==0.34.0" # keep paired with the Omni release
-vllm-omni = "==0.34.0" # not available on conda-forge
+torch = { version = "==2.14.0+cu132", index = "https://download.pytorch.org/whl/cu132" } # vLLM 0.35.0 requires torch==2.14.0; remove cu132 index override once vLLM adopts torch>=2.15.0
+torchvision = "==0.29.2"
+vllm = "==0.35.0" # keep paired with the Omni release
+vllm-omni = "==0.35.0rc1" # not available on conda-forge
+
+[feature.vllm-omni.activation.env]
+# Same vLLM 0.35 setproctitle workaround as [feature.vllm.activation.env].
+VLLM_ROCM_USE_AITER_MOE_SITUV2 = "a16w4"
 
 [feature.cuml]
 channels = ["nvidia"]
 platforms = ["linux-64-cuda", "linux-aarch64-cuda"]
 
 [feature.cuml.dependencies]
-azure-identity = "*"
 azure-storage-blob = "*"
 cuml = "==26.04" # Required for pyarrow>=23.0.1; RAPIDS 26.02 constrains pyarrow<22
 # RAPIDS constrains CUDA broadly; keep its CUDA stack on the 13.2 line.

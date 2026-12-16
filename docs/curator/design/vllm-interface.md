@@ -138,7 +138,7 @@ class VllmConfig:
     batch_size: int = 4                   # Inference batch size
     stage2_caption: bool = False          # Enable two-stage captioning
     stage2_prompt_text: str | None = None # Custom stage 2 prompt
-    max_retries: int = 3                  # Caption retry attempts
+    max_retries: int = 3                  # Total batch generation attempts, including the first
     copy_weights_to: Path | None = None   # Optional model weight copy directory
     sampling_config: VllmSamplingConfig = attrs.Factory(VllmSamplingConfig)
     performance_mode: str | None = "throughput"
@@ -522,37 +522,14 @@ def process_data(self, tasks):
     model_inputs = [w.model_input[self._vllm_config.model_variant] for w in windows]
     stage2_prompts = get_stage2_prompts(self._vllm_config, len(windows))
     
-    results = vllm_caption(
-        model_inputs,
-        self._llm,
-        self._processor,
-        self._sampling_params,
-        self._vllm_config,
-        max_inflight_requests=self._max_inflight_requests,
-        inflight_batching=self._inflight_batching,
-        stage2_prompts=stage2_prompts,
-    )
+    results = self._caption_with_retries(tasks, model_inputs, stage2_prompts)
     
     scatter_captions_to_windows(windows, results, self._vllm_config.model_variant)
     apply_caption_quality_flags_if_enabled(tasks)
     return tasks
 ```
 
-### Error Handling and Retries
-
-**VllmCaptionStage** uses `tenacity` for automatic retries:
-```python
-@tenacity.retry(stop=tenacity.stop_after_attempt(max_retries), reraise=True)
-def _vllm_caption(model_inputs, stage2_prompts):
-    try:
-        return vllm_caption(...)
-    except Exception:
-        # On retry: teardown and reinitialize vLLM
-        del self._llm, self._processor, self._sampling_params
-        self.destroy()
-        self.stage_setup()
-        raise
-```
+See [Model-Level Errors](#model-level-errors) for retry and recovery behavior.
 
 ## Adding New Models
 
@@ -642,19 +619,14 @@ stage = VllmCaptionStage(
 
 ### Model-Level Errors
 
-Handled by `VllmCaptionStage` with automatic retry and model restart:
+`VllmCaptionStage.process_data()` rebuilds the engine after ordinary generation errors.
+`max_retries` counts the first attempt, and even zero allows one attempt. If all attempts
+fail, the stage records the last error on each video and marks the affected windows as failed.
+A successful batch leaves errors from earlier stages intact. `FatalVllmDecodeError` propagates immediately.
 
-```python
-try:
-    results = vllm_caption(...)
-except Exception:
-    logger.exception("Error generating captions, retrying...")
-    # Teardown and reinitialize model
-    del self._llm, self._processor, self._sampling_params
-    self.destroy()
-    self.stage_setup()
-    raise  # tenacity will retry
-```
+If the engine dies during batch or single-caption generation, or a rebuild fails, the Ray actor
+exits so Xenna can requeue its work. Direct callers receive an exception. A watchdog also detects
+engine exits that leave synchronous generation waiting for output, including during serial stage comparison.
 
 ### Configuration Errors
 

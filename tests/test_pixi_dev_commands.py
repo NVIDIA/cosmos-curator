@@ -292,14 +292,8 @@ def test_vllm_and_omni_have_independent_pins() -> None:
         "vllm-omni",
     }
     assert "vllm-omni" not in features["runtime"]["pypi-dependencies"]
-    assert set(features["vllm"]["pypi-dependencies"]) == {"torch", "torchaudio", "torchvision", "vllm"}
-    assert set(features["vllm-omni"]["pypi-dependencies"]) == {
-        "torch",
-        "torchaudio",
-        "torchvision",
-        "vllm",
-        "vllm-omni",
-    }
+    assert set(features["vllm"]["pypi-dependencies"]) == {"torch", "torchvision", "vllm"}
+    assert set(features["vllm-omni"]["pypi-dependencies"]) == {"torch", "torchvision", "vllm", "vllm-omni"}
     for feature_name in ("vllm", "vllm-omni"):
         for constraint in features[feature_name]["pypi-dependencies"].values():
             version = constraint["version"] if isinstance(constraint, dict) else constraint
