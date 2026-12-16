@@ -92,7 +92,8 @@ def test_rendered_jobs_ask_for_what_each_role_needs(tmp_path: Path) -> None:
     assert "scancel" not in head_script
     assert "#SBATCH --partition=gpu" in worker_script
     assert "#SBATCH --exclude=" not in worker_script
-    assert "#SBATCH --gpus=8" in worker_script
+    assert "#SBATCH --gpus-per-node=8" in worker_script
+    assert "#SBATCH --gpus=" not in worker_script
     # Workers use the same allocation defaults but keep their own GPU request and lifecycle.
     assert "#SBATCH --exclusive" in worker_script
     assert "#SBATCH --mem=0" in worker_script
@@ -320,15 +321,14 @@ def test_allocation_takes_whole_node_by_default(role: str) -> None:
     assert "--cpus-per-task" not in script
 
 
-@pytest.mark.parametrize("gpu_field", ["gpus", "gpus_per_node"])
-def test_head_and_worker_gpu_requests_are_independent(gpu_field: str) -> None:
+def test_head_and_worker_gpu_requests_are_independent() -> None:
     """A GPU head keeps its requested GPUs visible and uses its own partition and GPU count."""
     config = resolve_slurm_ray_config_data(
         {
             "schema_version": 1,
             "slurm": {
-                "head": {"partition": "gpu-long", gpu_field: 4},
-                "worker": {"partition": "gpu-batch", gpu_field: 8},
+                "head": {"partition": "gpu-long", "gpus_per_node": 4},
+                "worker": {"partition": "gpu-batch", "gpus_per_node": 8},
             },
         }
     )
@@ -346,11 +346,12 @@ def test_head_and_worker_gpu_requests_are_independent(gpu_field: str) -> None:
     )
     worker_script = render_worker_script(config, run_id=run_id, runtime_paths=runtime_paths, allocations=1)
 
-    flag = gpu_field.replace("_", "-")
-    assert f"#SBATCH --{flag}=4" in head_script
+    assert "#SBATCH --gpus-per-node=4" in head_script
+    assert "#SBATCH --gpus=" not in head_script
     assert "#SBATCH --partition=gpu-long" in head_script
     assert "NVIDIA_VISIBLE_DEVICES" not in head_script
-    assert f"#SBATCH --{flag}=8" in worker_script
+    assert "#SBATCH --gpus-per-node=8" in worker_script
+    assert "#SBATCH --gpus=" not in worker_script
     assert "#SBATCH --partition=gpu-batch" in worker_script
 
 

@@ -749,17 +749,16 @@ cosmos-curator slurm submit \
   -A my_slurm_account \
   -p my_slurm_gpu_partition \
   -q my_slurm_qos \
-  -G 8 \
+  --gpus-per-node=8 \
   --nodes 1 \
   -J "hello-world" \
   -- pixi run --as-is hello-world
 ```
 
-Use `-G 8` (or `--gpus=8`) to request eight GPUs total across the job. Use `--gpus-per-node=8` or
-`--gres=gpu:8` to request eight GPUs on each node. These three options are mutually exclusive and also accept
-GPU types, for example `--gpus-per-node=h100:8` or `--gres=gpu:h100:8`.
+Use `--gpus-per-node=8` or `--gres=gpu:8` to request eight GPUs on each node. These two options are mutually exclusive
+and also accept GPU types, for example `--gpus-per-node=h100:8` or `--gres=gpu:h100:8`.
 
-On clusters that prohibit job-wide GPU requests, such as those with the NVL72 interim safety policy, use:
+For multi-node jobs, request GPUs per node alongside `--nodes`:
 
 ```bash
 cosmos-curator slurm submit --nodes 2 --gpus-per-node=4 -- pixi run --as-is hello-world
@@ -832,7 +831,7 @@ cosmos-curator slurm submit \
   -A my_slurm_account \
   -p my_slurm_gpu_partition \
   -q my_slurm_qos \
-  -G 8 \
+  --gpus-per-node=8 \
   --nodes 1 \
   -J "hello-world" \
   --mail-user your.email@example.com \
@@ -901,7 +900,7 @@ for i in $(seq 0 $((NUM_BATCHES - 1))); do
     -A my_slurm_account \
     -p my_slurm_gpu_partition \
     -q my_slurm_qos \
-    -G 8 \
+    --gpus-per-node=8 \
     --nodes 1 \
     -J "split-batch-${i}" \
     -- pixi run --as-is video-pipeline split \
@@ -944,9 +943,8 @@ Slurm login node, add `--login-node` and `--username` as needed, and pass an exp
 valid on the cluster. Credential and config mounts also use cluster-visible paths; override them with
 `--container-mounts` or disable credential mounts when your login node paths differ.
 
-Use `-G 8` (or `--gpus=8`) to request eight GPUs total across the job. `--gpus-per-node=8` and `--gres=gpu:8`
-request eight GPUs on each node. These three options are mutually exclusive.
-For example, request one node with eight GPUs, including on clusters that require per-node GPU requests:
+Use `--gpus-per-node=8` or `--gres=gpu:8` to request eight GPUs on each node. These two options are mutually
+exclusive. For example, request one node with eight GPUs:
 
 ```bash
 cosmos-curator slurm shell --curator-path . -N 1 --gpus-per-node=8

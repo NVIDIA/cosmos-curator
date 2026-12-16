@@ -283,7 +283,7 @@ def _container_launch_command(
     return shlex.join(srun_command)
 
 
-def _slurm_directive(name: str, value: str | None) -> list[str]:
+def _slurm_directive(name: str, value: str | int | None) -> list[str]:
     if value is None:
         return []
     return [f"#SBATCH --{name}={value}"]
@@ -329,10 +329,7 @@ def _batch_prelude(
         "#SBATCH --ntasks=1",
         "#SBATCH --ntasks-per-node=1",
         "#SBATCH --propagate=NONE",
-        *_slurm_directive("gpus", str(allocation.gpus) if allocation.gpus is not None else None),
-        *_slurm_directive(
-            "gpus-per-node", str(allocation.gpus_per_node) if allocation.gpus_per_node is not None else None
-        ),
+        *_slurm_directive("gpus-per-node", allocation.gpus_per_node),
         *(
             ["#SBATCH --exclusive", "#SBATCH --mem=0"]
             if allocation.exclusive

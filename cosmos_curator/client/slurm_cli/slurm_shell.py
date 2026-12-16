@@ -151,7 +151,6 @@ def _srun_allocation_args(  # noqa: PLR0913
     partition: str | None,
     qos: str | None,
     gres: str | None,
-    gpus: str | None,
     gpus_per_node: str | None,
     job_name: str,
     num_nodes: int | None,
@@ -170,13 +169,12 @@ def _srun_allocation_args(  # noqa: PLR0913
         msg = f"--mem must be a positive Slurm size such as 64G or 65536M, got {memory!r}"
         raise typer.BadParameter(msg)
 
-    gres, gpus, gpus_per_node = _validate_gpu_options(gres=gres, gpus=gpus, gpus_per_node=gpus_per_node)
+    gres, gpus_per_node = _validate_gpu_options(gres=gres, gpus_per_node=gpus_per_node)
     args = [f"--nodes={num_nodes}"] if num_nodes is not None else []
     optional_args = [
         ("--account", _resolve_slurm_account(account)),
         ("--partition", partition),
         ("--qos", qos),
-        ("--gpus", gpus),
         ("--gpus-per-node", gpus_per_node),
         ("--gres", gres),
         ("--time", time_limit),
@@ -284,7 +282,6 @@ def _build_import_image_srun_command(  # noqa: PLR0913
             partition=partition,
             qos=None,
             gres=None,
-            gpus=None,
             gpus_per_node=None,
             job_name=job_name,
             num_nodes=1,
@@ -580,26 +577,14 @@ def shell_cli(  # noqa: PLR0913
     gres: Annotated[
         str | None,
         Option(
-            help=("GPUs per node in GRES form, e.g. 'gpu:8'. Cannot be used with --gpus or --gpus-per-node."),
-            rich_help_panel="cluster",
-        ),
-    ] = None,
-    gpus: Annotated[
-        str | None,
-        Option(
-            "-G",
-            "--gpus",
-            help=("Total GPUs for the job, e.g. '8' or 'h100:8'. Cannot be used with --gres or --gpus-per-node."),
+            help="GPUs per node in GRES form, e.g. 'gpu:8'. Cannot be used with --gpus-per-node.",
             rich_help_panel="cluster",
         ),
     ] = None,
     gpus_per_node: Annotated[
         str | None,
         Option(
-            help=(
-                "GPUs per node, e.g. '8' or 'h100:8'. Use on clusters that require per-node GPU requests. "
-                "Cannot be used with --gpus or --gres."
-            ),
+            help="GPUs per node, e.g. '8' or 'h100:8'. Cannot be used with --gres.",
             rich_help_panel="cluster",
         ),
     ] = None,
@@ -783,7 +768,6 @@ def shell_cli(  # noqa: PLR0913
             partition=partition,
             qos=qos,
             gres=gres,
-            gpus=gpus,
             gpus_per_node=gpus_per_node,
             job_name=job_name,
             num_nodes=num_nodes,

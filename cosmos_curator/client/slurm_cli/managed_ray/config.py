@@ -216,14 +216,7 @@ class SlurmRayAllocationConfig(BaseModel):
         default=True,
         description="Take the entire node exclusively (--exclusive --mem=0). Set false to request cpus/memory.",
     )
-    gpus: int | None = Field(default=None, ge=1, description="Number of GPUs requested per node (--gpus, job-scoped).")
-    gpus_per_node: int | None = Field(
-        default=None,
-        ge=1,
-        description=(
-            "GPUs per node (--gpus-per-node). Use on clusters that prohibit job-scoped GPU requests (e.g. NVL72)."
-        ),
-    )
+    gpus_per_node: int | None = Field(default=None, ge=1, description="GPUs per node (--gpus-per-node).")
 
     _normalize_directives = field_validator("partition", "qos", mode="before")(_optional_directive)
     _normalize_time = field_validator("time", mode="before")(_required_directive)
@@ -241,13 +234,6 @@ class SlurmRayAllocationConfig(BaseModel):
             msg = f"memory must be a positive sbatch size such as 64G or 65536M, got {value!r}"
             raise ValueError(msg)
         return value
-
-    @model_validator(mode="after")
-    def _validate_gpu_fields(self) -> Self:
-        if self.gpus is not None and self.gpus_per_node is not None:
-            msg = "gpus and gpus_per_node are mutually exclusive; set only one"
-            raise ValueError(msg)
-        return self
 
 
 class SlurmRayHeadConfig(SlurmRayAllocationConfig):

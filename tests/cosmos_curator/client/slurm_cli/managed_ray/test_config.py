@@ -54,7 +54,7 @@ def test_yaml_and_json_resolve_to_the_same_canonical_config(
         "worker_lanes": 4,
         "slurm": {
             "head": {"partition": "cpu", "time": "1-00:00:00"},
-            "worker": {"partition": "gpu", "gpus": 8},
+            "worker": {"partition": "gpu", "gpus_per_node": 8},
         },
     }
 
@@ -63,7 +63,7 @@ def test_yaml_and_json_resolve_to_the_same_canonical_config(
 
     assert yaml_config == json_config
     assert yaml_config.worker_lanes == 4
-    assert yaml_config.slurm.worker.gpus == 8
+    assert yaml_config.slurm.worker.gpus_per_node == 8
     assert yaml_config.runtime.workspace_path == "~/cosmos_curator_local_workspace"
     assert "state_dir" not in yaml_config.model_dump()
 
@@ -97,7 +97,7 @@ def test_max_lane_allocations_caps_derived_lane_array(tmp_path: Path) -> None:
     """max_lane_allocations caps the head/worker-derived lane array; a loose cap is a no-op."""
 
     def resolve_with(max_cap: int | None) -> int:
-        worker: dict[str, object] = {"partition": "gpu", "gpus": 1, "time": "00:30:00"}
+        worker: dict[str, object] = {"partition": "gpu", "gpus_per_node": 1, "time": "00:30:00"}
         if max_cap is not None:
             worker["max_lane_allocations"] = max_cap
         payload: dict[str, object] = {
@@ -123,7 +123,7 @@ def test_environment_account_default_and_set_overrides(monkeypatch: pytest.Monke
         {"schema_version": 1},
         overrides=[
             "worker_lanes=8",
-            "slurm.worker.gpus=8",
+            "slurm.worker.gpus_per_node=8",
             "runtime.mount_s3_creds=false",
             "ray.startup_timeout=2h",
             "ray.io_slots_per_node=9",
@@ -132,7 +132,7 @@ def test_environment_account_default_and_set_overrides(monkeypatch: pytest.Monke
 
     assert config.slurm.account == "account-from-environment"
     assert config.worker_lanes == 8
-    assert config.slurm.worker.gpus == 8
+    assert config.slurm.worker.gpus_per_node == 8
     assert config.runtime.mount_s3_creds is False
     assert startup_timeout_seconds(config.ray.startup_timeout) == 7200
     assert config.ray.io_slots_per_node == 9
@@ -185,10 +185,10 @@ def test_allocation_settings_are_independent(role: str, other_role: str) -> None
 @pytest.mark.parametrize("role", ["head", "worker"])
 @pytest.mark.parametrize(
     "resources",
-    [{"gpus": "8"}, {"gpus": 0}, {"gpus_per_node": 0}, {"gpus": 8, "gpus_per_node": 8}],
+    [{"gpus": 8}, {"gpus_per_node": "8"}, {"gpus_per_node": 0}],
 )
-def test_gpu_allocation_rejects_invalid_or_conflicting_requests(role: str, resources: dict[str, object]) -> None:
-    """Both roles validate GPU requests before generating an sbatch script."""
+def test_gpu_allocation_rejects_invalid_requests(role: str, resources: dict[str, object]) -> None:
+    """Both roles validate GPU requests and reject the removed gpus field before generating an sbatch script."""
     with pytest.raises(ValidationError):
         resolve_slurm_ray_config_data({"schema_version": 1, "slurm": {role: resources}})
 
@@ -198,14 +198,6 @@ def test_gpu_allocation_rejects_invalid_or_conflicting_requests(role: str, resou
     [
         {"schema_version": 1, "unknown": True},
         {"schema_version": 1, "worker_lanes": -1},
-        {
-            "schema_version": 1,
-            "slurm": {"worker": {"gpus": "8"}},
-        },
-        {
-            "schema_version": 1,
-            "slurm": {"worker": {"gpus": 0}},
-        },
         {
             "schema_version": 1,
             "slurm": {"worker": {"gres": "gpu:8"}},
@@ -322,7 +314,8 @@ def test_template_schema_validate_and_render_cli(tmp_path: Path, monkeypatch: py
     assert template["schema_version"] == 1
     assert "state_dir" not in template
     assert template["slurm"]["exclude_nodes"] == []
-    assert template["slurm"]["worker"]["gpus"] is None
+    assert template["slurm"]["worker"]["gpus_per_node"] is None
+    assert "gpus" not in template["slurm"]["worker"]
     worker_defaults = template["slurm"]["worker"].copy()
     assert worker_defaults.pop("max_lane_allocations") is None
     assert template["slurm"]["head"] == worker_defaults
@@ -333,8 +326,10 @@ def test_template_schema_validate_and_render_cli(tmp_path: Path, monkeypatch: py
     exclude_nodes = schema["$defs"]["SlurmRaySlurmConfig"]["properties"]["exclude_nodes"]
     assert {"type": "string"} in exclude_nodes["anyOf"]
     assert {"type": "array", "items": {"type": "string"}} in exclude_nodes["anyOf"]
-    assert "gpus" in schema["$defs"]["SlurmRayWorkerConfig"]["properties"]
-    assert "gpus" in schema["$defs"]["SlurmRayHeadConfig"]["properties"]
+    assert "gpus_per_node" in schema["$defs"]["SlurmRayWorkerConfig"]["properties"]
+    assert "gpus_per_node" in schema["$defs"]["SlurmRayHeadConfig"]["properties"]
+    assert "gpus" not in schema["$defs"]["SlurmRayWorkerConfig"]["properties"]
+    assert "gpus" not in schema["$defs"]["SlurmRayHeadConfig"]["properties"]
     assert validate_result.exit_code == 0
     assert json.loads(validate_result.stdout)["config"]["worker_lanes"] == 3
     assert render_result.exit_code == 0
@@ -347,7 +342,7 @@ def test_validate_json_reports_field_located_errors(tmp_path: Path) -> None:
         tmp_path / "cluster.yaml",
         {
             "schema_version": 1,
-            "slurm": {"worker": {"gpus": "8"}},
+            "slurm": {"worker": {"gpus_per_node": "8"}},
         },
     )
 
@@ -357,7 +352,7 @@ def test_validate_json_reports_field_located_errors(tmp_path: Path) -> None:
     payload = json.loads(result.stderr)
     assert payload["ok"] is False
     assert payload["error"] == "invalid_config"
-    assert payload["details"][0]["loc"] == ["slurm", "worker", "gpus"]
+    assert payload["details"][0]["loc"] == ["slurm", "worker", "gpus_per_node"]
 
 
 @pytest.mark.parametrize(

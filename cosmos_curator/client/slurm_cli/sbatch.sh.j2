@@ -34,9 +34,6 @@
 {% if gres %}
 #SBATCH --gres={{gres}}
 {% endif %}
-{% if gpus %}
-#SBATCH --gpus={{gpus}}
-{% endif %}
 {% if gpus_per_node %}
 #SBATCH --gpus-per-node={{gpus_per_node}}
 {% endif %}
@@ -244,10 +241,6 @@ fi
 {% if num_nodes > 1 %}
 head_args=(--nodes=1 --ntasks=1 --ntasks-per-node=1 --nodelist="$head_node")
 worker_args=(--nodes={{num_nodes - 1}} --ntasks={{num_nodes - 1}} --ntasks-per-node=1 --exclude="$head_node")
-# Without unsetting SLURM_GPUS, srun inherits the job-wide --gpus total onto
-# each disjoint-node step; without a step GPU flag, each step uses the GPUs
-# allocated to the job on its nodes.
-unset SLURM_GPUS
 {% endif %}
 
 {% if host_setup_script %}

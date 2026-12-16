@@ -242,7 +242,7 @@ see; a config that omits one gets the launcher's own default rather than the sit
 
 Both roles default to `exclusive: true`, which requests `--exclusive --mem=0`. Setting `exclusive: false` uses the
 role's `cpus` and `memory` instead, defaulting to 16 CPUs and 64G. CPU and memory settings are ignored for exclusive
-allocations. Each role can request GPUs with either `gpus` or `gpus_per_node`; the two fields are mutually exclusive.
+allocations. Each role can request GPUs with `gpus_per_node`.
 Omitted head fields use their own defaults, regardless of the worker configuration.
 
 ```yaml
@@ -252,11 +252,11 @@ slurm:
   head:
     partition: gpu_long
     time: 7-00:00:00      # bounds the run; the head cannot be renewed
-    gpus: 8              # application work also runs on the head
+    gpus_per_node: 8     # application work also runs on the head
   worker:
     partition: batch      # higher priority, 4-hour cap
     time: "04:00:00"      # 42 allocations per lane cover the head's 7 days
-    gpus: 8
+    gpus_per_node: 8
 ```
 
 The config model is strict, generates JSON Schema, supports small `--set` overrides, and can render the canonical

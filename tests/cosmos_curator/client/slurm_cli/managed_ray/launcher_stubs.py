@@ -154,7 +154,7 @@ def make_config(*, worker_lanes: int = 2, environment: list[str] | None = None) 
                     "partition": "gpu",
                     "qos": "backfill",
                     "time": "2-00:00:00",
-                    "gpus": 8,
+                    "gpus_per_node": 8,
                 },
             },
             "runtime": {

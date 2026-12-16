@@ -388,14 +388,15 @@ def test_render_sbatch_script_with_gpu_options() -> None:
         partition="test_partition",
         username="test_user",
         num_nodes=1,
-        gpus="8",
+        gpus_per_node="8",
         exclusive=True,
         remote_job_path=pathlib.Path("/remote/files") / "test_job.20260611",
         log_dir=pathlib.Path("/logs"),
     )
 
     sbatch_script = _render_sbatch_script(job_spec)
-    assert "#SBATCH --gpus=8" in sbatch_script
+    assert "#SBATCH --gpus-per-node=8" in sbatch_script
+    assert "#SBATCH --gpus=" not in sbatch_script
     assert "#SBATCH --gres" not in sbatch_script
 
 
@@ -915,8 +916,6 @@ def test_submit_accepts_slurm_style_short_options(tmp_path: pathlib.Path) -> Non
                 "batch",
                 "-q",
                 "normal",
-                "-G",
-                "8",
                 "-J",
                 "batch_job",
                 "-N",
@@ -945,19 +944,18 @@ def test_submit_accepts_slurm_style_short_options(tmp_path: pathlib.Path) -> Non
     assert job_spec.account == "test_account"
     assert job_spec.partition == "batch"
     assert job_spec.qos == "normal"
-    assert job_spec.gpus == "8"
     assert job_spec.job_name == "batch_job"
     assert job_spec.num_nodes == 2
     assert job_spec.time_limit == "01:00:00"
 
     sbatch_script = _render_sbatch_script(job_spec)
-    assert "#SBATCH --gpus=8" in sbatch_script
+    assert "#SBATCH --gpus=" not in sbatch_script
 
 
 @pytest.mark.parametrize(
     ("gpu_option", "gpu_value", "expected_gpu_directives"),
     [
-        ("-G", "8", ["#SBATCH --gpus=8"]),
+        ("--gres", "gpu:8", ["#SBATCH --gres=gpu:8"]),
         ("--gpus-per-node", "4", ["#SBATCH --gpus-per-node=4"]),
         ("--gpus-per-node", " h100:4 ", ["#SBATCH --gpus-per-node=h100:4"]),
         ("--gpus-per-node", "   ", []),
@@ -1032,7 +1030,7 @@ def test_submit_dry_run_script_is_syntactically_valid_bash(tmp_path: pathlib.Pat
                 "test_account",
                 "-p",
                 "batch",
-                "-G",
+                "--gpus-per-node",
                 "8",
                 "-J",
                 "batch_job",
@@ -1079,15 +1077,15 @@ def test_submit_dry_run_script_is_syntactically_valid_bash(tmp_path: pathlib.Pat
 @pytest.mark.parametrize(
     ("gpu_args", "expected_message"),
     [
-        (["--gres", "gpu:8", "-G", "8"], "--gres and --gpus cannot be used together"),
         (["--gres", "gpu:8", "--gpus-per-node", "8"], "--gres and --gpus-per-node cannot be used together"),
-        (["--gpus", "8", "--gpus-per-node", "8"], "--gpus and --gpus-per-node cannot be used together"),
+        (["-G", "8"], "No such option: -G"),
+        (["--gpus", "8"], "No such option: --gpus"),
     ],
 )
-def test_submit_rejects_conflicting_gpu_options(
+def test_submit_rejects_invalid_gpu_options(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str], gpu_args: list[str], expected_message: str
 ) -> None:
-    """Conflicting GPU request forms fail before uploading or submitting a job."""
+    """Conflicting or removed GPU request forms fail before uploading or submitting a job."""
     with patch(f"{MODULE_NAME}.curator_submit") as mock_curator_submit:
         result = runner.invoke(
             cosmos_curator,
@@ -1926,10 +1924,6 @@ assert Path(f"tmp/ray_auth_token_{job}").is_file()
 assert os.environ["COSMOS_CURATOR_SLURM_RAY_READY_FILE"] == f"/remote_files/{ready_file}"
 if role == "head":
     ready_file.touch()
-assert "SLURM_GPUS" not in os.environ
-assert not any(arg.startswith("--gpus=") for arg in sys.argv)
-if "SLURM_GPUS_PER_NODE" in os.environ:
-    assert os.environ["SLURM_GPUS_PER_NODE"] == os.environ["SLURM_GPUS_ON_NODE"]
 Path(role + ".name").write_text(name)
 Path(role + ".args").write_text("\n".join(sys.argv[1:]))
 Path(role + ".pid").write_text(str(os.getpid()))
@@ -1966,8 +1960,6 @@ def _run_split_job(
     slurm_stubs: pathlib.Path,
     *,
     nodes: int = 2,
-    total: str | None = None,
-    on_node: str = "4",
     first_exit: str = "head",
     status: int = 0,
     stuck: bool = False,
@@ -1983,8 +1975,6 @@ def _run_split_job(
         partition="test_partition",
         username="test_user",
         num_nodes=nodes,
-        gpus=total,
-        gpus_per_node=on_node if total is None else None,
         exclusive=False,
         remote_job_path=tmp_path,
         log_dir=tmp_path / "logs",
@@ -2014,8 +2004,6 @@ def _run_split_job(
             "SLURM_RESTART_COUNT": "1",
             "SLURM_NNODES": str(nodes),
             "SLURM_NTASKS_PER_NODE": "1",
-            **({"SLURM_GPUS": total} if total is not None else {"SLURM_GPUS_PER_NODE": on_node}),
-            "SLURM_GPUS_ON_NODE": on_node,
             "FIRST_EXIT": first_exit,
             "EXIT_CODE": str(status),
             "STUCK": "yes" if stuck else "no",
@@ -2057,15 +2045,14 @@ def test_split_step_teardown(
         assert grace_seconds == (60 if first_exit == "worker" else 30)
 
 
-@pytest.mark.parametrize(("nodes", "total"), [(2, "8"), (3, "h100:8"), (2, None)])
-def test_split_step_args_and_gpu_env(
+@pytest.mark.parametrize("nodes", [2, 3])
+def test_split_step_args(
     tmp_path: pathlib.Path,
     slurm_stubs: pathlib.Path,
     nodes: int,
-    total: str | None,
 ) -> None:
-    """Split steps run on disjoint nodes and never inherit a job-wide SLURM_GPUS total."""
-    result = _run_split_job(slurm_stubs, nodes=nodes, total=total)
+    """Split steps run on disjoint nodes with the expected srun and container arguments."""
+    result = _run_split_job(slurm_stubs, nodes=nodes)
     assert result.returncode == 0, result.stderr
     head = (tmp_path / "head.args").read_text().splitlines()
     worker = (tmp_path / "worker.args").read_text().splitlines()
