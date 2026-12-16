@@ -141,11 +141,11 @@ _CASES: dict[str, tuple[Callable[[], bytes], tuple[Mp4Indexer, ...], frozenset[s
 
 
 def _decoded(frame: av.VideoFrame, pixels: npt.NDArray[np.uint8]) -> DecodedFrame:
-    return frame.pts, pixels, [(item.type.name, bytes(item)) for item in frame.side_data]
+    return frame.pts, pixels, [(item.type.name, bytes(item)) for item in frame.side_data.values()]
 
 
 def _properties(frame: av.VideoFrame) -> set[str]:
-    return {item.type.name for item in frame.side_data} | ({_FULL_RANGE} if frame.color_range == 2 else set())
+    return {item.type.name for item in frame.side_data.values()} | ({_FULL_RANGE} if frame.color_range == 2 else set())
 
 
 def _decode_container(data: bytes) -> tuple[list[DecodedFrame], set[str]]:

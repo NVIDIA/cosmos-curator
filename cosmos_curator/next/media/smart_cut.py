@@ -157,16 +157,15 @@ def _timing_flags() -> tuple[str, ...]:
     ``-fps_mode passthrough`` (ffmpeg >= 5.0) preserves each frame's timing with no
     drop/dup. ffmpeg 4.x (e.g. the 4.4.2 shipped in some runtime containers) has no
     ``-fps_mode`` and errors out ("Unrecognized option 'fps_mode'"); there the
-    equivalent is the older ``-vsync 0``, which also works on newer ffmpeg. Probe once
-    (cached) so the cutter is correct on both. Result is process-wide via lru_cache.
+    equivalent is the older ``-vsync 0``, removed in ffmpeg 9. Check the option
+    list so the probe also works with builds that omit the lavfi input device.
     """
     try:
         probe = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",  # noqa: S607
-             "-i", "color=c=black:s=16x16:d=0.04", "-fps_mode", "passthrough", "-f", "null", "-"],
+            ["ffmpeg", "-hide_banner", "-h", "full"],  # noqa: S607
             capture_output=True, text=True, check=False, timeout=30, stdin=subprocess.DEVNULL,
         )  # fmt: skip
-        if probe.returncode == 0:
+        if probe.returncode == 0 and re.search(r"^\s*-fps_mode(?:\[|\s)", probe.stdout, re.MULTILINE):
             return ("-fps_mode", "passthrough")
     except (OSError, subprocess.SubprocessError):
         pass

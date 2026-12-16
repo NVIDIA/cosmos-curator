@@ -19,6 +19,7 @@ import io
 from contextlib import AbstractContextManager, nullcontext
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import av
@@ -32,6 +33,7 @@ from cosmos_curator.pipelines.video.utils.decoder_utils import (
     find_closest_indices,
     get_avg_frame_rate,
     get_frame_count,
+    get_video_timestamps,
     sample_closest,
     save_stream_position,
 )
@@ -357,6 +359,28 @@ def test_get_avg_frame_rate(synthetic_video: io.BytesIO) -> None:
     EXPECTED_FPS = 30.0
     fps = get_avg_frame_rate(synthetic_video)
     assert fps == EXPECTED_FPS
+
+
+def test_get_avg_frame_rate_falls_back_to_timestamp_intervals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unset rate is estimated in frames per second, using the intervals between timestamps."""
+    container = SimpleNamespace(streams=SimpleNamespace(video=[SimpleNamespace(average_rate=Fraction(0))]))
+    monkeypatch.setattr(av, "open", lambda *_args, **_kwargs: nullcontext(container))
+    monkeypatch.setattr(
+        "cosmos_curator.pipelines.video.utils.decoder_utils.get_video_timestamps",
+        lambda *_args: np.arange(24, dtype=np.float32) / 24,
+    )
+
+    assert get_avg_frame_rate(io.BytesIO()) == pytest.approx(24.0)
+
+
+@pytest.mark.parametrize("time_base", [None, Fraction(0)])
+def test_get_video_timestamps_rejects_unset_time_base(monkeypatch: pytest.MonkeyPatch, time_base: object) -> None:
+    """Both missing and zero time bases produce an accurate error."""
+    container = SimpleNamespace(streams=SimpleNamespace(video=[SimpleNamespace(time_base=time_base)]))
+    monkeypatch.setattr(av, "open", lambda *_args, **_kwargs: nullcontext(container))
+
+    with pytest.raises(ValueError, match="Time base is missing or zero for video stream 0"):
+        get_video_timestamps(io.BytesIO())
 
 
 @pytest.mark.parametrize(

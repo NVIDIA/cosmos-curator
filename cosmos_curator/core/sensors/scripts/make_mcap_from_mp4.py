@@ -34,6 +34,7 @@ python -m cosmos_curator.core.sensors.scripts.make_mcap_from_mp4 --source in.mp4
 import argparse
 import json
 import sys
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
 
@@ -133,10 +134,10 @@ def write_mcap(
                 unit="frame",
                 desc="Decode → MCAP",
             ):
-                if frame.pts is None or frame.time_base is None:
+                if frame.pts is None or not frame.time_base:
                     msg = "Frame PTS or time_base is None"
                     raise ValueError(msg)
-                t_ns = pts_to_ns(frame.pts, frame.time_base)
+                t_ns = pts_to_ns(frame.pts, Fraction(frame.time_base.numerator, frame.time_base.denominator))
                 arr = _decode_frame_rgb24(frame)
                 raw = arr.tobytes()
                 if len(raw) != frame_bytes:

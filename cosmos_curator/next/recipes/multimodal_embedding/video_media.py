@@ -75,10 +75,10 @@ def _video_stream(container: av.container.InputContainer) -> av.video.stream.Vid
 
 def _stream_timing(stream: av.video.stream.VideoStream) -> tuple[Fraction, int, int, Fraction]:
     """Read the stream interval and rate for AV duration validation, independent of sampling."""
-    if stream.start_time is None or stream.duration is None or stream.time_base is None:
+    if stream.start_time is None or stream.duration is None or not stream.time_base:
         msg = "Video stream lacks start_time, duration, or time_base"
         raise VideoMediaError(_INVALID_TIMESTAMPS, msg)
-    time_base = Fraction(stream.time_base)
+    time_base = Fraction(stream.time_base.numerator, stream.time_base.denominator)
     if time_base <= 0:
         msg = "Video stream time_base must be positive"
         raise VideoMediaError(_INVALID_TIMESTAMPS, msg)
@@ -87,10 +87,10 @@ def _stream_timing(stream: av.video.stream.VideoStream) -> tuple[Fraction, int, 
     if duration_ns <= 0:
         msg = "Video stream duration must be positive"
         raise VideoMediaError(_INVALID_TIMESTAMPS, msg)
-    if stream.average_rate is None or Fraction(stream.average_rate) <= 0:
+    if not stream.average_rate or stream.average_rate.numerator <= 0:
         msg = "Video stream average_rate must be positive"
         raise VideoMediaError(_INVALID_TIMESTAMPS, msg, media_duration_ns=duration_ns)
-    return time_base, start_ns, duration_ns, Fraction(stream.average_rate)
+    return time_base, start_ns, duration_ns, Fraction(stream.average_rate.numerator, stream.average_rate.denominator)
 
 
 def select_frame_indices(frame_count: int, *, sample_count: int = 8) -> tuple[int, ...]:

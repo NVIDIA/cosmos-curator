@@ -123,10 +123,12 @@ def _first_frame_time(path: Path) -> tuple[int, Fraction]:
             # The zero is this first decoded frame, not the container start time: FFmpeg takes that from
             # the earliest stream, so it precedes the first video frame when audio starts first.
             for frame in container.decode(stream):
-                if frame.pts is None or frame.time_base is None:
+                time_base = frame.time_base
+                if frame.pts is None or not time_base:
                     msg = "Decoded video frame has no presentation timestamp"
                     raise InvalidMediaError(msg)
-                return round_pts_to_ns(frame.pts, frame.time_base), frame.time_base
+                frame_time_base = Fraction(time_base.numerator, time_base.denominator)
+                return round_pts_to_ns(frame.pts, frame_time_base), frame_time_base
     except av.error.InvalidDataError as exc:
         msg = "Source contains invalid video data"
         raise InvalidMediaError(msg) from exc

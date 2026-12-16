@@ -50,7 +50,7 @@ EXCLUDED_FEATURES = {"tools", "cluster", "dev"}
 # because the root media feature pins it only to move the conda av solve; the
 # wheel build must not keep a conda dependency in this feature.
 MEDIA_CONDA_PACKAGES = {"av", "ffmpeg", "libopencv", "opencv", "pillow", "py-opencv"}
-OPENCV_WHEEL_VERSION = "5.0.0.93"
+OPENCV_WHEEL_VERSION = "5.1.0.95"  # First OpenCV wheel release with FFmpeg 9 support.
 TERMINAL_TABLE_NAMES = {
     "dependencies",
     "pypi-dependencies",

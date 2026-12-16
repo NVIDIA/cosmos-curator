@@ -111,10 +111,14 @@ def _decoded_frame_ids(source: Path, clip: Path) -> list[int]:
     requested number of frames, which is exactly what made the original defect invisible.
     """
     ffmpeg = _require("ffmpeg")
-    raw = subprocess.run(  # noqa: S603
-        [ffmpeg, "-v", "error", "-i", str(clip), "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-        check=False, capture_output=True,
-    ).stdout  # fmt: skip
+    timing_flags = smart_cut._timing_flags()
+    result = subprocess.run(  # noqa: S603
+        [ffmpeg, "-v", "error", "-i", str(clip), *timing_flags, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        check=False,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    raw = result.stdout
     size = _W * _H * 3
     if len(raw) < size:
         pytest.fail(f"could not decode a frame from {clip} (source {source.name})")

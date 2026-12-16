@@ -254,13 +254,13 @@ def _make_video_probe(  # noqa: PLR0913 -- one argument per per-sample array, al
     is_discard: list[bool],
 ) -> VideoProbe:
     """Copy one stream's index and properties out of PyAV while its container is still open."""
-    if video_stream.time_base is None:
+    if not video_stream.time_base:
         msg = f"Time base is None for video stream {video_stream.index}"
         raise MissingTimeBaseError(msg)
     codec_context = video_stream.codec_context
     return VideoProbe(
         index_method=index_method,
-        time_base=video_stream.time_base,
+        time_base=Fraction(video_stream.time_base.numerator, video_stream.time_base.denominator),
         dts=np.array(dts, dtype=np.int64),
         composition_offset=composition_offset,
         is_keyframe=np.array(is_keyframe, dtype=np.bool_),

@@ -141,12 +141,12 @@ class CpuVideoDecoder:
             ValueError: If the selected video stream has no ``time_base``.
 
         """
-        if stream.time_base is None:
+        if not stream.time_base:
             msg = "Time base is None for the opened video stream"
             raise ValueError(msg)
         self.container = container
         self.stream = stream
-        self._time_base = stream.time_base
+        self._time_base = Fraction(stream.time_base.numerator, stream.time_base.denominator)
         self.config = config or CpuVideoDecodeConfig()
         self.stats = stats
         self.stream.thread_type = self.config.thread_type
@@ -263,7 +263,7 @@ class CpuVideoDecoder:
     @staticmethod
     def _motion_vector_frame_from_video_frame(frame: av.VideoFrame) -> MotionVectorFrameData:
         """Convert PyAV motion-vector side data into the sensor data model."""
-        for side_data in frame.side_data:
+        for side_data in frame.side_data.values():
             if side_data.type != av.sidedata.sidedata.Type.MOTION_VECTORS:  # type: ignore[attr-defined]
                 continue
 
@@ -432,12 +432,12 @@ class GpuVideoDecoder:
         stats: dict[str, float] | None = None,
     ) -> None:
         """Initialize the decoder for one already-opened video stream."""
-        if stream.time_base is None:
+        if not stream.time_base:
             msg = "Time base is None for the opened video stream"
             raise ValueError(msg)
         self.container = container
         self.stream = stream
-        self._time_base = stream.time_base
+        self._time_base = Fraction(stream.time_base.numerator, stream.time_base.denominator)
         self.config = config or GpuVideoDecodeConfig()
         self.stats = stats
 
@@ -875,10 +875,10 @@ def _build_index_and_metadata(
             keyframes, or ``index_method`` is unsupported.
 
     """
-    if video_stream.time_base is None:
+    if not video_stream.time_base:
         error_msg = f"Time base is None for video stream {stream_idx}"
         raise ValueError(error_msg)
-    time_base = video_stream.time_base
+    time_base = Fraction(video_stream.time_base.numerator, video_stream.time_base.denominator)
 
     match index_method:
         case VideoIndexCreationMethod.FULL_DEMUX:
@@ -1027,13 +1027,13 @@ def _make_video_probe(  # noqa: PLR0913 -- one argument per per-sample array, al
     is_discard: list[bool],
 ) -> VideoProbe:
     """Copy one stream's index and properties out of PyAV while its container is still open."""
-    if video_stream.time_base is None:
+    if not video_stream.time_base:
         msg = f"Time base is None for video stream {video_stream.index}"
         raise ValueError(msg)
     codec_context = video_stream.codec_context
     return VideoProbe(
         index_method=index_method,
-        time_base=video_stream.time_base,
+        time_base=Fraction(video_stream.time_base.numerator, video_stream.time_base.denominator),
         dts=np.array(dts, dtype=np.int64),
         composition_offset=composition_offset,
         is_keyframe=np.array(is_keyframe, dtype=np.bool_),
@@ -1340,12 +1340,12 @@ def iter_video_frames(
         open_data_source(source, mode="rb") as stream,
         open_video_container(stream, stream_idx=stream_idx, track_id=track_id) as (container, video_stream),
     ):
-        if video_stream.time_base is None:
+        if not video_stream.time_base:
             msg = "Time base is None for the opened video stream"
             raise ValueError(msg)
         video_stream.thread_type = config.thread_type
         video_stream.thread_count = config.thread_count
-        time_base = video_stream.time_base
+        time_base = Fraction(video_stream.time_base.numerator, video_stream.time_base.denominator)
         for frame in container.decode(video_stream):
             if frame.pts is None:
                 continue

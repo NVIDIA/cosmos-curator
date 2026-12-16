@@ -709,7 +709,7 @@ def generation_loop(
                 if c.streams.video:
                     st = c.streams.video[0]
                     rate = st.average_rate or st.base_rate
-                    if rate is not None:
+                    if rate:
                         return float(rate)
         except Exception:
             pass

@@ -17,8 +17,10 @@
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event, get_ident
+from types import SimpleNamespace
 from typing import Any
 
 import av
@@ -242,16 +244,32 @@ def test_a_bitrate_string_converts_to_bits_per_second(bitrate: str, expected: in
     assert _parse_bitrate(bitrate) == expected
 
 
-def test_the_requested_bitrate_reaches_the_encoder(tmp_path: Path) -> None:
-    """A bitrate that never leaves the config cannot be tuned by whoever set it.
+def test_the_requested_bitrate_reaches_the_encoder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The configured bitrate is set on the stream before the first frame is encoded."""
+    stream = SimpleNamespace(bit_rate=None)
+    frame_bitrates: list[int] = []
 
-    The written file's own ``bit_rate`` is what the encoder achieved, not what it
-    was asked for, so it cannot be compared to the request. What the request does
-    change is how many bytes come out -- given content with enough entropy to
-    spend them on, which flat test frames do not have.
-    """
+    def encode(frame: av.VideoFrame | None) -> tuple[av.Packet, ...]:
+        if frame is not None:
+            frame_bitrates.append(stream.bit_rate)
+        return ()
+
+    stream.encode = encode
+    container = SimpleNamespace(add_stream=lambda *_args, **_kwargs: stream)
+    monkeypatch.setattr(av, "open", lambda *_args, **_kwargs: nullcontext(container))
+
+    encode_frames_to_path(
+        iter([_frame(0)]), tmp_path / "clip.mp4", fps=30, encoder=_ENCODER, bitrate="8M", gop_size=_GOP, faststart=False
+    )
+
+    assert frame_bitrates == [8_000_000]
+
+
+def test_higher_bitrate_increases_encoded_size(tmp_path: Path) -> None:
+    """OpenH264 produces a larger MP4 at a higher bitrate for the same detailed frames."""
     rng = np.random.default_rng(0)
-    noise = [rng.integers(0, 256, (64, 64, 3), dtype=np.uint8) for _ in range(30)]
+    # Use a larger frame so OpenH264 can encode the 8M case within its level limits.
+    noise = [rng.integers(0, 256, (192, 256, 3), dtype=np.uint8) for _ in range(30)]
 
     def size_at(bitrate: str) -> int:
         path = tmp_path / f"{bitrate}.mp4"

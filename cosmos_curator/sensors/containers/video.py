@@ -458,7 +458,7 @@ def make_index_and_metadata(
 
 def _validate_stream_header(video_stream: av.video.stream.VideoStream, stream_idx: int) -> Fraction:
     """Validate stream header fields needed before packet indexing and return the time base."""
-    if video_stream.time_base is None:
+    if not video_stream.time_base:
         error_msg = f"Time base is None for video stream {stream_idx}"
         raise MissingTimeBaseError(error_msg)
     # Refuse non-positive dimensions from the stream header before demuxing;
@@ -469,7 +469,7 @@ def _validate_stream_header(video_stream: av.video.stream.VideoStream, stream_id
             f"width={video_stream.width}, height={video_stream.height}"
         )
         raise InvalidVideoDimensionsError(error_msg)
-    return video_stream.time_base
+    return Fraction(video_stream.time_base.numerator, video_stream.time_base.denominator)
 
 
 def _build_index_and_metadata(  # noqa: PLR0913 -- the open stream, its resolved method, and two header flags

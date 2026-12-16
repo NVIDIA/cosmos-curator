@@ -326,10 +326,9 @@ rotary-embedding-torch = "*"
 channels = ["conda-forge"]
 
 [feature.media.dependencies]
-# Header indexing requires PyAV 17+. Version 17.0.1 can deadlock during
-# multithreaded codec cleanup with Python logging callbacks.
-av = ">=17.0.0,!=17.0.1"
-ffmpeg = { version = "==8.1.2", build = "lgpl_*" }
+# PyAV 19.0.2 fixes double frees when decoding custom audio channel layouts.
+av = ">=19.0.2"
+ffmpeg = { version = "==9.0.2", build = "lgpl_*" }
 libopencv = { version = "*", build = "headless_*" }
 opencv = { version = "*", build = "headless_*" }
 pillow = ">=13.0.0" # CVE remediation: same floor as core; av pulls conda pillow, so the PyPI floor alone does not move this solve

@@ -261,10 +261,10 @@ def get_video_timestamps(
         video_stream = container.streams.video[stream_idx]
 
         time_base: float = 0.0
-        if video_stream.time_base is not None:
+        if video_stream.time_base:
             time_base = float(video_stream.time_base)
         else:
-            error_msg = f"Time base is None for video stream {stream_idx}"
+            error_msg = f"Time base is missing or zero for video stream {stream_idx}"
             raise ValueError(error_msg)
 
         # cast is safe because av.open returns an InputContainer
@@ -482,7 +482,7 @@ def get_avg_frame_rate(
     with save_stream_position(stream), av.open(stream, format=video_format) as container:
         video_stream = container.streams.video[stream_idx]
 
-        if video_stream.average_rate is not None:
+        if video_stream.average_rate:
             avg_frame_rate = float(video_stream.average_rate)
         else:
             # Fall back to calculating the average frame rate from the timestamps
@@ -497,7 +497,7 @@ def get_avg_frame_rate(
                 error_msg = f"Invalid timestamps: {ts[-1]} - {ts[0]} <= 0"
                 raise ValueError(error_msg)
 
-            avg_frame_rate = (ts[-1] - ts[0]) / num_frames
+            avg_frame_rate = (num_frames - 1) / float(ts[-1] - ts[0])
 
     return avg_frame_rate
 

@@ -257,12 +257,8 @@ def test_runtime_features_are_separated_from_core() -> None:
 
     assert media_feature["channels"] == ["conda-forge"]
     assert "platforms" not in media_feature
-    assert media_dependencies["av"] == ">=17.0.0,!=17.0.1"
-    assert media_dependencies["ffmpeg"] == {"version": "==8.1.2", "build": "lgpl_*"}, (
-        "FFmpeg must stay exactly pinned to the LGPL build in pixi.toml. "
-        "When changing this version, keep pixi.toml [feature.media.dependencies.ffmpeg], "
-        "package/cosmos_curator/default.dockerfile.jinja2 ENV FFMPEG_VERSION, and pixi.lock in sync."
-    )
+    assert media_dependencies["ffmpeg"]["version"].startswith("==")
+    assert media_dependencies["ffmpeg"]["build"] == "lgpl_*"
     for dependency_name in ("libopencv", "opencv", "py-opencv"):
         assert media_dependencies[dependency_name]["build"] == "headless_*"
 

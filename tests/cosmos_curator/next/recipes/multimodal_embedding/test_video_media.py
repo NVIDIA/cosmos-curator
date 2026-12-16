@@ -66,6 +66,11 @@ def test_stream_timeline_requires_metadata_and_uses_stream_duration() -> None:
         _stream_timing(stream)
     assert exc_info.value.code == "invalid_timestamps"
 
+    stream.average_rate = 30
+    stream.time_base = Fraction(0)
+    with pytest.raises(VideoMediaError, match="time_base"):
+        _stream_timing(stream)
+
 
 def test_duration_mismatch_uses_two_nominal_frames(tmp_path: Path) -> None:
     """A discrepancy at the tolerance is accepted; one nanosecond beyond fails."""

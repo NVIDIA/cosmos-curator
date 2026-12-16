@@ -29,6 +29,7 @@ import math
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
+from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, assert_never, cast
@@ -198,14 +199,16 @@ def decode_source_frames(
             _configure_video_stream(stream, threads=threads, collector=collector)
             pending: deque[Future[npt.NDArray[np.uint8]]] = deque()
             for frame in container.decode(stream):
-                if frame.pts is None or frame.time_base is None:
+                frame_time_base = frame.time_base
+                if frame.pts is None or not frame_time_base:
                     msg = "Decoded video frame has no presentation timestamp"
                     raise InvalidMediaError(msg)
                 # Filters match raw stream PTS from the sensor index. TransNetV2
                 # retains normalized nanoseconds, so the two timelines never mix.
                 if collector is not None and collector.wants(frame.pts):
                     collector.offer(frame.pts, frame)
-                timestamps.append(round_pts_to_ns(frame.pts, frame.time_base))
+                time_base = Fraction(frame_time_base.numerator, frame_time_base.denominator)
+                timestamps.append(round_pts_to_ns(frame.pts, time_base))
                 if threads == 1:
                     frames.append(resize(frame))
                     continue

@@ -213,12 +213,12 @@ rotary-embedding-torch = "*"
 channels = ["conda-forge"]
 
 [feature.media.pypi-dependencies]
-av = "==18.0.0"
-opencv-python-headless = "==5.0.0.93"
+av = "==19.0.2"
+opencv-python-headless = "==5.1.0.95"
 
 [feature.media.pypi-constraints]
-opencv-python = "==5.0.0.93"
-opencv-contrib-python = "==5.0.0.93"
+opencv-python = "==5.1.0.95"
+opencv-contrib-python = "==5.1.0.95"
 
 [feature.legacy-transformers]
 platforms = ["linux-64-cuda", "linux-aarch64-cuda"]
