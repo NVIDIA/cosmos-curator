@@ -6,7 +6,7 @@
 import io
 from collections.abc import Generator, Iterator, Mapping
 from dataclasses import dataclass
-from itertools import islice
+from itertools import chain, islice
 from threading import RLock
 from types import MappingProxyType
 from typing import BinaryIO, Self, cast
@@ -212,7 +212,7 @@ def _data_records(source: BinaryIO) -> Iterator[McapRecord]:
     """Read records in physical order, including messages stored outside chunks."""
     records = StreamReader(source, validate_crcs=True, emit_chunks=True).records
     for record in records:
-        if isinstance(record, DataEnd):
+        if isinstance(record, (DataEnd, Footer)):
             break
         if isinstance(record, Chunk):
             for _, _, nested in _chunk_records(record):
@@ -220,12 +220,13 @@ def _data_records(source: BinaryIO) -> Iterator[McapRecord]:
         else:
             yield record
     else:
-        msg = "MCAP data section has no DataEnd record"
-        raise ValueError(msg)
+        msg = "MCAP file has no footer"
+        raise EOFError(msg)
 
     # The footer gives the trailer's start even if the file is missing some closing bytes.
-    for record in records:
-        if isinstance(record, Footer):
+    # Some writers omit DataEnd; a complete footer and trailer still terminate the file.
+    for trailer_record in chain((record,), records):
+        if isinstance(trailer_record, Footer):
             trailer = source.read(MAGIC_SIZE)
             if len(trailer) != MAGIC_SIZE:
                 msg = (
@@ -335,7 +336,11 @@ def _remember[RecordT: (Schema, Channel)](
 
 
 class McapContainer:
-    """Discover MCAP streams and provide channel-bound packet producers."""
+    """Discover MCAP streams and provide channel-bound packet producers.
+
+    Discovery and scans tolerate omitted DataEnd records when the footer and closing magic are complete.
+    Building an index still requires DataEnd. Writers emit DataEnd as required by the format.
+    """
 
     def __init__(self, source: BinaryIO, *, index: McapIndex | None = None, topic: str | None = None) -> None:
         """Borrow a readable, seekable source and optionally expose only channels on a topic.

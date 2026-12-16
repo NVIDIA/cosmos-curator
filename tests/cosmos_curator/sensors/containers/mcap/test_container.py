@@ -8,9 +8,9 @@ from dataclasses import replace
 
 import pytest
 from mcap.data_stream import RecordBuilder
-from mcap.exceptions import InvalidMagic, McapError
+from mcap.exceptions import EndOfFile, InvalidMagic, McapError
 from mcap.opcode import Opcode
-from mcap.records import Attachment, Channel, Chunk
+from mcap.records import Attachment, Channel, Chunk, Footer, Header, Message
 from mcap.stream_reader import CRCValidationError
 from mcap.writer import MCAP0_MAGIC, CompressionType, IndexType, Writer
 
@@ -41,6 +41,49 @@ def _summaryless_writer(sink: io.BytesIO) -> Writer:
     )
     writer.start()
     return writer
+
+
+@pytest.fixture
+def footer_terminated_mcap() -> bytes:
+    """Build a file terminating messages with Footer directly, omitting DataEnd."""
+    builder = RecordBuilder()
+    Header("", "test").write(builder)
+    Channel(id=1, topic="/selected", message_encoding="custom", metadata={}, schema_id=0).write(builder)
+    for sequence, payload in enumerate((b"first", b"second")):
+        Message(
+            channel_id=1, sequence=sequence, log_time=10 + sequence, publish_time=20 + sequence, data=payload
+        ).write(builder)
+    Footer(0, 0, 0).write(builder)
+    return MCAP0_MAGIC + builder.end() + MCAP0_MAGIC
+
+
+@pytest.mark.parametrize("channel_bound", [False, True])
+@pytest.mark.parametrize("selected_topic", [None, "/selected"])
+def test_reads_without_data_end(
+    footer_terminated_mcap: bytes, *, channel_bound: bool, selected_topic: str | None
+) -> None:
+    """Discovery and both scan APIs preserve messages when DataEnd is omitted."""
+    with io.BytesIO(footer_terminated_mcap) as source, McapContainer(source, topic=selected_topic) as container:
+        packets = list(container.packets(channel_id=1).scan() if channel_bound else container.scan(topic="/selected"))
+    assert [
+        (p.sequence, p.data, p.timestamps_ns["log_time_ns"], p.timestamps_ns["publish_time_ns"]) for p in packets
+    ] == [
+        (0, b"first", 10, 20),
+        (1, b"second", 11, 21),
+    ]
+
+
+def test_without_data_end_rejects_missing_footer(footer_terminated_mcap: bytes) -> None:
+    """EOF after messages does not establish that the file is complete."""
+    footer = RecordBuilder()
+    Footer(0, 0, 0).write(footer)
+    data = footer_terminated_mcap[: -(len(footer.end()) + len(MCAP0_MAGIC))]
+    with (
+        io.BytesIO(data) as source,
+        McapContainer(source, topic="/selected") as container,
+        pytest.raises(EndOfFile),
+    ):
+        list(container.scan(topic="/selected"))
 
 
 def test_unindexed_attachment_lookup_skips_unrelated_names() -> None:
@@ -345,7 +388,7 @@ def test_channel_scan_validates_selected_chunk_crc(index_types: IndexType) -> No
 
 
 @pytest.mark.parametrize("channel_bound", [False, True])
-@pytest.mark.parametrize("has_summary", [False, True])
+@pytest.mark.parametrize("layout", ["summary", "summaryless", "without-data-end"])
 @pytest.mark.parametrize(
     ("trailer", "error", "match"),
     [
@@ -355,23 +398,35 @@ def test_channel_scan_validates_selected_chunk_crc(index_types: IndexType) -> No
     ],
 )
 def test_scan_checks_trailer_after_packets(
-    *, channel_bound: bool, has_summary: bool, trailer: bytes, error: type[Exception], match: str
+    footer_terminated_mcap: bytes,
+    *,
+    channel_bound: bool,
+    layout: str,
+    trailer: bytes,
+    error: type[Exception],
+    match: str,
 ) -> None:
     """Distinguish truncated and invalid closing bytes when a scan reaches the footer."""
-    with io.BytesIO() as sink:
-        if has_summary:
-            writer = Writer(sink)
-            writer.start()
-        else:
-            writer = _summaryless_writer(sink)
-        channel = writer.register_channel("/selected", "custom", 0)
-        writer.add_message(channel, 1, b"wanted", 1)
-        writer.finish()
-        data = sink.getvalue()[: -len(MCAP0_MAGIC)] + trailer
+    channel = 1
+    data = footer_terminated_mcap
+    if layout != "without-data-end":
+        with io.BytesIO() as sink:
+            if layout == "summary":
+                writer = Writer(sink)
+                writer.start()
+            else:
+                writer = _summaryless_writer(sink)
+            channel = writer.register_channel("/selected", "custom", 0)
+            for sequence, payload in enumerate((b"first", b"second")):
+                writer.add_message(channel, 10 + sequence, payload, 20 + sequence, sequence)
+            writer.finish()
+            data = sink.getvalue()
+    data = data[: -len(MCAP0_MAGIC)] + trailer
 
     with io.BytesIO(data) as source, McapContainer(source, topic="/selected") as container:
         packets = container.packets(channel_id=channel).scan() if channel_bound else container.scan(topic="/selected")
         with closing(packets):
-            assert next(packets).data == b"wanted"
+            assert next(packets).data == b"first"
+            assert next(packets).data == b"second"
             with pytest.raises(error, match=match):
                 next(packets)
