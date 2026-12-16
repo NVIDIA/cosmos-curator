@@ -348,11 +348,15 @@ ENV TZ=America/Los_Angeles
 # run as shell and pyxis fails to start the container. Keep this label on one line.
 LABEL org.opencontainers.image.description="Cosmos Curator"
 
+# Curator supplies its own entrypoint, remove base pebble that contains CVEs
+RUN rm -f /usr/bin/pebble
+
 # CVE-2026-109518: fixed in apt 3.2.1ubuntu0.1 via resolute's standard archive; the
-# base image ships 3.2.0. Upgrade just these two rather than a blanket `apt-get upgrade`.
+# base image ships 3.2.0. CVE-2026-136270: fixed in glibc 2.43-2ubuntu2.8.
 RUN apt-get update \
     && apt-get install --no-install-recommends --option=Dpkg::Options::=--force-confdef --only-upgrade -y \
     apt libapt-pkg7.0 \
+    libc-bin libc-dev-bin libc-gconv-modules-extra libc6 libc6-dev \
     && apt-get install --no-install-recommends --option=Dpkg::Options::=--force-confdef -y \
     ca-certificates ccache \
 {%- if nsight %}
