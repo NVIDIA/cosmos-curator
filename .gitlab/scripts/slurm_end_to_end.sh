@@ -18,6 +18,7 @@ if [[ "${SLURM_E2E_USE_JET:-0}" == "1" ]]; then
   SLURM_PARTITION="${SLURM_GPU_PARTITION}"
   SLURM_GRES="${JET_GPU_TEST_GRES:-gpu:8}"
   jet_submit_args+=(--workspace-path "${WORKSPACE_DIR}" --cache-path "${CURATOR_PACKAGE_CACHE_DIR}" --no-mount-s3-creds)
+  jet_submit_args+=(--host-setup-script "${CI_PROJECT_DIR}/.gitlab/scripts/slurm_e2e_cpu_setup.sh")
   if [[ -n "${SLURM_GPU_QOS:-}" ]]; then
     jet_submit_args+=(--qos "${SLURM_GPU_QOS}")
   fi
