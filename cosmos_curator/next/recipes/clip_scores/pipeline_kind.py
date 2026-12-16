@@ -22,7 +22,7 @@ PIPELINE_KIND = ConfigPipelineKind(
         description="Score encoded clips and fill score groups on an existing video-transcode clip table.",
         example={
             "input": {"media_root": "/data/video-transcode"},
-            "scorers": [{"kind": "blockiness", "name": "blockiness", "sample_fps": 2.0}],
+            "scorers": [{"kind": "aesthetic", "name": "aesthetic"}, {"kind": "motion", "name": "motion"}],
         },
     ),
     run=_run,

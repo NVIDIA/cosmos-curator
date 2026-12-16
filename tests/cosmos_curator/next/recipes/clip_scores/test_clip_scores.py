@@ -27,12 +27,13 @@ from cosmos_curator.next.filters.aesthetic import plugin as aesthetic_plugin
 from cosmos_curator.next.filters.aesthetic.config import AestheticFilterConfig
 from cosmos_curator.next.filters.aesthetic.plugin import AestheticFilter
 from cosmos_curator.next.filters.config import FilterBlockConfig
+from cosmos_curator.next.filters.contracts import FilterResult
 from cosmos_curator.next.filters.frames import GpuFrames, frames_column
 from cosmos_curator.next.filters.stage import FrameFilterStage
 from cosmos_curator.next.recipes.clip_scores import processing
 from cosmos_curator.next.recipes.clip_scores.bindings import resolve_bindings, scorer_contract_ids
 from cosmos_curator.next.recipes.clip_scores.config import ResolvedClipScoresConfig
-from cosmos_curator.next.recipes.clip_scores.contracts import READ_COLUMNS
+from cosmos_curator.next.recipes.clip_scores.contracts import READ_COLUMNS, validate_terminal_batch
 from cosmos_curator.next.recipes.clip_scores.pipeline import run_config, score_clips
 from cosmos_curator.next.recipes.video_transcode.contracts import CLIP_SCHEMA
 from cosmos_curator.next.utils.media_reader import MediaSystemicError
@@ -396,20 +397,9 @@ def test_real_aesthetic_minimum_published_to_lance(
 def score_clip_batch(clip_row: dict[str, Any], config_data: ScoreConfigData) -> Callable[..., pa.Table]:
     """Score a real video and any preceding rows in the same two-scorer batch."""
     config = ResolvedClipScoresConfig.resolve_data(config_data("blockiness", "blockiness_dense"))
-    spec = resolve_bindings(config).spec
 
     def score(*preceding_rows: dict[str, Any]) -> pa.Table:
-        batch = pa.Table.from_pylist(
-            [row | {"fragment_id": 0, "row_offset": offset} for offset, row in enumerate((*preceding_rows, clip_row))],
-            schema=spec.read_schema(READ_COLUMNS),
-        )
-        return processing.score_batch(
-            batch,
-            block=FilterBlockConfig(filters=config.scorers, evaluate_all=True),
-            contracts=scorer_contract_ids(config),
-            execution=config.execution,
-            result_schema=spec.result_schema,
-        )
+        return _score_rows(config, *preceding_rows, clip_row)
 
     return score
 
@@ -430,6 +420,106 @@ def test_two_scorers_share_one_decode(
     # At 4 fps, 2 Hz selects weak frames 0 and 2; 3 Hz selects frames 0, 1, and 3.
     assert 0 < row["clip_score_blockiness"]["score"] < row["clip_score_blockiness_dense"]["score"]
     assert len(decode_calls) == 1
+
+
+def _score_rows(config: ResolvedClipScoresConfig, *rows: dict[str, Any]) -> pa.Table:
+    spec = resolve_bindings(config).spec
+    batch = pa.Table.from_pylist(
+        [row | {"fragment_id": 0, "row_offset": offset} for offset, row in enumerate(rows)],
+        schema=spec.read_schema(READ_COLUMNS),
+    )
+    return processing.score_batch(
+        batch,
+        block=FilterBlockConfig(filters=config.scorers, evaluate_all=True),
+        contracts=scorer_contract_ids(config),
+        execution=config.execution,
+        result_schema=spec.result_schema,
+    )
+
+
+def _with_motion(data: dict[str, Any]) -> ResolvedClipScoresConfig:
+    data["scorers"].append({"kind": "motion", "name": "motion"})
+    return ResolvedClipScoresConfig.resolve_data(data)
+
+
+@pytest.fixture
+def intra_clip_row(tmp_path: Path, clip_row: dict[str, Any]) -> dict[str, Any]:
+    """Make a span whose H.264 clip has only intra frames, so its decoder exports no motion vectors."""
+    path = tmp_path / "intra.mp4"
+    y, x = np.indices((64, 64))
+    with av.open(str(path), mode="w") as container:
+        stream = container.add_stream("libopenh264", rate=4)
+        stream.width = stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        stream.codec_context.gop_size = 1
+        for index in range(4):
+            tiles = (((x + 2 * index) // 8 + y // 8) % 2 * 255).astype(np.uint8)
+            container.mux(stream.encode(av.VideoFrame.from_ndarray(np.repeat(tiles[..., None], 3, axis=2), "rgb24")))
+        container.mux(stream.encode(None))
+    return clip_row | {"clip_uri": str(path), "clip_size_bytes": path.stat().st_size}
+
+
+def _motion_score_batch(status: str, score: float | None) -> pa.RecordBatch:
+    result = {"score": score, "status": status, "contract_id": "motion-v1", "error_type": None}
+    return pa.RecordBatch.from_pylist([{"clip_id": "clip-ok", "clip_score_motion": result}])
+
+
+def test_terminal_validation_accepts_not_measurable_with_null_score() -> None:
+    """A null score is terminal as not_measurable."""
+    validate_terminal_batch(_motion_score_batch("not_measurable", None), contracts={"clip_score_motion": "motion-v1"})
+
+
+def test_terminal_validation_accepts_a_measured_zero() -> None:
+    """A score of exactly 0 is terminal as ok."""
+    validate_terminal_batch(_motion_score_batch("ok", 0.0), contracts={"clip_score_motion": "motion-v1"})
+
+
+@pytest.mark.parametrize(("status", "score"), [("not_measurable", 0.0), ("ok", None)])
+def test_terminal_validation_refuses_a_score_that_disagrees_with_status(status: str, score: float | None) -> None:
+    """Without an error, an ok status requires a score and not_measurable carries none."""
+    with pytest.raises(ValueError, match="Invalid terminal clip_score_motion"):
+        validate_terminal_batch(_motion_score_batch(status, score), contracts={"clip_score_motion": "motion-v1"})
+
+
+def test_a_measured_zero_is_an_ok_score() -> None:
+    """A scorer that measured exactly 0, such as motion on a static clip, records ok, not not_measurable."""
+    zero = FilterResult(name="motion", kind="motion", passed=None, score=0.0)
+    row = processing._score_row(
+        {"clip_id": "clip-ok", "fragment_id": 0, "row_offset": 0}, [zero], None, {"clip_score_motion": "motion-v1"}
+    )
+    assert row["clip_score_motion"] == {"score": 0.0, "status": "ok", "contract_id": "motion-v1", "error_type": None}
+
+
+def test_unmeasurable_motion_keeps_rgb_scores(config_data: ScoreConfigData, intra_clip_row: dict[str, Any]) -> None:
+    """A clip without vectors gives motion a null not_measurable result and leaves the RGB scorer's score."""
+    config = _with_motion(config_data("blockiness"))
+    table = _score_rows(config, intra_clip_row)
+    validate_terminal_batch(table.to_batches()[0], contracts=scorer_contract_ids(config))
+    (row,) = table.to_pylist()
+    assert row["clip_score_motion"]["status"] == "not_measurable"
+    assert row["clip_score_motion"]["score"] is None
+    assert row["clip_score_motion"]["error_type"] is None
+    assert row["clip_score_blockiness"]["status"] == "ok"
+    assert row["clip_score_blockiness"]["score"] > 0
+
+
+def test_motion_shares_the_decode_and_leaves_rgb_scores_unchanged(
+    config_data: ScoreConfigData, clip_row: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exporting vectors for motion neither adds a decode nor changes a blockiness score."""
+    alone = _score_rows(ResolvedClipScoresConfig.resolve_data(config_data("blockiness")), clip_row).to_pylist()[0]
+    decode_calls = []
+    decode = processing.decode_clip
+
+    def observe_decode(path: Path, collector: processing.FilterFrameCollector) -> None:
+        decode_calls.append(path)
+        decode(path, collector)
+
+    monkeypatch.setattr(processing, "decode_clip", observe_decode)
+    (row,) = _score_rows(_with_motion(config_data("blockiness")), clip_row).to_pylist()
+    assert len(decode_calls) == 1
+    assert row["clip_score_motion"]["status"] == "ok"
+    assert row["clip_score_blockiness"]["score"] == alone["clip_score_blockiness"]["score"]
 
 
 def test_score_batch_records_each_batch_on_the_worker_report(

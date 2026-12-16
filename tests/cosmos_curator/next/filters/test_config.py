@@ -22,6 +22,7 @@ from cosmos_curator.models.rtmdet_identity import (
 from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
 from cosmos_curator.next.filters.config import AtLeastRule, FilterBlockConfig
 from cosmos_curator.next.filters.gates import SourceGatesConfig
+from cosmos_curator.next.filters.motion.config import MotionFilterConfig
 from cosmos_curator.next.filters.object_presence.config import ObjectPresenceFilterConfig
 from tests.cosmos_curator.next.gpu_filter_fakes import FakeGpuFilterConfig
 
@@ -178,6 +179,42 @@ def test_blockiness_contract_changes_with_result_defining_settings(field: str, v
         max_score=0.3,
     )
     assert config.model_copy(update={field: value}).contract != config.contract
+
+
+def test_motion_contract_records_every_result_defining_setting() -> None:
+    """Bind the persisted name, threshold, every-frame selection, and reduction."""
+    config = MotionFilterConfig(kind="motion", name="camera_motion", min_score=0.01)
+    assert config.contract == {
+        "kind": "motion",
+        "name": "camera_motion",
+        "version": 1,
+        "min_score": 0.01,
+        "sampling": "every-display-frame-v1",
+        "reduction": "frame-mean-block-area-v1",
+    }
+
+
+@pytest.mark.parametrize("setting", [{"sample_fps": 1.0}, {"min_samples": 2}])
+def test_motion_config_refuses_sampling_settings(setting: dict[str, Any]) -> None:
+    """Motion reads every display frame, so a sampling setting would be silently ignored."""
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        FilterBlockConfig.model_validate({"filters": [{"kind": "motion", "name": "motion", **setting}]})
+
+
+def test_a_zero_motion_threshold_still_decides() -> None:
+    """A zero threshold counts as set, so the filter decides."""
+    assert MotionFilterConfig(kind="motion", name="motion", min_score=0.0).deciding
+
+
+@pytest.mark.parametrize(
+    ("min_score", "message"),
+    [(-0.01, "greater than or equal to 0"), (float("inf"), "finite number")],
+    ids=["negative", "infinite"],
+)
+def test_motion_refuses_a_threshold_outside_its_range(min_score: float, message: str) -> None:
+    """A motion score is finite and non-negative, so a negative or infinite threshold is refused."""
+    with pytest.raises(ValidationError, match=message):
+        MotionFilterConfig(kind="motion", name="motion", min_score=min_score)
 
 
 @pytest.mark.parametrize(

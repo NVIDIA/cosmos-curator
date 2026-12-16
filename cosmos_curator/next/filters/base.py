@@ -19,12 +19,15 @@ from cosmos_curator.next.filters.contracts import FilterResult
 class FilterFrame:
     """Carry one decoded frame to every plugin that selected it.
 
-    The frame is valid only during ``prepare``: a plugin must not retain it or its
-    RGB array. ``rgb`` converts on first use and returns the same array to every
-    plugin that prepares this frame. The shared array is read-only; a write raises ``ValueError``.
+    The frame is valid only during ``prepare``: a plugin must not retain it or
+    the RGB array. ``codec`` is the stream's libavcodec name, which a plugin may keep,
+    or None when no decoder was configured.
+    ``rgb`` converts on first use and returns the same array to every plugin
+    that prepares this frame. The shared array is read-only; a write raises ``ValueError``.
     """
 
     video_frame: av.VideoFrame
+    codec: str | None = None
     _rgb: npt.NDArray[np.uint8] | None = attrs.field(init=False, default=None, repr=False)
 
     def rgb(self) -> npt.NDArray[np.uint8]:
@@ -37,10 +40,11 @@ class FilterFrame:
 
 @attrs.frozen(eq=False)
 class FrameSample:
-    """Carry each distinct frame's display timestamp and grid weight.
+    """Carry each distinct frame's display timestamp and sample weight.
 
-    ``pts_ns`` and ``weights`` are parallel. ``weights[i]`` is how many sample-grid
-    points selected that frame, so a held frame still counts for the tail it covers.
+    ``pts_ns`` and ``weights`` are parallel. ``weights[i]`` is how many sample points
+    selected that frame: the grid points for a rate-sampled filter, so a held frame
+    still counts for the tail it covers, and one for a filter taking every display frame.
     """
 
     pts_ns: npt.NDArray[np.int64]

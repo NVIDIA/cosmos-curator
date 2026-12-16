@@ -17,11 +17,12 @@ from pydantic import Field, field_validator, model_validator
 from cosmos_curator.next.filters.aesthetic.config import AestheticFilterConfig
 from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
 from cosmos_curator.next.filters.config_base import FrozenConfig, list_to_tuple
+from cosmos_curator.next.filters.motion.config import MotionFilterConfig
 from cosmos_curator.next.filters.object_presence.config import ObjectPresenceFilterConfig
 
 # Add each built-in plugin's config to this discriminated union when it ships.
 type FrameFilterConfig = Annotated[
-    AestheticFilterConfig | BlockinessFilterConfig | ObjectPresenceFilterConfig,
+    AestheticFilterConfig | BlockinessFilterConfig | MotionFilterConfig | ObjectPresenceFilterConfig,
     Field(discriminator="kind"),
 ]
 

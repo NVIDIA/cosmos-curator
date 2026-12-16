@@ -21,13 +21,14 @@ from cosmos_curator.next.filters.collector import FilterFrameCollector
 from cosmos_curator.next.filters.config import FilterBlockConfig
 from cosmos_curator.next.filters.config_base import RateSampledFilterConfig
 from cosmos_curator.next.filters.contracts import FilterResult
+from cosmos_curator.next.filters.motion.config import MotionFilterConfig
 from cosmos_curator.next.media.failures import InvalidMediaError, UnsupportedMediaError
 from cosmos_curator.next.media.ffmpeg import probe_video_path
 from cosmos_curator.pipelines.video.utils.decoder_utils import sample_closest
 from cosmos_curator.sensors.containers.video import make_index_and_metadata
 from cosmos_curator.sensors.data.video import VideoIndex
 from cosmos_curator.sensors.sampling.grid import make_ts_grid
-from tests.cosmos_curator.next.filters.helpers import VectorConfig
+from tests.cosmos_curator.next.filters.helpers import PlainConfig, SideDataProbe, VectorConfig
 from tests.cosmos_curator.next.gpu_filter_fakes import FakeGpuFilterConfig, stub_gpu_filter
 
 
@@ -182,6 +183,48 @@ def test_held_last_frame_is_weighted_over_probed_extent() -> None:
     assert result.pts_ns[-1] == 6_000_000_000
     assert result.weights[-1] == 8
     assert sum(result.weights) == 20
+
+
+@attrs.define
+class _EveryFrameFilter:
+    config: MotionFilterConfig
+    sample: FrameSample | None = None
+    prepared: tuple[int, ...] = ()
+    prepare_calls: list[int] = attrs.Factory(list)
+
+    def prepare(self, frame: FilterFrame) -> int:
+        value = int(frame.rgb()[0, 0, 0])
+        self.prepare_calls.append(value)
+        return value
+
+    def evaluate(self, prepared: Sequence[int], sample: FrameSample) -> FilterResult:
+        self.prepared = tuple(prepared)
+        self.sample = sample
+        return FilterResult(name=self.config.name, kind=self.config.kind, passed=None, score=None)
+
+
+@pytest.mark.parametrize("duration_ns", [1_000_000_000, 10_000_000_000], ids=["covered", "probed-past-last-frame"])
+def test_every_frame_filter_takes_each_display_frame_once(duration_ns: int) -> None:
+    """A filter whose config is not rate-sampled prepares every display frame once, weight 1, whatever the probed tail.
+
+    ``test_held_last_frame_is_weighted_over_probed_extent`` is the control: a rate-sampled filter puts the
+    probed tail's grid points on the last frame.
+    """
+    timestamps_ns = np.arange(4, dtype=np.int64) * 250_000_000
+    plugin = _EveryFrameFilter(MotionFilterConfig(kind="motion", name="motion"))
+    collector = FilterFrameCollector([plugin], _index(timestamps_ns), duration_ns)
+    collector.configure_decoder(SimpleNamespace(name="h264", options={}))
+    for position in range(len(timestamps_ns)):
+        if collector.wants(position):
+            collector.offer(position, _video_frame(position))
+    collector.finish()
+    collector.cpu_results(FilterBlockConfig(filters=(plugin.config,)))
+    sample = plugin.sample
+    assert sample is not None
+    assert sample.pts_ns.tolist() == timestamps_ns.tolist()
+    assert sample.weights.tolist() == [1, 1, 1, 1]
+    assert plugin.prepared == (0, 1, 2, 3)
+    assert plugin.prepare_calls == [0, 1, 2, 3]
 
 
 def test_held_tail_weight_matches_grid_when_boundary_marker_rounds_inward() -> None:
@@ -499,10 +542,35 @@ def test_decoder_exports_vectors_only_when_a_filter_declares_it(
     config: RateSampledFilterConfig, options: dict[str, str]
 ) -> None:
     """The decoder option for a kind of side data is set only when a plugin's config declares it."""
-    codec_context = SimpleNamespace(options={})
+    codec_context = SimpleNamespace(name="h264", options={})
     collector = FilterFrameCollector([SimpleNamespace(config=config)], _index(np.array([0], dtype=np.int64)), 0)
     collector.configure_decoder(codec_context)
     assert codec_context.options == options
+
+
+def test_offer_requires_decoder_configuration_for_side_data() -> None:
+    """Refuse an unconfigured decoder when the plugin needs side data."""
+    plugin = SideDataProbe(VectorConfig(name="vectors", sample_fps=2.0))
+    collector = FilterFrameCollector([plugin], _index(np.array([0], dtype=np.int64)), 0)
+    with pytest.raises(RuntimeError, match=r"configure_decoder\(codec_context\) before the first decode"):
+        collector.offer(0, _video_frame())
+
+
+def test_offer_accepts_configured_decoder_for_side_data() -> None:
+    """Allow a side-data filter to prepare a frame after decoder configuration."""
+    plugin = SideDataProbe(VectorConfig(name="vectors", sample_fps=2.0))
+    collector = FilterFrameCollector([plugin], _index(np.array([0], dtype=np.int64)), 0)
+    collector.configure_decoder(SimpleNamespace(name="h264", options={}))
+    collector.offer(0, _video_frame())
+    assert plugin.seen == [False]
+
+
+def test_offer_needs_no_decoder_configuration_without_side_data() -> None:
+    """Allow a plugin without declared side data to prepare a frame directly."""
+    plugin = SideDataProbe(PlainConfig(name="plain", sample_fps=2.0))
+    collector = FilterFrameCollector([plugin], _index(np.array([0], dtype=np.int64)), 0)
+    collector.offer(0, _video_frame())
+    assert plugin.seen == [False]
 
 
 @pytest.fixture

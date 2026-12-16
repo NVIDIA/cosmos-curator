@@ -85,19 +85,23 @@ def _score_row(
 ) -> dict[str, Any]:
     """Return the result at the clip's original row address, with every group populated."""
     scores = {score_field_name(result.name): result.score for result in results}
-    return {
+    terminal_row = {
         "clip_id": row["clip_id"],
         **{field.name: row[field.name] for field in ROW_ADDRESS_FIELDS},
-        **{
-            name: {
-                "score": scores[name] if error is None else None,
-                "status": ScoreStatus.OK if error is None else ScoreStatus.MEDIA_ERROR,
-                "contract_id": contract_id,
-                "error_type": error,
-            }
-            for name, contract_id in contracts.items()
-        },
     }
+    for name, contract_id in contracts.items():
+        if error is None:
+            score = scores[name]
+            status = ScoreStatus.OK if score is not None else ScoreStatus.NOT_MEASURABLE
+        else:
+            score, status = None, ScoreStatus.MEDIA_ERROR
+        terminal_row[name] = {
+            "score": score,
+            "status": status,
+            "contract_id": contract_id,
+            "error_type": error,
+        }
+    return terminal_row
 
 
 def score_batch(

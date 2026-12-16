@@ -11,9 +11,9 @@ kept beyond what its plugin asked for.
 ::
 
     VideoIndex + duration
-          |  __init__: per plugin, build a sampling grid -> distinct target frames + weights
+          |  __init__: per plugin, choose target frames + weights (a sampling grid, or every display frame)
           v
-    host, before decode: configure_decoder(codec_context) -> enable the side data plugins declare
+    host, before decode: configure_decoder(codec_context) -> record the stream codec and enable declared side data
           |
           v
     host decode loop:   if wants(pts): offer(pts, frame) -> plugin.prepare(FilterFrame), stored per plugin
@@ -35,6 +35,9 @@ Planning, per plugin:
    distinct frame is decoded and prepared once and carries a weight, the number of grid points that selected it, so
    the media item's score still averages over the whole grid. Past the last frame every further grid point selects that
    same frame, so those points are counted arithmetically rather than materialized.
+
+A plugin without a ``RateSampledFilterConfig`` takes every display frame once with weight 1, and
+``finish`` then requires every display frame to have been decoded.
 
 Matching uses two timelines. Selection runs on the sensor library's display timeline (``display_pts_ns``), but a
 decoded frame is matched by its raw stream PTS (``display_pts_stream``), the value the decoder reports. A selected
@@ -58,6 +61,7 @@ import numpy.typing as npt
 
 from cosmos_curator.next.filters.base import FilterFrame, FrameFilter, FrameSample
 from cosmos_curator.next.filters.config import FilterBlockConfig
+from cosmos_curator.next.filters.config_base import RateSampledFilterConfig
 from cosmos_curator.next.filters.contracts import FilterResult
 from cosmos_curator.next.filters.decision import should_evaluate
 from cosmos_curator.next.filters.frames import GpuFrames
@@ -86,6 +90,65 @@ def _make_filter_grid(
         raise UnsupportedMediaError(msg) from exc
 
 
+def _plan_rate_sampled_frames(
+    timeline_ns: npt.NDArray[np.int64], duration_ns: int, sample_fps: float
+) -> tuple[npt.NDArray[np.signedinteger[Any]], npt.NDArray[np.signedinteger[Any]]]:
+    """Plan distinct display frame indices and their grid weights."""
+    # Half a sample interval past the last timestamp keeps that frame
+    # inside the grid. The probed end still applies when timestamps
+    # stop earlier; ending at the last timestamp would leave that tail
+    # unscored. round() ties to even, so from sample_fps 1e9 up the half
+    # interval rounds to 0 and the half-open grid would end at, and so
+    # exclude, the last timestamp; 1 ns is the smallest step that keeps it.
+    # The base rate is capped at 500 MHz, so only a min_samples floor
+    # reaches these rates; the clamp stays for it.
+    half_step_ns = max(1, round(500_000_000 / sample_fps))
+    selection_exclusive_end_ns = int(timeline_ns[-1]) + half_step_ns
+    exclusive_end_ns = max(selection_exclusive_end_ns, int(timeline_ns[0]) + duration_ns)
+    grid_start_ns = int(timeline_ns[0])
+    tail_grid_points = 0
+    if exclusive_end_ns > selection_exclusive_end_ns:
+        tail_grid_points = ts_grid_timestamp_count(
+            grid_start_ns,
+            sample_rate_hz=sample_fps,
+            exclusive_end_ns=exclusive_end_ns,
+        ) - ts_grid_timestamp_count(
+            grid_start_ns,
+            sample_rate_hz=sample_fps,
+            exclusive_end_ns=selection_exclusive_end_ns,
+        )
+    if tail_grid_points > 0:
+        # Past the last-frame selection boundary every further grid point
+        # snaps to the same display frame; score them by weight instead
+        # of materializing the rest of the full-duration grid. make_ts_grid
+        # derives each point from its index alone, so this shorter grid is
+        # exactly the full grid's head.
+        _, _, grid_ns = _make_filter_grid(
+            grid_start_ns,
+            sample_rate_hz=sample_fps,
+            exclusive_end_ns=selection_exclusive_end_ns,
+        )
+        selected = nearest_timestamp_indices(timeline_ns, grid_ns)
+        unique, weights = np.unique(selected, return_counts=True)
+        last_frame_index = len(timeline_ns) - 1
+        last_unique = int(np.searchsorted(unique, last_frame_index))
+        if last_unique == len(unique) or unique[last_unique] != last_frame_index:
+            unique = np.append(unique, last_frame_index)
+            weights = np.append(weights, tail_grid_points)
+        else:
+            weights = weights.copy()
+            weights[last_unique] += tail_grid_points
+    else:
+        _, _, grid_ns = _make_filter_grid(
+            grid_start_ns,
+            sample_rate_hz=sample_fps,
+            exclusive_end_ns=exclusive_end_ns,
+        )
+        selected = nearest_timestamp_indices(timeline_ns, grid_ns)
+        unique, weights = np.unique(selected, return_counts=True)
+    return unique, weights
+
+
 class FilterFrameCollector:
     """Prepare selected native-resolution frames during one host decode.
 
@@ -97,13 +160,15 @@ class FilterFrameCollector:
     def __init__(self, plugins: Sequence[FrameFilter[Any]], index: VideoIndex, duration_ns: int) -> None:
         """Plan every plugin's distinct target frames before decoding starts.
 
+        A plugin without a ``RateSampledFilterConfig`` plans every display frame with weight 1.
+
         Args:
             plugins: Built plugins in their block's order, CPU plugins first.
             index: Packet index of the media item; grids sample its display timeline, and decoded frames match its
                 stream PTS.
             duration_ns: Probed media duration. It bounds the span ``min_samples`` is spread over and extends the
                 grid to the first display timestamp plus this duration, but never stops the grid before the last
-                display frame. Construction refuses a display span past this duration, so every constructed collector
+                display frame. Construction refuses a display span past this duration, so each rate-sampled plugin
                 plans within ``RateSampledFilterConfig.distinct_frame_ceiling(max_duration_ns)`` whenever
                 ``duration_ns`` is at most that method's ``max_duration_ns`` argument.
 
@@ -115,79 +180,34 @@ class FilterFrameCollector:
         """
         validate_display_extent(index.display_pts_ns, duration_ns)
         self._plugins = tuple(plugins)
+        self._side_data_kinds = {kind for plugin in self._plugins for kind in plugin.config.side_data}
+        self._codec: str | None = None
         self._samples: list[FrameSample] = []
         self._cpu_prepared: dict[int, list[Any]] = {}
         self._gpu_frames: dict[int, npt.NDArray[np.uint8]] = {}
         self._targets: defaultdict[int, list[tuple[int, int]]] = defaultdict(list)
 
         timeline_ns = index.display_pts_ns
+        if len(timeline_ns) == 1:
+            sampling_span_ns: float = duration_ns
+        else:
+            # Add one representative frame interval without treating a held
+            # last frame as part of the span used to satisfy min_samples.
+            median_interval_ns = float(np.median(np.diff(timeline_ns)))
+            sampling_span_ns = min(
+                duration_ns,
+                int(timeline_ns[-1]) - int(timeline_ns[0]) + median_interval_ns,
+            )
         for position, plugin in enumerate(self._plugins):
-            if len(timeline_ns) == 1:
-                sampling_span_ns: float = duration_ns
+            if isinstance(plugin.config, RateSampledFilterConfig):
+                sample_fps = plugin.config.sample_rate_hz(sampling_span_ns)
+                unique, weights = _plan_rate_sampled_frames(timeline_ns, duration_ns, sample_fps)
             else:
-                # Add one representative frame interval without treating a held
-                # last frame as part of the span used to satisfy min_samples.
-                median_interval_ns = float(np.median(np.diff(timeline_ns)))
-                sampling_span_ns = min(
-                    duration_ns,
-                    int(timeline_ns[-1]) - int(timeline_ns[0]) + median_interval_ns,
-                )
-            sample_fps = plugin.config.sample_rate_hz(sampling_span_ns)
-            # Half a sample interval past the last timestamp keeps that frame
-            # inside the grid. The probed end still applies when timestamps
-            # stop earlier; ending at the last timestamp would leave that tail
-            # unscored. round() ties to even, so from sample_fps 1e9 up the half
-            # interval rounds to 0 and the half-open grid would end at, and so
-            # exclude, the last timestamp; 1 ns is the smallest step that keeps it.
-            # The base rate is capped at 500 MHz, so only a min_samples floor
-            # reaches these rates; the clamp stays for it.
-            half_step_ns = max(1, round(500_000_000 / sample_fps))
-            selection_exclusive_end_ns = int(timeline_ns[-1]) + half_step_ns
-            exclusive_end_ns = max(selection_exclusive_end_ns, int(timeline_ns[0]) + duration_ns)
-            grid_start_ns = int(timeline_ns[0])
-            tail_grid_points = 0
-            if exclusive_end_ns > selection_exclusive_end_ns:
-                tail_grid_points = ts_grid_timestamp_count(
-                    grid_start_ns,
-                    sample_rate_hz=sample_fps,
-                    exclusive_end_ns=exclusive_end_ns,
-                ) - ts_grid_timestamp_count(
-                    grid_start_ns,
-                    sample_rate_hz=sample_fps,
-                    exclusive_end_ns=selection_exclusive_end_ns,
-                )
-            if tail_grid_points > 0:
-                # Past the last-frame selection boundary every further grid point
-                # snaps to the same display frame; score them by weight instead
-                # of materializing the rest of the full-duration grid. make_ts_grid
-                # derives each point from its index alone, so this shorter grid is
-                # exactly the full grid's head.
-                _, _, grid_ns = _make_filter_grid(
-                    grid_start_ns,
-                    sample_rate_hz=sample_fps,
-                    exclusive_end_ns=selection_exclusive_end_ns,
-                )
-                selected = nearest_timestamp_indices(timeline_ns, grid_ns)
-                unique, weights = np.unique(selected, return_counts=True)
-                last_frame_index = len(timeline_ns) - 1
-                last_unique = int(np.searchsorted(unique, last_frame_index))
-                if last_unique == len(unique) or unique[last_unique] != last_frame_index:
-                    unique = np.append(unique, last_frame_index)
-                    weights = np.append(weights, tail_grid_points)
-                else:
-                    weights = weights.copy()
-                    weights[last_unique] += tail_grid_points
-            else:
-                _, _, grid_ns = _make_filter_grid(
-                    grid_start_ns,
-                    sample_rate_hz=sample_fps,
-                    exclusive_end_ns=exclusive_end_ns,
-                )
-                selected = nearest_timestamp_indices(timeline_ns, grid_ns)
-                unique, weights = np.unique(selected, return_counts=True)
-            # One decoded frame per distinct selection. The weight is how many
-            # grid points landed on it, so a held frame still counts for the
-            # tail without being decoded once per grid point.
+                unique = np.arange(len(timeline_ns))
+                weights = np.ones(len(timeline_ns), dtype=np.int64)
+            # One decoded frame per distinct selection. On a grid the weight is
+            # how many grid points landed on it, so a held frame still counts
+            # for the tail without being decoded once per grid point.
             sample = FrameSample(
                 pts_ns=timeline_ns[unique].astype(np.int64, copy=False),
                 weights=weights.astype(np.int64, copy=False),
@@ -200,13 +220,13 @@ class FilterFrameCollector:
                 self._targets[stream_pts].append((position, unique_position))
 
     def configure_decoder(self, codec_context: av.codec.context.CodecContext) -> None:
-        """Enable the decoder side data that any plugin declares in its config's ``side_data``.
+        """Record the stream's libavcodec name for the plugins and enable the side data they declare.
 
         Call before the first decode: a codec exports side data only when its flag is set before it opens.
         """
-        kinds = {kind for plugin in self._plugins for kind in plugin.config.side_data}
-        if kinds:
-            codec_context.options["export_side_data"] = "+".join(sorted(kinds))
+        if self._side_data_kinds:
+            codec_context.options["export_side_data"] = "+".join(sorted(self._side_data_kinds))
+        self._codec = codec_context.name
 
     def wants(self, frame_pts: int) -> bool:
         """Return whether any plugin selected this raw stream PTS."""
@@ -218,11 +238,15 @@ class FilterFrameCollector:
         Those plugins share one ``FilterFrame``, so the frame is converted to RGB at most once.
 
         Raises:
+            RuntimeError: If a plugin declares side data and the host has not configured the decoder.
             ValueError: If a GPU plugin prepares a frame with a non-uint8 dtype.
             InvalidMediaError: If a GPU plugin prepares a frame with a different shape than earlier samples.
 
         """
-        filter_frame = FilterFrame(frame)
+        if self._side_data_kinds and self._codec is None:
+            msg = "Call configure_decoder(codec_context) before the first decode when a filter declares side data."
+            raise RuntimeError(msg)
+        filter_frame = FilterFrame(frame, self._codec)
         for position, unique_position in self._targets.pop(frame_pts):
             prepared = self._plugins[position].prepare(filter_frame)
             if position in self._cpu_prepared:

@@ -5,9 +5,9 @@ persisted shape of filter results. Its metadata gates judge a source from probed
 right after the probe and never decodes a source they reject.
 [Video cut](curator-next-video-cut.md#source-gates-source-filters-and-rejected-sources) is the reference host.
 Frame-filter plugins sample native-resolution decoded frames through a host-owned collector. The built-in
-`blockiness` plugin runs inside the host's existing PyAV decode task. The `aesthetic` and `object_presence` plugins
-prepare frames in that same pass and evaluate them in dedicated GPU actors. Video-cut and clip-scores use the same
-actor stage implementation. None of these plugins adds a second decode.
+`blockiness` and `motion` plugins run inside the host's existing PyAV decode task. The `aesthetic` and `object_presence`
+plugins prepare frames in that same pass and evaluate them in dedicated GPU actors. Video-cut and clip-scores use the
+same actor stage implementation. None of these plugins adds a second decode.
 
 ## Decision and rationale
 
@@ -22,11 +22,12 @@ actor stage implementation. None of these plugins adds a second decode.
   gates.
 - **Structural plugin interface.** A plugin implements `FrameFilter` without inheriting a base class. Its import-light
   configuration owns identity, sampling, decision settings, device placement, the decoder side data its plugin reads,
-  and contract; its runtime object owns preparation and evaluation. `prepare` receives a `FilterFrame`, the decoded
-  frame with an RGB conversion made on first use and shared by every plugin that selected that frame, so a frame is
-  converted at most once and only when a plugin asks for RGB. The host's collector enables every declared kind of
-  side data before the codec opens. Each built-in is a package with the two halves in separate modules: `config.py`
-  beside `plugin.py` (for example [`blockiness/config.py`](../../../cosmos_curator/next/filters/blockiness/config.py)).
+  and contract; its runtime object owns preparation and evaluation. `prepare` receives a `FilterFrame`: the decoded
+  frame, the stream's codec name, and an RGB conversion made on first use and shared by every plugin that selected that
+  frame, so a frame is converted at most once and only when a plugin asks for RGB. The host's collector enables every
+  declared kind of side data before the codec opens. Each built-in is a package with the two halves in separate
+  modules: `config.py` beside `plugin.py`
+  (for example [`blockiness/config.py`](../../../cosmos_curator/next/filters/blockiness/config.py)).
   The split is what keeps configuration import-light, because a plugin imports OpenCV or the detector and a
   configuration must load on the driver without either. A package `__init__` therefore imports neither module. The
   fields every filter shares (`FilterConfigBase`) and the uniform-rate sampling fields and identity
@@ -45,7 +46,7 @@ actor stage implementation. None of these plugins adds a second decode.
 
 ## Built-in filters
 
-Source gates, blockiness, aesthetic scoring, and object presence answer different questions at different costs.
+The built-in mechanisms are source gates, blockiness, motion, aesthetic scoring, and object presence.
 The sections below explain what each mechanism does and what it is for, with links to configuration, exact semantics,
 and calibration where applicable.
 
@@ -89,6 +90,46 @@ at the root of the staged `aesthetic_scorer`
 directory, the file the head loader opens. The score is bound to both checkpoint revisions. The Next frame grid defines
 which frames are scored; it need not pick the same frames as the legacy pipeline.
 
+### `motion` (CPU, frame filter)
+
+- **What.** Score how much the picture moves, from the motion vectors the decoder exports, with no RGB conversion.
+- **How.** [`motion/plugin.py`](../../../cosmos_curator/next/filters/motion/plugin.py) takes every display frame
+  the packet index lists; the index skips a packet without a timestamp or byte position,
+  so motion never reads its frame.
+  A frame's score is its mean vector length per pixel divided by `W + H`, a fraction of the frame's
+  width plus height: each block adds its clipped area times its vector length, and area no vector covers adds 0.
+  The item score averages frames with vectors, excluding the first frame and any frame whose preceding timestamp step
+  differs from the median step by at least half that median. A frame without vectors is not counted as still.
+  Vector lengths depend on the encoder and frame interval, so scores compare within one encoder and frame rate.
+- **Domain.** Motion accepts MPEG-1, MPEG-2, MPEG-4 Part 2, and H.264 with progressive I/P pictures throughout.
+  This is exact for clips encoded through FFmpeg's libopenh264 wrapper: it uses one temporal layer, producing I/P
+  pictures where every frame is a reference.
+  Picture types do not show which frame a P picture predicts from. Motion still averages an H.264 stream whose
+  P pictures predict from older frames as if every vector spans one frame interval. This can happen when an encoder
+  uses several reference frames (the defaults for GStreamer's x264enc and x264's zerolatency tune), when a P picture
+  is not a reference, or when a P picture is decoded out of display order. The error depends on the content, not only
+  on the encoder, so comparing clips from the same encoder does not account for it. Motion also scores a field-coded
+  or MBAFF H.264 picture that FFmpeg reports as progressive from SEI picture timing.
+  When an H.264 sequence parameter set crops the left or top edge, vector positions stay on the uncropped picture,
+  offset from the frame by the crop FFmpeg applies, so motion counts the cropped-away band and misses an equal band
+  along the opposite edge. libopenh264 crops only the right and bottom edges, which the clipping to the frame excludes.
+- **Unchecked H.264 cases.** Motion does not detect the H.264 cases above, so they score with that error and no
+  warning. If motion must score H.264 from an encoder other than libopenh264, add a domain check that nulls these
+  streams. The sequence parameter set (SPS) shows whether a stream allows several reference frames or field coding,
+  and whether it crops the left or top edge.
+  A picture's NAL and slice headers show whether it is a reference and where it falls in display order.
+- **Null score.** An item outside the domain, or with no eligible frame carrying vectors, scores null. A deciding
+  motion filter passes at or above `min_score` and fails on null, so it fails every source outside the domain.
+  Video cut rejects the source only if the combined decision fails. In `any_pass` mode, another passing filter keeps
+  it. A score-only filter records null; clip-scores records the scorer as `not_measurable`.
+- **Details.** `kind: motion` takes `name` and an optional non-negative `min_score` only; it has no sampling settings,
+  and no threshold ships as a default. A score-only entry:
+
+```yaml
+    - kind: motion
+      name: motion
+```
+
 ### `object_presence` (GPU, frame filter)
 
 - **What.** Measure how much of a source contains at least one object of the configured COCO categories.
@@ -109,7 +150,8 @@ threshold is score-only: it records its score, does not participate in the decis
 accepted sources after earlier deciding filters have fixed accept. Unless `evaluate_all` is set, deciding filters—CPU or
 GPU—are skipped once the combined outcome is already accept or reject; a fixed reject runs no further filters, and a
 fixed accept runs only the score-only filters that remain. Blockiness (CPU) is deciding only when `max_score` is set,
-and object presence (GPU) only when `min_ratio` is set.
+motion (CPU) only when `min_score` is set, and object presence (GPU) only when `min_ratio` is set. Aesthetic is always
+score-only.
 
 ## Configuration
 
@@ -160,8 +202,9 @@ non-empty `filters` list plus:
 
 `FilterConfigBase` holds what every filter configuration declares: its `name`, its device, and the decoder
 `side_data` its plugin reads. `RateSampledFilterConfig` adds the uniform-rate settings, the grid rate
-(`sample_rate_hz`), and the distinct-frame and prepared-payload bounds described below; every built-in filter
-subclasses it.
+(`sample_rate_hz`), and the distinct-frame and prepared-payload bounds described below; filters that sample at a rate
+subclass it. Motion subclasses `FilterConfigBase` directly, so the collector takes every display frame once
+with weight 1.
 
 The shared decision result uses `FilterOutcome`, a `StrEnum` whose published values remain `undetermined`, `accept`,
 and `reject`. Hosts branch on those enum members rather than reconstructing this closed domain from strings.
@@ -316,14 +359,16 @@ two kinds with `rejection_reason LIKE 'filter:%'`.
    only during that call, and a plugin must not retain it. `frame.rgb()` converts to RGB on first use and returns the
    one read-only array shared by every plugin that selected the frame (a write raises `ValueError`);
    `frame.video_frame` is the decoded PyAV frame. It carries a declared kind of side data only on the frames for
-   which the decoder exports it; intra frames, for example, carry no motion vectors.
+   which the decoder exports it; intra frames, for example, carry no motion vectors. `frame.codec` is the stream's
+   libavcodec name, which a plugin may keep, or `None` when no decoder was configured.
 3. `load(batch_size=...)` initializes actor-local model state; CPU plugins implement it as a no-op.
 4. `evaluate(prepared, sample)` receives each distinct frame's parallel `pts_ns` and `weights`, and returns one
    `FilterResult` for the media item being evaluated, either in the CPU host or in the plugin's GPU stage.
 
 For frame filters, video-cut builds the sensor `VideoIndex` with `FULL_DEMUX` (demuxing every video packet without
-decoding) before the pixel decode. For each plugin, the collector derives its grid from
-`display_pts_ns`, selects nearest display frames, and matches the raw decoded `frame.pts` to `display_pts_stream`.
+decoding) before the pixel decode. The collector derives each rate-sampled filter's grid from `display_pts_ns` and
+selects nearest display frames. An every-frame filter selects the entire display timeline directly. In both cases the
+collector matches the raw decoded `frame.pts` to `display_pts_stream`.
 That raw stream timeline is only for filter matching; TransNetV2 continues to receive timestamps normalized to its
 first decoded frame. A sampled PTS absent from the decode is terminal invalid media, not a partial filter result.
 
@@ -366,7 +411,7 @@ Video-cut's `filter_results` persists one entry per evaluated plugin:
 
 - `name` and `kind` identify the configured plugin;
 - `passed` is true or false for a deciding result and null for score-only mode;
-- `score` is the source-level value.
+- `score` is the source-level value, or null when the plugin measured nothing in the source.
 
 Per-frame timestamps, values, and sampling weights are transient inputs to that source score, not part of the
 canonical result. A frame-level analysis therefore requires another filter run; the table retains the compact evidence
@@ -398,6 +443,8 @@ The blockiness contract includes its result name, algorithm and sampling identit
 threshold. It uses version 2 and sampling identity `closest-frame-grid-v2`.
 The aesthetic contract includes its result name, sampling identity, version, rate, and sample floor, the `min`
 reduction, and each scorer model's registry key, model ID, revision, and precision. It uses version 1.
+The motion contract records its name, threshold, version 1, sampling identity `every-display-frame-v1`, and reduction
+`frame-mean-block-area-v1`.
 The object-presence contract uses version 1 and sampling identity `closest-frame-grid-v2`. It also includes the
 RTMDet-m model key and checkpoint SHA-256, sorted COCO classes, detection threshold, optional source ratio,
 preprocessing and postprocessing identities, and count rule.
@@ -434,8 +481,10 @@ The video-cut host:
 2. calls each plugin's `preflight()` on the driver;
 3. builds `FilterFrameCollector` from the source's sensor index and duration; construction validates the display
    extent before planning any samples or allocating per-plugin buffers;
-4. calls `configure_decoder` on the stream's codec context before the first decode, offers selected decoded frames
-   inside its existing decode pass, persists `cpu_results`, and emits one transient Arrow frame column per required
+4. calls `configure_decoder` on the stream's codec context before the first decode (when a plugin declares side
+   data, `offer` raises if the call is missing, but a call after decoding started goes undetected and enables no
+   side data), offers selected decoded frames inside its existing decode pass,
+   persists `cpu_results`, and emits one transient Arrow frame column per required
    GPU plugin;
 5. runs one `FrameFilterStage` per GPU plugin in configured order;
 6. combines all evaluated results with `decide` and maps a final rejection to the recipe's durable outcome.
@@ -452,11 +501,11 @@ To add a plugin:
 
 1. add a package with an import-light `config.py` and an `__init__.py` that imports nothing, then add the
    configuration to the `FrameFilterConfig` union in `config.py`. The configuration subclasses
-   `RateSampledFilterConfig` when the filter scores a uniform frame grid. It sets a
+   `RateSampledFilterConfig` when the filter scores a uniform frame grid, and `FilterConfigBase` otherwise. It sets a
    unique `kind`, its device, the decoder `side_data` its plugin reads (none by default), and an optional threshold,
-   and the union's shared code reads four members from it: `sample_rate_hz`, `max_prepared_bytes` (the transported
-   prepared-frame byte bound, zero when prepared values stay in the decode process; a rate-sampled filter derives it
-   from its declared `max_prepared_bytes_per_sample`), `deciding`, and the result-defining `contract`;
+   and shared code reads `deciding` and the result-defining `contract` from every config. `max_prepared_bytes`
+   bounds the transported prepared-frame bytes and defaults to zero when prepared values stay in the decode process;
+   a rate-sampled config derives it from `max_prepared_bytes_per_sample` and provides `sample_rate_hz` for the grid;
 2. implement `FrameFilter` structurally in the package's `plugin.py`, keeping recipe policy and failure mapping out
    of the plugin;
 3. add the exhaustive `build_filter` registry case, importing the plugin inside that case so the registry stays
@@ -536,6 +585,18 @@ The gates reproduce the metadata decisions of earlier splitters that applied the
   also turned on blockiness filtering; it was disabled by default. When the width minimum is at least the height
   minimum, they map to `min_long_side` and `min_short_side`: a landscape source receives the same decision, but a
   portrait source they rejected for its width can pass here.
+- **Motion.** The legacy global mean
+  ([`check_if_small_motion`](../../../cosmos_curator/pipelines/video/filtering/motion/motion_vector_backend.py))
+  also averages each pixel's vector length divided by `W + H`, but over other frames and blocks, so its thresholds
+  are not known to give the same decisions here. The legacy pipeline samples a `target_fps` grid over a leading,
+  frame-budgeted window of the clip (`motion_sampling_stop_ns`), whereas motion reads every display frame. Legacy motion
+  extraction refuses a side under `_MIN_SIDE_RESOLUTION` (256 px). `MotionFilterStage` scores any clip without decoded
+  motion data -1.0, including that refusal. Score-only mode keeps such a clip; filtering may discard it. The current
+  motion filter has no size floor and records null when the stream is outside its domain or no eligible vectors
+  remain. The legacy flow field holds one vector per pixel,
+  written by `index_put_` with `accumulate=False`, which leaves undefined which of several writes to a pixel wins,
+  so it keeps one vector from a bi-predicted block, on a stream the current filter scores null; it clamps block pixels
+  outside the frame onto the edge rather than clipping them; and it keeps only 8x8, 16x16, 16x8, and 8x16 blocks.
 
 ## Limitations
 

@@ -31,7 +31,7 @@ class FrameSideData(StrEnum):
 
     # Each value is the FFmpeg export_side_data flag that requests the kind; avcodec_open2
     # rejects an unknown flag, so a wrong value fails when the codec opens. Read the data by
-    # PyAV's side-data name, as in frame.side_data.get("MOTION_VECTORS"), not by the member:
+    # PyAV's side-data name, as in SideDataContainer(frame).get("MOTION_VECTORS"), not by the member:
     # .get() returns None for a name PyAV does not know, so a member key reads as absent.
     MOTION_VECTORS = "mvs"
 
@@ -51,8 +51,9 @@ def list_to_tuple(value: object) -> object:
 class FilterConfigBase(FrozenConfig):
     """Define the identity, placement, and per-frame decoder data shared by every filter.
 
-    Each member of the ``FrameFilterConfig`` union also defines ``sample_rate_hz``,
-    ``max_prepared_bytes``, ``deciding``, and ``contract``.
+    Each member of the ``FrameFilterConfig`` union also defines ``deciding`` and ``contract``.
+    ``max_prepared_bytes`` defaults to zero. ``RateSampledFilterConfig`` adds ``sample_rate_hz``;
+    the collector plans every display frame for other configs.
     """
 
     device: ClassVar[FilterDevice]
@@ -67,6 +68,10 @@ class FilterConfigBase(FrozenConfig):
             "filter:<name> rejection reasons."
         ),
     )
+
+    def max_prepared_bytes(self, max_duration_ns: int) -> int:  # noqa: ARG002
+        """Return zero: prepared values stay in the decode process."""
+        return 0
 
 
 class RateSampledFilterConfig(FilterConfigBase):

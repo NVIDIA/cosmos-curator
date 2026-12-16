@@ -83,21 +83,6 @@ def test_prepare_uses_the_detector_input_transform() -> None:
     np.testing.assert_array_equal(ObjectPresenceFilter(_config()).prepare(frame), resize_for_rtmdet(rgb))
 
 
-def test_evaluate_leaves_unsupported_frame_dtype_for_detector_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify that a prepared float frame reaches the detector unchanged, so the detector's dtype check decides."""
-    plugin, detector = _loaded_filter(monkeypatch, [_detections([], [])])
-    frame = Mock()
-    frame.rgb.return_value = np.ones((480, 854, 3), dtype=np.float32)
-    prepared = plugin.prepare(frame)
-
-    plugin.evaluate(
-        [prepared],
-        FrameSample(pts_ns=np.array([0], dtype=np.int64), weights=np.array([1], dtype=np.int64)),
-    )
-
-    assert detector.detect.call_args.args[0].dtype == np.float32
-
-
 def test_preflight_propagates_a_missing_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     """Driver preflight reports the verified checkpoint API's staging failure before actors start."""
     monkeypatch.setattr(

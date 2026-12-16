@@ -77,7 +77,7 @@ class ResolvedClipScoresConfig(RecipeConfig):
     output: OutputConfig = Field(default=OutputConfig())
     scorers: Annotated[tuple[FrameFilterConfig, ...], BeforeValidator(list_to_tuple)] = Field(
         json_schema_extra={"minItems": 1},
-        description="Score-only frame plugins with unique names and no thresholds; "
+        description="Score-only frame plugins with unique names and no decision threshold set; "
         "each name owns one clip_score_<name> column.",
     )
     execution: ClipScoresExecutionConfig = Field(default=ClipScoresExecutionConfig())
@@ -94,7 +94,7 @@ class ResolvedClipScoresConfig(RecipeConfig):
             msg = "Clip scorer names must be unique"
             raise ValueError(msg)
         if any(scorer.deciding for scorer in scorers):
-            msg = "Clip scorers must be score-only; leave thresholds unset"
+            msg = "Clip scorers must be score-only; leave decision thresholds unset"
             raise ValueError(msg)
         return tuple(sorted(scorers, key=lambda scorer: scorer.name))
 

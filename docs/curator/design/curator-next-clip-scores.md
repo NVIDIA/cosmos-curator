@@ -6,7 +6,8 @@ but its inputs are the **encoded clips**, not the original source.
 
 ## Run locally
 
-Generate a config with `cosmos-curator pipeline template clip-scores`. For example:
+`cosmos-curator pipeline template clip-scores` prints the recommended preset, aesthetic and motion on the encoded
+clips. Edit `input.media_root`:
 
 ```yaml
 schema_version: 1
@@ -14,21 +15,33 @@ kind: clip-scores
 input:
   media_root: /data/video-transcode
 scorers:
-  - kind: blockiness
-    name: blockiness
-    sample_fps: 2.0
   - kind: aesthetic
     name: aesthetic
-execution:
-  progress: false
+  - kind: motion
+    name: motion
 ```
 
 `input.media_root` is the video-transcode media root. `input.clips_lance_uri` defaults to `<media_root>/lance` and
 `output.staging_root_uri` to `<media_root>/staging/clip-scores`; set either to override it.
 Run `pixi run --as-is run-pipeline clip-scores.yaml --json` in the runtime environment. The table and staging root
-must be accessible to the Ray workers. For blockiness, leave `max_score` unset. Aesthetic samples at 1 fps and
-records the minimum frame score. It requires CUDA actors in the `default` runtime with the `clip_vit` and
-`aesthetic_scorer` model weights staged. A CPU-only configuration does not allocate GPU actors.
+must be accessible to the Ray workers.
+
+- **Aesthetic** samples at a fixed 1 fps and records the minimum frame score. It requires CUDA actors in the
+  `default` runtime with the `clip_vit` and `aesthetic_scorer` model weights staged.
+- **Motion** runs on CPU in the same decode and checks every display frame.
+  A clip containing a B picture is `not_measurable`. With B-frames enabled, libx264 can still write a short or
+  fast-moving clip with no B pictures. Motion scores that clip even though x264 uses several reference frames, with
+  an error that depends on the content; see the [motion domain](curator-next-filters.md#motion-cpu-frame-filter).
+  Keep the video-transcode `video_encoder` at its default, `libopenh264`, for tables you score for motion.
+- Each scorer writes one column, here `clip_score_aesthetic` and `clip_score_motion`. Its `status` is `ok`,
+  `not_measurable` (for example, motion on a clip outside its domain), or `media_error`;
+  [Read the result](#read-the-result) defines each field and status.
+- Thresholds are applied downstream. Configuration validation refuses a decision threshold on a clip scorer:
+  `max_score` for blockiness, `min_score` for motion, or `min_ratio` for object presence, which still requires its
+  per-detection `min_score`.
+- Blockiness is optional: add an entry with `kind: blockiness`, a name, and a `sample_fps` before the first run, or
+  later as described in [Rerun and add scorers](#rerun-and-add-scorers). A configuration whose scorers all run on
+  CPU allocates no GPU actors.
 
 ## Read the result
 
@@ -72,8 +85,11 @@ in every configured group. An encoded clip with no video stream is `invalid_medi
 `execution.media_attempts` reads and Ray's task retries, permissions failures, unexpected indexing or decoder errors,
 and plugin failures that do not establish a media fault stop processing and are not stamped as terminal.
 The shared summary's `errors` counts terminal rows once, regardless
-of how many scorers were configured; the group carries the reason. `processed_rows` counts rows staged by this
-invocation, not physical source outcomes, failed transcodes, or previous results.
+of how many scorers were configured; the group carries the reason. A clip that decodes but in which a scorer
+measured nothing, such as [`motion`](curator-next-filters.md#motion-cpu-frame-filter) on a clip outside its domain or
+without eligible motion vectors, gets `not_measurable` with a null score and a null `error_type` in that scorer's
+group only; the other groups keep their scores, and the row is not counted in `errors`. `processed_rows` counts rows
+staged by this invocation, not physical source outcomes, failed transcodes, or previous results.
 
 `execution.rows_per_media_task` sets the number of clips per decode task, with a final task that may contain fewer.
 Size it by the [media task rule](curator-next-checkpoint-recovery.md#enrichment-contract).

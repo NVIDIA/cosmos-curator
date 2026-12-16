@@ -29,6 +29,8 @@ class ScoreStatus(StrEnum):
     """Describe the terminal outcome of scoring one clip."""
 
     OK = "ok"
+    # The clip decoded, but this scorer measured nothing in it; the score is null.
+    NOT_MEASURABLE = "not_measurable"
     MEDIA_ERROR = "media_error"
 
 
@@ -62,7 +64,9 @@ def validate_terminal_batch(batch: pa.RecordBatch, *, contracts: Mapping[str, st
                 raise ValueError(msg)
             score, status, error = result["score"], result["status"], result["error_type"]
             if error is None:
-                valid = status == ScoreStatus.OK and score is not None and math.isfinite(score)
+                valid = (status == ScoreStatus.OK and score is not None and math.isfinite(score)) or (
+                    status == ScoreStatus.NOT_MEASURABLE and score is None
+                )
             else:
                 valid = error in ScoreError and status == ScoreStatus.MEDIA_ERROR and score is None
             if not valid:

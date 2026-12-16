@@ -109,11 +109,13 @@ evidence of rejection:
   accepting decision satisfied the decision rule (for example, under `any_pass` or `at_least` when `evaluate_all: false`),
   leaving subsequent deciding filters unevaluated without rejecting the source.
 
-Each filter entry stores its configured `name` and `kind`, nullable decision in `passed`, and source-level `score`.
-Blockiness computes that score as the weighted mean of transient per-frame measurements and object presence as the
-weighted share of frames whose transient target count is at least one, so each sampled frame has its nearest-grid
-weight. Aesthetic instead records the minimum per-frame score, independent of those weights. None of the filters
-adds frame-level arrays to the canonical table.
+Each filter entry stores its configured `name` and `kind`, nullable decision in `passed`, and source-level `score`,
+which is null when the plugin measured nothing in the source. Blockiness computes that score as the weighted mean of
+transient per-frame measurements and object presence as the weighted share of frames whose transient target count is
+at least one, so each sampled frame has its nearest-grid weight. Aesthetic instead records the minimum per-frame
+score, independent of those weights. Motion records the unweighted mean of per-frame motion over its eligible display
+frames, which [motion](curator-next-filters.md#motion-cpu-frame-filter) defines. None of the filters adds frame-level
+arrays to the canonical table.
 
 Use these query boundaries:
 
@@ -330,7 +332,7 @@ resource/batch settings are not.
 With PyAV, each CPU decode task writes a temporary source file, probes it, and indexes it as described above,
 demuxing every video packet once when indexing is needed. The task then
 decodes the first video stream at its native cadence. Selected native frames are prepared for filters before TransNetV2
-resizing; blockiness retains scalar measurements only, while each
+resizing; blockiness and motion retain scalar measurements only, while each
 GPU plugin gets a separate transient `large_binary`-backed Arrow frame column. Resizing reuses one single-threaded
 scaler per source. A GPU filter reconstructs its prepared tensors as NumPy views over the transported child buffer,
 drops its own column, and nulls unnecessary later filter columns. The nullable `decoded_frames` Arrow column uses
