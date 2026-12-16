@@ -30,6 +30,7 @@ from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.next.append.attempts import AppendAttempt, reconcile_and_select_attempt
 from cosmos_curator.next.append.execution import checkpointed_processing
 from cosmos_curator.next.core.ray_autoscaling import ReleasePendingDownloadActors
+from cosmos_curator.next.filters.base import FilterFrame
 from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
 from cosmos_curator.next.filters.collector import FilterFrameCollector
 from cosmos_curator.next.filters.config import FilterBlockConfig
@@ -57,6 +58,7 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
 )
 from cosmos_curator.next.recipes.video_cut.discovery import discover_items
 from cosmos_curator.next.utils import media_reader
+from tests.cosmos_curator.next.filters.helpers import PlainConfig, SideDataProbe, VectorConfig
 from tests.cosmos_curator.next.gpu_filter_fakes import FakeGpuFilterConfig, stub_gpu_filter
 from tests.cosmos_curator.next.recipes.video_cut.conftest import SOURCE_URIS
 
@@ -745,6 +747,20 @@ def test_missing_filter_sample_becomes_a_source_decode_error(
     assert row["filter_results"] is None
 
 
+@pytest.mark.parametrize(("config_type", "exported"), [(VectorConfig, True), (PlainConfig, False)])
+def test_source_decode_applies_declared_decoder_settings(
+    blocky_video_path: Path, config_type: type[PlainConfig], *, exported: bool
+) -> None:
+    """A threaded source decode exports the side data a filter declares, and only then."""
+    duration_ns = probe_video_path(blocky_video_path).duration_ns
+    index, _ = transnetv2.filter_index(blocky_video_path, duration_ns)
+    probe = SideDataProbe(config_type(name="probe", sample_fps=25.0))
+    collector = FilterFrameCollector([probe], index, duration_ns)
+    transnetv2.decode_source_frames(blocky_video_path, threads=2, collector=collector)
+    assert len(probe.seen) == 4
+    assert any(probe.seen) is exported
+
+
 @pytest.mark.parametrize(
     ("operation", "stage"), [("probe_video_path", "source-probe"), ("decode_source_frames", "source-decode")]
 )
@@ -1300,6 +1316,15 @@ def test_decode_packs_prepared_gpu_frames(
 ) -> None:
     """Pack the native prepared samples with their timestamps and weights for the GPU stage."""
     gpu = stub_gpu_filter(gpu_filter)
+    # Copies taken inside prepare: a FilterFrame and its RGB array are valid only during that
+    # call, so the expected frames are never read back from the mock's recorded calls.
+    crops: list[np.ndarray] = []
+
+    def prepare(frame: FilterFrame) -> np.ndarray:
+        crops.append(frame.rgb()[:4, :4].copy())
+        return crops[-1]
+
+    gpu.prepare.side_effect = prepare
     monkeypatch.setattr(transnetv2, "build_filter", Mock(return_value=gpu))
 
     decoded = transnetv2.decode_sources(
@@ -1313,9 +1338,7 @@ def test_decode_packs_prepared_gpu_frames(
     assert column.type == GPU_FRAMES_TYPE
     (payload,) = GpuFrames.from_arrow(column)
     assert payload is not None
-    np.testing.assert_array_equal(
-        payload.frames, np.stack([item.args[0][:4, :4] for item in gpu.prepare.call_args_list])
-    )
+    np.testing.assert_array_equal(payload.frames, np.stack(crops))
     np.testing.assert_array_equal(payload.pts_ns, [4_000_000_000, 4_040_000_000, 4_120_000_000, 4_240_000_000])
     np.testing.assert_array_equal(payload.weights, [1, 2, 2, 2])
 

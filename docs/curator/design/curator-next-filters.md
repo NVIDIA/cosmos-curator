@@ -21,13 +21,16 @@ actor stage implementation. None of these plugins adds a second decode.
   persists. A host owns where it calls the gates, how it persists a rejection, and which of its execution paths accept
   gates.
 - **Structural plugin interface.** A plugin implements `FrameFilter` without inheriting a base class. Its import-light
-  configuration owns identity, sampling, decision settings, device placement, and contract; its runtime object owns
-  preparation and evaluation. Each built-in is a package with the two halves in separate modules: `config.py` beside
-  `plugin.py` (for example [`blockiness/config.py`](../../../cosmos_curator/next/filters/blockiness/config.py)).
+  configuration owns identity, sampling, decision settings, device placement, the decoder side data its plugin reads,
+  and contract; its runtime object owns preparation and evaluation. `prepare` receives a `FilterFrame`, the decoded
+  frame with an RGB conversion made on first use and shared by every plugin that selected that frame, so a frame is
+  converted at most once and only when a plugin asks for RGB. The host's collector enables every declared kind of
+  side data before the codec opens. Each built-in is a package with the two halves in separate modules: `config.py`
+  beside `plugin.py` (for example [`blockiness/config.py`](../../../cosmos_curator/next/filters/blockiness/config.py)).
   The split is what keeps configuration import-light, because a plugin imports OpenCV or the detector and a
   configuration must load on the driver without either. A package `__init__` therefore imports neither module. The
-  shared fields and sampling identity live in
-  [`config_base.py`](../../../cosmos_curator/next/filters/config_base.py), and
+  fields every filter shares (`FilterConfigBase`) and the uniform-rate sampling fields and identity
+  (`RateSampledFilterConfig`) live in [`config_base.py`](../../../cosmos_curator/next/filters/config_base.py), and
   [`config.py`](../../../cosmos_curator/next/filters/config.py) unions the per-filter configs into the block
   configuration and owns the decision rule.
 - **One host decode.** `FilterFrameCollector` selects frames on the sensor library's presentation timeline and accepts
@@ -100,7 +103,8 @@ which frames are scored; it need not pick the same frames as the legacy pipeline
 - **Details.** [Frame-filter configuration](#frame-filter-configuration),
   [Object-presence threshold trade-offs](#object-presence-threshold-trade-offs).
 
-Frame filters share one sampling rule and one decision block. CPU filters run first. A filter without a rejection
+Rate-sampled frame filters share one sampling rule, and all frame filters share one decision
+block. CPU filters run first. A filter without a rejection
 threshold is score-only: it records its score, does not participate in the decision rule, and is still evaluated on
 accepted sources after earlier deciding filters have fixed accept. Unless `evaluate_all` is set, deciding filters—CPU or
 GPU—are skipped once the combined outcome is already accept or reject; a fixed reject runs no further filters, and a
@@ -150,9 +154,14 @@ non-empty `filters` list plus:
 
 - `decision`: `all_pass` (default), `any_pass`, or `at_least: N`;
 - `evaluate_all`: whether every configured plugin runs after the result is already fixed (default `false`);
-- each filter's unique `name`, `sample_fps` in `(0, 500_000_000]`, and optional `min_samples`. The 500 MHz cap keeps
-  the base grid step at least 2 ns, which remains resolvable to distinct integer nanoseconds for any grid small enough
-  to allocate.
+- each filter's unique `name`, and for a rate-sampled filter `sample_fps` in `(0, 500_000_000]` and optional
+  `min_samples`. The 500 MHz cap keeps the base grid step at least 2 ns, which remains resolvable to distinct integer
+  nanoseconds for any grid small enough to allocate.
+
+`FilterConfigBase` holds what every filter configuration declares: its `name`, its device, and the decoder
+`side_data` its plugin reads. `RateSampledFilterConfig` adds the uniform-rate settings, the grid rate
+(`sample_rate_hz`), and the distinct-frame and prepared-payload bounds described below; every built-in filter
+subclasses it.
 
 The shared decision result uses `FilterOutcome`, a `StrEnum` whose published values remain `undetermined`, `accept`,
 and `reject`. Hosts branch on those enum members rather than reconstructing this closed domain from strings.
@@ -162,8 +171,9 @@ precede every GPU filter. `any_pass` and `at_least` require at least one decidin
 the number of deciding filters. A filter's `name` is part of its contract because it labels persisted results and
 rejection reasons. Dotted overrides cannot address one list entry; replace the full list.
 
-Sampling starts from the media item's ascending display timestamps and probed duration. The collector constructor first
-refuses an empty display timeline or one whose first-to-last span is greater than the probed duration; equality passes.
+A rate-sampled filter's sampling starts from the media item's ascending display timestamps and probed duration.
+The collector constructor first refuses an empty display timeline or one whose first-to-last span is greater than
+the probed duration; equality passes.
 For one frame, the sampling span is the probed duration. Otherwise it is the smaller of the probed duration and the
 interval from the first timestamp through one median frame interval after the last timestamp. `min_samples` raises the
 effective rate to the larger of `sample_fps` and `min_samples / sampling_span_s`; a zero sampling span keeps
@@ -176,7 +186,7 @@ outside the signed int64 nanosecond range. The collector translates every such e
 
 With no held last frame and a base rate no greater than half the media item's frame rate, expanding the weights gives
 the same selection as `sample_closest(..., endpoint=True, dedup=False)`; above that rate, whole-duration coverage
-governs. `FilterConfigBase.distinct_frame_ceiling(max_duration_ns)` returns
+governs. `RateSampledFilterConfig.distinct_frame_ceiling(max_duration_ns)` returns
 `max(ceil(max_duration_ns * sample_fps / 1e9), min_samples or 0) + 1` using exact arithmetic. For a media item with a
 non-empty display timeline, a first-to-last display span no greater than its probed duration, and a probed duration no
 greater than `max_duration_ns`, the collector plans at most that many distinct frames for the filter. Transient
@@ -302,7 +312,11 @@ two kinds with `rejection_reason LIKE 'filter:%'`.
 [`base.FrameFilter`](../../../cosmos_curator/next/filters/base.py) defines four lifecycle operations:
 
 1. `preflight()` checks driver-side prerequisites before Ray stages are constructed.
-2. `prepare(frame_rgb)` reduces one sampled native-resolution RGB frame in the host's decode loop.
+2. `prepare(frame)` reduces one sampled native-resolution frame in the host's decode loop. The `FilterFrame` is valid
+   only during that call, and a plugin must not retain it. `frame.rgb()` converts to RGB on first use and returns the
+   one read-only array shared by every plugin that selected the frame (a write raises `ValueError`);
+   `frame.video_frame` is the decoded PyAV frame. It carries a declared kind of side data only on the frames for
+   which the decoder exports it; intra frames, for example, carry no motion vectors.
 3. `load(batch_size=...)` initializes actor-local model state; CPU plugins implement it as a no-op.
 4. `evaluate(prepared, sample)` receives each distinct frame's parallel `pts_ns` and `weights`, and returns one
    `FilterResult` for the media item being evaluated, either in the CPU host or in the plugin's GPU stage.
@@ -420,8 +434,9 @@ The video-cut host:
 2. calls each plugin's `preflight()` on the driver;
 3. builds `FilterFrameCollector` from the source's sensor index and duration; construction validates the display
    extent before planning any samples or allocating per-plugin buffers;
-4. offers selected native-resolution frames inside its existing decode pass, persists `cpu_results`, and emits one
-   transient Arrow frame column per required GPU plugin;
+4. calls `configure_decoder` on the stream's codec context before the first decode, offers selected decoded frames
+   inside its existing decode pass, persists `cpu_results`, and emits one transient Arrow frame column per required
+   GPU plugin;
 5. runs one `FrameFilterStage` per GPU plugin in configured order;
 6. combines all evaluated results with `decide` and maps a final rejection to the recipe's durable outcome.
 
@@ -435,10 +450,13 @@ switch.
 
 To add a plugin:
 
-1. add a package with an import-light `config.py` (a `FilterConfigBase` subclass with a unique `kind`, device,
-   transported prepared-frame byte bound—zero when prepared values stay in the decode process—result-defining
-   contract, and optional threshold) and an `__init__.py` that imports nothing, then add the configuration to the
-   `FrameFilterConfig` union in `config.py`;
+1. add a package with an import-light `config.py` and an `__init__.py` that imports nothing, then add the
+   configuration to the `FrameFilterConfig` union in `config.py`. The configuration subclasses
+   `RateSampledFilterConfig` when the filter scores a uniform frame grid. It sets a
+   unique `kind`, its device, the decoder `side_data` its plugin reads (none by default), and an optional threshold,
+   and the union's shared code reads four members from it: `sample_rate_hz`, `max_prepared_bytes` (the transported
+   prepared-frame byte bound, zero when prepared values stay in the decode process; a rate-sampled filter derives it
+   from its declared `max_prepared_bytes_per_sample`), `deciding`, and the result-defining `contract`;
 2. implement `FrameFilter` structurally in the package's `plugin.py`, keeping recipe policy and failure mapping out
    of the plugin;
 3. add the exhaustive `build_filter` registry case, importing the plugin inside that case so the registry stays
@@ -473,8 +491,9 @@ and resource lifecycle.
 Prepared frame bytes remain object-store-backed views in GPU stages. A host accounts for their bounded in-flight
 payload where it creates them rather than adding the bytes to each consumer's actor base-memory reservation. Each host
 passes its own duration bound to `FilterBlockConfig.max_gpu_prepared_bytes`, which sums each GPU filter's
-`distinct_frame_ceiling(max_duration_ns)` times its `max_prepared_bytes_per_sample`. Video-cut passes the maximum
-source duration it uses for gate checks and memory accounting; clip-scores passes
+`max_prepared_bytes(max_duration_ns)`; for a rate-sampled filter that is its `distinct_frame_ceiling(max_duration_ns)`
+times its `max_prepared_bytes_per_sample`. Video-cut passes the maximum source duration it uses for gate checks and
+memory accounting; clip-scores passes
 `execution.decode_memory_max_duration_s`, a scheduling estimate that does not reject longer clips.
 
 When a GPU frame filter is configured, video cut requires an explicit `source_gates.max_duration_s` and refuses the

@@ -9,12 +9,12 @@ from pydantic import Field
 
 from cosmos_curator.models.clip_preprocessing import CLIP_IMAGE_SIZE
 from cosmos_curator.models.registry import resolve_registered_model
-from cosmos_curator.next.filters.config_base import FilterConfigBase, FilterDevice
+from cosmos_curator.next.filters.config_base import FilterDevice, RateSampledFilterConfig
 
 AESTHETIC_MODEL_KEYS = ("clip_vit", "aesthetic_scorer")
 
 
-class AestheticFilterConfig(FilterConfigBase):
+class AestheticFilterConfig(RateSampledFilterConfig):
     """Score the minimum CLIP aesthetic prediction at one sample per second."""
 
     device: ClassVar[FilterDevice] = "gpu"

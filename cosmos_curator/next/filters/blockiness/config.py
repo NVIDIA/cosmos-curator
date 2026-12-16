@@ -6,10 +6,10 @@ from typing import ClassVar, Literal
 
 from pydantic import Field
 
-from cosmos_curator.next.filters.config_base import FilterConfigBase, FilterDevice
+from cosmos_curator.next.filters.config_base import FilterDevice, RateSampledFilterConfig
 
 
-class BlockinessFilterConfig(FilterConfigBase):
+class BlockinessFilterConfig(RateSampledFilterConfig):
     """Score block-compression artifacts and optionally reject above a threshold.
 
     For each sampled native-resolution frame, the metric compares luminance differences on 4-, 8-, and 16-pixel

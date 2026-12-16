@@ -6,11 +6,9 @@
 from collections.abc import Mapping, Sequence
 from functools import cache
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import av
-import numpy as np  # noqa: TC002 -- The frame collector already imports NumPy at runtime.
-import numpy.typing as npt  # noqa: TC002 -- NumPy is already loaded at runtime, so its typing module costs nothing.
 import pyarrow as pa
 from loguru import logger
 
@@ -38,18 +36,19 @@ def _clip_reader_report(storage_profile: str, max_attempts: int) -> MediaObjectR
 
 
 def decode_clip(path: Path, collector: FilterFrameCollector) -> None:
-    """Offer native RGB frames at selected stream timestamps in one PyAV decode pass."""
+    """Offer decoded frames at selected stream timestamps in one PyAV decode pass."""
     with av.open(str(path)) as container:
         stream = container.streams.video[0]
         # One Ray CPU is reserved for the entire scoring task, including decode.
         stream.codec_context.thread_count = 1
+        collector.configure_decoder(stream.codec_context)
         for frame in container.decode(stream):
             pts = frame.pts
             if pts is None:
                 msg = "Decoded clip frame has no presentation timestamp"
                 raise InvalidMediaError(msg)
             if collector.wants(pts):
-                collector.offer(pts, cast("npt.NDArray[np.uint8]", frame.to_ndarray(format="rgb24")))
+                collector.offer(pts, frame)
     collector.finish()
 
 

@@ -10,6 +10,7 @@ dependencies load.
 """
 
 import math
+from enum import StrEnum
 from fractions import Fraction
 from typing import ClassVar, Literal
 
@@ -19,10 +20,20 @@ from cosmos_curator.next.core.config import ConfigSection
 
 type FilterDevice = Literal["cpu", "gpu"]
 
-# Identifies how the sample grid is derived from sample_fps and min_samples. Every
-# frame-filter contract carries it, so changing the sampling rule invalidates the
-# output bound to the earlier one.
+# Identifies how a rate-sampled filter's grid is derived from sample_fps and
+# min_samples. Every rate-sampled filter contract carries it, so changing the
+# sampling rule invalidates the output bound to the earlier one.
 SAMPLING_RULE = "closest-frame-grid-v2"
+
+
+class FrameSideData(StrEnum):
+    """Per-frame data a filter needs the decoder to export beside the pixels."""
+
+    # Each value is the FFmpeg export_side_data flag that requests the kind; avcodec_open2
+    # rejects an unknown flag, so a wrong value fails when the codec opens. Read the data by
+    # PyAV's side-data name, as in frame.side_data.get("MOTION_VECTORS"), not by the member:
+    # .get() returns None for a name PyAV does not know, so a member key reads as absent.
+    MOTION_VECTORS = "mvs"
 
 
 class FrozenConfig(ConfigSection):
@@ -38,12 +49,16 @@ def list_to_tuple(value: object) -> object:
 
 
 class FilterConfigBase(FrozenConfig):
-    """Define the identity and frame-sampling settings shared by every filter."""
+    """Define the identity, placement, and per-frame decoder data shared by every filter.
+
+    Each member of the ``FrameFilterConfig`` union also defines ``sample_rate_hz``,
+    ``max_prepared_bytes``, ``deciding``, and ``contract``.
+    """
 
     device: ClassVar[FilterDevice]
-    # Bytes one prepared sample adds to the host's transported frame payload.
-    # A CPU filter whose prepared values stay in the decode process declares zero.
-    max_prepared_bytes_per_sample: ClassVar[int]
+    # Decoder side data the plugin reads from each frame; a host enables it before
+    # the codec opens.
+    side_data: ClassVar[frozenset[FrameSideData]] = frozenset()
 
     name: str = Field(
         pattern=r"^[a-z][a-z0-9_]*$",
@@ -52,6 +67,15 @@ class FilterConfigBase(FrozenConfig):
             "filter:<name> rejection reasons."
         ),
     )
+
+
+class RateSampledFilterConfig(FilterConfigBase):
+    """Define the uniform-rate sampling settings of a filter that scores a frame grid."""
+
+    # Bytes one prepared sample adds to the host's transported frame payload.
+    # A CPU filter whose prepared values stay in the decode process declares zero.
+    max_prepared_bytes_per_sample: ClassVar[int]
+
     # A step of at least 2 ns keeps every base-rate grid small enough to allocate
     # resolvable to distinct nanoseconds; a step just above 1 ns does not. Only
     # a min_samples floor can require a finer grid.
@@ -73,6 +97,17 @@ class FilterConfigBase(FrozenConfig):
         ),
     )
 
+    def sample_rate_hz(self, sampling_span_ns: float) -> float:
+        """Return the grid rate for a media item whose frames span ``sampling_span_ns``."""
+        # A zero span has no duration-derived rate, so retain the base rate.
+        if self.min_samples is None or sampling_span_ns == 0:
+            return self.sample_fps
+        return max(self.sample_fps, self.min_samples * 1_000_000_000 / sampling_span_ns)
+
+    def max_prepared_bytes(self, max_duration_ns: int) -> int:
+        """Return the transported prepared-frame bytes bound, on ``distinct_frame_ceiling``'s domain."""
+        return self.distinct_frame_ceiling(max_duration_ns) * self.max_prepared_bytes_per_sample
+
     def distinct_frame_ceiling(self, max_duration_ns: int) -> int:
         """Return the maximum number of distinct frames this filter can plan.
 
@@ -84,7 +119,7 @@ class FilterConfigBase(FrozenConfig):
         return max(rate_grid_points, self.min_samples or 0) + 1
 
     def _sampling_contract(self) -> dict[str, object]:
-        """Return the identity and sampling entries every filter contract carries."""
+        """Return the identity and sampling entries every rate-sampled filter contract carries."""
         return {
             "name": self.name,
             "sample_fps": self.sample_fps,

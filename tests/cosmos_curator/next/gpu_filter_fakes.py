@@ -25,5 +25,5 @@ class FakeGpuFilterConfig(BlockinessFilterConfig):
 def stub_gpu_filter(config: FakeGpuFilterConfig) -> Mock:
     """Return a plugin double that prepares a bounded crop of the input RGB frame."""
     plugin = Mock(spec=FrameFilter, config=config)
-    plugin.prepare.side_effect = lambda frame_rgb: frame_rgb[:4, :4]
+    plugin.prepare.side_effect = lambda frame: frame.rgb()[:4, :4]
     return plugin

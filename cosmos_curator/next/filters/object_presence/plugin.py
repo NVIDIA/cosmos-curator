@@ -42,7 +42,7 @@ import numpy.typing as npt
 
 from cosmos_curator.models.rtmdet import RTMDetDetector, open_rtmdet_checkpoint, resize_for_rtmdet
 from cosmos_curator.models.rtmdet_identity import coco_label_indices
-from cosmos_curator.next.filters.base import FrameSample
+from cosmos_curator.next.filters.base import FilterFrame, FrameSample
 from cosmos_curator.next.filters.contracts import FilterResult
 from cosmos_curator.next.filters.object_presence.config import ObjectPresenceFilterConfig
 
@@ -61,9 +61,9 @@ class ObjectPresenceFilter:
         with open_rtmdet_checkpoint():
             pass
 
-    def prepare(self, frame_rgb: npt.NDArray[np.uint8]) -> npt.NDArray[np.uint8]:
+    def prepare(self, frame: FilterFrame) -> npt.NDArray[np.uint8]:
         """Return the keep-ratio BGR frame consumed by RTMDet-m."""
-        return resize_for_rtmdet(frame_rgb)
+        return resize_for_rtmdet(frame.rgb())
 
     def load(self, *, batch_size: int) -> None:
         """Load the verified detector once for this actor."""

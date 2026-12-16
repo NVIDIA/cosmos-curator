@@ -13,7 +13,10 @@ kept beyond what its plugin asked for.
     VideoIndex + duration
           |  __init__: per plugin, build a sampling grid -> distinct target frames + weights
           v
-    host decode loop:   if wants(pts): offer(pts, rgb)   -> plugin.prepare(rgb), stored per plugin
+    host, before decode: configure_decoder(codec_context) -> enable the side data plugins declare
+          |
+          v
+    host decode loop:   if wants(pts): offer(pts, frame) -> plugin.prepare(FilterFrame), stored per plugin
           |
           v
     finish()            every target must have been decoded, else InvalidMediaError
@@ -49,10 +52,11 @@ from collections import defaultdict
 from collections.abc import Sequence
 from typing import Any, cast
 
+import av
 import numpy as np
 import numpy.typing as npt
 
-from cosmos_curator.next.filters.base import FrameFilter, FrameSample
+from cosmos_curator.next.filters.base import FilterFrame, FrameFilter, FrameSample
 from cosmos_curator.next.filters.config import FilterBlockConfig
 from cosmos_curator.next.filters.contracts import FilterResult
 from cosmos_curator.next.filters.decision import should_evaluate
@@ -73,7 +77,7 @@ def _make_filter_grid(
     try:
         return make_ts_grid(start_ns, sample_rate_hz=sample_rate_hz, exclusive_end_ns=exclusive_end_ns)
     except ValueError as exc:
-        # FilterConfigBase.sample_fps caps the base grid at a 2 ns step, which
+        # RateSampledFilterConfig.sample_fps caps the base grid at a 2 ns step, which
         # make_ts_grid resolves for any grid small enough to allocate. Both callers
         # pass a positive rate and an end past the start, so a ValueError here comes
         # from a min_samples floor or display timestamps near the signed int64
@@ -95,12 +99,13 @@ class FilterFrameCollector:
 
         Args:
             plugins: Built plugins in their block's order, CPU plugins first.
-            index: Media item index; grids sample its display timeline, and decoded frames match its stream PTS.
+            index: Packet index of the media item; grids sample its display timeline, and decoded frames match its
+                stream PTS.
             duration_ns: Probed media duration. It bounds the span ``min_samples`` is spread over and extends the
                 grid to the first display timestamp plus this duration, but never stops the grid before the last
                 display frame. Construction refuses a display span past this duration, so every constructed collector
-                plans within ``FilterConfigBase.distinct_frame_ceiling(max_duration_ns)`` whenever ``duration_ns`` is
-                at most that method's ``max_duration_ns`` argument.
+                plans within ``RateSampledFilterConfig.distinct_frame_ceiling(max_duration_ns)`` whenever
+                ``duration_ns`` is at most that method's ``max_duration_ns`` argument.
 
         Raises:
             InvalidMediaError: If the display timeline is empty or its first-to-last span exceeds ``duration_ns``.
@@ -127,14 +132,7 @@ class FilterFrameCollector:
                     duration_ns,
                     int(timeline_ns[-1]) - int(timeline_ns[0]) + median_interval_ns,
                 )
-            # A zero span has no duration-derived rate, so retain the base rate.
-            if plugin.config.min_samples is None or sampling_span_ns == 0:
-                sample_fps = plugin.config.sample_fps
-            else:
-                sample_fps = max(
-                    plugin.config.sample_fps,
-                    plugin.config.min_samples * 1_000_000_000 / sampling_span_ns,
-                )
+            sample_fps = plugin.config.sample_rate_hz(sampling_span_ns)
             # Half a sample interval past the last timestamp keeps that frame
             # inside the grid. The probed end still applies when timestamps
             # stop earlier; ending at the last timestamp would leave that tail
@@ -201,20 +199,32 @@ class FilterFrameCollector:
                 stream_pts = int(index.display_pts_stream[frame_position])
                 self._targets[stream_pts].append((position, unique_position))
 
+    def configure_decoder(self, codec_context: av.codec.context.CodecContext) -> None:
+        """Enable the decoder side data that any plugin declares in its config's ``side_data``.
+
+        Call before the first decode: a codec exports side data only when its flag is set before it opens.
+        """
+        kinds = {kind for plugin in self._plugins for kind in plugin.config.side_data}
+        if kinds:
+            codec_context.options["export_side_data"] = "+".join(sorted(kinds))
+
     def wants(self, frame_pts: int) -> bool:
         """Return whether any plugin selected this raw stream PTS."""
         return frame_pts in self._targets
 
-    def offer(self, frame_pts: int, frame_rgb: npt.NDArray[np.uint8]) -> None:
-        """Prepare one decoded RGB frame for every plugin that selected it.
+    def offer(self, frame_pts: int, frame: av.VideoFrame) -> None:
+        """Prepare one decoded frame for every plugin that selected it.
+
+        Those plugins share one ``FilterFrame``, so the frame is converted to RGB at most once.
 
         Raises:
             ValueError: If a GPU plugin prepares a frame with a non-uint8 dtype.
             InvalidMediaError: If a GPU plugin prepares a frame with a different shape than earlier samples.
 
         """
+        filter_frame = FilterFrame(frame)
         for position, unique_position in self._targets.pop(frame_pts):
-            prepared = self._plugins[position].prepare(frame_rgb)
+            prepared = self._plugins[position].prepare(filter_frame)
             if position in self._cpu_prepared:
                 self._cpu_prepared[position][unique_position] = prepared
                 continue

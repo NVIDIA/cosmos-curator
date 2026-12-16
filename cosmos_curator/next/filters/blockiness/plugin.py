@@ -34,7 +34,7 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 
-from cosmos_curator.next.filters.base import FrameSample
+from cosmos_curator.next.filters.base import FilterFrame, FrameSample
 from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
 from cosmos_curator.next.filters.contracts import FilterResult
 
@@ -83,8 +83,9 @@ class BlockinessFilter:
     def preflight(self) -> None:
         """Stage nothing because the metric has no model."""
 
-    def prepare(self, frame_rgb: npt.NDArray[np.uint8]) -> PreparedBlockiness:
+    def prepare(self, frame: FilterFrame) -> PreparedBlockiness:
         """Reduce one frame to its raw score and dimensions."""
+        frame_rgb = frame.rgb()
         return frame_blockiness(frame_rgb), frame_rgb.shape[1], frame_rgb.shape[0]
 
     def load(self, *, batch_size: int) -> None:

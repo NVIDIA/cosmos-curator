@@ -144,6 +144,16 @@ def decoder_threads(cpus: int, media: Mapping[str, Any]) -> int:
     return max(cpus, min(_MAX_DECODE_THREADS, math.ceil(expected_frames / _FRAMES_PER_DECODE_THREAD)))
 
 
+def _configure_video_stream(
+    stream: av.video.stream.VideoStream, *, threads: int, collector: FilterFrameCollector | None
+) -> None:
+    """Set decoder threading and enable the side data the collector's plugins declare."""
+    stream.thread_type = "AUTO"
+    stream.codec_context.thread_count = threads
+    if collector is not None:
+        collector.configure_decoder(stream.codec_context)
+
+
 def decode_source_frames(
     path: Path,
     *,
@@ -158,9 +168,9 @@ def decode_source_frames(
     Args:
         path: Local source file.
         threads: Decoder threads.
-        collector: Planned filter sampling, or ``None`` to decode for TransNetV2 only. Each frame whose raw stream
-            PTS it wants is offered as native-resolution RGB during this pass, and its ``finish`` runs after the
-            last frame.
+        collector: Planned filter sampling, or ``None`` to decode for TransNetV2 only. It configures the decoder
+            before the first frame; each frame whose raw stream PTS it wants is offered as decoded during this
+            pass, and its ``finish`` runs after the last frame.
 
     Returns:
         48x27 RGB frames with timestamps in nanoseconds relative to the first decoded frame.
@@ -185,8 +195,7 @@ def decode_source_frames(
                 msg = "Source has no video stream"
                 raise InvalidMediaError(msg)
             stream = container.streams.video[0]
-            stream.thread_type = "AUTO"
-            stream.codec_context.thread_count = threads
+            _configure_video_stream(stream, threads=threads, collector=collector)
             pending: deque[Future[npt.NDArray[np.uint8]]] = deque()
             for frame in container.decode(stream):
                 if frame.pts is None or frame.time_base is None:
@@ -195,8 +204,7 @@ def decode_source_frames(
                 # Filters match raw stream PTS from the sensor index. TransNetV2
                 # retains normalized nanoseconds, so the two timelines never mix.
                 if collector is not None and collector.wants(frame.pts):
-                    frame_rgb = cast("npt.NDArray[np.uint8]", frame.to_ndarray(format="rgb24"))
-                    collector.offer(frame.pts, frame_rgb)
+                    collector.offer(frame.pts, frame)
                 timestamps.append(round_pts_to_ns(frame.pts, frame.time_base))
                 if threads == 1:
                     frames.append(resize(frame))

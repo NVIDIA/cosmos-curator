@@ -123,10 +123,7 @@ class FilterBlockConfig(FrozenConfig):
         frames adds this sum to its Ray ``memory=`` reservation, a scheduling hint
         rather than a hard cap.
         """
-        return sum(
-            config.distinct_frame_ceiling(max_duration_ns) * config.max_prepared_bytes_per_sample
-            for config in self.gpu_filters()
-        )
+        return sum(config.max_prepared_bytes(max_duration_ns) for config in self.gpu_filters())
 
 
 def gpu_filter_names(block: FilterBlockConfig | None) -> tuple[str, ...]:

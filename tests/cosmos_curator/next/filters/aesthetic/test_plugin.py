@@ -6,6 +6,7 @@
 from pathlib import Path
 from unittest.mock import Mock
 
+import av
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -16,6 +17,7 @@ from cosmos_curator.core.utils import environment
 from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.next.filters.aesthetic import plugin as aesthetic_plugin
 from cosmos_curator.next.filters.aesthetic.config import AestheticFilterConfig
+from cosmos_curator.next.filters.base import FilterFrame
 from cosmos_curator.next.filters.plugins import build_filter
 from cosmos_curator.next.filters.stage import FrameFilterStage
 from cosmos_curator.next.recipes.video_cut.config import ResolvedVideoCutConfig
@@ -49,7 +51,9 @@ def test_aesthetic_preparation_matches_legacy_spatial_transform() -> None:
     )
     expected = spatial(torch.from_numpy(rgb).permute(2, 0, 1)).permute(1, 2, 0).numpy()
     plugin = build_filter(AestheticFilterConfig(kind="aesthetic", name="quality"))
-    np.testing.assert_array_equal(plugin.prepare(rgb), expected)
+    np.testing.assert_array_equal(
+        plugin.prepare(FilterFrame(av.VideoFrame.from_ndarray(rgb, format="rgb24"))), expected
+    )
 
 
 def test_aesthetic_plugin_accepts_video_cut_samples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

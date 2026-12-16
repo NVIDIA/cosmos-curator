@@ -77,14 +77,18 @@ def test_registry_builds_the_object_presence_plugin_for_its_config() -> None:
 
 def test_prepare_uses_the_detector_input_transform() -> None:
     """A sampled RGB frame becomes the same keep-ratio BGR input the model contract defines."""
-    frame = np.arange(40 * 80 * 3, dtype=np.uint8).reshape(40, 80, 3)
-    np.testing.assert_array_equal(ObjectPresenceFilter(_config()).prepare(frame), resize_for_rtmdet(frame))
+    rgb = np.arange(40 * 80 * 3, dtype=np.uint8).reshape(40, 80, 3)
+    frame = Mock()
+    frame.rgb.return_value = rgb
+    np.testing.assert_array_equal(ObjectPresenceFilter(_config()).prepare(frame), resize_for_rtmdet(rgb))
 
 
 def test_evaluate_leaves_unsupported_frame_dtype_for_detector_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify that a prepared float frame reaches the detector unchanged, so the detector's dtype check decides."""
     plugin, detector = _loaded_filter(monkeypatch, [_detections([], [])])
-    prepared = plugin.prepare(np.ones((480, 854, 3), dtype=np.float32))
+    frame = Mock()
+    frame.rgb.return_value = np.ones((480, 854, 3), dtype=np.float32)
+    prepared = plugin.prepare(frame)
 
     plugin.evaluate(
         [prepared],

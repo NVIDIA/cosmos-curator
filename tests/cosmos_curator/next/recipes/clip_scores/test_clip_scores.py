@@ -38,6 +38,7 @@ from cosmos_curator.next.recipes.video_transcode.contracts import CLIP_SCHEMA
 from cosmos_curator.next.utils.media_reader import MediaSystemicError
 from cosmos_curator.pipelines.builtin_pipeline_kinds import BUILTIN_PIPELINE_KINDS
 from tests.cosmos_curator.next.aesthetic_video import write_aesthetic_video
+from tests.cosmos_curator.next.filters.helpers import PlainConfig, SideDataProbe, VectorConfig
 
 type ScoreConfigData = Callable[..., dict[str, Any]]
 
@@ -183,6 +184,18 @@ def test_aesthetic_resolves_with_cpu_blockiness(config_data: ScoreConfigData) ->
     assert aesthetic.sample_fps == 1.0
     assert aesthetic.min_samples is None
     assert not aesthetic.deciding
+
+
+@pytest.mark.parametrize(("config_type", "exported"), [(VectorConfig, True), (PlainConfig, False)])
+def test_clip_decode_applies_declared_decoder_settings(
+    encoded_clip: Path, config_type: type[PlainConfig], *, exported: bool
+) -> None:
+    """A clip decode exports the side data a scorer declares, and only then."""
+    probe = SideDataProbe(config_type(name="probe", sample_fps=4.0))
+    index, _ = processing.filter_index(encoded_clip, 1_000_000_000)
+    processing.decode_clip(encoded_clip, processing.FilterFrameCollector([probe], index, 1_000_000_000))
+    assert len(probe.seen) == 4
+    assert any(probe.seen) is exported
 
 
 @pytest.fixture

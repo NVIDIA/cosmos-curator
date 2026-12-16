@@ -14,10 +14,10 @@ from cosmos_curator.models.rtmdet_identity import (
     RTMDET_SCORE_THRESHOLD,
     coco_label_indices,
 )
-from cosmos_curator.next.filters.config_base import FilterConfigBase, FilterDevice, list_to_tuple
+from cosmos_curator.next.filters.config_base import FilterDevice, RateSampledFilterConfig, list_to_tuple
 
 
-class ObjectPresenceFilterConfig(FilterConfigBase):
+class ObjectPresenceFilterConfig(RateSampledFilterConfig):
     """Count configured COCO objects and optionally require their presence.
 
     Runs the RTMDet-m detector on each sampled frame and uses its count for ``classes`` above ``min_score``.

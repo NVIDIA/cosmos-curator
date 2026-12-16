@@ -6,6 +6,7 @@
 from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import attrs
@@ -14,10 +15,11 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from cosmos_curator.next.filters.base import FrameSample
+from cosmos_curator.next.filters.base import FilterFrame, FrameSample
 from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
 from cosmos_curator.next.filters.collector import FilterFrameCollector
 from cosmos_curator.next.filters.config import FilterBlockConfig
+from cosmos_curator.next.filters.config_base import RateSampledFilterConfig
 from cosmos_curator.next.filters.contracts import FilterResult
 from cosmos_curator.next.media.failures import InvalidMediaError, UnsupportedMediaError
 from cosmos_curator.next.media.ffmpeg import probe_video_path
@@ -25,6 +27,7 @@ from cosmos_curator.pipelines.video.utils.decoder_utils import sample_closest
 from cosmos_curator.sensors.containers.video import make_index_and_metadata
 from cosmos_curator.sensors.data.video import VideoIndex
 from cosmos_curator.sensors.sampling.grid import make_ts_grid
+from tests.cosmos_curator.next.filters.helpers import VectorConfig
 from tests.cosmos_curator.next.gpu_filter_fakes import FakeGpuFilterConfig, stub_gpu_filter
 
 
@@ -40,8 +43,8 @@ class _RecordingFilter:
     def preflight(self) -> None:
         pass
 
-    def prepare(self, frame_rgb: npt.NDArray[np.uint8]) -> int:
-        return int(frame_rgb[0, 0, 0])
+    def prepare(self, frame: FilterFrame) -> int:
+        return int(frame.rgb()[0, 0, 0])
 
     def load(self, *, batch_size: int) -> None:
         pass
@@ -96,12 +99,15 @@ def _plugin(
     )
 
 
+def _video_frame(value: int = 0) -> av.VideoFrame:
+    return av.VideoFrame.from_ndarray(np.full((2, 2, 3), value, dtype=np.uint8), format="rgb24")
+
+
 def _collect(plugin: _RecordingFilter, timestamps_ns: npt.NDArray[np.int64], duration_ns: int) -> _RecordingFilter:
     collector = FilterFrameCollector([plugin], _index(timestamps_ns), duration_ns)
     for frame_position in range(len(timestamps_ns)):
         if collector.wants(frame_position):
-            frame = np.full((2, 2, 3), frame_position, dtype=np.uint8)
-            collector.offer(frame_position, frame)
+            collector.offer(frame_position, _video_frame(frame_position))
     collector.finish()
     collector.cpu_results(FilterBlockConfig(filters=(plugin.config,)))
     return plugin
@@ -201,7 +207,7 @@ def test_missing_sampled_frame_is_an_invalid_media_error() -> None:
         _index(np.array([0, 1_000_000_000], dtype=np.int64)),
         1_000_000_000,
     )
-    collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+    collector.offer(0, _video_frame())
     with pytest.raises(InvalidMediaError, match=r"Missing pts_stream: \[1\]"):
         collector.finish()
 
@@ -215,7 +221,7 @@ def test_b_frame_index_targets_match_real_pyav_decode() -> None:
     with av.open(str(path)) as container:
         for frame in container.decode(container.streams.video[0]):
             if frame.pts is not None and collector.wants(frame.pts):
-                collector.offer(frame.pts, frame.to_ndarray(format="rgb24"))
+                collector.offer(frame.pts, frame)
     collector.finish()
 
 
@@ -428,7 +434,7 @@ def test_cpu_evaluation_stops_after_rejection() -> None:
     second = _plugin(name="second", passed=True)
     block = FilterBlockConfig(filters=(first.config, second.config))
     collector = FilterFrameCollector([first, second], _index(np.array([0], dtype=np.int64)), 0)
-    collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+    collector.offer(0, _video_frame())
     assert [result.name for result in collector.cpu_results(block)] == ["first"]
     assert second.evaluations == 0
 
@@ -439,8 +445,64 @@ def test_evaluate_all_runs_every_cpu_filter() -> None:
     second = _plugin(name="second", passed=True)
     block = FilterBlockConfig(evaluate_all=True, filters=(first.config, second.config))
     collector = FilterFrameCollector([first, second], _index(np.array([0], dtype=np.int64)), 0)
-    collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+    collector.offer(0, _video_frame())
     assert [result.name for result in collector.cpu_results(block)] == ["first", "second"]
+
+
+@attrs.define
+class _RgbRecordingFilter(_RecordingFilter):
+    arrays: list[npt.NDArray[np.uint8]] = attrs.Factory(list)
+
+    def prepare(self, frame: FilterFrame) -> int:
+        self.arrays.append(frame.rgb())
+        return 0
+
+
+@attrs.define
+class _PixelFreeFilter(_RecordingFilter):
+    def prepare(self, frame: FilterFrame) -> int:  # noqa: ARG002
+        return 0
+
+
+def test_plugins_sharing_a_frame_share_one_rgb_array() -> None:
+    """Every plugin that selected a frame reads one RGB conversion of it."""
+    first = _RgbRecordingFilter(_plugin(name="first").config)
+    second = _RgbRecordingFilter(_plugin(name="second").config)
+    collector = FilterFrameCollector([first, second], _index(np.array([0], dtype=np.int64)), 0)
+    collector.offer(0, _video_frame())
+    assert first.arrays[0] is second.arrays[0]
+
+
+@pytest.mark.parametrize(
+    ("plugin_type", "conversions"),
+    [(_PixelFreeFilter, 0), (_RecordingFilter, 1)],
+    ids=["pixel-free", "rgb"],
+)
+def test_frame_is_converted_only_when_a_plugin_reads_rgb(plugin_type: type[_RecordingFilter], conversions: int) -> None:
+    """A selected frame is converted to RGB only when a plugin asks for its pixels."""
+    video_frame = Mock(spec=av.VideoFrame)
+    video_frame.to_ndarray.return_value = np.zeros((2, 2, 3), dtype=np.uint8)
+    collector = FilterFrameCollector([plugin_type(_plugin().config)], _index(np.array([0], dtype=np.int64)), 0)
+    collector.offer(0, video_frame)
+    assert video_frame.to_ndarray.call_count == conversions
+
+
+@pytest.mark.parametrize(
+    ("config", "options"),
+    [
+        (VectorConfig(name="vectors", sample_fps=2.0), {"export_side_data": "mvs"}),
+        (_plugin().config, {}),
+    ],
+    ids=["declared", "undeclared"],
+)
+def test_decoder_exports_vectors_only_when_a_filter_declares_it(
+    config: RateSampledFilterConfig, options: dict[str, str]
+) -> None:
+    """The decoder option for a kind of side data is set only when a plugin's config declares it."""
+    codec_context = SimpleNamespace(options={})
+    collector = FilterFrameCollector([SimpleNamespace(config=config)], _index(np.array([0], dtype=np.int64)), 0)
+    collector.configure_decoder(codec_context)
+    assert codec_context.options == options
 
 
 @pytest.fixture
@@ -457,18 +519,18 @@ def gpu_collector(gpu_plugin: Mock) -> FilterFrameCollector:
 
 def test_gpu_prepared_frames_must_be_uint8(gpu_collector: FilterFrameCollector, gpu_plugin: Mock) -> None:
     """Refuse conversion of a plugin's prepared values to transport bytes."""
-    gpu_plugin.prepare.side_effect = lambda frame: frame.astype(np.float32)
+    gpu_plugin.prepare.side_effect = lambda frame: frame.rgb().astype(np.float32)
 
     with pytest.raises(ValueError, match=r"prepared frame must be uint8, got float32"):
-        gpu_collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+        gpu_collector.offer(0, _video_frame())
 
 
 def test_gpu_prepared_frame_shape_cannot_change_mid_source(gpu_collector: FilterFrameCollector) -> None:
     """Report changing frame dimensions as invalid source media."""
-    gpu_collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+    gpu_collector.offer(0, _video_frame())
 
     with pytest.raises(InvalidMediaError, match=r"prepared frame shape \(3, 2, 3\) differs from earlier frames"):
-        gpu_collector.offer(1, np.zeros((3, 2, 3), dtype=np.uint8))
+        gpu_collector.offer(1, av.VideoFrame.from_ndarray(np.zeros((3, 2, 3), dtype=np.uint8), format="rgb24"))
 
 
 def test_gpu_buffer_is_preallocated_once_for_the_distinct_frames(
@@ -479,11 +541,13 @@ def test_gpu_buffer_is_preallocated_once_for_the_distinct_frames(
     allocate = Mock(wraps=np.empty)
     first = np.full((2, 3, 3), 11, dtype=np.uint8)
     second = np.full_like(first, 29)
+    first_frame = av.VideoFrame.from_ndarray(first, format="rgb24")
+    second_frame = av.VideoFrame.from_ndarray(second, format="rgb24")
     with monkeypatch.context() as patch:
         patch.setattr(np, "empty", allocate)
-        gpu_collector.offer(0, first)
+        gpu_collector.offer(0, first_frame)
         allocate.assert_called_once_with((2, 2, 3, 3), dtype=np.uint8)
-        gpu_collector.offer(1, second)
+        gpu_collector.offer(1, second_frame)
 
     allocate.assert_called_once_with((2, 2, 3, 3), dtype=np.uint8)
     payload = gpu_collector.gpu_frames([], block)[gpu_plugin.config.name]
@@ -495,7 +559,7 @@ def test_gpu_frames_omits_plugins_after_a_deciding_cpu_result(gpu_plugin: Mock) 
     cpu = _plugin(name="cpu", passed=False)
     block = FilterBlockConfig(filters=(cpu.config, gpu_plugin.config))
     collector = FilterFrameCollector([cpu, gpu_plugin], _index(np.array([0], dtype=np.int64)), 0)
-    collector.offer(0, np.zeros((2, 2, 3), dtype=np.uint8))
+    collector.offer(0, _video_frame())
     collector.finish()
 
     assert gpu_plugin.config.name in collector.gpu_frames([], block)

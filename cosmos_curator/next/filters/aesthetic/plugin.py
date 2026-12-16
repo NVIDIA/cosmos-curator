@@ -16,7 +16,7 @@ from cosmos_curator.models.clip_preprocessing import clip_resize_and_crop
 from cosmos_curator.models.clip_vision import CLIPVisionEmbedder
 from cosmos_curator.models.registry import resolve_registered_model, validate_model_directory
 from cosmos_curator.next.filters.aesthetic.config import AESTHETIC_MODEL_KEYS, AestheticFilterConfig
-from cosmos_curator.next.filters.base import FrameSample
+from cosmos_curator.next.filters.base import FilterFrame, FrameSample
 from cosmos_curator.next.filters.contracts import FilterResult
 
 
@@ -56,9 +56,10 @@ class AestheticFilter:
             )
             raise FileNotFoundError(msg)
 
-    def prepare(self, frame_rgb: npt.NDArray[np.uint8]) -> npt.NDArray[np.uint8]:
+    def prepare(self, frame: FilterFrame) -> npt.NDArray[np.uint8]:
         """Return the model-sized uint8 RGB crop for Arrow transport."""
-        chw = torch.from_numpy(frame_rgb).permute(2, 0, 1)
+        # torch.tensor copies; torch.from_numpy and torch.as_tensor warn on the shared read-only array.
+        chw = torch.tensor(frame.rgb()).permute(2, 0, 1)
         return clip_resize_and_crop(chw).permute(1, 2, 0).numpy()
 
     def load(self, *, batch_size: int) -> None:

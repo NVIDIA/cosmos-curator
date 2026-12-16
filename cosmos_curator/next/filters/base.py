@@ -4,14 +4,35 @@
 """Structural interface implemented by built-in frame-filter plugins."""
 
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Protocol, cast
 
 import attrs
+import av
 import numpy as np
 import numpy.typing as npt
 
 from cosmos_curator.next.filters.config import FrameFilterConfig
 from cosmos_curator.next.filters.contracts import FilterResult
+
+
+@attrs.define(eq=False)
+class FilterFrame:
+    """Carry one decoded frame to every plugin that selected it.
+
+    The frame is valid only during ``prepare``: a plugin must not retain it or its
+    RGB array. ``rgb`` converts on first use and returns the same array to every
+    plugin that prepares this frame. The shared array is read-only; a write raises ``ValueError``.
+    """
+
+    video_frame: av.VideoFrame
+    _rgb: npt.NDArray[np.uint8] | None = attrs.field(init=False, default=None, repr=False)
+
+    def rgb(self) -> npt.NDArray[np.uint8]:
+        """Return the native-resolution RGB pixels, converting on the first call only."""
+        if self._rgb is None:
+            self._rgb = cast("npt.NDArray[np.uint8]", self.video_frame.to_ndarray(format="rgb24"))
+            self._rgb.flags.writeable = False
+        return self._rgb
 
 
 @attrs.frozen(eq=False)
@@ -45,8 +66,8 @@ class FrameFilter[PreparedT](Protocol):
         """Validate driver-side prerequisites before distributed work starts."""
         ...
 
-    def prepare(self, frame_rgb: npt.NDArray[np.uint8]) -> PreparedT:
-        """Prepare one sampled RGB frame inside the host's decode pass."""
+    def prepare(self, frame: FilterFrame) -> PreparedT:
+        """Prepare one sampled frame inside the host's decode pass, within ``FilterFrame``'s lifetime."""
         ...
 
     def load(self, *, batch_size: int) -> None:
