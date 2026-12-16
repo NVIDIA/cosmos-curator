@@ -24,7 +24,10 @@ from typing import Any
 
 import attrs
 import pytest
+import ray
 from ray.data import ActorPoolStrategy
+from ray.data._internal.execution.operators.map_operator import get_safe_default_logical_memory
+from ray.util.placement_group import _valid_resource_shape
 
 from cosmos_curator.next.inference.vllm import (
     VllmProcessorConfig,
@@ -34,6 +37,9 @@ from cosmos_curator.next.inference.vllm import (
 
 # Any valid pair, for tests about something other than the reservation figures.
 _MEDIA_STAGE_MEMORY = VllmStageMemory(preparation=8192, forwarding=4096)
+# The request Ray Data gives the engine actor on the Ray executor: the processor sets
+# no GPU on the actor, and the runtime's default logical memory covers its CPU.
+_ENGINE_ACTOR_REQUEST = {"CPU": 1, "GPU": 0, "memory": get_safe_default_logical_memory({"num_cpus": 1})}
 
 
 @attrs.define
@@ -114,11 +120,15 @@ def _passthrough(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def _actor_backed_stages() -> dict[str, _StubStage]:
-    """Return two actor-backed stages named after the pinned stage layout."""
+def _actor_backed_stages(runtime_env: dict[str, Any] | None) -> dict[str, _StubStage]:
+    """Return two actor-backed stages named after the pinned stage layout.
+
+    Both hold the processor-level runtime environment itself, as the pinned
+    builder hands that one mapping to every stage it builds.
+    """
     return {
-        "PrepareMultimodalStage": _StubStage({"compute": ActorPoolStrategy(size=1)}),
-        "vLLMEngineStage": _StubStage({"compute": ActorPoolStrategy(size=1)}),
+        "PrepareMultimodalStage": _StubStage({"compute": ActorPoolStrategy(size=1), "runtime_env": runtime_env}),
+        "vLLMEngineStage": _StubStage({"compute": ActorPoolStrategy(size=1), "runtime_env": runtime_env}),
     }
 
 
@@ -128,8 +138,10 @@ def build_transform(monkeypatch: pytest.MonkeyPatch) -> TransformBuilder:
 
     The stub is installed in ``sys.modules`` rather than patched onto the real
     module so nothing imports ``transformers`` or attempts ``vllm``, keeping
-    the test on ordinary CPU CI.
+    the test on ordinary CPU CI. No cluster runs either, so the runtime context
+    reports a fixed driver cluster address.
     """
+    monkeypatch.setattr(ray, "get_runtime_context", lambda: types.SimpleNamespace(gcs_address="driver:6379"))
 
     def _build(config: VllmProcessorConfig) -> _RecordedBuild:
         recorded_engine_config: list[_RecordedEngineConfig] = []
@@ -146,8 +158,8 @@ def build_transform(monkeypatch: pytest.MonkeyPatch) -> TransformBuilder:
             preprocess: Callable[[dict[str, Any]], dict[str, Any]],
             postprocess: Callable[[dict[str, Any]], dict[str, Any]],
         ) -> _StubProcessor:
-            del engine_config, preprocess, postprocess
-            processor = _StubProcessor(_actor_backed_stages())
+            del preprocess, postprocess
+            processor = _StubProcessor(_actor_backed_stages(engine_config.kwargs.get("runtime_env")))
             recorded_processor.append(processor)
             return processor
 
@@ -409,3 +421,124 @@ def test_stage_memory_without_media_preparation_is_rejected(
     """A reservation no stage can use reads as tuned while reserving nothing."""
     with pytest.raises(ValueError, match="no effect without prepare_multimodal"):
         make_config(prepare_multimodal=False, stage_memory=_MEDIA_STAGE_MEMORY)
+
+
+def test_a_multi_gpu_replica_group_admits_its_engine_actor(
+    make_config: Callable[..., VllmProcessorConfig], build_transform: TransformBuilder
+) -> None:
+    """Keep one GPU bundle per rank, and fit the engine actor's request into one bundle.
+
+    Above one GPU the default executor starts the engine actor inside the replica's
+    placement group, and Ray Core refuses an actor that fits no bundle there, so
+    the replica fails before inference.
+    """
+    config = make_config(tensor_parallel_size=2, pipeline_parallel_size=2)
+    group = build_transform(config).engine_config.kwargs.get("placement_group_config")
+    # The processor's own per-rank bundles refuse the request, so the fit below
+    # is not one that any group of GPU bundles satisfies.
+    assert not _valid_resource_shape(_ENGINE_ACTOR_REQUEST, [{"CPU": 1, "GPU": 1}] * 4)
+    assert group is not None
+    assert [bundle["GPU"] for bundle in group["bundles"]] == [1] * 4
+    assert _valid_resource_shape(_ENGINE_ACTOR_REQUEST, group["bundles"])
+
+
+@pytest.mark.parametrize(
+    ("tensor_parallel_size", "engine_kwargs", "expected_fit"),
+    [
+        (1, {}, None),
+        (2, {"distributed_executor_backend": "mp"}, None),
+        (1, {"distributed_executor_backend": "ray"}, True),
+    ],
+    ids=["default-uni", "explicit-mp", "explicit-ray"],
+)
+def test_a_placement_group_only_for_the_ray_backend(
+    make_config: Callable[..., VllmProcessorConfig],
+    build_transform: TransformBuilder,
+    tensor_parallel_size: int,
+    engine_kwargs: dict[str, str],
+    *,
+    expected_fit: bool | None,
+) -> None:
+    """Supply a group that admits the engine actor only on the Ray executor."""
+    config = make_config(tensor_parallel_size=tensor_parallel_size, engine_kwargs=engine_kwargs)
+    group = build_transform(config).engine_config.kwargs.get("placement_group_config")
+    fit = None if group is None else _valid_resource_shape(_ENGINE_ACTOR_REQUEST, group["bundles"])
+    assert fit is expected_fit
+
+
+def test_the_ray_executor_points_the_engine_core_at_the_drivers_cluster_without_losing_runtime_settings(
+    make_config: Callable[..., VllmProcessorConfig], build_transform: TransformBuilder
+) -> None:
+    """Add the driver's cluster address to the engine stage, keeping the caller's environment and worker executable.
+
+    The engine core joins Ray through this variable; without it the core can start
+    its own Ray instance, which does not know the replica's placement group.
+    """
+    runtime_env = {
+        "env_vars": {"VLLM_WORKER_MULTIPROC_METHOD": "spawn", "MODEL_REVISION": "pinned"},
+        "py_executable": "pixi run python",
+    }
+    config = make_config(engine_kwargs={"distributed_executor_backend": "ray"}, runtime_env=runtime_env)
+
+    engine_stage = build_transform(config).processor.get_stage_by_name("vLLMEngineStage")
+
+    assert engine_stage.map_batches_kwargs["runtime_env"] == {
+        "env_vars": {
+            "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+            "MODEL_REVISION": "pinned",
+            "RAY_ADDRESS": ray.get_runtime_context().gcs_address,
+        },
+        "py_executable": "pixi run python",
+    }
+
+
+def test_the_ray_executor_supplies_only_the_cluster_address_without_a_caller_runtime_env(
+    make_config: Callable[..., VllmProcessorConfig], build_transform: TransformBuilder
+) -> None:
+    """Supply only the address when the engine would otherwise inherit its environment."""
+    engine_stage = build_transform(make_config(tensor_parallel_size=2)).processor.get_stage_by_name("vLLMEngineStage")
+
+    assert engine_stage.map_batches_kwargs["runtime_env"] == {
+        "env_vars": {"RAY_ADDRESS": ray.get_runtime_context().gcs_address}
+    }
+
+
+def test_the_cluster_address_reaches_only_the_engine_stage(
+    make_config: Callable[..., VllmProcessorConfig], build_transform: TransformBuilder
+) -> None:
+    """Leave the processor-level environment, the CPU stages' copy of it, and the caller's config unchanged.
+
+    The pinned builder hands one runtime environment to every stage, so an edit
+    made in place would also reach the CPU stages.
+    """
+    runtime_env = {"env_vars": {"MODEL_REVISION": "pinned"}}
+    config = make_config(tensor_parallel_size=2, runtime_env=runtime_env)
+
+    recorded = build_transform(config)
+
+    assert recorded.engine_config.kwargs["runtime_env"] == runtime_env
+    preparation_stage = recorded.processor.get_stage_by_name("PrepareMultimodalStage")
+    assert preparation_stage.map_batches_kwargs["runtime_env"] == runtime_env
+    assert config.runtime_env == runtime_env
+
+
+@pytest.mark.parametrize(
+    ("tensor_parallel_size", "engine_kwargs"),
+    [(1, {}), (2, {"distributed_executor_backend": "mp"})],
+    ids=["default-uni", "explicit-mp"],
+)
+def test_non_ray_executors_keep_the_callers_runtime_env_on_the_engine_stage(
+    make_config: Callable[..., VllmProcessorConfig],
+    build_transform: TransformBuilder,
+    tensor_parallel_size: int,
+    engine_kwargs: dict[str, str],
+) -> None:
+    """Leave the engine stage's environment as given when the engine core does not join the Ray cluster."""
+    runtime_env = {"env_vars": {"VLLM_WORKER_MULTIPROC_METHOD": "spawn", "MODEL_REVISION": "pinned"}}
+    config = make_config(
+        tensor_parallel_size=tensor_parallel_size, engine_kwargs=engine_kwargs, runtime_env=runtime_env
+    )
+
+    engine_stage = build_transform(config).processor.get_stage_by_name("vLLMEngineStage")
+
+    assert engine_stage.map_batches_kwargs["runtime_env"] == runtime_env

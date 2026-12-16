@@ -102,9 +102,10 @@ def configure_ray_data_stability(
       this layer for those stages; what it backstops there is the stages that
       cannot -- publication writes, where a transient failure has no row to
       become and would otherwise fail the run.
-    - ``disable_high_memory_detector`` suppresses reservation-based warnings
-      for pipelines that intentionally hold large payloads in memory. The
-      detector keeps its existing Ray configuration by default.
+    - ``disable_high_memory_detector`` removes Ray Data's high-memory issue
+      detector, which suppresses its reservation-based warnings, for pipelines
+      that intentionally hold large payloads in memory. The detector keeps its
+      existing Ray configuration by default.
     - ``no_progress_timeout_s`` raises (or with ``-1`` removes) the window Ray
       Data waits for one task to finish before failing the execution. Ray's
       default is 30 minutes, which reads a slow task as a wedged one; a recipe
@@ -128,11 +129,16 @@ def configure_ray_data_stability(
     if hasattr(ctx, "retried_map_errors") and hasattr(ctx, "max_map_retries"):
         ctx.retried_map_errors = list(_MAP_RETRY_PATTERNS)  # type: ignore[attr-defined]
         ctx.max_map_retries = _MAP_MAX_RETRIES  # type: ignore[attr-defined]
-    if disable_high_memory_detector:
-        issue_detectors_config = getattr(ctx, "issue_detectors_config", None)
-        high_memory_detector_config = getattr(issue_detectors_config, "high_memory_detector_config", None)
-        if high_memory_detector_config is not None:
-            high_memory_detector_config.detection_time_interval_s = -1
+    if disable_high_memory_detector and hasattr(ctx, "issue_detectors_config"):
+        # Removed, not silenced with a -1 interval: Ray constructs every listed
+        # detector, and HighMemoryIssueDetector's constructor calls each map stage's
+        # ray_remote_args_fn, which for a tensor-parallel ray.data.llm engine stage
+        # creates a placement group no actor uses. Matched by class name so this
+        # module imports no private Ray class.
+        issue_detectors_config = ctx.issue_detectors_config
+        issue_detectors_config.detectors = [
+            detector for detector in issue_detectors_config.detectors if detector.__name__ != "HighMemoryIssueDetector"
+        ]
 
 
 def configure_ray_data_eager_actor_autoscaling() -> None:

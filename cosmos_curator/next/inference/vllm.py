@@ -29,8 +29,15 @@ from functools import wraps
 from typing import Any, Final, Literal, Self
 
 import attrs
+import ray
 from loguru import logger
 from ray.data import Dataset
+
+# Private: Ray Data sizes a map actor's default logical memory with this function
+# and exposes no public equivalent. Re-check it on every Ray upgrade: a moved
+# module fails this import, but a change in how Ray Data sizes the engine actor's
+# request, or in which group it places that actor, fails nothing here.
+from ray.data._internal.execution.operators.map_operator import get_safe_default_logical_memory
 
 from cosmos_curator.next.core.config import Concurrency
 from cosmos_curator.next.core.ray_autoscaling import actor_pool_ceiling
@@ -307,8 +314,10 @@ class VllmProcessorConfig:
         engine_kwargs: Additional engine arguments, validated at construction.
             Consumers take a copy through ``engine_kwargs_payload`` rather than
             reading this mapping directly.
-        runtime_env: Ray runtime environment for the engine actors, copied
-            before it is handed to the processor.
+        runtime_env: Ray runtime environment for every actor the processor
+            starts, copied before it is handed to the processor. On vLLM's Ray
+            executor the engine stage's copy also sets ``RAY_ADDRESS`` to the
+            driver's Ray cluster.
 
     """
 
@@ -579,6 +588,33 @@ def replica_range(
     return floor, ceiling
 
 
+def _engine_placement_group_config(gpus_per_replica: int) -> dict[str, Any]:
+    """Return the Ray executor's placement group with room for the engine actor.
+
+    ``ray.data.llm`` starts the Ray executor's engine actor inside the replica's
+    placement group, and Ray Core refuses an actor whose request fits no bundle.
+    The pinned processor's own bundles hold only CPU and GPU, while Ray Data gives
+    the actor a default logical ``memory`` request once
+    ``configure_ray_data_stability`` turns that default on. The first bundle
+    therefore also carries that memory, the way Ray Serve LLM merges its replica
+    actor into the first bundle.
+    """
+    # The processor's own per-rank bundle; vLLM places one rank on each.
+    rank_bundle = {"CPU": 1, "GPU": 1}
+    # Sized by the function Ray Data sizes the actor's request with, for the one
+    # CPU it assigns an actor that names none. A copied figure would refuse the
+    # actor again if a smaller object-store or system-reserved proportion raised
+    # the request above the copied figure.
+    engine_memory = get_safe_default_logical_memory({"num_cpus": 1})
+    return {
+        "bundles": [
+            {**rank_bundle, "memory": engine_memory},
+            *(dict(rank_bundle) for _ in range(gpus_per_replica - 1)),
+        ],
+        "strategy": "PACK",
+    }
+
+
 def build_vllm_transform(
     config: VllmProcessorConfig,
     preprocess: Callable[[dict[str, Any]], dict[str, Any]],
@@ -609,6 +645,10 @@ def build_vllm_transform(
     )
 
     engine_kwargs = config.engine_kwargs_payload()
+    gpus_per_replica = config.tensor_parallel_size * config.pipeline_parallel_size
+    # Match Ray Data's vLLMEngineStage: only an absent backend key gets the width-based default.
+    default_executor_backend = "uni" if gpus_per_replica == 1 else "ray"
+    uses_ray_executor = engine_kwargs.get("distributed_executor_backend", default_executor_backend) == "ray"
     # None only for text-only configurations, which keep Ray's default footprint.
     stage_memory = config.stage_memory
     processor_config = vLLMEngineProcessorConfig(
@@ -618,6 +658,9 @@ def build_vllm_transform(
         # facade and Ray share one interpretation of the autoscaling bounds.
         concurrency=config.concurrency,
         max_concurrent_batches=config.max_concurrent_batches,
+        # Other backends start the actor without a group and fold every bundle key
+        # other than CPU and GPU into its custom resources, where Ray rejects ``memory``.
+        placement_group_config=_engine_placement_group_config(gpus_per_replica) if uses_ray_executor else None,
         # Copied for the same reason the engine kwargs are: the processor may
         # mutate what it is handed, and the config outlives one build.
         runtime_env=copy.deepcopy(config.runtime_env),
@@ -690,6 +733,26 @@ def build_vllm_transform(
         preprocess=_timed_hook(preprocess, "preprocess"),
         postprocess=_timed_hook(postprocess, "postprocess"),
     )
+    # Only the Ray executor's engine core joins the Ray cluster, so other
+    # backends keep the caller's environment as given.
+    if uses_ray_executor:
+        engine_stage = processor.get_stage_by_name(_VLLM_ENGINE_STAGE_NAME)
+        # Copied, not edited in place: the engine stage holds the processor-level
+        # mapping that the CPU stages are built from as well.
+        engine_env = copy.deepcopy(engine_stage.map_batches_kwargs.get("runtime_env")) or {}
+        env_vars = engine_env.get("env_vars")
+        # The engine core is a separate process that calls ``ray.init()`` without
+        # an address and then reads the replica's placement group. vLLM hands it
+        # the cluster address only when the start method is not already spawn,
+        # and the image presets spawn, so without this the core can start a
+        # separate Ray instance that does not know the group. ``build_processor``
+        # has already connected this driver, so the address names the cluster
+        # the replicas run on.
+        engine_env["env_vars"] = {
+            **({} if env_vars is None else env_vars),
+            "RAY_ADDRESS": ray.get_runtime_context().gcs_address,
+        }
+        engine_stage.map_batches_kwargs["runtime_env"] = engine_env
     # ``min_size`` is a FLOOR, not a starting point: Ray Data never scales an
     # actor pool below it, so those GPUs are reserved for the whole run whether
     # or not work ever reaches them. Spelled out in GPU terms because that is the
@@ -697,7 +760,6 @@ def build_vllm_transform(
     # replica count and a parallel size is exactly the arithmetic this line
     # exists to spare an operator.
     floor, ceiling = config.concurrency
-    gpus_per_replica = config.tensor_parallel_size * config.pipeline_parallel_size
     logger.info(
         f"Built vLLM transform for {config.model} with an engine pool floored at {floor} replica(s) and "
         f"capped at {ceiling}, each on {gpus_per_replica} GPU(s); the floor pins "

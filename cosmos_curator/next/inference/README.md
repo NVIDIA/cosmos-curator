@@ -96,6 +96,11 @@ completed work.
   lowered by a configured cap, and the floor starts every replica the GPUs free
   at build time can hold. TP and PP determine the GPU width of one replica. Ray
   owns replication; engine-side `data_parallel_size` is rejected.
+- On vLLM's Ray executor (Ray Data's default above one GPU, or any width with
+  `distributed_executor_backend="ray"` in `engine_kwargs`), the transform
+  supplies the replica's placement group (one CPU and one GPU per rank, packed)
+  and points the engine core at the driver's Ray cluster; neither is a caller
+  setting.
 - Call `configure_model_actor_autoscaling` on the plan's dataset context before
   building the transform. It lets the pool claim GPUs as workers join and keeps
   loaded replicas while work is in flight.

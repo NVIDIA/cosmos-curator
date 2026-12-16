@@ -15,6 +15,8 @@ from unittest.mock import Mock
 import pytest
 from ray._common.retry import format_exception, matches_error
 from ray.data._internal.execution.operators.actor_pool_map_operator import ActorPoolMapOperator
+from ray.data._internal.issue_detection.detectors import HashShuffleAggregatorIssueDetector, HighMemoryIssueDetector
+from ray.data._internal.issue_detection.issue_detector_configuration import IssueDetectorsConfiguration
 from ray.data.context import DataContext
 
 from cosmos_curator.core.utils import environment
@@ -26,18 +28,18 @@ def test_stability_configuration_preserves_high_memory_detector_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Shared stability settings do not suppress memory warnings for every recipe."""
-    high_memory_detector_config = SimpleNamespace(detection_time_interval_s=30)
+    issue_detectors_config = IssueDetectorsConfiguration()
     context = SimpleNamespace(
         default_map_logical_memory_enabled=False,
         retried_map_errors=[],
         max_map_retries=0,
-        issue_detectors_config=SimpleNamespace(high_memory_detector_config=high_memory_detector_config),
+        issue_detectors_config=issue_detectors_config,
     )
     monkeypatch.setattr(ray_runtime.ray.data.DataContext, "get_current", lambda: context)
 
     ray_runtime.configure_ray_data_stability()
 
-    assert high_memory_detector_config.detection_time_interval_s == 30
+    assert issue_detectors_config.detectors == IssueDetectorsConfiguration().detectors
     assert "ProbeError" in context.retried_map_errors
     assert context.max_map_retries == 3
 
@@ -61,19 +63,20 @@ def test_ray_retries_exactly_the_inconclusive_media_failures(error: Exception, *
 def test_stability_configuration_can_disable_expected_video_memory_warnings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pipelines with intentional large payloads can suppress reservation warnings."""
-    high_memory_detector_config = SimpleNamespace(detection_time_interval_s=30)
+    """Pipelines with intentional large payloads can suppress reservation warnings, removing only that detector."""
+    issue_detectors_config = IssueDetectorsConfiguration()
     context = SimpleNamespace(
         default_map_logical_memory_enabled=False,
         retried_map_errors=[],
         max_map_retries=0,
-        issue_detectors_config=SimpleNamespace(high_memory_detector_config=high_memory_detector_config),
+        issue_detectors_config=issue_detectors_config,
     )
     monkeypatch.setattr(ray_runtime.ray.data.DataContext, "get_current", lambda: context)
 
     ray_runtime.configure_ray_data_stability(disable_high_memory_detector=True)
 
-    assert high_memory_detector_config.detection_time_interval_s == -1
+    assert HighMemoryIssueDetector not in issue_detectors_config.detectors
+    assert HashShuffleAggregatorIssueDetector in issue_detectors_config.detectors
 
 
 def test_stability_configuration_keeps_rays_no_progress_window_by_default(
