@@ -60,8 +60,8 @@ def parse_response(response_text: str, questions: Sequence[DefectQuestion]) -> T
     cleaned = re.sub(r'"\s*\n\s*"', '",\n"', cleaned).strip()
     try:
         decoded: object = json.loads(cleaned)
-    except ValueError as e:
-        # The integer digit limit raises ValueError, not JSONDecodeError.
+    except (ValueError, RecursionError) as e:
+        # The integer digit limit raises ValueError, not JSONDecodeError; deep nesting raises RecursionError.
         msg = f"Model response is invalid JSON: {e}"
         raise ResponseParseError(msg) from e
     if not isinstance(decoded, dict):

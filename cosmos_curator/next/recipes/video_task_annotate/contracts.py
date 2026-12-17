@@ -6,15 +6,20 @@
 import enum
 from collections.abc import Mapping
 from functools import cached_property
+from types import MappingProxyType
 from typing import Final, cast
 
 import attrs
+import lance
 import pyarrow as pa
 
-from cosmos_curator.models.registry import RegisteredModel
-from cosmos_curator.next.enrichment.contracts import owned_fields
+from cosmos_curator.models.registry import RegisteredModel, resolve_registered_model
+from cosmos_curator.next.enrichment.contracts import FIELD_SET_METADATA, OWNER_METADATA, owned_fields
 from cosmos_curator.next.inference.video_sampling import VideoSamplingConfig
-from cosmos_curator.next.recipes.video_task_annotate.config import VideoTaskAnnotateGenerationConfig
+from cosmos_curator.next.recipes.video_task_annotate.config import (
+    ResolvedVideoTaskAnnotateConfig,
+    VideoTaskAnnotateGenerationConfig,
+)
 from cosmos_curator.next.recipes.video_task_annotate.parser import PARSER_VERSION, BodyTypeCategory
 from cosmos_curator.next.recipes.video_task_annotate.prompt import PROMPT_VERSION
 from cosmos_curator.next.recipes.video_task_annotate.questions import DefectQuestion, answers_type
@@ -25,6 +30,17 @@ FIELD_SET: Final = "task_annotation"
 # Bump when a stored field's meaning changes while its Arrow type, the prompt and the parser stay the same;
 # the digest already moves with those.
 TASK_ANNOTATION_SCHEMA_VERSION: Final = 1
+
+REQUEST_ROLE: Final = "user"
+VIDEO_CONTENT_TYPE: Final = "video_url"
+TEXT_CONTENT_TYPE: Final = "text"
+REQUEST_CONTENT_TYPES: Final = (VIDEO_CONTENT_TYPE, TEXT_CONTENT_TYPE)
+MEDIA_TYPE: Final = "video/mp4"
+VIDEO_ITEMS_PER_PROMPT: Final = 1
+PREPARE_MULTIMODAL: Final = True
+PREPARE_MULTIMODAL_CONTENT_FORMAT: Final = "string"
+CHAT_TEMPLATE_KWARGS: Final[Mapping[str, object]] = MappingProxyType({})
+DO_SAMPLE_FRAMES: Final = False
 
 
 class AnnotationStatus(enum.StrEnum):
@@ -54,7 +70,7 @@ class TaskAnnotationContract:
     """Bind a resolved model and annotation policy to one result version."""
 
     model: RegisteredModel
-    questions: tuple[DefectQuestion, ...] = attrs.field(converter=tuple)
+    questions: tuple[DefectQuestion, ...]
     video: VideoSamplingConfig
     generation: VideoTaskAnnotateGenerationConfig
 
@@ -98,9 +114,19 @@ class TaskAnnotationContract:
                 {"id": question.id, "answer_key": question.answer_key, "text": question.text}
                 for question in self.questions
             ],
+            "request": {
+                "role": REQUEST_ROLE,
+                "content": list(REQUEST_CONTENT_TYPES),
+                "media_type": MEDIA_TYPE,
+                "video_items_per_prompt": VIDEO_ITEMS_PER_PROMPT,
+                "prepare_multimodal": PREPARE_MULTIMODAL,
+                "prepare_multimodal_content_format": PREPARE_MULTIMODAL_CONTENT_FORMAT,
+                "chat_template_kwargs": dict(CHAT_TEMPLATE_KWARGS),
+            },
             "video": {
                 "media_io_kwargs": self.video.media_io_kwargs(),
                 "mm_processor_kwargs": self.video.mm_processor_kwargs(),
+                "do_sample_frames": DO_SAMPLE_FRAMES,
             },
             "generation": {**self.generation.sampling_params(), "max_model_len": self.generation.max_model_len},
             "fields": [_field_contract(field) for field in self.output_fields],
@@ -182,6 +208,39 @@ class TaskAnnotationContract:
         if mismatched:
             msg = f"terminal task_annotation_metadata has incompatible value(s): {', '.join(mismatched)}"
             raise ValueError(msg)
+
+
+def resolve_contract(config: ResolvedVideoTaskAnnotateConfig) -> TaskAnnotationContract:
+    """Bind the registered checkpoint to the result settings from the config."""
+    return TaskAnnotationContract(
+        model=resolve_registered_model(config.model.variant),
+        questions=config.questions,
+        video=config.video,
+        generation=config.generation,
+    )
+
+
+def require_matching_fields(dataset: lance.LanceDataset, *, contract: TaskAnnotationContract) -> None:
+    """Name the drop-and-rerun remedy only for mismatches in annotation's own field set."""
+    schema = dataset.schema
+    incompatible = None
+    for field in contract.output_fields:
+        if field.name not in schema.names:
+            continue
+        existing = schema.field(field.name)
+        metadata = existing.metadata or {}
+        # Shared registration diagnoses foreign collisions; dropping the set can only help
+        # when every existing field in it belongs to this annotation.
+        if metadata.get(OWNER_METADATA) != OWNER.encode() or metadata.get(FIELD_SET_METADATA) != FIELD_SET.encode():
+            return
+        if incompatible is None and not field.equals(existing, check_metadata=True):
+            incompatible = field.name
+    if incompatible is not None:
+        msg = (
+            f"{incompatible} already exists with incompatible type, nullability or metadata; "
+            f"drop_columns on the entire {FIELD_SET} field set and rerun annotation"
+        )
+        raise ValueError(msg)
 
 
 def _validate_token_counts(metadata: Mapping[str, object]) -> None:

@@ -130,6 +130,12 @@ def test_oversized_integer_is_unparseable() -> None:
         parse_response('{"slideshow": ' + "1" * 5000 + "}", DEFAULT_DEFECT_QUESTIONS)
 
 
+def test_deeply_nested_json_is_unparseable() -> None:
+    """Report excessive JSON nesting as a parse error."""
+    with pytest.raises(ResponseParseError, match="invalid JSON: maximum recursion depth"):
+        parse_response("[" * 100_000, DEFAULT_DEFECT_QUESTIONS)
+
+
 def test_custom_questions_use_configured_keys_and_id_order() -> None:
     """Map answers to configured ids in question order, ignoring default keys."""
     questions = [

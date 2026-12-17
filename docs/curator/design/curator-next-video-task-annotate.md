@@ -5,8 +5,21 @@
 samples the whole clip and answers both the task and defect questions. Each
 clip gets one result regardless of duration; no window-level answers are
 combined. Its logical identity is the existing `clip_id`, not the media path
-or a frame window. This design defines the contract and selection logic; it
-does not yet provide a runnable pipeline or writer.
+or a frame window. The recipe defines the run configuration, request, terminal
+rows, and selection logic; it does not yet provide a runnable pipeline or writer.
+
+## Run locations
+
+The [run config](../../../cosmos_curator/next/recipes/video_task_annotate/config.py)
+derives the clip table and staging root from the media root when left unset.
+For an existing table such as `s3://example-bucket/tables/clips.lance`, put the full URI in
+`input.clips_lance_uri`. Keep `input.media_root` set to the directory containing `clips/`.
+The clip table, staging root, and `<media_root>/clips` must not overlap.
+Validation compares location strings at directory boundaries after resolving local symlinks, `<media_root>/clips`
+included, so a sibling such as `<media_root>/clips2` does not overlap `<media_root>/clips`. An alias that resolving
+symlinks cannot reveal, such as a bind mount or a different letter case on a case-insensitive filesystem, passes
+validation. S3 locations are compared as strings.
+Set the run config's `schema_version` to the integer `1`.
 
 ## Stored annotation
 
@@ -32,20 +45,23 @@ and `error_message` a nullable large string.
 - `success`: Parsed response with a category and a non-null `defect_answers`
   struct. A null answer means no usable yes-or-no answer. Any of the three texts
   may be null; the metadata error fields must be null.
-- `error`: A terminal failure confined to one clip's request keeps its `clip_id`
-  but leaves the category, answers, and all three texts null. Metadata holds a
-  non-empty type and message, such as `ResponseParseError` for an unparseable
-  reply. Retryable or engine-wide failures do not produce terminal per-clip rows.
+- `error`: A terminal media download fault or any exception while converting one
+  reply into an annotation keeps the clip's `clip_id` but leaves the category,
+  answers, and all three texts null. Metadata holds a non-empty type and message,
+  such as `ResponseParseError` for invalid or excessively nested JSON. Retryable,
+  media preparation, and engine failures do not produce terminal per-clip rows.
 
 ## Result identity and reruns
 
 The result contract hashes a canonical JSON description of the schema version,
 model key, repository ID, revision and precision, prompt and parser versions,
-ordered questions (ID, answer key, wording), configured video and generation
-settings, field types, token-count rules, and terminal states. The model is `qwen3_vl_32b` in BF16, at the
-revision pinned in [`all_models.json`](../../../cosmos_curator/configs/all_models.json). Parallelism is a launch
-decision. The digest describes the annotation contract; it is not a fingerprint
-of the input media or a guarantee of deterministic generation.
+ordered questions (ID, answer key, wording), the request shape and chat-template
+arguments, the video settings (including `do_sample_frames`), generation settings,
+field types, token-count rules, and terminal states. The model is `qwen3_vl_32b` in BF16, at the
+revision pinned in [`all_models.json`](../../../cosmos_curator/configs/all_models.json).
+Input and staging locations and execution settings, including parallelism, do not
+enter the digest. It is not a fingerprint of the input media or a guarantee of
+deterministic generation.
 
 The configurable defect questions are separate from the fixed category and
 task-text questions in [the prompt](../../../cosmos_curator/next/recipes/video_task_annotate/prompt.py).
@@ -59,8 +75,9 @@ registration alone cannot distinguish contracts with the same shape. Terminal
 validation requires each row's digest, schema version, model ID, and model
 revision to match the selected contract. When changing the result contract, use
 Lance `drop_columns` on the entire field set and rerun annotation for the whole
-table. A selection-criteria change does not change the annotation or require a
-rerun.
+table if the existing fields all belong to this annotation field set. Shared
+enrichment registration diagnoses collisions with fields outside the set.
+A selection-criteria change does not change the annotation or require a rerun.
 
 ## Selection
 
@@ -101,7 +118,20 @@ explanation only. The error row carries a message such as `Model response must b
 | `example-3` | `assembling_parts` | null | null | `body` | `false` | `success` | `undetermined` |
 | `example-4` | null | null | null | null | null (struct is null) | `error`: `ResponseParseError` | `undetermined` |
 
-## Frame selection and generation
+## Request, frame selection, and generation
+
+The [request hook](../../../cosmos_curator/next/recipes/video_task_annotate/request.py)
+sends one `user` message with a `video/mp4` data URL followed by the annotation
+prompt as text, with no system message or chat-template overrides. The request
+contract specifies one video per prompt and multimodal preparation with the
+`string` content format. The request sets `do_sample_frames: false` so the model
+processor does not sample the frames again after the video loader selects them.
+A download error marks the row to bypass inference and carries no token counts.
+An exception while converting one reply into an annotation becomes that clip's
+error row and retains the engine's token counts. If the exception message is
+empty, the error row records the exception type as its message. The warning logs
+the clip ID, exception type and message, and token counts without attaching the
+exception, so traceback frame locals are not included.
 
 With the `video` section omitted, the recipe sets and digests its JSON schema
 defaults: 2 fps, 4 to 768 frames, whole-video pixel bounds of 4,096 to
