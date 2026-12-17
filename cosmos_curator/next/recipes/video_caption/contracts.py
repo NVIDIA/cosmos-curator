@@ -13,6 +13,7 @@ from typing import Any, Final, Literal
 import pyarrow as pa
 
 from cosmos_curator.core.utils import environment
+from cosmos_curator.next.core.lance_datasource import optional_row_address
 from cosmos_curator.next.enrichment.contracts import owned_fields
 from cosmos_curator.next.recipes.video_caption.config import (
     DEFAULT_PROMPT as _DEFAULT_PROMPT,
@@ -431,10 +432,12 @@ def build_terminal_result_row(  # noqa: PLR0913 -- each argument maps to a persi
     error_type: str | None,
     error_message: str | None,
 ) -> dict[str, Any]:
-    """Build one clip-owned staged terminal row from shared local inference values."""
+    """Build a clip's terminal result or leave both caption fields null for a non-clip outcome."""
+    address = {name: int(value) for name, value in optional_row_address(row).items()}
+    if row["clip_id"] is None:
+        return {**address, "clip_id": None, spec.caption_field_name: None, spec.metadata_field_name: None}
     return {
-        "fragment_id": int(row["fragment_id"]),
-        "row_offset": int(row["row_offset"]),
+        **address,
         "clip_id": str(row["clip_id"]),
         spec.caption_field_name: caption,
         spec.metadata_field_name: terminal_metadata(

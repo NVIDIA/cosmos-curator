@@ -30,6 +30,9 @@ must not.
 """
 
 import os
+from collections.abc import Iterator, Sequence
+from itertools import repeat
+from typing import Literal
 from urllib.parse import unquote, urlsplit
 
 import pyarrow as pa
@@ -45,6 +48,53 @@ _LOCAL_FILE_AUTHORITIES = frozenset({"", "localhost"})
 _GCS_S3_ENDPOINT_HOSTNAME = "storage.googleapis.com"
 _AWS_RESPONSE_CHECKSUM_VALIDATION = "AWS_RESPONSE_CHECKSUM_VALIDATION"
 _WHEN_REQUIRED = "when_required"
+
+
+def iter_binary_views(column: pa.ChunkedArray) -> Iterator[memoryview | None]:
+    """Yield zero-copy views of binary or large_binary values, including sliced chunks and null rows."""
+    if pa.types.is_null(column.type):
+        yield from repeat(None, len(column))
+        return
+    offset_format: Literal["i", "q"]
+    if pa.types.is_binary(column.type):
+        offset_format = "i"
+    elif pa.types.is_large_binary(column.type):
+        offset_format = "q"
+    else:
+        msg = f"Expected binary, large_binary, or null column, got {column.type}"
+        raise TypeError(msg)
+
+    # Indexing a binary scalar copies its bytes. Read offsets in the original buffer even for a slice.
+    for chunk in column.chunks:
+        if not len(chunk):
+            continue
+        _, offset_buffer, data_buffer = chunk.buffers()
+        assert offset_buffer is not None
+        offsets = memoryview(offset_buffer).cast(offset_format)
+        data = memoryview(data_buffer if data_buffer is not None else b"")
+        for index, valid in enumerate(chunk.is_valid().to_pylist(), start=chunk.offset):
+            yield data[offsets[index] : offsets[index + 1]] if valid else None
+
+
+def null_selected_rows(column: pa.ChunkedArray, selected: Sequence[bool]) -> pa.ChunkedArray:
+    """Replace selected rows with typed nulls while keeping the other payloads as zero-copy slices."""
+    if len(selected) != len(column):
+        msg = "Expected one selection flag per row"
+        raise ValueError(msg)
+    chunks: list[pa.Array] = []
+    start = 0
+    # Slice each chunk directly. Slicing the column rescans earlier chunks, and take/filter copy payloads.
+    for chunk in column.chunks:
+        mask = selected[start : start + len(chunk)]
+        start += len(chunk)
+        if not any(mask):
+            chunks.append(chunk)
+        elif all(mask):
+            chunks.append(pa.nulls(len(chunk), column.type))
+        else:
+            for row, should_null in enumerate(mask):
+                chunks.append(pa.nulls(1, column.type) if should_null else chunk.slice(row, 1))
+    return pa.chunked_array(chunks, type=column.type)
 
 
 def is_text_type(field_type: pa.DataType) -> bool:

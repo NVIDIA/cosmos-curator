@@ -322,3 +322,42 @@ def test_caption_rows_validates_replica_range_before_mutating_context(
     assert plan.context.custom_execution_callback_classes == original_callbacks
     assert plan.context.get_config("cosmos_curator.download_downscaling_threshold", None) is None
     plan.repartition.assert_not_called()
+
+
+def test_caption_rows_with_in_memory_clip_bytes_skips_repartition_and_fetch(
+    config: ResolvedVideoCaptionConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-memory clip_bytes mode skips the S3-fetch repartition and fetch_media_batch stage."""
+    plan = Mock()
+    plan.context = DataContext()
+    for method in ("map", "map_batches", "repartition"):
+        getattr(plan, method).return_value = plan
+
+    build_processor = Mock(return_value=Mock(return_value=plan))
+    monkeypatch.setattr(inference.ray, "available_resources", lambda: {"GPU": 2.0})
+    monkeypatch.setattr(inference, "_build_llm_processor", build_processor)
+
+    request = inference.CaptionRequest(
+        media=None,
+        identity_columns=("clip_id",),
+        carried_result_columns=("source_id", "span_id"),
+        prompt_template="prompt",
+        build_terminal_row=Mock(),
+        result_schema=pa.schema([]),
+        inference=QWEN3_8_INFERENCE,
+    )
+    inference.caption_rows(
+        plan,
+        request,
+        config.execution,
+        Path("/unused-model"),
+        max_rows=4,
+    )
+
+    plan.repartition.assert_not_called()
+    mapped_fns = [entry.args[0] for entry in plan.map_batches.call_args_list]
+    assert inference.fetch_media_batch not in mapped_fns
+    assert mapped_fns == [inference.canonicalize_llm_batch]
+    build_processor.assert_called_once()
+    assert build_processor.call_args.kwargs["carried_result_columns"] == ("source_id", "span_id")

@@ -31,6 +31,20 @@ _SCHEMA = pa.schema(
 )
 
 
+def test_optional_row_address_projects_only_physical_columns() -> None:
+    """Append rows omit the address and enrichment rows keep both fields, including zero offsets."""
+    address = {"fragment_id": 5, "row_offset": 0}
+    assert lance_datasource.optional_row_address({"item_id": "a"}) == {}
+    assert lance_datasource.optional_row_address({"item_id": "b", **address}) == address
+
+
+@pytest.mark.parametrize("field", ["fragment_id", "row_offset"])
+def test_optional_row_address_rejects_incomplete_addresses(field: str) -> None:
+    """A partial address cannot identify a row in the source table."""
+    with pytest.raises(ValueError, match="requires both fragment_id and row_offset"):
+        lance_datasource.optional_row_address({field: 0})
+
+
 @pytest.fixture
 def dataset(tmp_path: Path) -> lance.LanceDataset:
     """Keep enough rows to satisfy 256 tasks across only six physical fragments."""

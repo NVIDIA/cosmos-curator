@@ -20,10 +20,8 @@ from ray.data.context import DataContext
 
 from cosmos_curator.next.append.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.append.execution import checkpointed_processing
-from cosmos_curator.next.filters.base import FrameSample
 from cosmos_curator.next.filters.config import FilterBlockConfig, FrameFilterConfig
 from cosmos_curator.next.filters.contracts import FilterResult
-from cosmos_curator.next.filters.frames import frames_column
 from cosmos_curator.next.filters.gates import SourceGatesConfig
 from cosmos_curator.next.filters.stage import FrameFilterStage
 from cosmos_curator.next.media import fetch
@@ -51,11 +49,16 @@ class _CPUPlanner(transnetv2.TransNetV2Planner):
         split: TransNetV2Config,
         execution: ExecutionConfig,
         block: FilterBlockConfig | None = None,
+        keep_source_bytes: bool = False,
     ) -> None:
-        self._split = split
-        self._execution = execution
-        self._block = block
-        self._model = lambda inputs: torch.zeros((*inputs.shape[:2], 1))
+        def model(inputs: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((*inputs.shape[:2], 1))
+
+        with (
+            patch.object(transnetv2, "validate_weights"),
+            patch("cosmos_curator.models.transnetv2.load_transnetv2_model", return_value=model),
+        ):
+            super().__init__(split=split, execution=execution, block=block, keep_source_bytes=keep_source_bytes)
 
     def __call__(self, batch: pa.Table) -> pa.Table:
         resources = ray.get_runtime_context().get_assigned_resources()
@@ -66,31 +69,16 @@ class _CPUPlanner(transnetv2.TransNetV2Planner):
             return super().__call__(batch)
 
 
-class _PassingObjectFilter:
-    """Return deterministic passing object-presence results without a GPU model."""
-
-    def __init__(self, config: FrameFilterConfig) -> None:
-        self.config = config
-
-    def evaluate(self, _frames: np.ndarray, sample: FrameSample) -> FilterResult:
-        del sample
-        return FilterResult(
-            name=self.config.name,
-            kind=self.config.kind,
-            passed=True,
-            score=1.0,
-        )
-
-
 class _CPUFilterStage(FrameFilterStage):
     """Run the production stage transform with a deterministic CPU plugin."""
 
     def __init__(self, *, filter_config: FrameFilterConfig, block: FilterBlockConfig, batch_size: int) -> None:
-        del batch_size
-        self._plugin = _PassingObjectFilter(filter_config)
-        self._block = block
-        self._column = frames_column(filter_config.name)
-        self._later = ()
+        plugin = Mock()
+        plugin.evaluate.return_value = FilterResult(
+            name=filter_config.name, kind=filter_config.kind, passed=True, score=1.0
+        )
+        with patch("cosmos_curator.next.filters.stage.build_filter", return_value=plugin):
+            super().__init__(filter_config=filter_config, block=block, batch_size=batch_size)
 
 
 def _scene_config(config: ResolvedVideoCutConfig, *, uris: list[str] | None = None) -> ResolvedVideoCutConfig:
@@ -201,11 +189,14 @@ def test_separate_decode_transport_and_terminal_errors(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("keep_source_bytes", [False, True])
 def test_object_filter_stage_survives_real_ray_collection(
     curator_io_cluster: None,
     config: ResolvedVideoCutConfig,
     video_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    keep_source_bytes: bool,
 ) -> None:
     """Prepared frames cross Ray, the shared stage records a result, and fan-in plans the source."""
     del curator_io_cluster
@@ -240,13 +231,19 @@ def test_object_filter_stage_survives_real_ray_collection(
     monkeypatch.setattr(transnetv2, "build_filter", Mock(return_value=Mock()))
     source = {"source_id": "source", "source_uri": uri}
 
-    rows = transnetv2.plan(ray.data.from_items([source]), filtered, selected_sources=1).take_all()
+    rows = transnetv2.plan(
+        ray.data.from_items([source]), filtered, selected_sources=1, keep_source_bytes=keep_source_bytes
+    ).take_all()
 
     assert len(rows) == 1
     assert rows[0]["rejection_reason"] is None
     assert rows[0]["filter_results"][0]["name"] == "people"
     assert rows[0]["filter_results"][0]["passed"] is True
     assert rows[0]["spans"]
+    if keep_source_bytes:
+        assert rows[0]["source_bytes"] == payload
+    else:
+        assert "source_bytes" not in rows[0]
 
 
 def assert_transnetv2_resume(config_json: str, log_dir: str, phase: str) -> None:

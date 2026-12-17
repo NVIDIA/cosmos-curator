@@ -10,7 +10,7 @@ from typing import Any, Final
 import lance
 import pyarrow as pa
 
-from cosmos_curator.next.core.lance_datasource import ROW_ADDRESS_FIELDS
+from cosmos_curator.next.core.lance_datasource import ROW_ADDRESS_FIELDS, optional_row_address
 from cosmos_curator.next.enrichment.contracts import owned_fields
 from cosmos_curator.next.recipes.video_cut.contracts import SPAN_FIELDS, SPAN_SCHEMA
 from cosmos_curator.next.utils.identity import canonical_digest
@@ -68,10 +68,9 @@ def make_transcode_error_result(
     error_type: TranscodeErrorType,
     error_message: str,
 ) -> dict[str, Any]:
-    """Build a terminal error from the row's span ID and address, with all clip values null."""
+    """Build a terminal error from the row's span ID and optional address, with all clip values null."""
     return {
-        "fragment_id": row["fragment_id"],
-        "row_offset": row["row_offset"],
+        **optional_row_address(row),
         "span_id": row["span_id"],
         "transcode_contract_id": contract_id,
         **dict.fromkeys(_CLIP_VALUE_NAMES),

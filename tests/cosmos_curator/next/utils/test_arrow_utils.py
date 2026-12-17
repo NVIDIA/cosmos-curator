@@ -62,6 +62,36 @@ def _s3_constructor_options(filesystem: pafs.S3FileSystem) -> dict[str, Any]:
     return cast("dict[str, Any]", reduction[1][0])
 
 
+@pytest.mark.parametrize("binary_type", [pa.binary(), pa.large_binary()])
+def test_binary_views_read_sliced_chunks_without_copying(binary_type: pa.DataType) -> None:
+    """Read both offset widths and distinguish empty payloads from missing ones."""
+    left = pa.array([b"prefix", b"first", None], type=binary_type)
+    right = pa.array([b"", b"second"], type=binary_type)
+    column = pa.chunked_array([left.slice(1), left.slice(0, 0), right])
+
+    first, missing, empty, second = arrow_utils.iter_binary_views(column)
+
+    assert first == b"first"
+    assert pa.py_buffer(first).address == left.buffers()[2].address + len(b"prefix")
+    assert missing is None
+    assert empty == b""
+    assert second == b"second"
+    assert pa.py_buffer(second).address == right.buffers()[2].address
+
+
+def test_binary_views_accept_inferred_nulls_and_reject_text() -> None:
+    """Batches without any media can arrive with Arrow's null type."""
+    assert list(arrow_utils.iter_binary_views(pa.chunked_array([pa.nulls(2)]))) == [None, None]
+    with pytest.raises(TypeError, match="Expected binary"):
+        list(arrow_utils.iter_binary_views(pa.chunked_array([["text"]])))
+
+
+def test_null_selected_rows_requires_one_flag_per_row() -> None:
+    """A mismatched selection must not silently drop or misalign payloads."""
+    with pytest.raises(ValueError, match="one selection flag per row"):
+        arrow_utils.null_selected_rows(pa.chunked_array([[b"one", b"two"]]), [True])
+
+
 @pytest.mark.parametrize(
     "field_type",
     [pa.string(), pa.large_string(), pa.string_view(), pa.dictionary(pa.int32(), pa.string())],

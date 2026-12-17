@@ -3,8 +3,9 @@
 
 """Read pinned Lance fragments at Ray's native checkpoint-filter boundary."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from functools import partial
+from typing import Any
 
 import attrs
 import lance
@@ -22,6 +23,15 @@ ROW_ADDRESS_FIELDS = (
     pa.field("row_offset", pa.int64(), nullable=False),
 )
 _ROW_OFFSET_BITS = 32
+
+
+def optional_row_address(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Carry the physical Lance address for enrichment rows and omit it for append rows."""
+    address = {field.name: row[field.name] for field in ROW_ADDRESS_FIELDS if field.name in row}
+    if address and len(address) != len(ROW_ADDRESS_FIELDS):
+        msg = "Row address requires both fragment_id and row_offset when either is present"
+        raise ValueError(msg)
+    return address
 
 
 @attrs.frozen

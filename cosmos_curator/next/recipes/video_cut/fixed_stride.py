@@ -29,6 +29,7 @@ import ray
 from botocore.exceptions import BotoCoreError, ClientError
 
 from cosmos_curator.core.utils.storage.s3_client import S3Prefix
+from cosmos_curator.next.core.fanout_checkpoints import FANOUT_RESUME_COLUMN, FANOUT_RESUME_FIELD
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError, ProbeError
 from cosmos_curator.next.media.ffmpeg import VideoMetadata, probe_video_path, probe_video_source
 from cosmos_curator.next.media.packet_index import filter_index
@@ -183,8 +184,10 @@ def _source_extent_ns(
 
 def plan_sources(batch: pa.Table, *, split: FixedStrideConfig, execution: ExecutionConfig) -> pa.Table:
     """Probe and plan each source within one task; only terminal outcomes reach checkpoints."""
+    has_resume = FANOUT_RESUME_COLUMN in batch.schema.names
+    metadata_batch = batch.drop_columns([FANOUT_RESUME_COLUMN]) if has_resume else batch
     results = []
-    for source in batch.to_pylist():
+    for source in metadata_batch.to_pylist():
         uri = source["source_uri"]
         probed = source
         try:
@@ -203,7 +206,13 @@ def plan_sources(batch: pa.Table, *, split: FixedStrideConfig, execution: Execut
         except MediaError as exc:
             # Inconclusive ProbeErrors propagate; only a complete local probe settles bad media.
             results.append(error_result(source, error_stage="source-probe", error_message=str(exc)))
-    return pa.Table.from_pylist(results, schema=SOURCE_SCHEMA)
+    table = pa.Table.from_pylist(results, schema=SOURCE_SCHEMA)
+    if has_resume:
+        resume = batch[FANOUT_RESUME_COLUMN]
+        if not resume.type.equals(FANOUT_RESUME_FIELD.type):
+            resume = resume.cast(FANOUT_RESUME_FIELD.type)
+        table = table.append_column(FANOUT_RESUME_FIELD, resume)
+    return table
 
 
 def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig) -> ray.data.Dataset:

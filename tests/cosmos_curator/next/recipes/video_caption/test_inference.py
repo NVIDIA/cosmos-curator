@@ -6,6 +6,7 @@
 import base64
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +27,8 @@ from cosmos_curator.next.recipes.video_caption.contracts import (
     QWEN3_8_INFERENCE,
     CaptionInferenceBindings,
     CaptionModelSpec,
+    build_terminal_result_row,
+    caption_contract_digest,
     resolved_sampling_params,
 )
 from cosmos_curator.next.recipes.video_caption.inference import (
@@ -316,7 +319,10 @@ def test_download_error_bypasses_llm() -> None:
         sampling_params=resolved_sampling_params(CaptionInferenceBindings()),
     )
 
-    assert output == {"__inference_error__": "ItemMediaError: missing"}
+    assert output == {
+        "__inference_error__": "ItemMediaError: missing",
+        "sampling_params": resolved_sampling_params(CaptionInferenceBindings()),
+    }
 
 
 def test_preprocess_prefers_exact_rendered_prompt_without_formatting() -> None:
@@ -739,3 +745,275 @@ def test_canonicalization_uses_the_model_bound_output_limit(
     terminal = canonicalize_llm_batch(raw, request=request).to_pylist()[0]
 
     assert terminal[caption_spec.metadata_field_name]["status"] == "truncated"
+
+
+@pytest.mark.parametrize("count", [True, 1.5, float("nan"), float("inf"), "5"])
+def test_canonicalization_rejects_invalid_token_counts(caption_request: CaptionRequest, count: object) -> None:
+    """Only whole numeric counts can survive the conversion back to integers."""
+    batch = pa.table({"clip_id": ["clip"], "caption_text": ["caption"], "generated_token_count": [count]})
+    with pytest.raises(TypeError, match="token counts"):
+        canonicalize_llm_batch(batch, request=caption_request)
+
+
+def test_preprocess_pops_and_base64_encodes_in_memory_clip_bytes() -> None:
+    """In-memory clip_bytes is popped and base64-encoded into the exact MP4 data URL."""
+    payload = b"\x00\x00\x00\x18ftypmp42"
+    row = {"clip_id": "c1", "clip_bytes": payload}
+
+    output = caption_llm_preprocess(
+        row,
+        request_mm_processor_kwargs=CaptionInferenceBindings().request_mm_processor_kwargs,
+        sampling_params=resolved_sampling_params(CaptionInferenceBindings()),
+    )
+
+    assert "clip_bytes" not in row
+    expected_url = f"data:video/mp4;base64,{base64.b64encode(payload).decode('ascii')}"
+    assert output["messages"][0]["content"][0] == {"type": "video_url", "video_url": {"url": expected_url}}
+
+    with pytest.raises(ValueError, match="non-empty"):
+        caption_llm_preprocess(
+            {"clip_id": "c1", "clip_bytes": b""},
+            request_mm_processor_kwargs={},
+            sampling_params={"max_tokens": 1},
+        )
+    with pytest.raises(TypeError, match="bytes-like"):
+        caption_llm_preprocess(
+            {"clip_id": "c1", "clip_bytes": 123},
+            request_mm_processor_kwargs={},
+            sampling_params={"max_tokens": 1},
+        )
+
+
+@pytest.mark.parametrize(
+    ("skipped", "marker"),
+    [
+        ({"clip_id": None}, inference._SKIP_NON_CLIP_SENTINEL),
+        (
+            {"clip_id": "missing", "download_error_type": "ItemMediaError", "download_error_message": "missing"},
+            "ItemMediaError: missing",
+        ),
+    ],
+    ids=["non-clip", "download-error"],
+)
+def test_sampling_params_stay_integral_when_ray_combines_separate_blocks(skipped: dict[str, Any], marker: str) -> None:
+    """VLLM requires integer sampling parameters even when a whole input block skips inference."""
+    from ray.llm._internal.batch.processor.base import wrap_preprocess  # noqa: PLC0415
+
+    preprocess = wrap_preprocess(
+        partial(
+            caption_llm_preprocess,
+            request_mm_processor_kwargs=QWEN3_8_INFERENCE.request_mm_processor_kwargs,
+            sampling_params=resolved_sampling_params(QWEN3_8_INFERENCE),
+        ),
+        "__data",
+    )
+    clip = {"clip_id": "clip", "clip_bytes": b"mp4"}
+    blocks = [pa.Table.from_pylist([preprocess(row)]) for row in (clip, skipped | {"clip_bytes": b"unused"})]
+    # Ray aligns separately inferred structs and combines their chunks before NumPy conversion.
+    combined = pa.concat_tables(blocks, promote_options="default")["__data"].combine_chunks()
+    valid, bypassed = combined.to_numpy(zero_copy_only=False)
+    assert "clip_bytes" not in valid
+    assert "clip_bytes" not in bypassed
+    assert bypassed["__inference_error__"] == marker
+    assert bypassed["messages"] is None
+    assert valid["__inference_error__"] == ""
+    assert type(valid["sampling_params"]["top_k"]) is int
+    assert type(valid["sampling_params"]["max_tokens"]) is int
+
+
+def test_postprocess_allows_omitting_row_addresses_and_rejects_partial_address() -> None:
+    """Append-mode postprocess works without fragment_id/row_offset and rejects half-addressed rows."""
+    output = caption_llm_postprocess(
+        {
+            "source_id": "s1",
+            "span_id": "sp1",
+            "clip_id": "c1",
+            "generated_text": "a caption",
+            "num_input_tokens": 10,
+            "num_generated_tokens": 4,
+        },
+        staged_binding_columns=("clip_id",),
+        carried_result_columns=("source_id", "span_id"),
+    )
+
+    assert output == {
+        "clip_id": "c1",
+        "source_id": "s1",
+        "span_id": "sp1",
+        "caption_text": "a caption",
+        "prompt_token_count": 10,
+        "generated_token_count": 4,
+    }
+
+    with pytest.raises(ValueError, match="requires both fragment_id and row_offset"):
+        caption_llm_postprocess(
+            {"fragment_id": 0, "clip_id": "c1", "generated_text": "x"},
+            staged_binding_columns=("clip_id",),
+        )
+
+
+def test_canonicalize_append_mode_mixed_clips_and_non_clip_rows(
+    caption_spec: CaptionModelSpec,
+) -> None:
+    """Mixed in-memory clip and non-clip rows flow through Ray's pre/post wrappers into append schema."""
+    from ray.llm._internal.batch.processor.base import wrap_postprocess, wrap_preprocess  # noqa: PLC0415
+
+    digest = caption_contract_digest(caption_spec)
+    result_schema = pa.schema(
+        [
+            pa.field("source_id", pa.string(), nullable=False),
+            pa.field("span_id", pa.string()),
+            pa.field("clip_id", pa.string()),
+            pa.field("transcode_error_type", pa.string()),
+            *caption_spec.fields,
+        ]
+    )
+    request = CaptionRequest(
+        media=None,
+        identity_columns=("clip_id",),
+        carried_result_columns=("source_id", "span_id", "transcode_error_type"),
+        prompt_template=DEFAULT_PROMPT,
+        build_terminal_row=partial(build_terminal_result_row, spec=caption_spec, digest=digest),
+        result_schema=result_schema,
+        inference=QWEN3_8_INFERENCE,
+    )
+    wrapped_pre = wrap_preprocess(
+        partial(
+            caption_llm_preprocess,
+            request_mm_processor_kwargs=QWEN3_8_INFERENCE.request_mm_processor_kwargs,
+            sampling_params=resolved_sampling_params(QWEN3_8_INFERENCE),
+        ),
+        "__data",
+    )
+    wrapped_post = wrap_postprocess(
+        partial(
+            caption_llm_postprocess,
+            staged_binding_columns=request.identity_columns,
+            carried_result_columns=request.carried_result_columns,
+        ),
+        "__data",
+        include_error_column=False,
+    )
+
+    input_rows = [
+        {"source_id": "s1", "span_id": "sp1", "clip_id": "c1", "transcode_error_type": None, "clip_bytes": b"mp4-1"},
+        {"source_id": "s1", "span_id": "sp2", "clip_id": "c2", "transcode_error_type": None, "clip_bytes": b"mp4-2"},
+        {"source_id": "s1", "span_id": "sp3", "clip_id": None, "transcode_error_type": "no_frames", "clip_bytes": None},
+        {"source_id": "s2", "span_id": None, "clip_id": None, "transcode_error_type": None, "clip_bytes": None},
+    ]
+    # Ray packs the preprocessed rows into one Arrow struct before checking the error marker.
+    preprocessed = pa.Table.from_pylist([wrapped_pre(dict(row)) for row in input_rows])
+    engine_rows = preprocessed["__data"].to_pylist()
+    for index, data in enumerate(engine_rows):
+        assert "clip_bytes" not in data
+        if data.get("__inference_error__", "") == "":
+            # Simulate vLLM engine output on normal clip rows only.
+            data["generated_text"] = f"caption-{index}"
+            data["num_input_tokens"] = 12
+            data["num_generated_tokens"] = MAX_OUTPUT_TOKENS if index == 1 else 5
+
+    # Ray converts the engine's Arrow struct to NumPy for detokenization. Skipped rows make the counts nullable.
+    detokenizer_rows = pa.array(engine_rows).to_numpy(zero_copy_only=False).tolist()
+    postprocessed_rows = [wrapped_post({"__data": data}) for data in detokenizer_rows]
+    terminal = canonicalize_llm_batch(pa.Table.from_pylist(postprocessed_rows), request=request)
+
+    assert terminal.schema.equals(result_schema, check_metadata=True)
+    rows = terminal.to_pylist()
+    assert rows[0][caption_spec.caption_field_name] == "caption-0"
+    assert rows[0][caption_spec.metadata_field_name]["status"] == "success"
+    assert rows[0][caption_spec.metadata_field_name]["prompt_token_count"] == 12
+    assert rows[0][caption_spec.metadata_field_name]["generated_token_count"] == 5
+    assert rows[1][caption_spec.caption_field_name] == "caption-1"
+    assert rows[1][caption_spec.metadata_field_name]["status"] == "truncated"
+    assert rows[1][caption_spec.metadata_field_name]["generated_token_count"] == MAX_OUTPUT_TOKENS
+    # Non-clip transcode error and source outcome rows pass through with null caption & metadata.
+    for row, expected_source, expected_span, expected_err in (
+        (rows[2], "s1", "sp3", "no_frames"),
+        (rows[3], "s2", None, None),
+    ):
+        assert (row["source_id"], row["span_id"], row["clip_id"], row["transcode_error_type"]) == (
+            expected_source,
+            expected_span,
+            None,
+            expected_err,
+        )
+        assert row[caption_spec.caption_field_name] is None
+        assert row[caption_spec.metadata_field_name] is None
+
+    # All-non-clip batch produces valid typed nulls.
+    all_non_clip = canonicalize_llm_batch(pa.Table.from_pylist(postprocessed_rows[2:]), request=request)
+    assert all_non_clip.schema.equals(result_schema, check_metadata=True)
+    assert all_non_clip[caption_spec.caption_field_name].to_pylist() == [None, None]
+    assert all_non_clip[caption_spec.metadata_field_name].to_pylist() == [None, None]
+
+
+def test_canonicalize_enforces_carried_result_columns_and_non_clip_projection(
+    caption_spec: CaptionModelSpec,
+) -> None:
+    """Without enrichment tags the builder still nulls only caption fields and detects missing passthroughs."""
+    digest = caption_contract_digest(caption_spec)
+    result_schema = pa.schema(
+        [
+            pa.field("source_id", pa.string(), nullable=False),
+            pa.field("clip_id", pa.string()),
+            pa.field("error_message", pa.string()),
+            *(field.remove_metadata() for field in caption_spec.fields),
+        ]
+    )
+    missing_carried_request = CaptionRequest(
+        media=None,
+        identity_columns=("clip_id",),
+        carried_result_columns=("source_id",),
+        prompt_template=DEFAULT_PROMPT,
+        build_terminal_row=partial(build_terminal_result_row, spec=caption_spec, digest=digest),
+        result_schema=result_schema,
+        inference=QWEN3_8_INFERENCE,
+    )
+    clip_batch = pa.Table.from_pylist(
+        [
+            {
+                "source_id": "s1",
+                "clip_id": "c1",
+                "caption_text": "hello",
+                "prompt_token_count": 5,
+                "generated_token_count": 2,
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="error_message"):
+        canonicalize_llm_batch(clip_batch, request=missing_carried_request)
+
+    full_request = replace(missing_carried_request, carried_result_columns=("source_id", "error_message"))
+    non_clip_with_stale_caption = pa.Table.from_pylist(
+        [
+            {
+                "source_id": "s2",
+                "clip_id": None,
+                "error_message": "source read failed",
+                caption_spec.caption_field_name: "stale-should-not-leak",
+                "__inference_error__": inference._SKIP_NON_CLIP_SENTINEL,
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="error_message"):
+        canonicalize_llm_batch(non_clip_with_stale_caption, request=missing_carried_request)
+
+    canonical = canonicalize_llm_batch(non_clip_with_stale_caption, request=full_request).to_pylist()[0]
+    assert canonical["source_id"] == "s2"
+    assert canonical["error_message"] == "source read failed"
+    assert canonical[caption_spec.caption_field_name] is None
+    assert canonical[caption_spec.metadata_field_name] is None
+
+    half_addressed_non_clip = pa.Table.from_pylist(
+        [
+            {
+                "fragment_id": 0,
+                "source_id": "s2",
+                "clip_id": None,
+                "error_message": None,
+                "__inference_error__": inference._SKIP_NON_CLIP_SENTINEL,
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="requires both fragment_id and row_offset"):
+        canonicalize_llm_batch(half_addressed_non_clip, request=full_request)

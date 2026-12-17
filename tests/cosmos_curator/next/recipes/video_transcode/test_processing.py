@@ -615,3 +615,184 @@ def test_clip_probe_retries_reuse_encoded_media(
     assert len(encoded_paths) == ffmpeg_batch_size
     assert probed_paths == [encoded_paths[0], encoded_paths[0]]
     assert all(not path.exists() for path in encoded_paths)
+
+
+def test_transcode_source_without_row_addresses_and_with_source_bytes(
+    config: ResolvedVideoTranscodeConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Append-mode callers can omit fragment_id/row_offset and hand off source_bytes directly."""
+    _stub_transcode(monkeypatch)
+    source_id = "src-1"
+    good_span = {"span_id": make_span_id(source_id, 0, 1_000_000_000), "start_ns": 0, "end_ns": 1_000_000_000}
+    empty_span = {
+        "span_id": make_span_id(source_id, 4_000_000_000, 5_000_000_000),
+        "start_ns": 4_000_000_000,
+        "end_ns": 5_000_000_000,
+    }
+    source = {
+        "source_id": source_id,
+        "source_frame_rate": 10.0,
+        "source_bytes": b"source-video",
+        "spans": [good_span, empty_span],
+    }
+
+    rows = list(processing.transcode_source(source, config=config))
+
+    assert "source_bytes" not in source
+    assert len(rows) == 2
+    by_span = {row["span_id"]: row for row in rows}
+    assert "fragment_id" not in by_span[good_span["span_id"]]
+    assert "row_offset" not in by_span[good_span["span_id"]]
+    assert by_span[good_span["span_id"]]["clip_bytes"] == b"clip"
+    assert by_span[empty_span["span_id"]]["transcode_error_type"] == TranscodeErrorType.NO_FRAMES
+    assert "fragment_id" not in by_span[empty_span["span_id"]]
+    assert "row_offset" not in by_span[empty_span["span_id"]]
+
+    # Refused sources also omit row addresses when absent.
+    _stub_transcode(monkeypatch, source_probe=Mock(side_effect=InvalidMediaError("corrupt")))
+    refused = list(
+        processing.transcode_source(
+            {"source_id": source_id, "source_frame_rate": 10.0, "source_bytes": b"bad", "spans": [good_span]},
+            config=config,
+        )
+    )
+    assert len(refused) == 1
+    assert refused[0]["transcode_error_type"] == TranscodeErrorType.INVALID_SOURCE
+    assert "fragment_id" not in refused[0]
+    assert "row_offset" not in refused[0]
+
+    # Empty span list returns nothing and drops buffered bytes.
+    empty_source = {"source_id": source_id, "source_frame_rate": 10.0, "source_bytes": None, "spans": []}
+    assert list(processing.transcode_source(empty_source, config=config)) == []
+    assert "source_bytes" not in empty_source
+
+    for missing_payload in (
+        {"source_id": source_id, "source_frame_rate": 10.0, "source_bytes": None, "spans": [good_span]},
+        {"source_id": source_id, "source_frame_rate": 10.0, "spans": [good_span]},
+    ):
+        with pytest.raises(ValueError, match=source_id):
+            list(processing.transcode_source(missing_payload, config=config))
+
+    # Half-addressed span rows fail loudly.
+    _stub_transcode(monkeypatch)
+    with pytest.raises(ValueError, match="requires both fragment_id and row_offset"):
+        list(
+            processing.transcode_source(
+                {
+                    "source_id": source_id,
+                    "source_frame_rate": 10.0,
+                    "source_bytes": b"src",
+                    "spans": [{**good_span, "fragment_id": 0}],
+                },
+                config=config,
+            )
+        )
+
+
+def test_upload_clips_skips_non_clip_rows_and_retains_clip_bytes_and_passthrough(
+    config: ResolvedVideoTranscodeConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Append-mode upload_clips skips non-clip rows and retains clip_bytes zero-copy plus passthrough columns."""
+    nullable_clip_fields = [field.with_nullable(nullable=True) for field in CLIP_FIELDS]
+    clip_bytes_field = pa.field("clip_bytes", pa.large_binary())
+    result_schema = pa.schema(
+        [
+            pa.field("source_id", pa.string(), nullable=False),
+            pa.field("span_id", pa.string()),
+            pa.field("total_spans", pa.int64(), nullable=False),
+            *nullable_clip_fields,
+            clip_bytes_field,
+        ]
+    )
+    payload = b"x" * 64
+    clip_uri = str(tmp_path / "clips" / "c1.mp4")
+    clip_bytes_array = pa.array([payload, None, None], type=pa.large_binary())
+    batch = pa.Table.from_pylist(
+        [
+            {
+                "source_id": "s1",
+                "span_id": "sp1",
+                "total_spans": 2,
+                "transcode_contract_id": config.transcode.contract_id,
+                "clip_id": "c1",
+                "clip_uri": clip_uri,
+                "clip_size_bytes": len(payload),
+                "clip_duration_ns": 1_000_000_000,
+                "clip_width": 64,
+                "clip_height": 64,
+                "clip_frame_rate": 10.0,
+                "clip_frame_count": 10,
+                "clip_video_codec": "h264",
+                "transcode_error_type": None,
+                "transcode_error_message": None,
+            },
+            {
+                "source_id": "s1",
+                "span_id": "sp2",
+                "total_spans": 2,
+                "transcode_contract_id": config.transcode.contract_id,
+                "clip_id": None,
+                "clip_uri": None,
+                "clip_size_bytes": None,
+                "clip_duration_ns": None,
+                "clip_width": None,
+                "clip_height": None,
+                "clip_frame_rate": None,
+                "clip_frame_count": None,
+                "clip_video_codec": None,
+                "transcode_error_type": TranscodeErrorType.NO_FRAMES,
+                "transcode_error_message": "no frames",
+            },
+            {
+                "source_id": "s2",
+                "span_id": None,
+                "total_spans": 0,
+                "transcode_contract_id": None,
+                "clip_id": None,
+                "clip_uri": None,
+                "clip_size_bytes": None,
+                "clip_duration_ns": None,
+                "clip_width": None,
+                "clip_height": None,
+                "clip_frame_rate": None,
+                "clip_frame_count": None,
+                "clip_video_codec": None,
+                "transcode_error_type": None,
+                "transcode_error_message": None,
+            },
+        ],
+        schema=result_schema.remove(result_schema.get_field_index("clip_bytes")),
+    ).append_column(clip_bytes_field, clip_bytes_array)
+    upload = Mock(wraps=processing.upload_bytes)
+    monkeypatch.setattr(processing, "upload_bytes", upload)
+
+    uploaded = processing.upload_clips(batch, config=config, result_schema=result_schema)
+
+    assert upload.call_count == 1
+    assert Path(clip_uri).read_bytes() == payload
+    assert uploaded.schema.equals(result_schema, check_metadata=True)
+    assert uploaded["source_id"].to_pylist() == ["s1", "s1", "s2"]
+    assert uploaded["total_spans"].to_pylist() == [2, 2, 0]
+    assert uploaded["clip_bytes"].to_pylist() == [payload, None, None]
+    assert uploaded["clip_bytes"].chunk(0).buffers()[2].address == clip_bytes_array.buffers()[2].address
+
+    # All-non-clip batches with all-null inferred clip_bytes cast cleanly and perform no uploads.
+    upload.reset_mock()
+    non_clip_only = pa.Table.from_pylist(
+        [
+            {
+                "source_id": "s2",
+                "span_id": None,
+                "total_spans": 0,
+                **dict.fromkeys([field.name for field in CLIP_FIELDS]),
+                "clip_bytes": None,
+            }
+        ]
+    )
+    uploaded_non_clip = processing.upload_clips(non_clip_only, config=config, result_schema=result_schema)
+    assert upload.call_count == 0
+    assert uploaded_non_clip.schema.equals(result_schema, check_metadata=True)
+    assert uploaded_non_clip["clip_bytes"].to_pylist() == [None]

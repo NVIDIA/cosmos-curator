@@ -10,10 +10,12 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from cosmos_curator.next.core.fanout_checkpoints import FANOUT_RESUME_COLUMN, FANOUT_RESUME_FIELD
 from cosmos_curator.next.filters import stage
 from cosmos_curator.next.filters.config import FilterBlockConfig
 from cosmos_curator.next.filters.contracts import FILTER_RESULTS_FIELD, FilterResult
 from cosmos_curator.next.filters.frames import GPU_FRAMES_TYPE, GpuFrames, frames_column
+from cosmos_curator.next.utils.arrow_utils import null_selected_rows
 from tests.cosmos_curator.next.gpu_filter_fakes import FakeGpuFilterConfig, stub_gpu_filter
 
 type StartStage = Callable[[FilterBlockConfig], tuple[stage.FrameFilterStage, Mock]]
@@ -127,7 +129,7 @@ def test_null_selected_rows_preserves_retained_payload_views_across_chunks() -> 
     left = pa.concat_arrays([_frames(1), _frames(2)])
     right = pa.concat_arrays([_frames(3), _frames(4)])
 
-    output = stage._null_selected_rows(pa.chunked_array([left, right]), [True, False, False, True])
+    output = null_selected_rows(pa.chunked_array([left, right]), [True, False, False, True])
 
     first, second, third, fourth = GpuFrames.from_arrow(output)
     assert first is fourth is None
@@ -170,3 +172,88 @@ def test_rejection_nulls_only_its_own_row_across_chunks(first: FakeGpuFilterConf
     for retained, source, pixel in ((second, later_left, 5), (third, later_right, 6)):
         assert np.all(retained.frames == pixel)
         assert np.shares_memory(retained.frames, np.frombuffer(source.field("frames").buffers()[2], dtype=np.uint8))
+
+
+def test_source_bytes_preserved_zero_copy_for_accepted_and_nulled_for_rejected(
+    first: FakeGpuFilterConfig, start_stage: StartStage
+) -> None:
+    """Keep source_bytes zero-copy on accepted rows while nulling rejected rows immediately."""
+    actor, plugin = start_stage(FilterBlockConfig(filters=(first,)))
+    rejected = FilterResult(name=first.name, kind=first.kind, passed=False, score=0.9)
+    accepted = FilterResult(name=first.name, kind=first.kind, passed=True, score=0.1)
+    also_accepted = FilterResult(name=first.name, kind=first.kind, passed=True, score=0.2)
+    plugin.evaluate.side_effect = [rejected, accepted, also_accepted]
+    left_bytes = pa.array([b"drop-me" * 16, b"keep-left" * 16], type=pa.large_binary())
+    right_bytes = pa.array([b"keep-right" * 16], type=pa.large_binary())
+    resume = pa.array(
+        [
+            None,
+            {"expected_subitem_count": 2, "completed_subitem_ids": ["sp0"]},
+            None,
+        ],
+        type=FANOUT_RESUME_FIELD.type,
+    )
+    batch = _stage_input(
+        **{
+            frames_column(first.name): pa.chunked_array([pa.concat_arrays([_frames(1), _frames(2)]), _frames(3)]),
+            stage.SOURCE_BYTES_COLUMN: pa.chunked_array([left_bytes, right_bytes]),
+            FANOUT_RESUME_COLUMN: pa.chunked_array([resume]),
+        }
+    )
+
+    output = actor(batch)
+
+    out_bytes = output[stage.SOURCE_BYTES_COLUMN]
+    assert out_bytes.type == pa.large_binary()
+    assert out_bytes.to_pylist() == [None, b"keep-left" * 16, b"keep-right" * 16]
+    # Accepted rows retain the original Arrow data buffers without copying.
+    assert out_bytes.chunk(1).buffers()[2].address == left_bytes.buffers()[2].address
+    assert out_bytes.chunk(2).buffers()[2].address == right_bytes.buffers()[2].address
+    assert output[FANOUT_RESUME_COLUMN].to_pylist() == resume.to_pylist()
+
+
+def test_source_bytes_nulled_immediately_on_rejection_even_under_evaluate_all(
+    first: FakeGpuFilterConfig, start_stage: StartStage
+) -> None:
+    """Under evaluate_all, later filters still keep their frames while source_bytes nulls immediately."""
+    later = FakeGpuFilterConfig(kind="blockiness", name="later", sample_fps=2.0, max_score=0.5)
+    actor, plugin = start_stage(FilterBlockConfig(filters=(first, later), evaluate_all=True))
+    plugin.evaluate.return_value = FilterResult(name=first.name, kind=first.kind, passed=False, score=0.9)
+    source_bytes = pa.array([b"doomed-source"], type=pa.large_binary())
+    batch = _stage_input(
+        **{
+            frames_column(first.name): pa.chunked_array([_frames(1)]),
+            frames_column(later.name): pa.chunked_array([_frames(2)]),
+            stage.SOURCE_BYTES_COLUMN: pa.chunked_array([source_bytes]),
+        }
+    )
+
+    output = actor(batch)
+
+    assert output[frames_column(later.name)].null_count == 0
+    assert output[stage.SOURCE_BYTES_COLUMN].type == pa.large_binary()
+    assert output[stage.SOURCE_BYTES_COLUMN].to_pylist() == [None]
+
+
+def test_source_bytes_preserved_for_already_accepted_skipped_row(
+    first: FakeGpuFilterConfig, start_stage: StartStage
+) -> None:
+    """A skipped row whose earlier result already accepted keeps source_bytes zero-copy."""
+    early = FakeGpuFilterConfig(kind="blockiness", name="early", sample_fps=2.0, max_score=0.5)
+    block = FilterBlockConfig.model_validate({"filters": (early, first), "decision": "any_pass"})
+    actor, plugin = start_stage(block)
+    accepted_early = FilterResult.to_column((FilterResult(name="early", kind="blockiness", passed=True, score=0.1),))
+    source_bytes = pa.array([b"already-accepted" * 16], type=pa.large_binary())
+    batch = pa.table(
+        {
+            FILTER_RESULTS_FIELD.name: pa.array([accepted_early], type=FILTER_RESULTS_FIELD.type),
+            frames_column(first.name): pa.chunked_array([pa.nulls(1, GPU_FRAMES_TYPE)]),
+            stage.SOURCE_BYTES_COLUMN: pa.chunked_array([source_bytes]),
+        }
+    )
+
+    output = actor(batch)
+
+    plugin.evaluate.assert_not_called()
+    assert output[stage.SOURCE_BYTES_COLUMN].to_pylist() == [b"already-accepted" * 16]
+    assert output[stage.SOURCE_BYTES_COLUMN].chunk(0).buffers()[2].address == source_bytes.buffers()[2].address

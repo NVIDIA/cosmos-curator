@@ -5,16 +5,18 @@
 
 import io
 from collections import OrderedDict
+from collections.abc import Buffer
 from functools import cache
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import av
 import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
 
-from cosmos_curator.next.recipes.video_embed.contracts import NUM_FRAMES, ModelSpec, terminal_row
+from cosmos_curator.next.recipes.video_embed.contracts import NUM_FRAMES, ModelSpec, terminal_metadata
+from cosmos_curator.next.utils.arrow_utils import iter_binary_views
 from cosmos_curator.next.utils.media_reader import MediaObjectError, MediaObjectReader
 
 if TYPE_CHECKING:
@@ -50,7 +52,7 @@ def sample_indices(frame_count: int) -> npt.NDArray[np.int64]:
     return np.linspace(0, frame_count - 1, NUM_FRAMES, dtype=np.int64)
 
 
-def sample_video(payload: bytes, *, decoder: "VideoDecoder | None" = None) -> "torch.Tensor":
+def sample_video(payload: Buffer, *, decoder: "VideoDecoder | None" = None) -> "torch.Tensor":
     """Keep eight presentation-ordered RGB frames in CUDA memory.
 
     MP4 headers normally provide the exact frame count. Otherwise count in an
@@ -176,32 +178,90 @@ class VideoEmbedder:
             msg = "Staged Cosmos-Embed1 embedding dimension differs from the selected contract"
             raise ValueError(msg)
 
-    def __call__(self, batch: pa.Table) -> pa.Table:
-        """Batch valid clips while preserving row order and terminal media errors."""
+    def _prepare_clip(self, payload: Buffer) -> "torch.Tensor":
+        """Decode and preprocess one clip into a BF16 CUDA tensor for the model."""
         import torch  # noqa: PLC0415
 
-        rows = batch.to_pylist()
-        positions = []
-        inputs = []
+        frames = sample_video(payload, decoder=self._decoder)
+        # The pinned processor owns resize, antialiasing, and scaling.
+        videos = self._processor(videos=frames.unsqueeze(0))["videos"]
+        expected = (1, NUM_FRAMES, 3, self._spec.resolution, self._spec.resolution)
+        if videos.shape != expected or videos.dtype != torch.float32 or not videos.is_cuda:
+            msg = "Pinned processor returned an unexpected CUDA video tensor"
+            raise ValueError(msg)
+        result = videos.to(dtype=torch.bfloat16)
+        del frames
+        return cast("torch.Tensor", result)
+
+    def _assemble_output(
+        self,
+        batch: pa.Table,
+        vectors: dict[int, list[float]],
+        metadata_rows: list[dict[str, Any] | None],
+    ) -> pa.Table:
+        """Build ``result_schema`` while keeping passthrough columns and optional ``clip_bytes`` zero-copy."""
+        num_rows = batch.num_rows
+        columns: list[pa.Array | pa.ChunkedArray] = []
+        for field in self._result_schema:
+            if field.name == self._spec.vector_field:
+                columns.append(pa.array([vectors.get(index) for index in range(num_rows)], type=field.type))
+            elif field.name == self._spec.metadata_field:
+                columns.append(pa.array(metadata_rows, type=field.type))
+            else:
+                column = batch[field.name]
+                columns.append(column if column.type.equals(field.type) else column.cast(field.type))
+        return pa.Table.from_arrays(columns, schema=self._result_schema)
+
+    def __call__(self, batch: pa.Table) -> pa.Table:
+        """Batch valid clips while keeping passthrough columns and optional ``clip_bytes`` zero-copy in Arrow.
+
+        Non-clip rows (``clip_id is None``) bypass decode and inference with null
+        embedding vector and metadata fields. Physical row addresses
+        (``fragment_id``, ``row_offset``) are preserved only when present in
+        ``result_schema``.
+        """
+        import torch  # noqa: PLC0415
+
+        num_rows = batch.num_rows
+        clip_ids = batch["clip_id"].to_pylist()
+        has_download_errors = "error_type" in batch.schema.names
+        error_types = batch["error_type"].to_pylist() if has_download_errors else [None] * num_rows
+        error_messages = (
+            batch["error_message"].to_pylist()
+            if has_download_errors and "error_message" in batch.schema.names
+            else [None] * num_rows
+        )
+        clip_bytes_views = (
+            iter_binary_views(batch["clip_bytes"]) if "clip_bytes" in batch.schema.names else iter([None] * num_rows)
+        )
+        positions: list[int] = []
+        inputs: list[torch.Tensor] = []
         vectors: dict[int, list[float]] = {}
+        metadata_rows: list[dict[str, Any] | None] = []
         with torch.inference_mode():
-            for index, row in enumerate(rows):
-                if row["error_type"] is not None:
+            for index, (clip_id, error_type, error_message, payload) in enumerate(
+                zip(clip_ids, error_types, error_messages, clip_bytes_views, strict=True)
+            ):
+                if clip_id is None:
+                    metadata_rows.append(None)
                     continue
-                try:
-                    frames = sample_video(row.pop("clip_bytes"), decoder=self._decoder)
-                except MediaObjectError as exc:
-                    row.update(error_type=type(exc).__name__, error_message=str(exc))
+                if error_type is not None:
+                    metadata_rows.append(
+                        terminal_metadata(self._spec, error_type=error_type, error_message=error_message)
+                    )
                     continue
-                # The pinned processor owns resize, antialiasing, and scaling.
-                videos = self._processor(videos=frames.unsqueeze(0))["videos"]
-                expected = (1, NUM_FRAMES, 3, self._spec.resolution, self._spec.resolution)
-                if videos.shape != expected or videos.dtype != torch.float32 or not videos.is_cuda:
-                    msg = "Pinned processor returned an unexpected CUDA video tensor"
+                if payload is None:
+                    msg = f"Clip {clip_id!r} is missing clip_bytes"
                     raise ValueError(msg)
-                inputs.append(videos.to(dtype=torch.bfloat16))
+                try:
+                    inputs.append(self._prepare_clip(payload))
+                except MediaObjectError as exc:
+                    metadata_rows.append(
+                        terminal_metadata(self._spec, error_type=type(exc).__name__, error_message=str(exc))
+                    )
+                    continue
                 positions.append(index)
-                del frames
+                metadata_rows.append(terminal_metadata(self._spec))
             if inputs:
                 # The model already L2-normalizes visual_proj. Preserve its BF16
                 # result, converting to float32 only for durable storage.
@@ -210,7 +270,4 @@ class VideoEmbedder:
                     msg = "Cosmos-Embed1 returned an unexpected embedding batch shape"
                     raise ValueError(msg)
                 vectors = dict(zip(positions, output.tolist(), strict=True))
-        return pa.Table.from_pylist(
-            [terminal_row(row, self._spec, vectors.get(index)) for index, row in enumerate(rows)],
-            schema=self._result_schema,
-        )
+        return self._assemble_output(batch, vectors, metadata_rows)

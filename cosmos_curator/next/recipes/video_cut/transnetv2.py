@@ -27,12 +27,12 @@ The filter steps are skipped when no filter block is configured.
 
 import math
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, assert_never, cast
+from typing import Any, Final, assert_never, cast
 
 import av
 import numpy as np
@@ -44,6 +44,7 @@ from av.video.reformatter import VideoReformatter
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
 from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.models.transnetv2 import predict_transitions
+from cosmos_curator.next.core.fanout_checkpoints import FANOUT_RESUME_COLUMN, FANOUT_RESUME_FIELD
 from cosmos_curator.next.core.ray_autoscaling import actor_pool_ceiling
 from cosmos_curator.next.filters.collector import FilterFrameCollector
 from cosmos_curator.next.filters.config import FilterBlockConfig
@@ -52,7 +53,7 @@ from cosmos_curator.next.filters.decision import FilterOutcome, decide
 from cosmos_curator.next.filters.frames import GPU_FRAMES_TYPE, frames_column
 from cosmos_curator.next.filters.gates import SourceGatesConfig, bit_rate_rejection, metadata_rejection
 from cosmos_curator.next.filters.plugins import build_filter
-from cosmos_curator.next.filters.stage import FrameFilterStage
+from cosmos_curator.next.filters.stage import SOURCE_BYTES_COLUMN, FrameFilterStage
 from cosmos_curator.next.media.decoded_frames import DECODED_FRAMES_TYPE, DecodedFrames
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError
 from cosmos_curator.next.media.fetch import MediaFetch
@@ -82,6 +83,7 @@ from cosmos_curator.next.recipes.video_cut.contracts import (
     rejected_result,
     source_result,
 )
+from cosmos_curator.next.utils.arrow_utils import iter_binary_views, null_selected_rows
 
 _HEIGHT = 27
 _WIDTH = 48
@@ -107,6 +109,17 @@ _DECODED_SOURCE_METADATA_SCHEMA = pa.schema(
         SOURCE_SCHEMA.field("error_message"),
     ]
 )
+SOURCE_BYTES_FIELD: Final = pa.field(SOURCE_BYTES_COLUMN, pa.large_binary())
+
+
+def _append_optional_fanout_resume(table: pa.Table, source_batch: pa.Table) -> pa.Table:
+    """Carry ``fanout_resume`` through untouched when present on ``source_batch``."""
+    if FANOUT_RESUME_COLUMN not in source_batch.schema.names:
+        return table
+    resume = source_batch[FANOUT_RESUME_COLUMN]
+    if not resume.type.equals(FANOUT_RESUME_FIELD.type):
+        resume = resume.cast(FANOUT_RESUME_FIELD.type)
+    return table.append_column(FANOUT_RESUME_FIELD, resume)
 
 
 def validate_weights() -> Path:
@@ -225,6 +238,17 @@ def decode_source_frames(
     return DecodedFrames(np.stack(frames), times)
 
 
+def _downloaded_sources(batch: pa.Table) -> Iterator[dict[str, Any]]:
+    """Pair each source's metadata with a view of its encoded bytes for either decoder."""
+    rows = batch.select(["source_id", "source_uri", "media_error"]).to_pylist()
+    for row, payload in zip(rows, iter_binary_views(batch["media_bytes"]), strict=True):
+        if payload is None and row["media_error"] is None:
+            msg = f"Source {row['source_id']!r} is missing media_bytes without media_error"
+            raise ValueError(msg)
+        row["media_bytes"] = payload
+        yield row
+
+
 def _decode_source(
     row: dict[str, Any],
     execution: ExecutionConfig,
@@ -326,16 +350,29 @@ def decode_sources(
     execution: ExecutionConfig,
     gates: SourceGatesConfig | None,
     block: FilterBlockConfig | None,
+    keep_source_bytes: bool = False,
 ) -> pa.Table:
-    """Run CPU decode, replacing the encoded payload with nullable Arrow frames."""
+    """Run CPU decode, replacing or optionally carrying raw source bytes zero-copy in Arrow."""
+    rejection_block = (
+        block.model_copy(update={"evaluate_all": False}) if block is not None and block.evaluate_all else block
+    )
     rows = []
     gpu_frames = []
     packed_frames: list[pa.Array] = []
-    for source in batch.to_pylist():
+    null_source_bytes: list[bool] = []
+    for source in _downloaded_sources(batch):
         row, decoded = _decode_source(source, execution, gates=gates, block=block)
         gpu_frames.append(row.pop("gpu_frames"))
         rows.append(row)
         packed_frames.append(decoded.to_arrow() if decoded is not None else pa.nulls(1, DECODED_FRAMES_TYPE))
+        if keep_source_bytes:
+            rejected = decoded is None
+            if not rejected and rejection_block is not None and row["filter_results"]:
+                rejected = (
+                    decide(FilterResult.from_column(row["filter_results"]), rejection_block).outcome
+                    is FilterOutcome.REJECT
+                )
+            null_source_bytes.append(rejected)
     table = pa.Table.from_pylist(rows, schema=_DECODED_SOURCE_METADATA_SCHEMA).append_column(
         pa.field("decoded_frames", DECODED_FRAMES_TYPE),
         pa.chunked_array(packed_frames, type=DECODED_FRAMES_TYPE),
@@ -350,6 +387,12 @@ def decode_sources(
         table = table.append_column(
             pa.field(frames_column(config.name), GPU_FRAMES_TYPE),
             pa.chunked_array(packed, type=GPU_FRAMES_TYPE),
+        )
+    table = _append_optional_fanout_resume(table, batch)
+    if keep_source_bytes:
+        table = table.append_column(
+            SOURCE_BYTES_FIELD,
+            null_selected_rows(batch["media_bytes"].cast(SOURCE_BYTES_FIELD.type), null_source_bytes),
         )
     return table
 
@@ -416,6 +459,7 @@ class TransNetV2Planner:
         split: TransNetV2Config,
         execution: ExecutionConfig,
         block: FilterBlockConfig | None = None,
+        keep_source_bytes: bool = False,
     ) -> None:
         """Validate staged weights and initialize each new GPU actor independently."""
         from cosmos_curator.models.transnetv2 import load_transnetv2_model  # noqa: PLC0415
@@ -423,19 +467,41 @@ class TransNetV2Planner:
         self._split = split
         self._execution = execution
         self._block = block
+        self._keep_source_bytes = keep_source_bytes
         self._model = load_transnetv2_model(validate_weights())
 
     def __call__(self, batch: pa.Table) -> pa.Table:
-        """Return exactly one typed terminal result per source, without media payloads."""
+        """Return one typed terminal result per source, optionally keeping non-empty plans' ``source_bytes``."""
         if self._split.decoder == "nvdec":
-            results = [self._plan(row) for row in batch.to_pylist()]
+            results = [self._plan(row) for row in _downloaded_sources(batch)]
+            source_bytes_column = batch["media_bytes"] if self._keep_source_bytes else None
         else:
-            # Project out pixels before conversion. Walk chunk coordinates once so
+            source_bytes_column = None
+            if self._keep_source_bytes:
+                if SOURCE_BYTES_COLUMN not in batch.schema.names:
+                    msg = f"TransNetV2Planner with keep_source_bytes=True requires column {SOURCE_BYTES_COLUMN!r}"
+                    raise ValueError(msg)
+                source_bytes_column = batch[SOURCE_BYTES_COLUMN]
+            # Project out pixels and raw payloads before conversion. Walk chunk coordinates once so
             # the planner can read accepted rows without rescanning preceding chunks.
-            rows = batch.drop_columns(["decoded_frames"]).to_pylist()
+            drop = ["decoded_frames"]
+            if SOURCE_BYTES_COLUMN in batch.schema.names:
+                drop.append(SOURCE_BYTES_COLUMN)
+            if FANOUT_RESUME_COLUMN in batch.schema.names:
+                drop.append(FANOUT_RESUME_COLUMN)
+            rows = batch.drop_columns(drop).to_pylist()
             frame_rows = ((chunk, offset) for chunk in batch["decoded_frames"].chunks for offset in range(len(chunk)))
             results = [self._plan(row, frame_row=frame_row) for row, frame_row in zip(rows, frame_rows, strict=True)]
-        return pa.Table.from_pylist(results, schema=SOURCE_SCHEMA)
+        table = pa.Table.from_pylist(results, schema=SOURCE_SCHEMA)
+        table = _append_optional_fanout_resume(table, batch)
+        if source_bytes_column is not None:
+            # Errors, gate/filter rejections, and empty plans all have no spans.
+            null_mask = [not result["spans"] for result in results]
+            table = table.append_column(
+                SOURCE_BYTES_FIELD,
+                null_selected_rows(source_bytes_column.cast(SOURCE_BYTES_FIELD.type), null_mask),
+            )
+        return table
 
     def _plan(
         self,
@@ -446,7 +512,7 @@ class TransNetV2Planner:
         decoded = None
         if self._split.decoder == "nvdec":
             # Config validation refuses source gates and frame filters with NVDEC.
-            row, decoded = _decode_source(row, self._execution, gates=None, block=None, nvdec=True)
+            row, decoded = _decode_source(row, self._execution, gates=None, nvdec=True)
         if row["error_stage"] is not None:
             return error_result(row, error_stage=row["error_stage"], error_message=row["error_message"])
         if row["rejection_reason"] is not None:
@@ -501,7 +567,13 @@ def source_media_fetch(execution: ExecutionConfig) -> MediaFetch:
     )
 
 
-def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig, *, selected_sources: int) -> ray.data.Dataset:
+def plan(
+    sources: ray.data.Dataset,
+    config: ResolvedVideoCutConfig,
+    *,
+    selected_sources: int,
+    keep_source_bytes: bool = False,
+) -> ray.data.Dataset:
     """Download, filter, decode, and plan each selected source with bounded model pools."""
     split = config.split
     assert isinstance(split, TransNetV2Config)
@@ -525,13 +597,16 @@ def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig, *, selected_
             assert config.source_gates is not None
             assert config.source_gates.max_duration_ns is not None
             decode_memory += block.max_gpu_prepared_bytes(config.source_gates.max_duration_ns)
+        decode_fn_kwargs: dict[str, Any] = {
+            "execution": config.execution,
+            "gates": config.source_gates,
+            "block": block,
+        }
+        if keep_source_bytes:
+            decode_fn_kwargs["keep_source_bytes"] = True
         decoded = downloaded.map_batches(
             cast("Any", decode_sources),
-            fn_kwargs={
-                "execution": config.execution,
-                "gates": config.source_gates,
-                "block": block,
-            },
+            fn_kwargs=decode_fn_kwargs,
             batch_size=1,
             batch_format="pyarrow",
             num_cpus=execution.cpus,
@@ -579,9 +654,12 @@ def plan(sources: ray.data.Dataset, config: ResolvedVideoCutConfig, *, selected_
             max_concurrency=1,
             runtime_env=ray_data_gpu_runtime_env("default"),
         )
+    planner_kwargs: dict[str, Any] = {"split": split, "execution": config.execution, "block": block}
+    if keep_source_bytes:
+        planner_kwargs["keep_source_bytes"] = True
     return decoded.map_batches(
         TransNetV2Planner,
-        fn_constructor_kwargs={"split": split, "execution": config.execution, "block": block},
+        fn_constructor_kwargs=planner_kwargs,
         batch_size=1,
         batch_format="pyarrow",
         # Admit a second source so Ray can prefetch its frames while the first is inferred.

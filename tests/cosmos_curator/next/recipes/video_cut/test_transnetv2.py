@@ -29,6 +29,7 @@ from cosmos_curator.models import transnetv2 as model_module
 from cosmos_curator.models.registry import resolve_registered_model
 from cosmos_curator.next.append.attempts import AppendAttempt, reconcile_and_select_attempt
 from cosmos_curator.next.append.execution import checkpointed_processing
+from cosmos_curator.next.core.fanout_checkpoints import FANOUT_RESUME_COLUMN, FANOUT_RESUME_FIELD
 from cosmos_curator.next.core.ray_autoscaling import ReleasePendingDownloadActors
 from cosmos_curator.next.filters.base import FilterFrame
 from cosmos_curator.next.filters.blockiness.config import BlockinessFilterConfig
@@ -1510,3 +1511,238 @@ def test_plan_adds_gpu_payload_to_cpu_decode_memory(gpu_plan: tuple[Mock, Resolv
     dataset, _ = gpu_plan
 
     assert dataset.map_batches.call_args_list[0].kwargs["memory"] == 3_221_227_008
+
+
+def test_decode_sources_keep_source_bytes_zero_copy_and_nulls_failures(
+    downloaded_source: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opt-in source_bytes stays zero-copy large_binary for survivors and nulls errors/rejections immediately."""
+    good_bytes = downloaded_source["media_bytes"]
+    resume_partial = {"expected_subitem_count": 2, "completed_subitem_ids": ["sp0"]}
+    cpu_filter = BlockinessFilterConfig(kind="blockiness", name="cpu", sample_fps=25.0, max_score=0.5)
+    gpu_filter = FakeGpuFilterConfig(kind="blockiness", name="gpu", sample_fps=25.0, max_score=0.5)
+
+    cpu_plugin = Mock(config=cpu_filter)
+    # First surviving source passes, second fails CPU deciding filter.
+    cpu_plugin.evaluate.side_effect = [
+        FilterResult(name="cpu", kind="blockiness", passed=True, score=0.1),
+        FilterResult(name="cpu", kind="blockiness", passed=False, score=0.9),
+    ]
+
+    def build(settings: BlockinessFilterConfig | FakeGpuFilterConfig) -> Mock:
+        if settings.name == "cpu":
+            return cpu_plugin
+        return stub_gpu_filter(gpu_filter)
+
+    monkeypatch.setattr(transnetv2, "build_filter", build)
+    media_array = pa.array([good_bytes, None, b"not-an-mp4", good_bytes, good_bytes], type=pa.binary())
+    batch = pa.table(
+        {
+            "source_id": pa.array(
+                [make_source_id(f"s3://bucket/{i}.mp4") for i in range(5)],
+                type=pa.string(),
+            ),
+            "source_uri": pa.array([f"s3://bucket/{i}.mp4" for i in range(5)], type=pa.string()),
+            "media_bytes": media_array,
+            "media_error": pa.array(
+                [None, {"type": "MediaObjectError", "message": "missing", "code": None}, None, None, None],
+            ),
+            FANOUT_RESUME_COLUMN: pa.array([resume_partial, None, None, None, None], type=FANOUT_RESUME_FIELD.type),
+        }
+    )
+
+    # evaluate_all=True: row 0 passes, row 1 download error, row 2 probe error, row 3 CPU filter fail -> nulled.
+    small_batch = batch.slice(0, 4)
+    decoded = transnetv2.decode_sources(
+        small_batch,
+        execution=ExecutionConfig(),
+        gates=SourceGatesConfig(max_duration_s=10.0),
+        block=FilterBlockConfig(filters=(cpu_filter, gpu_filter), evaluate_all=True),
+        keep_source_bytes=True,
+    )
+
+    source_bytes = decoded[transnetv2.SOURCE_BYTES_COLUMN]
+    assert source_bytes.type == pa.large_binary()
+    assert source_bytes.to_pylist() == [good_bytes, None, None, None]
+    # Kept row shares the input Arrow binary data buffer zero-copy.
+    assert source_bytes.chunk(0).buffers()[2].address == media_array.buffers()[2].address
+    assert decoded[FANOUT_RESUME_COLUMN].to_pylist() == [resume_partial, None, None, None]
+
+    # Metadata gate rejection also nulls source_bytes immediately.
+    gate_rejected = transnetv2.decode_sources(
+        batch.slice(0, 1),
+        execution=ExecutionConfig(),
+        gates=SourceGatesConfig(min_duration_s=60.0),
+        block=None,
+        keep_source_bytes=True,
+    )
+    assert gate_rejected["rejection_reason"].to_pylist() == ["min_duration"]
+    assert gate_rejected[transnetv2.SOURCE_BYTES_COLUMN].to_pylist() == [None]
+
+
+def test_planner_pyav_keep_source_bytes_zero_copy_and_nulls_non_spanning_outcomes(
+    downloaded_source: dict[str, Any],
+    gpu_filter: FakeGpuFilterConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PyAV planner preserves source_bytes zero-copy for planned spans and nulls empty/rejected/error outcomes."""
+    good_bytes = downloaded_source["media_bytes"]
+    resume_partial = {"expected_subitem_count": 1, "completed_subitem_ids": ["sp0"]}
+    block = FilterBlockConfig(filters=(gpu_filter,))
+    monkeypatch.setattr(model_module, "load_transnetv2_model", Mock())
+    monkeypatch.setattr(transnetv2, "validate_weights", Mock())
+    # Row 0: 1 span; Row 1: 0 spans; Row 2: GPU filter rejected; Row 3: scene error.
+    monkeypatch.setattr(
+        transnetv2,
+        "predict_transitions",
+        Mock(
+            side_effect=[
+                np.zeros(4, dtype=np.bool_),
+                np.ones(4, dtype=np.bool_),
+                InvalidMediaError("bad timeline"),
+            ]
+        ),
+    )
+    gpu_plugin = stub_gpu_filter(gpu_filter)
+    gpu_plugin.evaluate.side_effect = [
+        FilterResult(name="gpu", kind="blockiness", passed=True, score=0.1),
+        FilterResult(name="gpu", kind="blockiness", passed=True, score=0.1),
+        FilterResult(name="gpu", kind="blockiness", passed=False, score=0.9),
+        FilterResult(name="gpu", kind="blockiness", passed=True, score=0.1),
+    ]
+    monkeypatch.setattr(transnetv2, "build_filter", Mock(return_value=gpu_plugin))
+    monkeypatch.setattr("cosmos_curator.next.filters.stage.build_filter", Mock(return_value=gpu_plugin))
+
+    media_array = pa.array([good_bytes] * 4, type=pa.large_binary())
+    raw_batch = pa.table(
+        {
+            "source_id": pa.array([make_source_id(f"s3://bucket/{i}.mp4") for i in range(4)], type=pa.string()),
+            "source_uri": pa.array([f"s3://bucket/{i}.mp4" for i in range(4)], type=pa.string()),
+            "media_bytes": media_array,
+            "media_error": pa.array([None] * 4),
+            FANOUT_RESUME_COLUMN: pa.array([resume_partial, None, None, None], type=FANOUT_RESUME_FIELD.type),
+        }
+    )
+
+    decoded = transnetv2.decode_sources(
+        raw_batch,
+        execution=ExecutionConfig(),
+        gates=SourceGatesConfig(max_duration_s=10.0),
+        block=block,
+        keep_source_bytes=True,
+    )
+    filtered = FrameFilterStage(filter_config=gpu_filter, block=block, batch_size=4)(decoded)
+    assert filtered[transnetv2.SOURCE_BYTES_COLUMN].to_pylist() == [good_bytes, good_bytes, None, good_bytes]
+
+    planner = transnetv2.TransNetV2Planner(
+        split=TransNetV2Config(min_duration_s=0.05),
+        execution=ExecutionConfig(),
+        block=block,
+        keep_source_bytes=True,
+    )
+    planned = planner(filtered)
+
+    assert planned.schema.equals(
+        SOURCE_SCHEMA.append(FANOUT_RESUME_FIELD).append(transnetv2.SOURCE_BYTES_FIELD),
+        check_metadata=True,
+    )
+    rows = planned.drop_columns([transnetv2.SOURCE_BYTES_COLUMN]).to_pylist()
+    assert len(rows[0]["spans"]) == 1
+    assert rows[1]["spans"] == []
+    assert rows[1]["error_stage"] is None
+    assert rows[1]["rejection_reason"] is None
+    assert rows[2]["rejection_reason"] == "filter:gpu"
+    assert rows[3]["error_stage"] == "source-decode"
+    assert planned[FANOUT_RESUME_COLUMN].to_pylist() == [resume_partial, None, None, None]
+    out_bytes = planned[transnetv2.SOURCE_BYTES_COLUMN]
+    assert out_bytes.to_pylist() == [good_bytes, None, None, None]
+    assert out_bytes.chunk(0).buffers()[2].address == media_array.buffers()[2].address
+
+    with pytest.raises(ValueError, match="requires column 'source_bytes'"):
+        planner(filtered.drop_columns([transnetv2.SOURCE_BYTES_COLUMN]))
+
+
+def test_planner_nvdec_keep_source_bytes_zero_copy_and_fanout_resume(
+    downloaded_source: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NVDEC planner reads media_bytes zero-copy, carries fanout_resume, and nulls errors/empty plans."""
+    good_bytes = downloaded_source["media_bytes"]
+    resume_partial = {"expected_subitem_count": 2, "completed_subitem_ids": ["sp0"]}
+    fake_frames = DecodedFrames(
+        frames=np.zeros((4, 27, 48, 3), dtype=np.uint8),
+        pts_ns=np.array([0, 40_000_000, 80_000_000, 120_000_000], dtype=np.int64),
+    )
+    monkeypatch.setattr(model_module, "load_transnetv2_model", Mock())
+    monkeypatch.setattr(transnetv2, "validate_weights", Mock())
+    monkeypatch.setattr(
+        transnetv2_nvdec,
+        "decode_frames_nvdec",
+        Mock(side_effect=[fake_frames, fake_frames, InvalidMediaError("nvdec corrupt")]),
+    )
+    monkeypatch.setattr(
+        transnetv2,
+        "predict_transitions",
+        Mock(side_effect=[np.zeros(4, dtype=np.bool_), np.ones(4, dtype=np.bool_)]),
+    )
+    planner = transnetv2.TransNetV2Planner(
+        split=TransNetV2Config(decoder="nvdec", min_duration_s=0.05),
+        execution=ExecutionConfig(),
+        keep_source_bytes=True,
+    )
+    media_array = pa.array([good_bytes, good_bytes, good_bytes, None], type=pa.binary())
+    batch = pa.table(
+        {
+            "source_id": pa.array([make_source_id(f"s3://bucket/{i}.mp4") for i in range(4)], type=pa.string()),
+            "source_uri": pa.array([f"s3://bucket/{i}.mp4" for i in range(4)], type=pa.string()),
+            "media_bytes": media_array,
+            "media_error": pa.array(
+                [None, None, None, {"type": "MediaObjectError", "message": "missing", "code": None}],
+            ),
+            FANOUT_RESUME_COLUMN: pa.array([resume_partial, None, None, None], type=FANOUT_RESUME_FIELD.type),
+        }
+    )
+
+    planned = planner(batch)
+
+    assert planned.schema.equals(
+        SOURCE_SCHEMA.append(FANOUT_RESUME_FIELD).append(transnetv2.SOURCE_BYTES_FIELD),
+        check_metadata=True,
+    )
+    assert planned[FANOUT_RESUME_COLUMN].to_pylist() == [resume_partial, None, None, None]
+    out_bytes = planned[transnetv2.SOURCE_BYTES_COLUMN]
+    assert out_bytes.to_pylist() == [good_bytes, None, None, None]
+    assert out_bytes.chunk(0).buffers()[2].address == media_array.buffers()[2].address
+    rows = planned.drop_columns([transnetv2.SOURCE_BYTES_COLUMN]).to_pylist()
+    assert len(rows[0]["spans"]) == 1
+    assert rows[1]["spans"] == []
+    assert rows[1]["error_stage"] is None
+    assert rows[2]["error_stage"] == "source-decode"
+    assert rows[3]["error_stage"] == "source-read"
+
+
+@pytest.mark.parametrize("decoder", ["pyav", "nvdec"])
+def test_plan_threads_keep_source_bytes_opt_in(
+    config: ResolvedVideoCutConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    decoder: str,
+) -> None:
+    """keep_source_bytes=True opts decode and planner stages into carrying source_bytes."""
+    raw = config.model_dump(mode="json") | {"split": {"method": "transnetv2", "decoder": decoder}}
+    resolved = ResolvedVideoCutConfig.resolve_data(raw)
+    dataset = Mock()
+    dataset.context = DataContext.get_current().copy()
+    dataset.map.return_value = dataset
+    dataset.map_batches.return_value = dataset
+    monkeypatch.setattr(transnetv2, "validate_weights", Mock())
+
+    transnetv2.plan(dataset, resolved, selected_sources=2, keep_source_bytes=True)
+
+    if decoder == "pyav":
+        decode_call, planner_call = dataset.map_batches.call_args_list
+        assert decode_call.kwargs["fn_kwargs"]["keep_source_bytes"] is True
+        assert planner_call.kwargs["fn_constructor_kwargs"]["keep_source_bytes"] is True
+    else:
+        (planner_call,) = dataset.map_batches.call_args_list
+        assert planner_call.kwargs["fn_constructor_kwargs"]["keep_source_bytes"] is True

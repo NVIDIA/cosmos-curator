@@ -133,20 +133,35 @@ def validate_model_directory(spec: ModelSpec) -> Path:
     return spec.model_dir
 
 
+def terminal_metadata(
+    spec: ModelSpec,
+    *,
+    error_type: str | None = None,
+    error_message: str | None = None,
+) -> dict[str, Any]:
+    """Build canonical terminal embedding provenance for one clip."""
+    return {
+        "embedding_schema_version": SCHEMA_VERSION,
+        "contract_digest": spec.digest,
+        "model_id": spec.model_id,
+        "model_revision": spec.revision,
+        "status": "error" if error_type else "success",
+        "error_type": error_type,
+        "error_message": error_message,
+    }
+
+
 def terminal_row(row: dict[str, Any], spec: ModelSpec, vector: list[float] | None) -> dict[str, Any]:
     """Attach result provenance without carrying clip bytes or prepared frames.
 
     Shared processing validates every staged row before Ray checkpoints it.
     """
-    metadata = {
-        "embedding_schema_version": SCHEMA_VERSION,
-        "contract_digest": spec.digest,
-        "model_id": spec.model_id,
-        "model_revision": spec.revision,
-        "status": "error" if row.get("error_type") else "success",
-        "error_type": row.get("error_type"),
-        "error_message": row.get("error_message"),
-    }
+    error_type = row.get("error_type")
+    metadata = terminal_metadata(
+        spec,
+        error_type=error_type,
+        error_message=row.get("error_message") if error_type else None,
+    )
     result = {name: row[name] for name in ("fragment_id", "row_offset", "clip_id")}
     result.update({spec.vector_field: vector, spec.metadata_field: metadata})
     return result

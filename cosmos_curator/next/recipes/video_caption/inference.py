@@ -15,13 +15,14 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Final, Literal, Protocol
 
 import pyarrow as pa
 import ray
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
+from cosmos_curator.next.core.lance_datasource import optional_row_address
 from cosmos_curator.next.core.ray_autoscaling import GpuStageBudget, configure_model_actor_autoscaling
 from cosmos_curator.next.inference.vllm import (
     VllmProcessorConfig,
@@ -44,6 +45,9 @@ _BYTES_PER_GIB = 1024**3
 _PREPARE_MULTIMODAL_MEMORY_BYTES = 24 * _BYTES_PER_GIB
 _FORWARDED_MEDIA_MEMORY_BYTES = 16 * _BYTES_PER_GIB
 _MEDIA_FETCH_RESOURCES = {environment.CURATOR_IO_RESOURCE_NAME: 1.0}
+# Non-empty sentinel used in Ray Data LLM's __inference_error__ slot so non-clip rows
+# (clip_id is None) bypass multimodal preparation, vLLM, and postprocess untouched.
+_SKIP_NON_CLIP_SENTINEL: Final = "__curator_skip_non_clip__"
 
 
 TerminalRowBuilder = Callable[..., dict[str, Any]]
@@ -154,13 +158,16 @@ class MediaColumns:
 class CaptionRequest:
     """One recipe's caption media, request, and terminal rows, independent of its reads and writes.
 
-    Input rows carry ``fragment_id``, ``row_offset``, the ``identity_columns``
-    that reach ``build_terminal_row``, and the ``media`` columns. An optional
-    ``context_stage`` renders a per-row prompt and may add the declared
-    ``carried_result_columns``. Terminal rows use ``result_schema``.
+    Input rows carry optional physical row addresses (``fragment_id``,
+    ``row_offset``), the ``identity_columns`` that reach ``build_terminal_row``,
+    and either ``media`` storage columns (fetched via ``fetch_media_batch``) or
+    ``media=None`` to consume in-memory ``clip_bytes`` directly inside
+    ``caption_llm_preprocess``. An optional ``context_stage`` renders a per-row
+    prompt and may add the declared ``carried_result_columns``. Terminal rows
+    use ``result_schema``.
     """
 
-    media: MediaColumns
+    media: MediaColumns | None
     identity_columns: tuple[str, ...]
     prompt_template: str
     build_terminal_row: TerminalRowBuilder
@@ -231,18 +238,33 @@ def caption_llm_preprocess(
     request_mm_processor_kwargs: Mapping[str, Any],
     sampling_params: Mapping[str, float | int],
 ) -> dict[str, Any]:
-    """Create one model's chat turn, or mark a download failure to bypass LLM stages."""
+    """Create one model's chat turn, or mark non-clip and download-error rows to bypass LLM stages."""
     # Ray's processor keeps every top-level input value through its internal
-    # stages. Move the large data URL into the message instead of retaining a
-    # second reference after multimodal preparation has replaced the message.
+    # stages. Pop media payloads on every row (including non-clip and error rows)
+    # so raw bytes or data URLs never ride past multimodal preparation.
     video_data_url = row.pop("video_data_url", None)
+    clip_bytes = row.pop("clip_bytes", None)
     rendered_prompt = row.pop("rendered_prompt", None)
+    # When Ray combines blocks, a missing sampling struct promotes integer parameters
+    # such as top_k to floats in the NumPy batch. vLLM rejects those requests.
+    request: dict[str, Any] = {"sampling_params": copy.deepcopy(dict(sampling_params))}
+    if "clip_id" in row and row["clip_id"] is None:
+        request["__inference_error__"] = _SKIP_NON_CLIP_SENTINEL
+        return request
     if row.get("download_error_type") is not None:
-        return {
-            "__inference_error__": f"{row['download_error_type']}: {row['download_error_message']}",
-        }
+        request["__inference_error__"] = f"{row['download_error_type']}: {row['download_error_message']}"
+        return request
+    if video_data_url is None and clip_bytes is not None:
+        if not isinstance(clip_bytes, (bytes, bytearray, memoryview)):
+            msg = f"In-memory clip_bytes must be bytes-like, got {type(clip_bytes).__name__}"
+            raise TypeError(msg)
+        if not clip_bytes:
+            msg = "In-memory clip_bytes must be non-empty"
+            raise ValueError(msg)
+        encoded = base64.b64encode(clip_bytes).decode("ascii")
+        video_data_url = f"data:video/mp4;base64,{encoded}"
     if not isinstance(video_data_url, str):
-        msg = "Successful media fetch must provide a video_data_url string"
+        msg = "Successful media fetch must provide a video_data_url string or in-memory clip_bytes"
         raise TypeError(msg)
     prompt = prompt_template if rendered_prompt is None else rendered_prompt
     if not isinstance(prompt, str):
@@ -259,10 +281,9 @@ def caption_llm_preprocess(
     ]
     if assistant_prefill is not None:
         messages.append({"role": "assistant", "content": assistant_prefill})
-    request: dict[str, Any] = {
-        "messages": messages,
-        "sampling_params": copy.deepcopy(dict(sampling_params)),
-    }
+    # Arrow fills missing fields with None in mixed batches. Ray skips every value other than "".
+    request["__inference_error__"] = ""
+    request["messages"] = messages
     # Ray's multimodal stage has already decoded and sampled the video. Qwen
     # requires its bound flag to avoid treating those prepared frames as raw video.
     if request_mm_processor_kwargs:
@@ -276,10 +297,9 @@ def caption_llm_postprocess(
     staged_binding_columns: tuple[str, ...],
     carried_result_columns: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Keep only small inference values and physical identity after success."""
+    """Keep only small inference values and optional physical identity after success."""
     return {
-        "fragment_id": row["fragment_id"],
-        "row_offset": row["row_offset"],
+        **optional_row_address(row),
         **{name: row[name] for name in staged_binding_columns},
         **{name: row[name] for name in carried_result_columns},
         "caption_text": row["generated_text"],
@@ -293,37 +313,40 @@ def canonicalize_llm_batch(
     *,
     request: CaptionRequest,
 ) -> pa.Table:
-    """Convert Ray LLM success/error shapes into the request's exact terminal schema."""
+    """Convert Ray LLM success, error, and non-clip shapes into the request's exact terminal schema."""
     max_output_tokens = resolved_max_output_tokens(request.inference)
+    passthrough_columns = set(request.result_schema.names) & {
+        *request.identity_columns,
+        *request.carried_result_columns,
+    }
     rows = []
     for raw in batch.to_pylist():
         error_message = str(raw.get("__inference_error__") or "")
-        if error_message:
+        if error_message or ("clip_id" in raw and raw["clip_id"] is None):
             error_type = raw.get("download_error_type")
             if not error_type:
                 prefix, separator, _ = error_message.partition(":")
                 error_type = prefix if separator and prefix else "InferenceError"
-            rows.append(
-                request.build_terminal_row(
-                    raw,
-                    caption=None,
-                    status="error",
-                    prompt_token_count=None,
-                    generated_token_count=None,
-                    error_type=str(error_type),
-                    error_message=error_message,
-                )
+            built = request.build_terminal_row(
+                raw,
+                caption=None,
+                status="error",
+                prompt_token_count=None,
+                generated_token_count=None,
+                error_type=str(error_type),
+                error_message=error_message,
             )
-            continue
-        caption_text = raw.get("caption_text")
-        if not isinstance(caption_text, str):
-            msg = "Successful Ray LLM output must contain string caption_text"
-            raise TypeError(msg)
-        prompt_tokens = _optional_int(raw.get("prompt_token_count"))
-        generated_tokens = _optional_int(raw.get("generated_token_count"))
-        status = "truncated" if generated_tokens is not None and generated_tokens >= max_output_tokens else "success"
-        rows.append(
-            request.build_terminal_row(
+        else:
+            caption_text = raw.get("caption_text")
+            if not isinstance(caption_text, str):
+                msg = "Successful Ray LLM output must contain string caption_text"
+                raise TypeError(msg)
+            prompt_tokens = _optional_int(raw.get("prompt_token_count"))
+            generated_tokens = _optional_int(raw.get("generated_token_count"))
+            status = (
+                "truncated" if generated_tokens is not None and generated_tokens >= max_output_tokens else "success"
+            )
+            built = request.build_terminal_row(
                 raw,
                 caption=caption_text,
                 status=status,
@@ -332,7 +355,18 @@ def canonicalize_llm_batch(
                 error_type=None,
                 error_message=None,
             )
-        )
+        for name in passthrough_columns:
+            if name not in built:
+                built[name] = raw[name]
+        missing = [name for name in request.result_schema.names if name not in built]
+        if missing:
+            cols = ", ".join(missing)
+            msg = (
+                f"Canonical caption row is missing result_schema column(s): {cols} "
+                "(declare passthrough columns in carried_result_columns)"
+            )
+            raise ValueError(msg)
+        rows.append(built)
     return pa.Table.from_pylist(rows, schema=request.result_schema)
 
 
@@ -379,27 +413,34 @@ def caption_rows(  # noqa: PLR0913 -- plan inputs and optional stage budget
         max_gpus=max_gpus,
     )
     configure_model_actor_autoscaling(rows.context)
-    media_compute = (
-        None if execution.media_concurrency == "auto" else ray.data.TaskPoolStrategy(size=execution.media_concurrency)
-    )
-    # Ray merges each read task's scanner batches into one block and sizes read tasks from the
-    # CPUs present when the plan starts. Fixed blocks keep fetch tasks the same size regardless,
-    # including the rows a resume leaves after checkpoint filtering.
-    rows = rows.repartition(target_num_rows_per_block=execution.lance_read_batch_size, strict=True)
-    # Ray accepts fn_kwargs for keyword-only batch UDFs; its public stub does not model that callable shape.
-    fetched = rows.map_batches(
-        fetch_media_batch,  # type: ignore[arg-type]
-        batch_format="pyarrow",
-        batch_size=execution.media_batch_size,
-        fn_kwargs={
-            "media": request.media,
-            "storage_profile": execution.storage_profile,
-            "attempts": execution.media_attempts,
-        },
-        num_cpus=execution.media_cpus,
-        resources=_MEDIA_FETCH_RESOURCES,
-        compute=media_compute,
-    )
+    media_compute = None
+    if request.media is not None or request.context_stage is not None:
+        media_compute = (
+            None
+            if execution.media_concurrency == "auto"
+            else ray.data.TaskPoolStrategy(size=execution.media_concurrency)
+        )
+    if request.media is None:
+        fetched = rows
+    else:
+        # Ray merges each read task's scanner batches into one block and sizes read tasks from the
+        # CPUs present when the plan starts. Fixed blocks keep fetch tasks the same size regardless,
+        # including the rows a resume leaves after checkpoint filtering.
+        rows = rows.repartition(target_num_rows_per_block=execution.lance_read_batch_size, strict=True)
+        # Ray accepts fn_kwargs for keyword-only batch UDFs; its public stub does not model that callable shape.
+        fetched = rows.map_batches(
+            fetch_media_batch,  # type: ignore[arg-type]
+            batch_format="pyarrow",
+            batch_size=execution.media_batch_size,
+            fn_kwargs={
+                "media": request.media,
+                "storage_profile": execution.storage_profile,
+                "attempts": execution.media_attempts,
+            },
+            num_cpus=execution.media_cpus,
+            resources=_MEDIA_FETCH_RESOURCES,
+            compute=media_compute,
+        )
     if request.context_stage is not None:
         fetched = fetched.map_batches(
             request.context_stage,  # type: ignore[arg-type]
@@ -529,6 +570,9 @@ def read_and_validate_media(  # noqa: PLR0913 -- explicit media descriptor and t
 def _optional_int(value: object) -> int | None:
     if value is None:
         return None
+    # Ray's NumPy detokenization batch promotes counts to floats when other rows bypass generation.
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
     if not isinstance(value, int) or isinstance(value, bool):
         msg = f"Ray LLM token counts must be integers or null, got {type(value).__name__}"
         raise TypeError(msg)

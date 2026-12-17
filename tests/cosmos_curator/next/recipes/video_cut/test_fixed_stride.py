@@ -18,13 +18,14 @@ import pyarrow as pa
 import pytest
 from botocore.exceptions import ClientError
 
+from cosmos_curator.next.core.fanout_checkpoints import FANOUT_RESUME_COLUMN, FANOUT_RESUME_FIELD
 from cosmos_curator.next.media import ffmpeg, packet_index
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError, ProbeError, UnsupportedMediaError
 from cosmos_curator.next.media.ffmpeg import VideoMetadata
 from cosmos_curator.next.media.spans import last_frame_end_ns
 from cosmos_curator.next.recipes.video_cut import fixed_stride, pipeline
 from cosmos_curator.next.recipes.video_cut.config import ExecutionConfig, ResolvedVideoCutConfig
-from cosmos_curator.next.recipes.video_cut.contracts import INPUT_SCHEMA, make_source_id
+from cosmos_curator.next.recipes.video_cut.contracts import INPUT_SCHEMA, SOURCE_SCHEMA, make_source_id
 from cosmos_curator.next.recipes.video_cut.transnetv2 import decode_source_frames
 from cosmos_curator.next.utils import media_reader
 from cosmos_curator.sensors.containers.video import pts_to_ns
@@ -625,3 +626,48 @@ def test_inconclusive_probes_remain_retryable(
         _cut(config)
     assert len(downloads) == 1
     assert not downloads[0].exists()
+
+
+def test_plan_sources_preserves_optional_fanout_resume(
+    config: ResolvedVideoCutConfig,
+    tmp_path: Path,
+    video_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Carry optional fanout_resume through fixed-stride planning for every outcome and empty batches."""
+    monkeypatch.setattr(fixed_stride, "s3_client", lambda _: pytest.fail("local probe must not access S3"))
+    missing = tmp_path / "missing.mp4"
+    resume_state = {"expected_subitem_count": 3, "completed_subitem_ids": ["sp0"]}
+    schema = INPUT_SCHEMA.append(FANOUT_RESUME_FIELD)
+    batch = pa.Table.from_pylist(
+        [
+            {
+                "source_id": make_source_id(str(video_path)),
+                "source_uri": str(video_path),
+                "listed_size_bytes": video_path.stat().st_size,
+                FANOUT_RESUME_COLUMN: resume_state,
+            },
+            {
+                "source_id": make_source_id(str(missing)),
+                "source_uri": str(missing),
+                "listed_size_bytes": None,
+                FANOUT_RESUME_COLUMN: None,
+            },
+        ],
+        schema=schema,
+    )
+
+    planned = fixed_stride.plan_sources(batch, split=config.split, execution=config.execution)
+
+    assert planned.schema.equals(SOURCE_SCHEMA.append(FANOUT_RESUME_FIELD), check_metadata=True)
+    assert planned[FANOUT_RESUME_COLUMN].to_pylist() == [resume_state, None]
+    assert planned["error_stage"].to_pylist() == [None, "source-read"]
+
+    empty = fixed_stride.plan_sources(schema.empty_table(), split=config.split, execution=config.execution)
+    assert empty.schema.equals(SOURCE_SCHEMA.append(FANOUT_RESUME_FIELD), check_metadata=True)
+    assert empty.num_rows == 0
+
+    without_resume = fixed_stride.plan_sources(
+        batch.drop_columns([FANOUT_RESUME_COLUMN]), split=config.split, execution=config.execution
+    )
+    assert without_resume.schema.equals(SOURCE_SCHEMA, check_metadata=True)

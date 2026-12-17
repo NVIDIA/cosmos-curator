@@ -5,12 +5,12 @@
 
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Buffer, Iterator
 from fractions import Fraction
 from functools import partial
 from itertools import batched
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -18,6 +18,7 @@ from botocore.exceptions import BotoCoreError
 from loguru import logger
 
 from cosmos_curator.core.utils.misc.retry_utils import do_with_retries
+from cosmos_curator.next.core.lance_datasource import optional_row_address
 from cosmos_curator.next.media.failures import InvalidMediaError, ProbeError, UnsupportedMediaError
 from cosmos_curator.next.media.ffmpeg import (
     TranscodeError,
@@ -90,6 +91,18 @@ def group_source_spans(batch: pa.Table) -> pa.Table:
     )
 
 
+def _pop_source_bytes(source: dict[str, Any]) -> Buffer:
+    """Pop and return the staged source bytes from ``media_bytes`` or ``source_bytes``."""
+    # Release both Python references once staged; Ray still owns the input block.
+    media_bytes = source.pop("media_bytes", None)
+    source_bytes = source.pop("source_bytes", None)
+    payload = media_bytes if media_bytes is not None else source_bytes
+    if payload is None:
+        msg = f"Source {source['source_id']!r} is missing media_bytes or source_bytes"
+        raise ValueError(msg)
+    return cast("Buffer", payload)
+
+
 def transcode_source(source: dict[str, Any], *, config: ResolvedVideoTranscodeConfig) -> Iterator[dict[str, Any]]:
     """Stream one terminal result per span without fetching remote media.
 
@@ -101,11 +114,16 @@ def transcode_source(source: dict[str, Any], *, config: ResolvedVideoTranscodeCo
     # Fail on the worker's FFmpeg build before any source can be classified as terminal.
     assert_video_encoder_available(config.transcode.video_encoder)
     execution = config.execution
+    if not source["spans"]:
+        source.pop("media_bytes", None)
+        source.pop("source_bytes", None)
+        return
+    payload = _pop_source_bytes(source)
     with tempfile.TemporaryDirectory(prefix="curator_video_transcode_") as directory:
         root = Path(directory)
         source_path = root / "source.mp4"
-        # Release the Python copy after staging; Ray still owns the input block.
-        source_path.write_bytes(source.pop("media_bytes"))
+        source_path.write_bytes(payload)
+        del payload
         # Must find video-cut's zero, the first decoded frame; both recipes stamp frames with
         # round_pts_to_ns, so a span offset names the same frame on each side.
         timeline_probe_started = time.perf_counter()
@@ -147,37 +165,13 @@ def transcode_source(source: dict[str, Any], *, config: ResolvedVideoTranscodeCo
             settings.video_bitrate,
             settings.video_bitrate_basis,
         )
-        encodable_spans = []
-        for row in source["spans"]:
-            span = Span(start_ns=row["start_ns"], end_ns=row["end_ns"])
-            if timeline.holds_frame(span):
-                encodable_spans.append(row)
-                continue
-            # The staged-source index can identify empty spans before FFmpeg writes a streamless clip.
-            # Publish a terminal row so the span completes; changes to this decision require a behavior_version bump.
-            # See docs/curator/design/curator-next-video-transcode.md#failure-policy-and-validation.
-            # Source URIs may carry credentials, so both durable and operator diagnostics use only
-            # source and span identities plus bounds.
-            logger.warning(
-                "video_transcode source {} span {} [{}, {}) ns contains no frame start",
-                source["source_id"],
-                row["span_id"],
-                row["start_ns"],
-                row["end_ns"],
-            )
-            message = (
-                f"Span [{row['start_ns']}, {row['end_ns']}) ns relative to the first decoded frame "
-                "contains no frame start"
-            )
-            yield {
-                **make_transcode_error_result(
-                    row,
-                    contract_id=config.transcode.contract_id,
-                    error_type=TranscodeErrorType.NO_FRAMES,
-                    error_message=message,
-                ),
-                "clip_bytes": None,
-            }
+        encodable_spans, no_frame_results = _split_encodable_spans(
+            source["source_id"],
+            source["spans"],
+            timeline=timeline,
+            contract_id=config.transcode.contract_id,
+        )
+        yield from no_frame_results
         for group in batched(encodable_spans, execution.ffmpeg_batch_size, strict=False):
             outputs = tuple(
                 (Span(start_ns=row["start_ns"], end_ns=row["end_ns"]), root / f"{row['span_id']}.mp4") for row in group
@@ -204,6 +198,50 @@ def transcode_source(source: dict[str, Any], *, config: ResolvedVideoTranscodeCo
                     yield _read_clip_result(path, row, metadata, config)
                 finally:
                     path.unlink(missing_ok=True)
+
+
+def _split_encodable_spans(
+    source_id: str,
+    spans: list[dict[str, Any]],
+    *,
+    timeline: IndexedSpanTimeline,
+    contract_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Separate encodable spans from spans whose interval contains no display-frame start."""
+    encodable: list[dict[str, Any]] = []
+    empty_results: list[dict[str, Any]] = []
+    for row in spans:
+        span = Span(start_ns=row["start_ns"], end_ns=row["end_ns"])
+        if timeline.holds_frame(span):
+            encodable.append(row)
+            continue
+        # The staged-source index can identify empty spans before FFmpeg writes a streamless clip.
+        # Publish a terminal row so the span completes; changes to this decision require a behavior_version bump.
+        # See docs/curator/design/curator-next-video-transcode.md#failure-policy-and-validation.
+        # Source URIs may carry credentials, so both durable and operator diagnostics use only
+        # source and span identities plus bounds.
+        logger.warning(
+            "video_transcode source {} span {} [{}, {}) ns contains no frame start",
+            source_id,
+            row["span_id"],
+            row["start_ns"],
+            row["end_ns"],
+        )
+        message = (
+            f"Span [{row['start_ns']}, {row['end_ns']}) ns relative to the first decoded frame contains no frame start"
+        )
+        empty_results.append(
+            {
+                **make_transcode_error_result(
+                    row,
+                    contract_id=contract_id,
+                    error_type=TranscodeErrorType.NO_FRAMES,
+                    error_message=message,
+                ),
+                "clip_bytes": None,
+            }
+        )
+    return encodable, empty_results
 
 
 def _validate_integer_frame_rate(
@@ -261,9 +299,8 @@ def _read_clip_result(
         msg = f"Transcode produced an empty clip for {row['span_id']}"
         raise ValueError(msg)
     return {
+        **optional_row_address(row),
         "span_id": row["span_id"],
-        "fragment_id": row["fragment_id"],
-        "row_offset": row["row_offset"],
         "transcode_contract_id": config.transcode.contract_id,
         "clip_id": clip_id,
         "clip_uri": f"{config.input.media_root}/clips/{clip_id}.mp4",
@@ -325,10 +362,14 @@ def _encode(
 
 
 def upload_clips(batch: pa.Table, *, config: ResolvedVideoTranscodeConfig, result_schema: pa.Schema) -> pa.Table:
-    """Upload clips and pass terminal transcode-error rows through as ``result_schema``."""
+    """Upload clips and pass non-clip or terminal transcode-error rows through as ``result_schema``.
+
+    ``result_schema`` chooses whether ``clip_bytes``, physical row addresses, and
+    any passthrough columns are retained (zero-copy for binary payloads).
+    """
     for index in range(batch.num_rows):
-        if batch["transcode_error_type"][index].as_py() is not None:
-            # Terminal error rows have no clip media, so they skip storage upload.
+        if batch["transcode_error_type"][index].as_py() is not None or batch["clip_id"][index].as_py() is None:
+            # Non-clip outcomes and terminal transcode errors have no clip media, so they skip storage upload.
             continue
         payload = batch["clip_bytes"][index].as_py()
         if not payload or len(payload) != batch["clip_size_bytes"][index].as_py():
