@@ -81,7 +81,7 @@ def build(  # noqa: PLR0913
             ),
             rich_help_panel="pixi_envs",
         ),
-    ] = "cuml,legacy-transformers,sam3,seedvr,style-transfer",
+    ] = "cuml,legacy-transformers,sam3,seedvr,vllm-omni",
     use_local_xenna_build: Annotated[
         bool,
         Option(

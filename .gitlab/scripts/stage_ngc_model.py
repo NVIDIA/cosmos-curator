@@ -77,7 +77,7 @@ _SUITE_MODELS = {
         "cosmos_embed1_336p",
         "cosmos_embed1_448p",
     ),
-    "style-transfer": ("cosmos3_nano",),
+    "vllm-omni": ("cosmos3_nano",),
     "paddle-ocr": ("paddle_ocr_det", "paddle_ocr_rec"),
     # The split pipeline uses TransNetV2, InternVideo2 with BERT, and Qwen. Both shard paths encode captions with T5.
     "slurm-e2e": ("transnetv2", "internvideo2_mm", "bert", "qwen2.5_vl", "t5_xxl"),

@@ -29,7 +29,7 @@ def env_dir(tmp_path: Path) -> Path:
     """Stand-ins on PYTHONPATH let the build CLI run without changing any installed packages."""
     (tmp_path / "pixi.toml").write_text(
         '[environments]\ndefault = ["media"]\npaddle-ocr = ["media"]\nseedvr = ["media"]\n'
-        'model-download = ["core"]\nstyle-transfer = ["media"]\ncustom-video = { features = ["core", "media"] }\n'
+        'model-download = ["core"]\nvllm-omni = ["media"]\ncustom-video = { features = ["core", "media"] }\n'
     )
     (tmp_path / "pip.py").write_text(
         'import sys\nfrom pathlib import Path\nprint("pip", *sys.argv[1:])\n'
@@ -115,9 +115,9 @@ def test_rejects_imageio_ffmpeg_left_after_uninstall(env_dir: Path) -> None:
     """A successful pip exit is not sufficient if the bundled binary is still present."""
     (env_dir / "imageio_ffmpeg.py").touch()
     (env_dir / "pip.py").write_text("")
-    result = _run_check(env_dir, "style-transfer")
+    result = _run_check(env_dir, "vllm-omni")
     assert result.returncode != 0
-    assert "imageio-ffmpeg still present in env 'style-transfer'" in result.stderr
+    assert "imageio-ffmpeg still present in env 'vllm-omni'" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -158,8 +158,8 @@ def test_failed_av_import_aborts(env_dir: Path) -> None:
 def test_cli_rediscovers_modules_after_uninstall_and_isolates_imports(env_dir: Path) -> None:
     """Use real module discovery and two interpreters without touching any installed packages."""
     (env_dir / "imageio_ffmpeg.py").touch()
-    result = _run_check(env_dir, "style-transfer")
+    result = _run_check(env_dir, "vllm-omni")
     assert result.returncode == 0, result.stderr
-    assert "confirmed removed from env 'style-transfer'" in result.stdout
+    assert "confirmed removed from env 'vllm-omni'" in result.stdout
     assert "test-av" in result.stdout
     assert "test-cv2" in result.stdout

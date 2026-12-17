@@ -20,7 +20,7 @@ videos from an input directory, applies Cosmos3 Generator Transfer (in-process
 via vLLM-Omni), and writes restyled videos to an output directory.
 
 The driver runs in the ``default`` Pixi environment, while the transfer actor runs
-in the dedicated ``style-transfer`` environment that carries vLLM-Omni. The model
+in the dedicated ``vllm-omni`` environment that carries vLLM-Omni. The model
 weights are downloaded on first use into the curator model cache; no separate
 framework checkout is required.
 

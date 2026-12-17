@@ -4,6 +4,20 @@
 
 ### Breaking Changes
 
+- Rename the `style-transfer` Pixi environment to `vllm-omni`. That environment
+  has always carried the isolated vLLM-Omni dependency stack; it was originally named
+  after Style Transfer because that was its only consumer, and is now used by other
+  vLLM-Omni work too, so the function-based name no longer fits. Update the env name
+  everywhere it is supplied: `pixi run -e style-transfer ...` and `pixi install -e
+  style-transfer` invocations; `cosmos-curator slurm ... --pixi-envs style-transfer`;
+  the managed Ray `runtime.pixi_envs` config field; the `cosmos-curator image build
+  --envs ...` default list; the `GPU_TEST_ENVS` CI variable; `@pytest.mark.env(
+  "style-transfer")` markers; and any `-e style-transfer` personal scripts. A live
+  checkout using the new name needs a rebuilt image (the old name is gone, so `pixi
+  install` for it will fail). A host Pixi environment named `vllm-omni` is an
+  alternative only when mounted with `--pixi-path`; with `--curator-path` alone the
+  image's baked environments are used, so the image must still be rebuilt. The
+  `--style-transfer` CLI flag and `style_transfer` pipeline stage are unchanged.
 - Move `multimodal-caption` to shared enrichment recovery. Each nonempty selection publishes in one result commit;
   no-op reruns make no result commit. Set `execution.max_fragments` to publish sooner and rerun while
   `remaining_fragments` is nonzero.

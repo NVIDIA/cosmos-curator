@@ -1386,7 +1386,7 @@ jet_extra_env_gpu_tests:
     - *e2e_mr_manual_entry
     - when: never
   variables:
-    GPU_TEST_ENVS: &extra_gpu_test_envs style-transfer paddle-ocr
+    GPU_TEST_ENVS: &extra_gpu_test_envs vllm-omni paddle-ocr
 
 extra_env_gpu_tests:
   extends: gpu_tests

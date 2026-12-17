@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""style-transfer environment tests for Pillow frame conversion and Cosmos3 transfer.
+"""vllm-omni environment tests for Pillow frame conversion and Cosmos3 transfer.
 
 The generation test skips without a GPU or staged ``nvidia/Cosmos3-Nano`` weights.
 The frame-conversion test does not: it is the output path ``generate`` uses when
@@ -40,7 +40,7 @@ _NUM_FRAMES = 5
 _HEIGHT = 64
 _WIDTH = 64
 
-pytestmark = pytest.mark.env("style-transfer")
+pytestmark = pytest.mark.env("vllm-omni")
 
 
 def test_frame_conversion_uses_pillow_rgb() -> None:

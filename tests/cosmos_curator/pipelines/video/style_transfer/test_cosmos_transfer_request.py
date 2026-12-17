@@ -56,9 +56,9 @@ def test_variants_are_nano_and_super() -> None:
     assert set(style_transfer_variants()) == {"cosmos3_nano", "cosmos3_super"}
 
 
-def test_vllm_omni_model_uses_style_transfer_environment() -> None:
+def test_vllm_omni_model_uses_vllm_omni_environment() -> None:
     """The transfer backend runs where its isolated vLLM-Omni dependency is installed."""
-    assert Cosmos3OmniTransferModel().conda_env_name == "style-transfer"
+    assert Cosmos3OmniTransferModel().conda_env_name == "vllm-omni"
 
 
 def test_edge_on_the_fly_request() -> None:

@@ -113,11 +113,11 @@ ls .pixi/envs
 pixi info --extended | grep "Cache dir"
 ```
 
-If `.pixi/envs` is missing, install the required environments from inside the container:
+If `.pixi/envs` is missing, or it predates the `style-transfer` → `vllm-omni` rename and lacks `vllm-omni`, install the required environments from inside the container:
 
 ```bash
 pixi install --frozen -e default -e cuml -e legacy-transformers -e model-download -e paddle-ocr -e seedvr \
-  -e style-transfer
+  -e vllm-omni
 ```
 
 For active dependency development, omit `--frozen` only when you expect Pixi to update the lockfile. Use `--frozen` when

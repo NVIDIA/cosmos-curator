@@ -43,7 +43,7 @@ IMAGE_ENVIRONMENTS = (
     "paddle-ocr",
     "seedvr",
     "sam3",
-    "style-transfer",
+    "vllm-omni",
 )
 EXCLUDED_FEATURES = {"tools", "cluster", "dev"}
 # Conda packages replaced by the redistributable media wheels. pillow is included

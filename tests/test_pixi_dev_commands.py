@@ -278,7 +278,7 @@ def test_runtime_features_are_separated_from_core() -> None:
 
 
 def test_vllm_and_omni_have_independent_pins() -> None:
-    """Regular inference can change its vLLM pin without changing the style-transfer pair."""
+    """Regular inference can change its vLLM pin without changing the vLLM-Omni pair."""
     pixi_config = tomllib.loads(_read_repo_file("pixi.toml"))
     features = pixi_config["feature"]
 
@@ -295,7 +295,7 @@ def test_vllm_and_omni_have_independent_pins() -> None:
             version = constraint["version"] if isinstance(constraint, dict) else constraint
             assert isinstance(version, str)
             assert version.startswith("==")
-    assert pixi_config["environments"]["style-transfer"] == [
+    assert pixi_config["environments"]["vllm-omni"] == [
         "core",
         "runtime",
         "media",
@@ -358,7 +358,7 @@ def test_distributable_pixi_manifest_is_generated_runtime_subset() -> None:
         "paddle-ocr",
         "seedvr",
         "sam3",
-        "style-transfer",
+        "vllm-omni",
     }
     for feature_names in pixi_config["environments"].values():
         assert not {"tools", "cluster", "dev"} & set(feature_names)
@@ -732,4 +732,4 @@ def test_image_cli_default_envs_do_not_include_dev() -> None:
     for env_name in ("tools", "cluster", "dev"):
         assert env_name not in default_envs
         assert env_name not in configured_runtime_envs
-    assert "style-transfer" in configured_runtime_envs
+    assert "vllm-omni" in configured_runtime_envs
