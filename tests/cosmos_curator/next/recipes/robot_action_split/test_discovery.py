@@ -943,7 +943,7 @@ def test_overlapping_inputs_discover_each_span_once(tmp_path: Path) -> None:
     _write_shard(root / "shard_01")
     by_root = _make_config(root)
     raw = by_root.model_dump()
-    raw["input"]["uris"] = [str(root), str(shard), str(root)]
+    raw["input"]["uris"] = [str(root), str(shard), f"{shard}/", str(root)]
     overlapping = ResolvedRobotActionSplitConfig.model_validate(raw)
 
     assert sorted(item.clip_id for item in _discovered(overlapping)) == sorted(
@@ -958,3 +958,40 @@ def test_a_repeated_clip_id_fails_discovery(tmp_path: Path) -> None:
     batch.items.append(batch.items[0])
     with pytest.raises(ValueError, match="duplicate clip_id"):
         discovery.items_table([batch])
+
+
+@pytest.mark.parametrize(
+    ("shard_count", "discovery_workers"),
+    [(2, 1), (1, 4)],
+    ids=["single_worker", "single_shard_and_file"],
+)
+def test_single_worker_or_single_item_discovery_runs_inline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shard_count: int,
+    discovery_workers: int,
+) -> None:
+    """Single-worker or single-item phases skip ProcessPoolExecutor and keep caller loguru sinks."""
+    dataset_root = tmp_path / "dataset"
+    for index in range(shard_count):
+        _write_shard(dataset_root / f"shard_{index:02d}")
+
+    def fail_pool(*_args: object, **_kwargs: object) -> None:
+        msg = "ProcessPoolExecutor should not be created when max_workers <= 1"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(discovery, "ProcessPoolExecutor", fail_pool)
+    base = _make_config(dataset_root)
+    config = base.model_copy(
+        update={"execution": base.execution.model_copy(update={"discovery_workers": discovery_workers})}
+    )
+
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(message.record["message"]), level="INFO")
+    try:
+        items = _discovered(config)
+    finally:
+        logger.remove(sink)
+
+    assert len(items) == shard_count * 2
+    assert any("Discovery produced" in message for message in messages)

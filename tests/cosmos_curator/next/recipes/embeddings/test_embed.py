@@ -318,7 +318,9 @@ def test_a_group_stored_at_another_width_stops_the_run_before_it_spends_anything
 
 
 def test_action_run_widens_schema_with_only_the_action_group(
-    tmp_path: pathlib.Path, make_embeddings_config: EmbeddingsConfigFactory
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_embeddings_config: EmbeddingsConfigFactory,
 ) -> None:
     """Enabling only action adds ``embedding_action*`` and no text/image columns.
 
@@ -326,6 +328,7 @@ def test_action_run_widens_schema_with_only_the_action_group(
     applicable rows: a consumer must test column PRESENCE, not merely NULLs, and a
     single-modality run must not create another modality's columns.
     """
+    monkeypatch.setattr(embed, "ensure_ray_initialized", lambda **_k: None)
     clips_uri = _write_clips_table(tmp_path, ["c0", "c1"], ["", ""], ["not_dexterous", "not_dexterous"])
 
     run_embedding_pipeline(make_embeddings_config(clips_lance_uri=clips_uri, modalities=["action"]))
@@ -354,6 +357,7 @@ def test_when_action_owes_no_rows_the_run_result_carries_no_basis(
         ),
         samples_used=None,
     )
+    monkeypatch.setattr(embed, "ensure_ray_initialized", lambda **_k: None)
     monkeypatch.setattr(embed, "resolve_action_pca", lambda *_a, **_k: fake_pca)
     monkeypatch.setattr(embed, "_plan_modality", lambda *_a, **_k: EmbeddingScanPlan(fragments=()))
 
@@ -380,8 +384,9 @@ def test_driver_starts_no_worker_when_the_action_leg_has_nothing_to_embed(
         msg = "no staging pass may start when the modality has nothing to embed"
         raise AssertionError(msg)
 
-    # Staging is the first step that touches Ray at all, so patching it is what
-    # makes "no actor pool" assertable without a cluster.
+    # Action runs call ensure_ray_initialized before resolving PCA; stub it so
+    # this unit test asserts no staging/actor pool without starting a cluster.
+    monkeypatch.setattr(embed, "ensure_ray_initialized", lambda **_k: None)
     monkeypatch.setattr(embed, "stage_embedding_group", _fail)
     clips_uri = _write_clips_table(tmp_path, ["c0", "c1"], ["", ""], ["not_dexterous", "not_dexterous"])
 
@@ -394,7 +399,9 @@ def test_driver_starts_no_worker_when_the_action_leg_has_nothing_to_embed(
 
 
 def test_a_run_whose_only_commit_widened_the_schema_reports_that_version(
-    tmp_path: pathlib.Path, make_embeddings_config: EmbeddingsConfigFactory
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_embeddings_config: EmbeddingsConfigFactory,
 ) -> None:
     """The version reported is the table's, so a widening-only run names its own commit.
 
@@ -404,6 +411,7 @@ def test_a_run_whose_only_commit_widened_the_schema_reports_that_version(
     unchanged, pointing whoever reads the summary at a version that no longer
     holds the columns the run added.
     """
+    monkeypatch.setattr(embed, "ensure_ray_initialized", lambda **_k: None)
     clips_uri = _write_clips_table(tmp_path, ["c0", "c1"], ["", ""], ["not_dexterous", "not_dexterous"])
 
     result = run_embedding_pipeline(make_embeddings_config(clips_lance_uri=clips_uri, modalities=["action"]))
@@ -415,7 +423,9 @@ def test_a_run_whose_only_commit_widened_the_schema_reports_that_version(
 
 
 def test_a_rerun_that_adds_no_column_reports_no_version_of_its_own(
-    tmp_path: pathlib.Path, make_embeddings_config: EmbeddingsConfigFactory
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_embeddings_config: EmbeddingsConfigFactory,
 ) -> None:
     """Only a commit this run made may be reported as this run's ending version.
 
@@ -424,6 +434,7 @@ def test_a_rerun_that_adds_no_column_reports_no_version_of_its_own(
     version the open dataset carries is the FIRST run's widening. Crediting this
     run with it would report a commit that never happened.
     """
+    monkeypatch.setattr(embed, "ensure_ray_initialized", lambda **_k: None)
     clips_uri = _write_clips_table(tmp_path, ["c0", "c1"], ["", ""], ["not_dexterous", "not_dexterous"])
     config = make_embeddings_config(clips_lance_uri=clips_uri, modalities=["action"])
     first = run_embedding_pipeline(config)

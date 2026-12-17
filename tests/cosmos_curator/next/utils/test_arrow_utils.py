@@ -44,6 +44,12 @@ import pytest
 from cosmos_curator.next.utils import arrow_utils
 
 
+@pytest.fixture(autouse=True)
+def _disable_ec2_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent PyArrow's S3FileSystem from waiting on EC2 IMDS timeouts when credentials are absent."""
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+
 def _s3_constructor_options(filesystem: pafs.S3FileSystem) -> dict[str, Any]:
     """Return the options an ``S3FileSystem`` was built with.
 

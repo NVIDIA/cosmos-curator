@@ -35,12 +35,12 @@ import math
 import multiprocessing
 import re
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from itertools import groupby
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import attrs
 import numpy as np
@@ -918,64 +918,98 @@ def _captured_warnings() -> Iterator[list[str]]:
         logger.remove()
 
 
+def _call_capturing_warnings[T, *Ts, R](
+    fn: Callable[[T, *Ts], R],
+    item: T,
+    extra_args: tuple[*Ts],
+) -> tuple[R, list[str]]:
+    """Run *fn* in a worker process and return emitted warnings for the driver to replay.
+
+    Module-level so ``ProcessPoolExecutor`` can pickle it under ``spawn``, where worker
+    processes do not inherit the driver's loguru sinks and per-shard/per-file diagnostics
+    (including those referenced by the "yielded no span" failure) would otherwise be lost.
+    """
+    with _captured_warnings() as captured:
+        return fn(item, *extra_args), captured
+
+
+def _map_ordered[T, *Ts, R](
+    items: Sequence[T],
+    fn: Callable[[T, *Ts], R],
+    *extra_args: *Ts,
+    workers: int,
+    on_done: Callable[[int, R], None] | None = None,
+) -> list[R]:
+    """Run ``fn(item, *extra_args)`` in submission order, inline or in a process pool.
+
+    Single-worker, single-item, and empty workloads stay inline to avoid ``spawn`` startup
+    cost and keep caller loguru sinks untouched. Multi-worker pools key futures by
+    submission index so arbitrary completion order never perturbs downstream ``chunk_limit``
+    truncation or ``_dedup`` ordering.
+    """
+    max_workers = min(len(items), workers)
+    if max_workers <= 1:
+        results: list[R] = []
+        for done, item in enumerate(items, start=1):
+            result = fn(item, *extra_args)
+            results.append(result)
+            if on_done is not None:
+                on_done(done, result)
+        return results
+
+    with ProcessPoolExecutor(max_workers=max_workers, mp_context=_WORKER_MP_CONTEXT) as pool:
+        futures = {
+            pool.submit(_call_capturing_warnings, fn, item, extra_args): index for index, item in enumerate(items)
+        }
+        ordered: list[R | None] = [None] * len(items)
+        for done, future in enumerate(as_completed(futures), start=1):
+            result, warnings = future.result()
+            for warning in warnings:
+                logger.warning(warning)
+            ordered[futures[future]] = result
+            if on_done is not None:
+                on_done(done, result)
+    return cast("list[R]", ordered)
+
+
 def _prep_shard(
     entry: tuple[str, str],
     requested_views: tuple[str, ...],
     storage_profile: str,
-) -> tuple[_ShardInfo, list[str]]:
-    """Prep one shard: read its meta, views, data-file listing, and episode meta.
-
-    Module-level (not a closure) so it can run under ProcessPoolExecutor, which
-    pickles the callable to hand off to worker processes.
-
-    Warnings are returned rather than logged here. A record emitted in a worker only reaches the driver's sinks
-    by inheriting them across ``fork``; under ``spawn`` loguru is never configured in the worker and every
-    per-shard diagnostic is silently dropped. Carrying them back makes that independent of the start method.
-    """
-    with _captured_warnings() as captured:
-        source_id, shard_path = entry
-        subtask_map, task_map, fps = _read_shard_meta(shard_path, storage_profile=storage_profile)
-        views, source_is_multiview = _discover_view_names(shard_path, requested_views, storage_profile=storage_profile)
-        data_files = _list_data_files(shard_path, storage_profile=storage_profile)
-        episode_meta = _read_episode_meta(shard_path, views, storage_profile=storage_profile)
-    info = (source_id, shard_path, subtask_map, task_map, fps, data_files, views, source_is_multiview, episode_meta)
-    return info, captured
+) -> _ShardInfo:
+    """Prep one shard: read its meta, views, data-file listing, and episode meta."""
+    source_id, shard_path = entry
+    subtask_map, task_map, fps = _read_shard_meta(shard_path, storage_profile=storage_profile)
+    views, source_is_multiview = _discover_view_names(shard_path, requested_views, storage_profile=storage_profile)
+    data_files = _list_data_files(shard_path, storage_profile=storage_profile)
+    episode_meta = _read_episode_meta(shard_path, views, storage_profile=storage_profile)
+    return (source_id, shard_path, subtask_map, task_map, fps, data_files, views, source_is_multiview, episode_meta)
 
 
 def _build_segments_task(
     args: tuple[Any, ...],
     video_bitrate: str,
     storage_profile: str,
-) -> tuple[list[SpanWorkItem], list[str]]:
-    """Build every span for one data file, returning its warnings alongside them.
-
-    Module-level (not a closure) so it can run under ProcessPoolExecutor, which pickles the callable.
-
-    The warnings have to be carried back rather than logged here. This runs in a separate process, so a record
-    emitted here never reaches the driver's sinks, and the "yielded no span" failure explicitly defers to these
-    per-file warnings to name the cause -- losing them would leave that error pointing at nothing. The inherited
-    sinks are dropped first so each message is emitted exactly once, by the caller.
-    """
-    with _captured_warnings() as captured:
-        source_id, sp, ci, fi, stm, tm, fps, views, sim, ep_meta = args
-        items = _build_segments_for_file(
-            sp,
-            source_id,
-            ci,
-            fi,
-            stm,
-            tm,
-            fps,
-            ep_meta,
-            views,
-            video_bitrate,
-            source_is_multiview=sim,
-            storage_profile=storage_profile,
-        )
-    return items, captured
+) -> list[SpanWorkItem]:
+    """Build every span for one data file."""
+    source_id, sp, ci, fi, stm, tm, fps, views, sim, ep_meta = args
+    return _build_segments_for_file(
+        sp,
+        source_id,
+        ci,
+        fi,
+        stm,
+        tm,
+        fps,
+        ep_meta,
+        views,
+        video_bitrate,
+        source_is_multiview=sim,
+        storage_profile=storage_profile,
+    )
 
 
-def discover_spans(config: ResolvedRobotActionSplitConfig) -> list[ChunkSpanBatch]:  # noqa: C901, PLR0912, PLR0915
+def discover_spans(config: ResolvedRobotActionSplitConfig) -> list[ChunkSpanBatch]:  # noqa: C901, PLR0915
     """Run span discovery for all dataset roots in the config.
 
     Returns a list of ChunkSpanBatch objects ready for Ray Data processing.
@@ -1011,10 +1045,19 @@ def discover_spans(config: ResolvedRobotActionSplitConfig) -> list[ChunkSpanBatc
     uris = config.input.uris
     if not uris:
         return []
-    with ThreadPoolExecutor(max_workers=min(len(uris), workers)) as pool:
-        # Overlapping inputs -- a dataset root and one of its shards, or one URI twice -- name
-        # the same shard. Keep each once, in discovery order, so no span is discovered twice.
-        shard_entries = list(dict.fromkeys(entry for entries in pool.map(_list_one, uris) for entry in entries))
+    list_workers = min(len(uris), workers)
+    if list_workers <= 1:
+        listed = [_list_one(uri) for uri in uris]
+    else:
+        with ThreadPoolExecutor(max_workers=list_workers) as pool:
+            listed = list(pool.map(_list_one, uris))
+    # Overlapping inputs -- a dataset root and one of its shards, or one URI twice
+    # (with or without a trailing slash) -- name the same shard. Keep the first entry
+    # per source_id, in discovery order, so no span is discovered twice.
+    first_entry_by_source: dict[str, tuple[str, str]] = {}
+    for source_id, shard_path in (entry for entries in listed for entry in entries):
+        first_entry_by_source.setdefault(source_id, (source_id, shard_path))
+    shard_entries = list(first_entry_by_source.values())
     if not shard_entries:
         return []
 
@@ -1022,26 +1065,23 @@ def discover_spans(config: ResolvedRobotActionSplitConfig) -> list[ChunkSpanBatc
     # processes, not threads: this phase's cost is dominated by CPU-bound
     # parquet parsing (per-row Python loops in _parse_episode_parquet), which
     # holds the GIL and does not benefit from threads the way Phase 1's
-    # I/O-bound listing does.
+    # I/O-bound listing does. Single-worker or single-shard runs stay inline so
+    # they avoid spawning a fresh Python interpreter just to prep one shard.
     total_shards = len(shard_entries)
     log_every = max(1, total_shards // 10)
-    with ProcessPoolExecutor(max_workers=min(total_shards, workers), mp_context=_WORKER_MP_CONTEXT) as proc_pool:
-        # Keyed by submission index, not by entry: results are rebuilt in discovery order below. Completion
-        # order is arbitrary, and file_tasks -- which chunk_limit truncates -- is built straight from this list,
-        # so collecting as tasks finish would make `limit` select a different subset of chunks on every run.
-        prep_futures = {
-            proc_pool.submit(_prep_shard, entry, requested_views, storage_profile): index
-            for index, entry in enumerate(shard_entries)
-        }
-        prepped: list[_ShardInfo | None] = [None] * total_shards
-        for done, future in enumerate(as_completed(prep_futures), start=1):
-            info, warnings = future.result()
-            for warning in warnings:
-                logger.warning(warning)
-            prepped[prep_futures[future]] = info
-            if done % log_every == 0 or done == total_shards:
-                logger.info(f"Prepped {done}/{total_shards} shard(s)")
-    shard_infos = [info for info in prepped if info is not None]
+
+    def _log_prep(done: int, _info: _ShardInfo) -> None:
+        if done % log_every == 0 or done == total_shards:
+            logger.info(f"Prepped {done}/{total_shards} shard(s)")
+
+    shard_infos = _map_ordered(
+        shard_entries,
+        _prep_shard,
+        requested_views,
+        storage_profile,
+        workers=workers,
+        on_done=_log_prep,
+    )
 
     file_tasks = [
         (source_id, sp, ci, fi, stm, tm, fps, views, sim, ep_meta)
@@ -1063,31 +1103,26 @@ def discover_spans(config: ResolvedRobotActionSplitConfig) -> list[ChunkSpanBatc
     data_files_read = len(file_tasks)
     logger.info(f"Building segments for {data_files_read} data file(s)")
     build_log_every = max(1, data_files_read // 10)
+    span_count = 0
+
+    def _log_build(done: int, built: list[SpanWorkItem]) -> None:
+        nonlocal span_count
+        span_count += len(built)
+        if done % build_log_every == 0 or done == data_files_read:
+            logger.info(f"Built segments for {done}/{data_files_read} data file(s), {span_count} span(s) so far")
+
     # Processes, not threads: this phase parses a data parquet plus episode parquets per file and runs numpy
     # boundary detection, which holds the GIL. On threads it measured ~130 files per 12 minutes -- about two
     # hours for 1306 files -- with the driver pegged near 144% CPU, the same signature Phase 2 showed before it
-    # moved to processes.
-    with ProcessPoolExecutor(
-        max_workers=min(len(file_tasks) or 1, workers), mp_context=_WORKER_MP_CONTEXT
-    ) as build_pool:
-        # Keyed by submission index, like phase 2, and the spans are reassembled in that order below.
-        # Completion order is arbitrary, and it decides the order of ``all_items`` -- which in turn decides
-        # which spans _dedup keeps for an episode whose files complete in a different order, and the order of
-        # the returned batch list. Collecting as tasks finish would make both vary run to run.
-        build_futures = {
-            build_pool.submit(_build_segments_task, task, video_bitrate, storage_profile): index
-            for index, task in enumerate(file_tasks)
-        }
-        built_per_file: list[list[SpanWorkItem]] = [[] for _ in file_tasks]
-        span_count = 0
-        for done, build_future in enumerate(as_completed(build_futures), start=1):
-            built, warnings = build_future.result()
-            for warning in warnings:
-                logger.warning(warning)
-            built_per_file[build_futures[build_future]] = built
-            span_count += len(built)
-            if done % build_log_every == 0 or done == data_files_read:
-                logger.info(f"Built segments for {done}/{data_files_read} data file(s), {span_count} span(s) so far")
+    # moved to processes. Single-worker or single-file runs stay inline to avoid spawn startup cost.
+    built_per_file = _map_ordered(
+        file_tasks,
+        _build_segments_task,
+        video_bitrate,
+        storage_profile,
+        workers=workers,
+        on_done=_log_build,
+    )
     all_items = [item for built in built_per_file for item in built]
 
     # Data files that yield no span at all are corrupt, not empty. Returning []

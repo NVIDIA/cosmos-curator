@@ -5,7 +5,7 @@
 
 import hashlib
 import json
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -101,14 +101,19 @@ def config_for(root: Path) -> ResolvedConfig:
     )
 
 
-def synthetic_rows(root: Path, count: int = 4, *, stationary: bool = False) -> list[dict[str, Any]]:
-    """Make actual MP4 and PoseInFrame clips in the aligned producer's schema."""
-    root.mkdir(parents=True, exist_ok=True)
-    video = root / "camera.mp4"
+@lru_cache(maxsize=1)
+def _synthetic_video_bytes() -> tuple[bytes, str]:
+    """Encode the deterministic 570-frame synthetic camera MP4 once per process."""
     frames = [np.full((48, 64, 3), i % 256, dtype=np.uint8) for i in range(570)]
-    video.write_bytes(preparation.encode_event_video(frames, 30))
+    payload = preparation.encode_event_video(frames, 30)
+    return payload, hashlib.sha256(payload).hexdigest()
+
+
+@lru_cache(maxsize=2)
+def _synthetic_mcap_payload(*, stationary: bool) -> tuple[tuple[McapSample, ...], bytes]:
+    """Build deterministic PoseInFrame samples and schema descriptor bytes once per trajectory variant."""
     descriptor_set = descriptor_pb2.FileDescriptorSet()
-    added = set()
+    added: set[str] = set()
 
     def add(descriptor: FileDescriptor) -> None:
         if descriptor.name in added:
@@ -131,25 +136,29 @@ def synthetic_rows(root: Path, count: int = 4, *, stationary: bool = False) -> l
         message.pose.position.y = distance
         message.pose.orientation.w = 1.0
         samples.append(McapSample(log_time_ns=timestamp, data=message.SerializeToString()))
+    return tuple(samples), descriptor_set.SerializeToString()
+
+
+def synthetic_rows(root: Path, count: int = 4, *, stationary: bool = False) -> list[dict[str, Any]]:
+    """Make actual MP4 and PoseInFrame clips in the aligned producer's schema."""
+    root.mkdir(parents=True, exist_ok=True)
+    video_bytes, video_sha = _synthetic_video_bytes()
+    video = root / "camera.mp4"
+    video.write_bytes(video_bytes)
+    samples, schema_data = _synthetic_mcap_payload(stationary=stationary)
     mcap = root / "ego.mcap"
+    # Keep MCAP container writing per call so tests can monkeypatch Writer (e.g. LZ4 compression).
     write_protobuf_mcap(
         mcap,
-        samples,
+        list(samples),
         topic="/ego",
         schema_name="foxglove.PoseInFrame",
-        schema_data=descriptor_set.SerializeToString(),
+        schema_data=schema_data,
         library="synthetic aligned CoC fixture",
     )
-    cam = camera(
-        "front",
-        "a",
-        location=str(video),
-        size=video.stat().st_size,
-        media_sha256=hashlib.sha256(video.read_bytes()).hexdigest(),
-    )
-    ego = sensor(
-        location=str(mcap), size=mcap.stat().st_size, media_sha256=hashlib.sha256(mcap.read_bytes()).hexdigest()
-    )
+    mcap_bytes = mcap.read_bytes()
+    cam = camera("front", "a", location=str(video), size=len(video_bytes), media_sha256=video_sha)
+    ego = sensor(location=str(mcap), size=len(mcap_bytes), media_sha256=hashlib.sha256(mcap_bytes).hexdigest())
     return [episode(i, camera_media=[cam], sensor_media=[ego], exclusive_end_ns=19_000_000_000) for i in range(count)]
 
 
@@ -206,6 +215,12 @@ def terminal_rows(work_rows: list[dict[str, Any]], config: ResolvedConfig, schem
     return pa.concat_tables(tables)
 
 
+@pytest.fixture(scope="session")
+def _shared_mixed_table(tmp_path_factory: pytest.TempPathFactory) -> pa.Table:
+    """Build the immutable synthetic media input table once per worker."""
+    return pa.Table.from_pylist(mixed_rows(tmp_path_factory.mktemp("coc_mixed_media")), schema=EPISODE_SCHEMA)
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> ResolvedConfig:
     """Resolve the public recipe config."""
@@ -213,12 +228,13 @@ def config(tmp_path: Path) -> ResolvedConfig:
 
 
 @pytest.fixture
-def enrichment_input(config: ResolvedConfig) -> inputs.EnrichmentInput:
+def enrichment_input(
+    config: ResolvedConfig,
+    _shared_mixed_table: pa.Table,
+) -> inputs.EnrichmentInput:
     """Write success, partial, all-failed, no-event and preparation-error rows across three fragments."""
-    root = Path(config.input.episodes_lance_uri).parent
-    rows = mixed_rows(root)
     lance.write_dataset(
-        pa.Table.from_pylist(rows, schema=EPISODE_SCHEMA),
+        _shared_mixed_table,
         config.input.episodes_lance_uri,
         max_rows_per_file=2,
         data_storage_version="2.2",
@@ -232,12 +248,23 @@ def dataset(enrichment_input: inputs.EnrichmentInput) -> lance.LanceDataset:
     return enrichment_input.dataset
 
 
-@pytest.fixture
-def results(enrichment_input: inputs.EnrichmentInput, config: ResolvedConfig) -> pa.Table:
-    """Create complete result rows without running Ray."""
-    source = selection_datasource(attempt_all(enrichment_input), columns=EPISODE_SCHEMA.names)
+@pytest.fixture(scope="session")
+def results(
+    tmp_path_factory: pytest.TempPathFactory,
+    _shared_mixed_table: pa.Table,
+) -> pa.Table:
+    """Compute immutable complete result rows once per worker without running Ray."""
+    scratch_config = config_for(tmp_path_factory.mktemp("coc_results"))
+    lance.write_dataset(
+        _shared_mixed_table,
+        scratch_config.input.episodes_lance_uri,
+        max_rows_per_file=2,
+        data_storage_version="2.2",
+    )
+    enrichment = inputs.open_enrichment_input(resolve_bindings(scratch_config))
+    source = selection_datasource(attempt_all(enrichment), columns=EPISODE_SCHEMA.names)
     rows = [row for task in source.get_read_tasks(2) for batch in task() for row in batch.to_pylist()]
-    return terminal_rows(rows, config, enrichment_input.bindings.spec.result_schema)
+    return terminal_rows(rows, scratch_config, enrichment.bindings.spec.result_schema)
 
 
 def _retune(config: ResolvedConfig) -> ResolvedConfig:

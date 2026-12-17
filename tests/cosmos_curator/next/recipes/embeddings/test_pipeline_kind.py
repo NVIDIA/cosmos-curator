@@ -463,7 +463,7 @@ def test_a_mid_run_failure_escapes_the_closure_unwrapped(
 
 
 def test_a_config_driven_run_widens_the_table_it_names(
-    tmp_path: pathlib.Path, make_clips_table: ClipsTableFactory
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, make_clips_table: ClipsTableFactory
 ) -> None:
     """A run reaches real storage: the group's columns and the version it reports are the table's.
 
@@ -471,6 +471,7 @@ def test_a_config_driven_run_widens_the_table_it_names(
     pool - which is what lets this prove the config-file-to-Lance-commit chain
     without Ray or a model.
     """
+    monkeypatch.setattr(embed, "ensure_ray_initialized", lambda **_k: None)
     clips_uri = make_clips_table(rows=2, action_uris=["", ""])
     path = _write_config(tmp_path, clips_lance_uri=clips_uri, modalities=["action"])
 

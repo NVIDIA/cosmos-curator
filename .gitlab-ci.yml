@@ -659,6 +659,9 @@ stages:
 # to "Encourage", enforce it here while preserving main-to-internal merge commits.
 merge_request_squash_policy:
   stage: lint
+  image: ${CI_BUILDER_IMAGE}
+  tags:
+    - build-runner  # Override to Docker executor
   variables:
     GIT_STRATEGY: none
     GIT_SUBMODULE_STRATEGY: none
@@ -842,6 +845,9 @@ mypy:
 unit_tests:
   stage: test
   timeout: 20 minutes
+  image: ${CI_BUILDER_IMAGE}
+  tags:
+    - build-runner  # Override to Docker executor
   needs:
     - job: resolve_version
       artifacts: true
@@ -849,15 +855,24 @@ unit_tests:
       optional: true
       artifacts: true
   variables:
+    GIT_SUBMODULE_STRATEGY: none
+    # Limit native BLAS/OpenMP pools to 1 thread per xdist worker so parallel
+    # pytest workers do not oversubscribe cores (e.g. PyTorch/NumPy conv/SVD).
+    OMP_NUM_THREADS: "1"
+    OPENBLAS_NUM_THREADS: "1"
+    MKL_NUM_THREADS: "1"
+    NUMEXPR_NUM_THREADS: "1"
+    # Prevent AWS SDKs in unit tests from stalling on EC2 IMDS timeouts.
+    AWS_EC2_METADATA_DISABLED: "true"
+    # Keep raw .coverage.unit_tests for combine_coverage and skip redundant
+    # per-suite term/xml/html reports that combine_coverage already generates.
     PYTEST_ADDOPTS: >-
       --junitxml=report.xml
       --cov=cosmos_curator
-      --cov-report=term
-      --cov-report=xml:unit-coverage.xml
-      --cov-report=html:unit-htmlcov
+      --cov-report=
   rules: *pre_post_merge_rules
   script:
-    - *setup_pixi_dev
+    - *setup_ci_builder_env_synced
     - *setup_curator
     # Parallelize across CPU cores: pytest-xdist is installed but was unused in
     # this job; PYTEST_XDIST_WORKERS is the existing pipeline knob (default 4).
@@ -883,8 +898,6 @@ unit_tests:
     reports:
       junit: report.xml
     paths:
-      - unit-htmlcov/
-      - unit-coverage.xml
       - .coverage.unit_tests
       - unit-ray-logs/
     expire_in: 1 week
@@ -997,6 +1010,14 @@ sensors_wheel_smoke:
     - *setup_buildx_builder
     - *setup_pixi_dev
     - *setup_curator_cli
+    # Validate all rendered Dockerfiles (full, slim, redistributable) with BuildKit
+    # once on the amd64 full-image build runner, since ci-builder unit_tests has no daemon.
+    - |
+      if [[ "${RUN_DOCKERFILE_BUILDX_CHECK:-}" == "1" && "${PLATFORM}" == "amd64" ]]; then
+        PYTHONDONTWRITEBYTECODE=1 COSMOS_CURATOR_REQUIRE_BUILDX_CHECK=1 \
+          pytest -p no:cacheprovider -s tests/cosmos_curator/client/utils/test_docker_utils.py \
+          -k test_generated_dockerfile_parses_with_buildx_check
+      fi
     - source .gitlab/scripts/common.sh
     - get_cache_refs "${BUILD_IMAGE_REPO}" "${PLATFORM}"
     # When build_xenna_wheels produced a wheel for this arch, consume it via
@@ -1045,6 +1066,7 @@ build_deploy_curator_arch:
   extends: .build_curator_arch
   variables:
     BUILD_IMAGE_REPO: ${CURATOR_IMAGE}
+    RUN_DOCKERFILE_BUILDX_CHECK: "1"
 
 build_deploy_curator_slim_arch:
   extends: .build_curator_arch

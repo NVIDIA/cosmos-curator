@@ -28,16 +28,24 @@ from typer.testing import CliRunner
 
 from cosmos_curator.client.cli import cosmos_curator  # type: ignore[import-untyped]
 from cosmos_curator.client.environment import CONTAINER_PATHS_CODE_DIR  # type: ignore[import-untyped]
+from cosmos_curator.client.local_cli import launch_local  # type: ignore[import-untyped]
 from cosmos_curator.client.local_cli.launch_local import (  # type: ignore[import-untyped]
     _get_config_file_mount_strings,
     _get_identity_mounts,
     _get_python_version_from_pixi_toml,
     _parse_extra_volumes,
+    _pause_for_warnings,
     _verify_local_path_exists,
 )
 from cosmos_curator.client.utils.container_launch import SLIM_IMAGE_WARMUP_COMMAND  # type: ignore[import-untyped]
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _skip_warning_pause(monkeypatch: MonkeyPatch) -> None:
+    """Avoid literal warning sleeps when host AWS/config files are absent."""
+    monkeypatch.setattr(launch_local, "_pause_for_warnings", lambda *_args, **_kwargs: None)
 
 
 @pytest.mark.parametrize(("stdout_tty", "stderr_tty"), [(True, True), (True, False), (False, True), (False, False)])
@@ -451,3 +459,34 @@ class TestParseExtraVolumes:
         mounted_volumes = [pair[1] for pair in volume_pairs]
         assert "/models:/config/models" in mounted_volumes
         assert "/data:/workspace/input" in mounted_volumes
+
+
+def test_pause_for_warnings_sleeps_for_requested_timeout(monkeypatch: MonkeyPatch) -> None:
+    """Direct warning pauses sleep for the configured duration."""
+    sleeps: list[int] = []
+    monkeypatch.setattr(launch_local.time, "sleep", sleeps.append)
+
+    _pause_for_warnings(5)
+
+    assert sleeps == [5]
+
+
+def test_missing_config_file_triggers_warning_pause_for_non_model_cli(
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Missing host config pauses for warnings when running non-model local launches."""
+    pauses: list[tuple[object, ...]] = []
+    monkeypatch.setattr(launch_local, "_pause_for_warnings", lambda *args: pauses.append(args))
+    monkeypatch.setattr(launch_local, "LOCAL_COSMOS_CURATOR_CONFIG_FILE", tmp_path / "missing_config.yaml")
+
+    sink_id = logger.add(sys.stderr, format="{message}", level="WARNING")
+    try:
+        result = _get_config_file_mount_strings(is_model_cli=False)
+    finally:
+        logger.remove(sink_id)
+
+    assert result == []
+    assert pauses == [()]
+    assert "No config file found" in capfd.readouterr().err

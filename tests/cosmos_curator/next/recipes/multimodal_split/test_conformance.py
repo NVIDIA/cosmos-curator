@@ -8,12 +8,14 @@ from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest.mock import patch
 
 import lance
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
-from cosmos_curator.next.recipes.multimodal_split import pipeline, recovery
+from cosmos_curator.next.recipes.multimodal_split import pipeline, recovery, reports
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.discovery import discover_candidate_sessions
 from cosmos_curator.next.recipes.multimodal_split.plan import plan_episodes_batch
@@ -59,6 +61,44 @@ def pass_recipe(table: str) -> RecipeUnderTest:
     )
 
 
+@pytest.fixture(scope="module")
+def _base_config(
+    tmp_path_factory: pytest.TempPathFactory,
+    make_session: Callable[..., Path],
+    make_ego_mcap: Callable[..., Path],
+    make_config: Callable[..., ResolvedMultimodalSplitConfig],
+) -> ResolvedMultimodalSplitConfig:
+    """Create three mixed sessions, one empty session and one planning error."""
+    base = tmp_path_factory.mktemp("multimodal_split_conformance")
+    root = base / "input"
+    for index in range(3):
+        session = make_session(root, f"s{index}", frames=60)
+        make_ego_mcap(session)
+        extend_source_index(str(input_manifest_uri(root)), frames=90)
+    for index, planning_error in enumerate((False, True)):
+        session = make_session(root, f"e{index}", frames=5)
+        make_ego_mcap(session)
+        if planning_error:
+            (session / "camera/front.mp4").unlink()
+    return make_config(root, base / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
+
+
+@pytest.fixture(scope="module")
+def _session_results(_base_config: ResolvedMultimodalSplitConfig) -> pa.Table:
+    """Split all five sessions once for the three publication passes."""
+    sessions = discover_candidate_sessions(_base_config.input)
+    splitter = EpisodeSplitter(config=_base_config)
+    parents = []
+    with patch.object(reports.logger, "warning") as mock_warning:
+        for index in range(sessions.num_rows):
+            plans = plan_episodes_batch(sessions.slice(index, 1), config=_base_config)
+            parents.append(recovery.assemble_session(pa.concat_tables(list(splitter(plans)))))
+    assert any("Failed session" in str(call.args[0]) for call in mock_warning.call_args_list)
+    combined = pa.concat_tables(parents).cast(recovery.SESSION_RESULT_SCHEMA)
+    assert sorted(combined["status"].to_pylist()) == ["complete"] * 3 + ["empty", "planning_error"]
+    return combined
+
+
 @pytest.fixture(params=["session_results", "episodes", "errors"])
 def table(request: pytest.FixtureRequest) -> str:
     """Qualify each native append pass independently."""
@@ -66,45 +106,26 @@ def table(request: pytest.FixtureRequest) -> str:
 
 
 @pytest.fixture
-def config(
-    tmp_path: Path,
-    table: str,
-    make_session: Callable[..., Path],
-    make_ego_mcap: Callable[..., Path],
-    make_config: Callable[..., ResolvedMultimodalSplitConfig],
-    capfd: pytest.CaptureFixture[str],
-) -> ResolvedMultimodalSplitConfig:
-    """Supply real mixed outcomes, including empty and planning-error sessions."""
-    root = tmp_path / "input"
-    for index in range(3):
-        session = make_session(root, f"s{index}", frames=60)
-        make_ego_mcap(session)
-        extend_source_index(str(input_manifest_uri(root)), frames=90)
+def results(table: str, _session_results: pa.Table) -> pa.Table:
+    """Only the three complete sessions have rows for both catalogs."""
     if table == "session_results":
-        for index, planning_error in enumerate((False, True)):
-            session = make_session(root, f"e{index}", frames=5)
-            make_ego_mcap(session)
-            if planning_error:
-                (session / "camera/front.mp4").unlink()
-    config = make_config(root, tmp_path / "output", mcap_sensors={"ego": "ego/egotrajectory.mcap"})
-    sessions = discover_candidate_sessions(config.input)
-    splitter = EpisodeSplitter(config=config)
-    parents = []
-    for index in range(sessions.num_rows):
-        plans = plan_episodes_batch(sessions.slice(index, 1), config=config)
-        parents.append(recovery.assemble_session(pa.concat_tables(list(splitter(plans)))))
-    combined = pa.concat_tables(parents)
-    fixture_uri = recovery.table_uri(config, "fixture_results" if table == "session_results" else "session_results")
-    lance.write_dataset(combined, fixture_uri)
-    assert "Failed session" in capfd.readouterr().err
-    return config
+        return _session_results
+    return _session_results.filter(pc.equal(_session_results["status"], "complete"))
 
 
 @pytest.fixture
-def results(config: ResolvedMultimodalSplitConfig, table: str) -> pa.Table:
-    """Reuse canonical fixture parents as checkpoint results."""
-    fixture_uri = recovery.table_uri(config, "fixture_results" if table == "session_results" else "session_results")
-    return lance.dataset(fixture_uri).to_table().cast(recovery.SESSION_RESULT_SCHEMA)
+def config(
+    tmp_path: Path,
+    table: str,
+    _base_config: ResolvedMultimodalSplitConfig,
+    results: pa.Table,
+) -> ResolvedMultimodalSplitConfig:
+    """Give each test a fresh Lance workspace with shared read-only media."""
+    output = _base_config.output.model_copy(update={"path": str(tmp_path / "output")})
+    resolved = _base_config.model_copy(update={"output": output})
+    if table != "session_results":
+        lance.write_dataset(results, recovery.table_uri(resolved, "session_results"))
+    return resolved
 
 
 @pytest.fixture

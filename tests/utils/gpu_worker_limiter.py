@@ -12,12 +12,31 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Pytest plugin to limit workers to available GPU count."""
+"""Pytest plugin to limit xdist workers to available GPU count for GPU test runs."""
 
 import importlib
+import os
+from collections.abc import Generator
 
-from _pytest.config import Config, Parser
+import pytest
 from loguru import logger
+
+# Known CPU-only suite marker filters. Keep the GPU cap for any other parallel
+# run instead of parsing pytest marker expressions.
+_CPU_ONLY_MARKER_EXPRS = frozenset(
+    {
+        "not env and not integration and not otel_collector and not helm",
+        "not env",
+        "integration",
+        "helm",
+        "otel_collector",
+    }
+)
+
+
+def _is_cpu_only_marker_expr(expr: str) -> bool:
+    """Return True when the marker filter is a known CPU-only suite filter."""
+    return " ".join(expr.split()) in _CPU_ONLY_MARKER_EXPRS
 
 
 def _get_available_gpus() -> int:
@@ -25,45 +44,35 @@ def _get_available_gpus() -> int:
     try:
         pynvml = importlib.import_module("pynvml")
     except ImportError:
-        logger.warning("pynvml not installed; GPU worker limiting disabled")
+        logger.debug("pynvml not installed; GPU worker limiting disabled")
         return 0
 
+    initialized = False
     try:
         pynvml.nvmlInit()
-        device_count = pynvml.nvmlDeviceGetCount()
+        initialized = True
+        return int(pynvml.nvmlDeviceGetCount())
     except Exception as exc:  # noqa: BLE001
-        logger.opt(exception=exc).exception("Failed to query GPU count via pynvml")
+        logger.debug(f"NVML unavailable ({type(exc).__name__}: {exc}); GPU worker limiting disabled")
         return 0
     finally:
-        try:
-            pynvml.nvmlShutdown()
-        except Exception:  # noqa: BLE001
-            logger.debug("nvmlShutdown failed, continuing")
+        if initialized:
+            try:
+                pynvml.nvmlShutdown()
+            except Exception:  # noqa: BLE001
+                logger.debug("nvmlShutdown failed, continuing")
 
-    return device_count
 
-
-def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None:  # noqa: ARG001
-    """Limit the number of workers to the number of available GPUs.
-
-    Args:
-        args: The command line arguments.
-        early_config: The early config object.
-        parser: The parser object.
-
-    """
-    logger.info("Loading initial conftests")
-    num_gpus = _get_available_gpus()
-    if num_gpus > 0:
-        # Look for -n argument and its value
-        for i, arg in enumerate(args):
-            if arg in ("-n", "--numprocesses") and i + 1 < len(args):
-                try:
-                    requested_workers = int(args[i + 1])
-                    if requested_workers > num_gpus:
-                        logger.info(f"Available GPUs: {num_gpus}")
-                        logger.info(f"Requested workers: {requested_workers}")
-                        logger.info(f"Limited workers from {requested_workers} to {num_gpus} (available GPUs)")
-                        args[i + 1] = str(num_gpus)
-                except (ValueError, IndexError):
-                    pass
+@pytest.hookimpl(wrapper=True)
+def pytest_cmdline_main(config: pytest.Config) -> Generator[None, int | None, int | None]:
+    """Set the GPU limit before xdist resolves the requested worker count."""
+    options = config.option
+    if (
+        config.getoption("numprocesses", default=None)
+        and not os.environ.get("PYTEST_XDIST_WORKER")
+        and not _is_cpu_only_marker_expr(options.markexpr or "")
+    ):
+        num_gpus = _get_available_gpus()
+        if num_gpus > 0:
+            options.maxprocesses = min(options.maxprocesses or num_gpus, num_gpus)
+    return (yield)

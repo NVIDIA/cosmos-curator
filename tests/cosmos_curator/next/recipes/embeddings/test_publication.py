@@ -211,6 +211,7 @@ def seeded_table(make_clips_table: ClipsTableFactory, tmp_path: pathlib.Path) ->
     return uri
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_a_stale_row_is_replaced_in_place_and_an_omitted_row_keeps_its_value(
     seeded_table: str, tmp_path: pathlib.Path
@@ -236,6 +237,7 @@ def test_a_stale_row_is_replaced_in_place_and_an_omitted_row_keeps_its_value(
     ) == {"c0": _MODEL_ID, "c1": _OLD_MODEL_ID, "c2": _OLD_MODEL_ID, "c3": _OLD_MODEL_ID}
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_a_row_whose_recompute_failed_loses_the_vector_it_held(seeded_table: str, tmp_path: pathlib.Path) -> None:
     """A stale vector must not outlive the attempt that failed to replace it.
@@ -264,6 +266,7 @@ def test_a_row_whose_recompute_failed_loses_the_vector_it_held(seeded_table: str
     assert _first_components(seeded_table)["c1"] == _clip_index("c1")
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_a_column_outside_the_group_is_unchanged_by_the_publication(seeded_table: str, tmp_path: pathlib.Path) -> None:
     """``update_columns`` rewrites a fragment's metadata, so untouched columns are pinned.
@@ -282,6 +285,7 @@ def test_a_column_outside_the_group_is_unchanged_by_the_publication(seeded_table
     assert lance.dataset(seeded_table).to_table(columns=["clip_id", "clip_uri", "task_name"]) == before
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_an_all_null_staged_group_publishes_as_null(
     make_clips_table: ClipsTableFactory, tmp_path: pathlib.Path
@@ -304,6 +308,7 @@ def test_an_all_null_staged_group_publishes_as_null(
     assert (result.selected, result.filled, result.failed) == (2, 0, 2)
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_the_result_counts_the_rows_the_commit_made_canonical(
     make_clips_table: ClipsTableFactory, tmp_path: pathlib.Path
@@ -325,6 +330,7 @@ def test_the_result_counts_the_rows_the_commit_made_canonical(
     assert result.committed_version == int(lance.dataset(uri).version)
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_the_commit_carries_the_group_and_result_identity_it_published(
     make_clips_table: ClipsTableFactory, tmp_path: pathlib.Path
@@ -349,6 +355,7 @@ def test_the_commit_carries_the_group_and_result_identity_it_published(
     assert properties["result_identity"] == canonical_digest(fill.result_identity)
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_a_planned_fragment_with_no_staged_partition_refuses_before_any_commit(
     make_clips_table: ClipsTableFactory, tmp_path: pathlib.Path
@@ -507,6 +514,7 @@ def test_a_prepared_set_differing_from_the_plan_refuses(prepared: tuple[int, ...
         _require_expected_fragments(prepared, (0, 1), uri="s3://bucket/clips.lance")
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 @pytest.mark.parametrize(
     ("staged_clips", "applicability", "expected_message"),
@@ -539,6 +547,7 @@ def test_a_partition_that_does_not_tally_with_its_plan_refuses_and_leaves_the_gr
     assert lance.dataset(seeded_table).to_table(columns=["clip_id", _PROVENANCE_COLUMN]) == before
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_a_lost_commit_response_is_recognized_through_the_attempt_marker(
     make_clips_table: ClipsTableFactory, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -573,6 +582,7 @@ def test_a_lost_commit_response_is_recognized_through_the_attempt_marker(
     assert "the error was a lost response" in "".join(lines)
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_a_commit_that_did_not_land_stays_an_error(
     make_clips_table: ClipsTableFactory, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -600,6 +610,7 @@ def test_a_commit_that_did_not_land_stays_an_error(
     assert int(lance.dataset(uri).version) == version_before
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_rows_staged_by_the_real_phase_publish_unchanged(
     make_clips_table: ClipsTableFactory, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -629,6 +640,7 @@ def test_rows_staged_by_the_real_phase_publish_unchanged(
     assert _first_components(uri) == {"c0": 1.0, "c1": 1.0, "c2": 1.0, "c3": 1.0}
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_capped_waves_each_publish_their_own_fragment_and_together_finish_the_table(
     make_clips_table: ClipsTableFactory, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -729,6 +741,7 @@ def test_staged_distinct_values_skips_a_torn_shard_and_warns(tmp_path: pathlib.P
     assert "skipping unreadable staged file" in "".join(lines)
 
 
+@pytest.mark.integration
 @pytest.mark.usefixtures("ray_local")
 def test_every_planned_fragment_gets_its_own_block_so_the_phase_is_as_wide_as_its_work(
     seeded_table: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch

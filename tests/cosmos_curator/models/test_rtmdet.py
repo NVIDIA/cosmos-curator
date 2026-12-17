@@ -170,9 +170,9 @@ def test_checkpoint_load_preserves_a_pre_registered_safe_global(tmp_path: pathli
         torch.serialization.add_safe_globals(original)
 
 
-@pytest.fixture
-def random_state() -> dict[str, torch.Tensor]:
-    """Return a randomly initialized RTMDet-m state in mmengine's layout, preprocessor buffers included."""
+@pytest.fixture(scope="module")
+def _module_random_state() -> dict[str, torch.Tensor]:
+    """Build one randomly initialized RTMDet-m state in mmengine's layout for the module."""
     state = dict(rtmdet.RTMDetM(num_classes=len(COCO_CLASSES)).state_dict())
     state["data_preprocessor.mean"] = torch.zeros(3, 1, 1)
     state["data_preprocessor.std"] = torch.ones(3, 1, 1)
@@ -180,9 +180,19 @@ def random_state() -> dict[str, torch.Tensor]:
 
 
 @pytest.fixture
-def random_detector(tmp_path: pathlib.Path, random_state: dict[str, torch.Tensor]) -> rtmdet.RTMDetDetector:
-    """Return a CPU detector loaded through the real loader from ``random_state``."""
-    return rtmdet.RTMDetDetector(_save(tmp_path / "random.pth", {"state_dict": random_state}), device="cpu")
+def random_state(_module_random_state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Return a per-test shallow copy of the module's randomly initialized RTMDet-m state."""
+    return dict(_module_random_state)
+
+
+@pytest.fixture(scope="module")
+def random_detector(
+    tmp_path_factory: pytest.TempPathFactory,
+    _module_random_state: dict[str, torch.Tensor],
+) -> rtmdet.RTMDetDetector:
+    """Return a CPU detector loaded through the real loader from ``_module_random_state``."""
+    checkpoint = tmp_path_factory.mktemp("rtmdet") / "random.pth"
+    return rtmdet.RTMDetDetector(_save(checkpoint, {"state_dict": _module_random_state}), device="cpu")
 
 
 def test_detector_loads_a_full_checkpoint_and_detects_every_frame(random_detector: rtmdet.RTMDetDetector) -> None:

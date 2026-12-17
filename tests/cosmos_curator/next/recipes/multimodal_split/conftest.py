@@ -223,7 +223,7 @@ def extend_source_index(manifest: str, *, frames: int) -> None:
     write_index_rows(rows, manifest)
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def make_session() -> Callable[..., Path]:
     """Return a builder for a session directory holding one camera video.
 
@@ -350,7 +350,7 @@ def _write_copied_sensor_mcap(
     return path
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def make_ego_mcap() -> Callable[..., Path]:
     """Return a builder for a session's egotrajectory MCAP -- see _write_copied_sensor_mcap for the mechanics."""
 
@@ -705,7 +705,7 @@ def split_all(
     ]
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def make_config() -> Callable[..., ResolvedMultimodalSplitConfig]:
     """Return a builder for a resolved config pointed at a temporary tree."""
 

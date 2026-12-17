@@ -14,6 +14,7 @@
 # limitations under the License.
 """Tests for Dockerfile generation utilities."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -202,6 +203,8 @@ def test_generated_dockerfile_parses_with_buildx_check(
 
     buildx_command = _resolve_buildx_command()
     if buildx_command is None:
+        if os.environ.get("COSMOS_CURATOR_REQUIRE_BUILDX_CHECK") == "1":
+            pytest.fail("COSMOS_CURATOR_REQUIRE_BUILDX_CHECK=1 but buildx with --check support (v0.12+) is unavailable")
         pytest.skip("buildx with --check support (v0.12+) is not available")
 
     result = subprocess.run(  # noqa: S603

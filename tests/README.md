@@ -6,7 +6,7 @@ The test suites have separate markers and execution environments:
 
 | Suite | Marker | Local command | CI job |
 | --- | --- | --- | --- |
-| Unit | Neither runtime marker | `pixi run unit-test` | `unit_tests`, shell runners |
+| Unit | Neither runtime marker | `pixi run unit-test` | `unit_tests`, Docker (`ci-builder`) |
 | CPU integration | `@pytest.mark.integration` | `pixi run --as-is -e default integration-test` | `integration_tests`, Kubernetes |
 | GPU/model | `@pytest.mark.env("default")` or another required env | `pixi run --as-is -e default gpu-test` | `gpu_tests`, Slurm |
 
