@@ -31,3 +31,4 @@ ci_secrets.env
 # Coverage databases, written by any local pytest run
 .coverage
 .coverage.*
+.hypothesis/

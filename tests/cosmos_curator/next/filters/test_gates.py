@@ -181,3 +181,26 @@ def test_the_first_failing_probe_gate_in_reason_order_is_reported(metadata: Vide
         GateReason.MIN_RESOLUTION,
         None,
     ]
+
+
+@pytest.mark.parametrize(
+    ("duration_ns", "duration_failure"),
+    [(999_999_999, GateReason.MIN_DURATION), (1_000_000_000, None), (2_000_000_001, GateReason.MAX_DURATION)],
+)
+@pytest.mark.parametrize(("frame_rate", "rate_failure"), [(30.0, None), (24.0, GateReason.FRAME_RATE)])
+@pytest.mark.parametrize(("width", "resolution_failure"), [(1280, None), (1279, GateReason.MIN_RESOLUTION)])
+def test_probe_gate_precedence_for_every_failure_subset(
+    metadata: VideoMetadata,
+    duration_ns: int,
+    duration_failure: GateReason | None,
+    frame_rate: float,
+    rate_failure: GateReason | None,
+    width: int,
+    resolution_failure: GateReason | None,
+) -> None:
+    """Report the first failing gate in declaration order for every feasible combination."""
+    gates = SourceGatesConfig(min_duration_s=1.0, max_duration_s=2.0, frame_rates=(30,), min_long_side=1280)
+    source = dataclasses.replace(metadata, duration_ns=duration_ns, width=width, height=720, frame_rate=frame_rate)
+    failures = {duration_failure, rate_failure, resolution_failure}
+    expected = next((reason for reason in GateReason if reason in failures), None)
+    assert metadata_rejection(source, gates) is expected

@@ -501,6 +501,7 @@ def merge_labels(
     # Representatives are appended in walk order, so row 0 of this buffer is the
     # earliest representative and argmin-of-hits IS "the first it exceeds".
     representative_vectors = np.empty_like(unit)
+    representative_directed = np.empty_like(directed)
     representative_labels: list[str] = []
     merged: dict[str, str] = {}
 
@@ -519,11 +520,14 @@ def merge_labels(
         found = len(representative_labels)
         if found and directed[index]:
             similarity = representative_vectors[:found] @ unit[index]
-            hits = np.flatnonzero(similarity > theta)
+            # Keep every leader in the matrix to preserve float32 rounding near theta.
+            # A directionless leader scores zero, which would otherwise beat a negative theta.
+            hits = np.flatnonzero(representative_directed[:found] & (similarity > theta))
             if hits.size:
                 merged[label] = representative_labels[int(hits[0])]
                 continue
         representative_vectors[found] = unit[index]
+        representative_directed[found] = directed[index]
         representative_labels.append(label)
         merged[label] = label
 

@@ -144,6 +144,7 @@ platforms = ["linux-64", "linux-aarch64"]
 
 [feature.dev.dependencies]
 gpustat = "*"
+hypothesis = "*"
 multidict = ">=6.6.3,<7" # keep the conda solve compatible with the deployment client's pyproject.toml constraint
 pytest-mock = "*"
 safetensors = "*"

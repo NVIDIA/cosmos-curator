@@ -15,6 +15,7 @@
 """Global pytest configuration."""
 
 import gc
+import importlib.util
 import os
 import pathlib
 import sys
@@ -25,6 +26,30 @@ import pytest
 # Memray report readers may use debuginfod for native symbol lookup when
 # this is inherited from the host, which can make profiling tests hang.
 os.environ["DEBUGINFOD_URLS"] = ""
+
+_HAS_HYPOTHESIS = importlib.util.find_spec("hypothesis") is not None
+if not _HAS_HYPOTHESIS:
+    if os.environ.get("PIXI_ENVIRONMENT_NAME") == "dev":
+        msg = "hypothesis must be installed in the 'dev' Pixi environment"
+        raise ImportError(msg)
+    # Pytest imports test modules before applying the runtime suites' marker filters.
+    collect_ignore_glob = ["test_*_properties.py", "**/test_*_properties.py"]
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure() -> None:
+    """Register deterministic Hypothesis profiles when Hypothesis is installed.
+
+    Runs with ``tryfirst=True`` so custom profiles exist before Hypothesis's own
+    pytest plugin handles ``--hypothesis-profile`` CLI overrides.
+    """
+    if not _HAS_HYPOTHESIS:
+        return
+    from hypothesis import settings  # noqa: PLC0415
+
+    settings.register_profile("deterministic", derandomize=True, deadline=None, max_examples=100)
+    settings.register_profile("thorough", derandomize=False, deadline=None, max_examples=500)
+    settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE") or "deterministic")
 
 
 def release_torch_cuda_cache() -> None:

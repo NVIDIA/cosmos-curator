@@ -40,7 +40,7 @@ import json
 import random
 import re
 import textwrap
-from collections.abc import Hashable, Sequence
+from collections.abc import Sequence
 from typing import Any
 from unittest import mock
 
@@ -48,7 +48,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from cosmos_curator.next.embeddings.schemas import KEY_COLUMN
+from cosmos_curator.next.embeddings.schemas import KEY_COLUMN, TEXT_DIM
 from cosmos_curator.next.recipes.curation import fairness as curation_fairness
 from cosmos_curator.next.recipes.curation.columns import (
     CANONICAL_TASK_COLUMN,
@@ -79,6 +79,7 @@ from cosmos_curator.next.recipes.curation.fairness import (
 )
 
 from .conftest import RunChild, assert_poisoning_fired, poisoning
+from .quota_reference import reference_quotas
 
 # A pair-keyed count map is the shape the driver holds after the group count. The
 # quota tests use short task strings and small cluster ids because only their
@@ -116,67 +117,6 @@ def _funded(counts: Counts, target: int, *, residual_seed: int = 0) -> frozenset
         residual_seed=residual_seed,
     )
     return frozenset(key for key, allocated in quota.quotas().items() if allocated > 0)
-
-
-def _reference_level[K: Hashable](keys_ascending: Sequence[K], capacity: dict[K, int], target: int) -> dict[K, int]:
-    """Naive one-level max-min: round-robin one row at a time in key-ascending order."""
-    quota = dict.fromkeys(keys_ascending, 0)
-    remaining = min(target, sum(capacity.values()))
-    while remaining > 0:
-        progressed = False
-        for key in keys_ascending:
-            if remaining == 0:
-                break
-            if quota[key] < capacity[key]:
-                quota[key] += 1
-                remaining -= 1
-                progressed = True
-        if not progressed:
-            break
-    return quota
-
-
-def _by_residual[K: Hashable](keys_ascending: Sequence[K], digest_keys: Sequence[str], seed: int) -> list[K]:
-    """Return ``keys_ascending`` reordered by the production residual rank.
-
-    Round-robin is an independent derivation of max-min, which is the point of the
-    reference. The ORDER it walks is deliberately not re-derived: it calls the
-    production ``residual_ranks``, because a second digest implementation here
-    would only pin that two copies of the same hash agree.
-    """
-    ranks = residual_ranks(list(digest_keys), seed)
-    return [keys_ascending[index] for index in np.argsort(ranks, kind="stable")]
-
-
-def _reference_nested(counts: Counts, target: int, residual_seed: int = 0) -> dict[Level2Key, int]:
-    """Naive nested reference: level-1 round-robin, then per-parent level-2 round-robin.
-
-    Both tiers walk in residual order, level 1 keyed on the task label and level 2
-    on the ``(task, cell)`` pair, so the reference derives the ARITHMETIC
-    independently while sharing the production comparator.
-    """
-    level1: dict[str, int] = {}
-    for (parent, _child), count in counts.items():
-        level1[parent] = level1.get(parent, 0) + count
-    parents_ascending = sorted(level1)
-    level1_quota = _reference_level(
-        _by_residual(parents_ascending, parents_ascending, residual_seed),
-        level1,
-        target,
-    )
-
-    result: dict[Level2Key, int] = {}
-    for parent in parents_ascending:
-        children = {key: count for key, count in counts.items() if key[0] == parent}
-        cells_ascending = sorted(children)
-        result.update(
-            _reference_level(
-                _by_residual(cells_ascending, _pair_digest_keys(cells_ascending), residual_seed),
-                children,
-                level1_quota[parent],
-            )
-        )
-    return result
 
 
 def _group(
@@ -457,6 +397,13 @@ def test_similarity_must_strictly_exceed_theta_to_merge() -> None:
     assert _merge(labelled, theta=similarity - 1e-6)["second wording"] == "first wording"
 
 
+def test_the_first_matching_representative_wins_even_when_another_is_closer() -> None:
+    """The candidate scores 0.96 against the first leader and about 0.986 against the second."""
+    merged = _merge([("first", 3, 1.0), ("second", 2, 0.90), ("candidate", 1, 0.96)], theta=0.95)
+
+    assert merged == {"first": "first", "second": "second", "candidate": "first"}
+
+
 def test_a_chain_of_near_neighbours_cannot_collapse_into_one_group() -> None:
     """Every member is within theta of its REPRESENTATIVE, never of a transitive chain.
 
@@ -548,14 +495,32 @@ def test_the_collapse_trigger_is_below_half_not_at_half(loguru_records: list[dic
     assert _warnings(loguru_records) == ["fairness merge collapsed task groups 6 -> 2 (theta=0.95)"]
 
 
-def test_a_directionless_label_neither_joins_nor_absorbs() -> None:
+@pytest.mark.parametrize("theta", [0.0, -1.0])
+def test_a_directionless_label_neither_joins_nor_absorbs(theta: float) -> None:
     """A zero-norm embedding has no direction, so cosine cannot place it in any group."""
     labels = ["blank embedding", "wash the dishes"]
     vectors = np.array([[0.0, 0.0], [1.0, 0.0]], dtype=np.float32)
 
-    merged = merge_labels(labels, [500, 1], vectors, theta=0.0)
+    merged = merge_labels(labels, [500, 1], vectors, theta=theta)
 
     assert merged == {"blank embedding": "blank embedding", "wash the dishes": "wash the dishes"}
+
+
+@pytest.mark.parametrize(("width", "offset"), [(200, 10), (31, 0)])
+def test_a_directionless_label_preserves_other_labels_at_the_merge_boundary(width: int, offset: int) -> None:
+    """Replacing an orthogonal leader with a zero vector must leave the other labels' merge unchanged."""
+    labels = ["wash the dishes", "sand the table", "wash dishes"]
+    counts = [3, 2, 1]
+    vectors = np.zeros((3, TEXT_DIM), dtype=np.float32)
+    vectors[0, :width] = 1
+    vectors[1, -1] = 1
+    vectors[2, offset : offset + width] = 1
+    theta = (width - offset) / width
+
+    # The exact cosine is theta. Compare on the same BLAS backend because float32 can round either way.
+    with_orthogonal = merge_labels(labels, counts, vectors, theta=theta)
+    vectors[1, -1] = 0
+    assert merge_labels(labels, counts, vectors, theta=theta) == with_orthogonal
 
 
 def test_no_threshold_however_permissive_merges_a_directionless_label() -> None:
@@ -1128,7 +1093,7 @@ def test_matches_independent_reference_over_randomized_nested_inputs() -> None:
             for child_index in range(rng.randint(1, 6)):
                 counts[(f"p{parent_index}", child_index)] = rng.randint(1, 50)
         target = rng.randint(0, sum(counts.values()) + 5)
-        assert _quotas(counts, target) == _reference_nested(counts, target)
+        assert _quotas(counts, target) == reference_quotas(counts, target)
 
 
 def test_target_zero_funds_nothing() -> None:
@@ -1159,7 +1124,7 @@ def test_large_group_count_agrees_with_reference_and_is_never_rejected() -> None
     counts: Counts = {("t", i): 1 for i in range(2_000)}
     quotas = _quotas(counts, 1_000)
     assert sum(quotas.values()) == 1_000
-    assert quotas == _reference_nested(counts, 1_000)
+    assert quotas == reference_quotas(counts, 1_000)
 
 
 # Four level-2 groups under ONE task, each holding exactly two survivors. Used

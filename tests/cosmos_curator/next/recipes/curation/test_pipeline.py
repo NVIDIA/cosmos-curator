@@ -157,6 +157,7 @@ from cosmos_curator.next.recipes.curation.pipeline import (
     update_one_fragment,
 )
 
+from .arrow_groups import count_table, split_by
 from .conftest import (
     CANONICAL_TASKS,
     LABEL_CYCLE,
@@ -248,27 +249,6 @@ def _infos(records: Sequence[dict[str, Any]]) -> list[str]:
 def _work_batch(*fragment_ids: int) -> pa.Table:
     """Build the one-column work batch both read UDFs take."""
     return pa.table({_FRAGMENT_ID_COLUMN: pa.array(list(fragment_ids), type=pa.int64())})
-
-
-def _split_by(table: pa.Table, columns: Sequence[str]) -> list[pa.Table]:
-    """Group a table by ``columns``, preserving arrival order inside each group.
-
-    Stands in for one ``groupby(...).map_groups(...)``: the kernels under test are
-    per-group functions and what Ray contributes is only which worker runs them.
-    """
-    keys = list(zip(*(table.column(name).to_pylist() for name in columns), strict=True))
-    groups: dict[tuple[object, ...], list[int]] = {}
-    for index, key in enumerate(keys):
-        groups.setdefault(key, []).append(index)
-    return [table.take(rows) for rows in groups.values()]
-
-
-def _count_table(table: pa.Table, columns: Sequence[str]) -> pa.Table:
-    """Reduce a table to per-key counts under Ray Data's own ``count()`` column name."""
-    counted = table.group_by(list(columns)).aggregate([([], "count_all")])
-    payload: dict[str, pa.ChunkedArray] = {name: counted.column(name) for name in columns}
-    payload[RAY_COUNT_COLUMN] = counted.column("count_all")
-    return pa.table(payload)
 
 
 def _fixture_text_vector(clip_id: str, table: ClipsTable, column: str) -> npt.NDArray[np.float32]:
@@ -1861,7 +1841,7 @@ class TestScan:
             _weight_map(config),
             _ScanBases.from_raw(_two_centroid_basis(source, config), None),
         )
-        groups = _split_by(scanned, [DEDUP_KEY_COLUMN])
+        groups = split_by(scanned, [DEDUP_KEY_COLUMN])
         assert len(groups) == 2
         assert sum(group.num_rows for group in groups) == scanned.num_rows
         deduped = pa.concat_tables([dedup.mark_duplicates(group, eps=config.dedup_eps) for group in groups])
@@ -2037,9 +2017,9 @@ class TestStageOrder:
         tasks = sorted(set(scanned.column(CANONICAL_TASK_COLUMN).to_pylist()))
         keys = [CANONICAL_TASK_COLUMN, SUBTASK_CLUSTER_COLUMN, CURATE_SELECTION_REASON]
 
-        unmerged, _target = _build_quota(config, _count_table(scanned, keys))
+        unmerged, _target = _build_quota(config, count_table(scanned, keys))
         merged_rows = fairness.apply_label_merge(scanned, dict.fromkeys(tasks, tasks[0]))
-        merged, _merged_target = _build_quota(config, _count_table(merged_rows, keys))
+        merged, _merged_target = _build_quota(config, count_table(merged_rows, keys))
         assert len(unmerged.level1_keys) == len(tasks) == 2
         assert merged.level1_keys == (tasks[0],)
 
@@ -2421,7 +2401,7 @@ def _cpu_retain(config: CurateConfig, scanned: pa.Table) -> pa.Table:
     parts = [unscored_rows(bypass_scan_rows(scanned))]
     parts.extend(
         dedup.mark_duplicates(group, eps=config.dedup_eps)
-        for group in _split_by(scored_scan_rows(scanned), [DEDUP_KEY_COLUMN])
+        for group in split_by(scored_scan_rows(scanned), [DEDUP_KEY_COLUMN])
     )
     return pa.concat_tables(parts)
 
@@ -2470,15 +2450,15 @@ def _run_cpu_curate(config: CurateConfig) -> tuple[int, pa.Table]:
     merged = fairness.apply_label_merge(_cpu_retain(config, scanned), task_merge)
 
     group_keys = [CANONICAL_TASK_COLUMN, SUBTASK_CLUSTER_COLUMN]
-    quota, _target = _build_quota(config, _count_table(merged, [*group_keys, CURATE_SELECTION_REASON]))
+    quota, _target = _build_quota(config, count_table(merged, [*group_keys, CURATE_SELECTION_REASON]))
     quotas = quota.quotas()
     verdicts = pa.concat_tables(
         [
             fairness.select_within_quota(group, quotas, config.within_group_order)
-            for group in _split_by(merged, group_keys)
+            for group in split_by(merged, group_keys)
         ]
     )
-    _reason_counts(_count_table(verdicts, [CURATE_SELECTION_REASON]), source.eligible_rows)
+    _reason_counts(count_table(verdicts, [CURATE_SELECTION_REASON]), source.eligible_rows)
 
     payloads = [
         str(
@@ -2491,7 +2471,7 @@ def _run_cpu_curate(config: CurateConfig) -> tuple[int, pa.Table]:
             .column(_RESULT_COLUMN)[0]
             .as_py()
         )
-        for group in _split_by(verdicts, [FRAGMENT_COLUMN])
+        for group in split_by(verdicts, [FRAGMENT_COLUMN])
     ]
     collected = _total_rows(_collect(payloads), source.eligible_rows)
     version = _commit(
@@ -2516,7 +2496,7 @@ class TestCpuEndToEnd:
       ``ObjectRef``-stays-a-reference assumption and the per-batch streaming in
       ``_scan_verdicts``, the basis-width and degenerate-basis checks in
       ``_fit_centroids``, and the k clamp in ``_fit_kmeans``;
-    - ``RAY_COUNT_COLUMN``, which ``_count_table`` substitutes rather than
+    - ``RAY_COUNT_COLUMN``, which ``count_table`` substitutes rather than
       verifies, and the block sizing in ``_work_items``;
     - that ``run_curate`` itself places the publication before the commit. This
       walk composes that order, but only the source does so for a real run; what
@@ -2926,7 +2906,7 @@ class TestDedupScoreReport:
         table = build_clips_table(ClipsTableSpec(fragments=2, rows_per_fragment=3))
         scanned, _source, _centroids = _scan_table(_config(table))
         retained = pa.concat_tables(
-            [dedup.mark_duplicates(group, eps=0.01) for group in _split_by(scanned, [DEDUP_KEY_COLUMN])]
+            [dedup.mark_duplicates(group, eps=0.01) for group in split_by(scanned, [DEDUP_KEY_COLUMN])]
         )
 
         folded = _fold_metric_histograms([metric_histogram(retained)])
