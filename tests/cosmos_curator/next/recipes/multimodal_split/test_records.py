@@ -27,6 +27,7 @@ from cosmos_curator.next.recipes.multimodal_split.records import (
     EpisodeFacts,
     build_episode_record,
     resolve_camera_media,
+    resolve_cameras,
 )
 
 
@@ -103,6 +104,15 @@ def test_record_builder_sorts_cameras_and_camera_resolution_is_exact() -> None:
     assert resolve_camera_media(record, "front")["media_location"] == "/output/front.mp4"
     with pytest.raises(ValueError, match="0 camera descriptors"):
         resolve_camera_media(record, "rear")
+    assert [camera["camera_key"] for camera in resolve_cameras(record, ["left", "front"])] == ["left", "front"]
+
+
+@pytest.mark.parametrize("keys", [[], ["front", "front"], ["missing"]])
+def test_invalid_camera_selection(keys: list[str]) -> None:
+    """Empty, repeated and absent selections cannot silently substitute views."""
+    record = build_episode_record(_facts(), [_camera("front", "1")])
+    with pytest.raises(ValueError, match=r"nonempty and unique|0 camera descriptors"):
+        resolve_cameras(record, keys)
 
 
 def test_record_builder_accepts_sensor_or_container_pts_clock() -> None:

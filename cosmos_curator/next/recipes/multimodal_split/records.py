@@ -15,6 +15,7 @@
 
 """Canonical multimodal episode records for ``multimodal-split``."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -166,3 +167,15 @@ def resolve_camera_media(record: dict[str, Any], camera_key: str) -> dict[str, A
         msg = f"Episode {record.get('episode_id')!r} has {len(matches)} camera descriptors for {camera_key!r}"
         raise ValueError(msg)
     return dict(matches[0])
+
+
+def resolve_cameras(record: dict[str, Any], camera_keys: Sequence[str]) -> tuple[dict[str, Any], ...]:
+    """Resolve an ordered selection without substituting or repeating views.
+
+    Resolve the complete selection before media access so an absent or ambiguous
+    later view cannot leave a partially prepared request.
+    """
+    if not camera_keys or len(set(camera_keys)) != len(camera_keys):
+        msg = "Selected camera keys must be nonempty and unique"
+        raise ValueError(msg)
+    return tuple(resolve_camera_media(record, key) for key in camera_keys)

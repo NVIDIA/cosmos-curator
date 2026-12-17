@@ -21,6 +21,52 @@ from cosmos_curator.sensors.clocks import ClockMap
 from tests.cosmos_curator.next.recipes.multimodal_caption.conftest import camera, episode
 
 
+@pytest.mark.parametrize("error_type", [pa.ArrowTypeError, pa.ArrowIOError])
+def test_legacy_index_parse_abort_is_preserved(
+    fetched_camera: tuple[pa.Table, ClockMap], monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    """Do not broaden single-camera item errors through the new content exception subtype."""
+    fetched, mapping = fetched_camera
+    failure = error_type("Invalid index stream")
+    monkeypatch.setattr(
+        "cosmos_curator.next.recipes.multimodal_split.output_index._read_index", Mock(side_effect=failure)
+    )
+    with pytest.raises(error_type, match="Invalid index stream") as caught:
+        prepare_camera_context_batch(
+            fetched,
+            storage_profile="default",
+            attempts=1,
+            camera_key="front",
+            video_fps=2,
+            clock_mapping=mapping,
+            max_delta_ns=50_000_000,
+        )
+    assert caught.value is failure
+
+
+@pytest.mark.parametrize("error_type", [ValueError, KeyError, pa.ArrowInvalid])
+def test_legacy_index_error_metadata_preserves_original_type(
+    fetched_camera: tuple[pa.Table, ClockMap], monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    """Opt-in classification must leave single-camera terminal error names/messages unchanged."""
+    fetched, mapping = fetched_camera
+    monkeypatch.setattr(
+        "cosmos_curator.next.recipes.multimodal_split.output_index._read_index",
+        Mock(side_effect=error_type("Invalid index content")),
+    )
+    result = prepare_camera_context_batch(
+        fetched,
+        storage_profile="default",
+        attempts=1,
+        camera_key="front",
+        video_fps=2,
+        clock_mapping=mapping,
+        max_delta_ns=50_000_000,
+    )
+    assert result["download_error_type"].to_pylist() == [error_type.__name__]
+    assert result["download_error_message"].to_pylist() == [f"Invalid indexed camera ({error_type.__name__})"]
+
+
 @pytest.fixture
 def fetched_camera(tmp_path: Path) -> tuple[pa.Table, ClockMap]:
     """Provide actual indexed video whose frame times require an explicit episode-clock mapping."""

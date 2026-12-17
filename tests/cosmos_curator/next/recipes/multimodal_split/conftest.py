@@ -15,6 +15,7 @@
 
 """Fixtures for ``multimodal-split`` processing tests."""
 
+import io
 from collections.abc import Callable, Iterator
 from fractions import Fraction
 from pathlib import Path
@@ -36,16 +37,23 @@ from cosmos_curator.next.recipes.mp4_index.processing import process_one_video
 from cosmos_curator.next.recipes.multimodal_split import processing
 from cosmos_curator.next.recipes.multimodal_split.config import ResolvedMultimodalSplitConfig
 from cosmos_curator.next.recipes.multimodal_split.contracts import SENSOR_OUTCOME_SCHEMA
-from cosmos_curator.next.recipes.multimodal_split.output_index import find_output_index
+from cosmos_curator.next.recipes.multimodal_split.output_index import (
+    find_output_index,
+    index_descriptor,
+    prepare_output_index,
+)
 from cosmos_curator.next.recipes.multimodal_split.plan import PLANNING_RESULT_SCHEMA, group_episode_plans, span_planner
 from cosmos_curator.next.recipes.multimodal_split.publication import (
     ASSEMBLY_RESULT_SCHEMA,
     assemble_sensor_outcomes,
 )
+from cosmos_curator.next.recipes.multimodal_split.records import EpisodeFacts, build_episode_record
+from cosmos_curator.sensors.clocks import ClockMap
 from cosmos_curator.sensors.containers.mcap.container import McapContainer
 from cosmos_curator.sensors.containers.mcap.index_artifact import McapIndexArtifact, write_index_artifact
 from cosmos_curator.sensors.containers.mcap.indexing import build_mcap_index
-from cosmos_curator.sensors.contracts import Observation, Packet
+from cosmos_curator.sensors.containers.mp4.indexing import index_video
+from cosmos_curator.sensors.contracts import Observation, Packet, TimeAxis
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import (
     expanded_row,
     read_index_rows,
@@ -53,6 +61,64 @@ from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import (
 )
 
 _NS_PER_SECOND = 1_000_000_000
+
+
+@pytest.fixture
+def indexed_camera(tmp_path: Path) -> tuple[dict[str, Any], bytes, ClockMap]:
+    """Build a source MP4/index and canonical episode without any consumer helpers."""
+    path = tmp_path / "camera.mp4"
+    with av.open(str(path), mode="w") as output:
+        stream = output.add_stream("libopenh264", rate=10)
+        stream.width, stream.height, stream.pix_fmt = 64, 48, "yuv420p"
+        for position in range(10):
+            frame = av.VideoFrame.from_ndarray(np.full((48, 64, 3), position * 20, dtype=np.uint8), format="rgb24")
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+    payload = path.read_bytes()
+    indexed = index_video(io.BytesIO(payload))
+    index, encoded = prepare_output_index(
+        path,
+        destination=str(path),
+        uri=str(path) + ".index.arrow",
+        source_frame_ids=np.arange(10, dtype=np.int64),
+        source_frame_index=indexed.frame_index,
+        time_axis=TimeAxis("pts_ns", "test_clock"),
+        source_timestamps_ns=np.arange(10, dtype=np.int64) * 100_000_000,
+        split_contract_digest="contract",
+        storage_profile="default",
+    )
+    Path(index.uri).write_bytes(encoded)
+    camera = {
+        "camera_key": "front",
+        "source_media_location": str(path),
+        "source_index_uri": index.uri,
+        "timestamp_field": "pts_ns",
+        "media_location": str(path),
+        **index_descriptor(index),
+    }
+    facts = EpisodeFacts(
+        episode_id="episode",
+        split_clip_id="split",
+        source_id="source",
+        source_session_id="session",
+        source_session_location=str(tmp_path),
+        start_ns=2_000_000_000,
+        exclusive_end_ns=3_000_000_000,
+        timestamp_clock="ptp_shared",
+        timestamp_source="sensor",
+        split_contract_digest="contract",
+    )
+    mapping = ClockMap(
+        "test_clock",
+        "ptp_shared",
+        np.array([0, 1_000_000_000], dtype=np.int64),
+        np.array([2_000_000_000, 3_000_000_000], dtype=np.int64),
+    )
+    return build_episode_record(facts, [camera]), payload, mapping
+
+
 _WIDTH = 32
 _HEIGHT = 16
 

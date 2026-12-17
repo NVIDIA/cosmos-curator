@@ -29,6 +29,53 @@ from cosmos_curator.sensors.sampling.spec import SamplingSpec
 from .conftest import DEVICE_ORIGIN_NS
 
 
+@pytest.mark.parametrize("classify", [False, True])
+@pytest.mark.parametrize("error_type", [ValueError, KeyError, pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowIOError])
+def test_index_content_classification_is_opt_in(
+    indexed_camera: tuple[dict, bytes, ClockMap],
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[Exception],
+    *,
+    classify: bool,
+) -> None:
+    """Classify post-read index validation only when explicitly requested."""
+    episode, payload, mapping = indexed_camera
+    failure = error_type("invalid index")
+    monkeypatch.setattr(output_index, "_read_index", Mock(side_effect=failure))
+    with pytest.raises(output_index.CameraIndexError if classify else error_type) as caught:
+        output_index.require_episode_index(
+            episode,
+            "front",
+            media_payload=payload,
+            clock_mapping=mapping,
+            classify_content_errors=classify,
+        )
+    if classify:
+        assert str(caught.value) == str(failure)
+    else:
+        assert caught.value is failure
+
+
+@pytest.mark.parametrize("failure", [ValueError("storage setup"), PermissionError("denied")])
+def test_index_transport_is_outside_content_classification(
+    indexed_camera: tuple[dict, bytes, ClockMap],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+) -> None:
+    """Opt-in classification must not consume exceptions raised by index storage reads."""
+    episode, payload, mapping = indexed_camera
+    monkeypatch.setattr(output_index, "read_media_if_present", Mock(side_effect=failure))
+    with pytest.raises(type(failure)) as caught:
+        output_index.require_episode_index(
+            episode,
+            "front",
+            media_payload=payload,
+            clock_mapping=mapping,
+            classify_content_errors=True,
+        )
+    assert caught.value is failure
+
+
 @pytest.fixture
 def candidate(tmp_path: Path, make_session: Callable[..., Path]) -> tuple[Path, dict[str, Any]]:
     """Build a real encoded camera and its source observations."""

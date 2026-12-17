@@ -6,6 +6,11 @@ through either local GPU workers (Qwen3.8 via Ray Data LLM and vLLM, the default
 OpenAI-compatible multimodal chat-completions endpoint (starting with NIM), and fills a versioned caption field set on
 the existing Lance rows.
 
+For indexed `multimodal-split` episodes, start with
+[`multimodal-caption`](../../../cosmos_curator/next/recipes/multimodal_caption/README.md) for one selected camera with
+optional Ego context; for joint video-only captions across synchronized cameras, use
+[`multimodal-multiview-caption`](../../../cosmos_curator/next/recipes/multimodal_multiview_caption/README.md).
+
 ```text
 video-cut -> video-transcode --+--> video-caption
                               +--> video-embed
@@ -208,8 +213,9 @@ places one replica per live GPU. Currently available GPUs seed the initial actor
 parallel. The plan's shared model-pool autoscaling lets GPUs on later-joining managed Slurm nodes join without changing
 the plan, and keeps their replicas loaded while work is in flight.
 
-Multimodal-caption reuses this media-fetch and inference plan through `inference.caption_rows`,
+Single-camera multimodal-caption reuses this media-fetch and inference plan through `inference.caption_rows`,
 supplying its own media columns, prompt context, and terminal rows.
+The dedicated multimodal-multiview-caption recipe prepares ordered separate videos before shared Ray/vLLM execution.
 
 ### Backpressure and reference tuning
 

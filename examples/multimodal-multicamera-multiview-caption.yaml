@@ -1,0 +1,27 @@
+# One joint caption from the cameras produced by multimodal-multicamera-split.yaml.
+schema_version: 1
+kind: multimodal-multiview-caption
+input:
+  episodes_lance_uri: /data/curated/full-rig/episodes.lance
+context:
+  cameras:
+    - camera_key: front_wide
+      label: Front wide view
+    - camera_key: left_fisheye
+      label: Left fisheye view
+    - camera_key: rear_fisheye
+      label: Rear fisheye view
+model:
+  variant: qwen3_8_27b_fp8
+inference:
+  prompt:
+    mode: default
+output:
+  result_key: joint
+execution:
+  # Batch defaults are 1/1/1; cap media tasks and inference replicas at one.
+  media_batch_size: 1
+  inference_batch_size: 1
+  max_concurrent_batches: 1
+  media_concurrency: 1
+  inference_concurrency: 1

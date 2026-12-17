@@ -70,8 +70,9 @@ def test_caption_modules_collect_without_optional_coc_dependency(
         """
     )
     caption_tests = "tests/cosmos_curator/next/recipes/multimodal_caption"
+    multiview_tests = "tests/cosmos_curator/next/recipes/multimodal_multiview_caption"
     result = subprocess.run(  # noqa: S603 -- fixed interpreter, script and repository-owned test paths.
-        [sys.executable, "-c", script, caption_tests],
+        [sys.executable, "-c", script, caption_tests, multiview_tests],
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -80,3 +81,4 @@ def test_caption_modules_collect_without_optional_coc_dependency(
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"{caption_tests}/test_" in result.stdout
+    assert f"{multiview_tests}/test_" in result.stdout

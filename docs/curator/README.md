@@ -11,8 +11,9 @@ This directory collects documentation for Cosmos Curator. It is organized by the
 - [Pipeline Design Guide](guides/pipeline-design.md) - build or modify curator pipelines.
 - [Composable Sensors](guides/composable-sensors.md) - container/decoder composition, time axes, interval reads,
   sampling, and file-like I/O ownership.
-- [Multimodal AV: End-to-End Guide](guides/multimodal-av-e2e.md) - prepare recordings and model weights,
-  publish multimodal episodes, caption selected views with optional Ego context, and embed camera videos.
+- [Multimodal AV: historical aligned workflow](guides/multimodal-av-e2e.md) - earlier aligned-split commands retained
+  for the documented embedding workflow. For current indexed-episode captioning, start with the
+  [multimodal-caption recipe](../../cosmos_curator/next/recipes/multimodal_caption/README.md).
 - [Curate Runbook](guides/curate-runbook.md) - run the Curate selection leg (fuse, cluster, dedup, balance).
 - [VITRA / EPIC-KITCHENS Sample Dataset](guides/vitra-epic-sample.md) - a small public egocentric sample for
   running robot-action-split end to end into a Lance table.
@@ -69,10 +70,15 @@ This directory collects documentation for Cosmos Curator. It is organized by the
   contract with camera, IMU, GPS/GNSS features, and curation outputs.
 - [Multimodal AV Episode Publication](design/multimodal-av-episode-publication.md) - canonical complete-camera episode
   rows, artifact bindings, identity, and publication semantics.
-- [Multimodal AV Captioning](design/multimodal-av-captioning.md) - single-camera free-form caption enrichment of
-  canonical multimodal episodes.
+- [Multimodal AV Captioning](design/multimodal-av-captioning.md) - single-camera captioning of current indexed
+  episodes with optional Ego context. Start with the
+  [multimodal-caption recipe README](../../cosmos_curator/next/recipes/multimodal_caption/README.md).
+- [Joint multi-view captioning recipe](../../cosmos_curator/next/recipes/multimodal_multiview_caption/README.md) - one
+  joint video-only caption combining synchronized camera views.
+- [Multi-view captioning shared boundaries](design/curator-next-multiview-captioning.md) - source preparation,
+  recipe ownership, shared execution and publication.
 - [Multimodal AV Video Embedding](design/multimodal-av-video-embedding.md) - independent video vectors for selected
-  cameras, published together to canonical multimodal episodes.
+  cameras using the earlier aligned episode format.
 - [Alpamayo CoC API Integration Contract](design/alpamayo-coc-integration-api.md) - adopted component contract for
   event planning, prompts, and Curator integration boundaries.
 - [Multimodal AV Alpamayo CoC Labeling](design/multimodal-av-alpamayo-coc-labeling.md) - recipe design for

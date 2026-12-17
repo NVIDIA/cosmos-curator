@@ -32,7 +32,7 @@ from cosmos_curator.next.recipes.multimodal_caption.bindings import (
 )
 from cosmos_curator.next.recipes.multimodal_caption.config import ResolvedMultimodalCaptionConfig
 from cosmos_curator.next.recipes.multimodal_caption.contracts import resolve_model
-from cosmos_curator.next.recipes.multimodal_caption.episode_input import (
+from cosmos_curator.next.recipes.multimodal_split.episode_input import (
     representative_s3_media,
     validate_episode_storage,
 )

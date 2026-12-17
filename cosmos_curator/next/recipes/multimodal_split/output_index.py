@@ -64,6 +64,25 @@ class CameraIndex:
     sha256: str
 
 
+class CameraIndexError(ValueError):
+    """Index-content failure classified within opted-in content checks.
+
+    Storage reads and setup outside those checks propagate unchanged. The
+    content wrapper also classifies any ValueError raised inside its scope.
+    """
+
+
+@contextmanager
+def _camera_index_content(*, enabled: bool) -> Iterator[None]:
+    if not enabled:
+        yield
+        return
+    try:
+        yield
+    except (ValueError, KeyError, pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowIOError) as exc:
+        raise CameraIndexError(str(exc)) from exc
+
+
 def _payload_sha256(location: str, storage_profile: str, *, client: StorageClient | None = None) -> str:
     with open_reader(location, storage_profile=storage_profile, read_buffer_bytes=1024 * 1024, client=client) as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
@@ -253,54 +272,69 @@ def publish_prepared_output_index(
     return index_descriptor(index)
 
 
-def require_episode_index(  # noqa: C901 -- validate the index, media binding, and mapped source interval.
+def require_episode_index(  # noqa: C901, PLR0912, PLR0913 -- explicit source, clock, and error policy.
     episode: dict[str, Any],
     camera_key: str,
     *,
     storage_profile: str = "default",
     clock_mapping: ClockMapping | None = None,
     media_payload: bytes | None = None,
+    classify_content_errors: bool = False,
 ) -> CameraIndex:
-    """Load and validate the canonical camera's exact index and source time axis."""
+    """Load and validate the canonical camera's exact index and source time axis.
+
+    Content classification is opt-in; legacy callers retain original exception
+    types. Storage reads always propagate their own failures.
+    """
     camera = resolve_camera_media(episode, camera_key)
-    index = find_output_index(camera["media_location"], uri=camera["index_uri"], storage_profile=storage_profile)
-    if index is None:
-        msg = f"Missing output index for {camera['media_location']}"
-        raise ValueError(msg)
-    descriptor = index_descriptor(index)
-    if descriptor != {name: camera[name] for name in descriptor}:
-        msg = "Camera index differs from its canonical descriptor"
-        raise ValueError(msg)
-    row = index.provenance.to_pylist()[0]
-    if episode.get("media_contract_version") != MEDIA_CONTRACT_VERSION:
-        msg = "Episode media contract predates self-contained camera indexes"
-        raise ValueError(msg)
-    clock = row["timestamp_clock"]
-    if clock_mapping is not None:
-        if clock_mapping.source_clock != clock:
-            msg = "Camera mapping source clock differs from its index"
+    data = read_media_if_present(camera["index_uri"], storage_profile=storage_profile)
+    with _camera_index_content(enabled=classify_content_errors):
+        if data is None:
+            msg = f"Missing output index for {camera['media_location']}"
             raise ValueError(msg)
-        clock = clock_mapping.target_clock
-    if clock != episode["timestamp_clock"] or row["timestamp_field"] != camera["timestamp_field"]:
-        msg = "Camera index time axis differs from its episode"
-        raise ValueError(msg)
-    times = np.asarray(row["source_timestamps_ns"], dtype=np.int64)
-    if clock_mapping is not None:
-        times = clock_mapping.map(times)
-    if np.any(times < episode["start_ns"]) or np.any(times >= episode["exclusive_end_ns"]):
-        msg = "Camera index contains observations outside its episode interval"
-        raise ValueError(msg)
-    if row["split_contract_digest"] != episode["split_contract_digest"]:
-        msg = "Camera index split contract differs from its episode"
-        raise ValueError(msg)
+        index = _read_index(data, uri=camera["index_uri"])
+        if index.artifact.media_location != normalize_location(camera["media_location"]):
+            msg = "Camera index identifies different media"
+            raise ValueError(msg)
+        descriptor = index_descriptor(index)
+        if descriptor != {name: camera[name] for name in descriptor}:
+            msg = "Camera index differs from its canonical descriptor"
+            raise ValueError(msg)
+        row = index.provenance.to_pylist()[0]
+        if episode.get("media_contract_version") != MEDIA_CONTRACT_VERSION:
+            msg = "Episode media contract predates self-contained camera indexes"
+            raise ValueError(msg)
+        clock = row["timestamp_clock"]
+        if clock_mapping is not None:
+            if clock_mapping.source_clock != clock:
+                msg = "Camera mapping source clock differs from its index"
+                raise ValueError(msg)
+            clock = clock_mapping.target_clock
+        if clock != episode["timestamp_clock"] or row["timestamp_field"] != camera["timestamp_field"]:
+            msg = "Camera index time axis differs from its episode"
+            raise ValueError(msg)
+        times = np.asarray(row["source_timestamps_ns"], dtype=np.int64)
+        if clock_mapping is not None:
+            times = clock_mapping.map(times)
+        if np.any(times < episode["start_ns"]) or np.any(times >= episode["exclusive_end_ns"]):
+            msg = "Camera index contains observations outside its episode interval"
+            raise ValueError(msg)
+        if row["split_contract_digest"] != episode["split_contract_digest"]:
+            msg = "Camera index split contract differs from its episode"
+            raise ValueError(msg)
     if media_payload is None:
-        validate_output_index(index, storage_profile=storage_profile)
+        actual_sha256 = _payload_sha256(index.artifact.media_location, storage_profile)
+        with _camera_index_content(enabled=classify_content_errors):
+            if actual_sha256 != index.provenance["media_sha256"][0].as_py():
+                msg = "Camera media differs from its index checksum"
+                raise ValueError(msg)
     elif (
         len(media_payload) != camera["media_size_bytes"]
         or hashlib.sha256(media_payload).hexdigest() != camera["media_sha256"]
     ):
         msg = "Camera media differs from its canonical descriptor"
-        raise ValueError(msg)
+        with _camera_index_content(enabled=classify_content_errors):
+            raise ValueError(msg)
     return index
 
 

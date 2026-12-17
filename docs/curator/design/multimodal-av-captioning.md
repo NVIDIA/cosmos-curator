@@ -1,19 +1,26 @@
 # Multimodal AV Captioning
 
-This document describes captioning unaligned episodes using their supplied MP4 and MCAP indexes. For current episode creation and compatibility, see
-the [multimodal-split recipe](../../../cosmos_curator/next/recipes/multimodal_split/README.md).
+Start with [`multimodal-caption`](../../../cosmos_curator/next/recipes/multimodal_caption/README.md) to caption indexed
+episodes produced by [`multimodal-split`](../../../cosmos_curator/next/recipes/multimodal_split/README.md).
+Each invocation selects one camera and can optionally include recorded Ego-trajectory context. Run separate
+configurations for additional cameras or context variants.
+
+For one joint caption combining synchronized camera views, use the separate
+[`multimodal-multiview-caption`](../../../cosmos_curator/next/recipes/multimodal_multiview_caption/README.md) recipe,
+which currently supports `video_only` with `qwen3_8_27b_fp8`.
 
 ## Summary
 
 `multimodal-caption` enriches the canonical `episodes.lance` table produced by
-[`multimodal-split`](multimodal-av-episode-publication.md). Splitting and captioning are independently runnable:
-captioning selects one explicitly configured camera from each complete episode row and never rediscovers sessions or
-reassembles camera sets.
+[`multimodal-split`](../../../cosmos_curator/next/recipes/multimodal_split/README.md). Splitting and captioning are
+independently runnable: captioning selects one explicitly configured camera from each complete episode row and never
+rediscovers sessions or reassembles camera sets.
 
-The separate [`multimodal-embedding` recipe](multimodal-av-video-embedding.md) adds Cosmos-Embed1 video vectors to the
-same episode table for selected cameras or all cameras in one run. It reads camera MP4s directly, so caption results
-and Ego prompt context are not inputs to those vectors. See the
-[end-to-end guide](../guides/multimodal-av-e2e.md) for the combined workflow and example configs.
+The separate [`multimodal-embedding` recipe](multimodal-av-video-embedding.md) adds camera video vectors; its documented
+workflow still requires the earlier aligned episode format. It reads camera MP4s directly, so caption results and
+Ego prompt context are not inputs to those vectors. The
+[historical aligned end-to-end guide](../guides/multimodal-av-e2e.md#historical-aligned-workflow) retains that earlier
+embedding workflow and its example configs.
 
 Each invocation selects a model, context, prompt, and result identity. Model and context are independent selections:
 
@@ -504,8 +511,8 @@ deployment qualification.
 
 ## Extension, privacy, and unsupported behavior
 
-A future multiview design must decide whether results are separate per camera, fused across cameras, or both before a
-formal camera naming axis is added. Audio, deriving clock correspondences from recording-specific evidence, new Ego representations, learned motion classifications,
+Joint multi-camera captions belong to the dedicated [multimodal-multiview-caption recipe](../../../cosmos_curator/next/recipes/multimodal_multiview_caption/README.md).
+Audio, deriving clock correspondences from recording-specific evidence, new Ego representations, learned motion classifications,
 split-and-caption orchestration, and automatic prompt registries are outside this version.
 
 For Ego modes, neither the published Lance result nor the durable staged results store the per-row rendered prompt

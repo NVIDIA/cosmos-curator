@@ -8,6 +8,7 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import attrs
 import numpy as np
@@ -21,6 +22,7 @@ from ncore.impl.common.transformations import PoseGraphInterpolator
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling import contracts, preparation
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.bindings import resolve_runtime
 from cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.config import ResolvedConfig
+from cosmos_curator.next.recipes.multimodal_split import output_index
 from cosmos_curator.next.recipes.multimodal_split.output_index import require_episode_index
 from cosmos_curator.sensors.containers.mcap.index import McapIndex
 from cosmos_curator.sensors.contracts import TimeAxis
@@ -30,6 +32,23 @@ from tests.cosmos_curator.next.recipes.multimodal_alpamayo_coc_labeling.conftest
 from tests.cosmos_curator.next.recipes.multimodal_caption.conftest import episode, sensor
 from tests.cosmos_curator.next.recipes.multimodal_caption.index_fixtures import sensor_index
 from tests.cosmos_curator.sensors.helpers import protobuf_descriptor_set_from_proto, protobuf_message_class
+
+
+@pytest.mark.parametrize("error_type", [ValueError, pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowIOError])
+def test_camera_index_content_keeps_legacy_coc_failure_policy(
+    config: ResolvedConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    """Only original ValueError subclasses become CoC episode errors; other failures abort."""
+    row = synthetic_rows(tmp_path, count=1)[0]
+    failure = error_type("Invalid index content")
+    monkeypatch.setattr(output_index, "_read_index", Mock(side_effect=failure))
+    expected = preparation.EpisodePreparationError if isinstance(failure, ValueError) else error_type
+    with pytest.raises(expected) as caught:
+        preparation.read_camera_media(row, resolve_runtime(config)["inputs"])
+    if isinstance(failure, ValueError):
+        assert caught.value.__cause__ is failure
+    else:
+        assert caught.value is failure
 
 
 def test_dense_motion_axes_and_embedded_time(config: ResolvedConfig, tmp_path: Path) -> None:
