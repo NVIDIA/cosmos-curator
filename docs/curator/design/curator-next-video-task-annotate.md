@@ -5,8 +5,8 @@
 samples the whole clip and answers both the task and defect questions. Each
 clip gets one result regardless of duration; no window-level answers are
 combined. Its logical identity is the existing `clip_id`, not the media path
-or a frame window. The recipe defines the run configuration, request, terminal
-rows, and selection logic; it does not yet provide a runnable pipeline or writer.
+or a frame window. The recipe reads the transcoded media and publishes its
+annotation fields back to the clip table through shared enrichment.
 
 ## Run locations
 
@@ -158,3 +158,47 @@ Generation defaults are `temperature: 0.1`, `top_p: 0.001`,
 values from 0 to 2 inclusive; `top_k` accepts nonnegative integers, with 0
 the only spelling for no limit. The output limit must be smaller than the
 context limit. All generation settings are configurable and enter the digest.
+
+## Execution and recovery
+
+Enrichment reads pending clips. The plan repartitions them into fixed blocks
+of `execution.rows_per_media_task` rows, then downloads each block's clips in
+turn through the shared [`MediaFetch`](ray-data.md#large-source-downloads-and-curator_io)
+pool. The shared vLLM transform runs the
+requests, and the recipe converts outputs to terminal rows. Checkpointed writes
+stage the rows for one atomic publication. See
+[checkpoint recovery](curator-next-checkpoint-recovery.md) for selection, resume,
+and publication rules.
+
+An object-level download failure (`MediaObjectError`), including a size
+mismatch or exceeding the recorded clip size, becomes a terminal error row.
+Any exception while converting one reply into an annotation also becomes a
+terminal error row. This includes parse errors from invalid or excessively
+nested JSON, exceptions caused by conversion code defects, and `MemoryError`.
+A decode failure in multimodal preparation aborts the run, and so does a per-request engine failure
+because the [shared transform](../../../cosmos_curator/next/inference/vllm.py)
+sets `should_continue_on_error=False`. If the cause is unchanged, a rerun fails again.
+Systemic media failures (`MediaSystemicError`), exhausted transport retries,
+and engine or actor failures that Ray cannot recover from propagate; the next
+run resumes from checkpoints.
+
+Each engine replica uses `execution.tensor_parallel_size` GPUs. The CPU pools
+for media preparation, chat templating and tokenization start at one actor
+each and can grow to the engine pool's ceiling, independent of the number of
+engine replicas started on the available GPUs. Lower
+`execution.max_concurrent_batches` to limit concurrent Ray actor calls per
+engine replica and reduce engine-stage host memory. That setting does not change
+the CPU-stage reservations. Lower `execution.inference_batch_size` to reduce
+the decoded media reserved per CPU worker by holding fewer clips per batch.
+The fixed per-worker overhead does not change.
+
+Reservations use `execution.source_frame_pixels` (default: 1920 by 1080 pixels).
+Sizing uses the lower of `video.max_frames` and the Qwen3-VL loader cap of 768 frames, or
+768 when sampling is delegated. Clips with fewer pixels or decoded frames
+can leave some reserved memory unused. A clip with more pixels per frame
+can exceed the reservation and exhaust the worker's host memory.
+
+With tensor parallelism enabled, the recipe sets `VLLM_ALLREDUCE_USE_FLASHINFER=0`
+and `fuse_allreduce_rms=False`. This disables the default FlashInfer
+all-reduce path and the fusion path that can independently select its MNNVL
+backend during single-node warmup. A one-GPU replica needs neither override.

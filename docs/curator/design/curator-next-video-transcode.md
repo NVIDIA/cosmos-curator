@@ -260,9 +260,9 @@ or completion commit once the clip fields are registered. Appending more source 
 
 ### Downstream clip readiness
 
-`video-caption` and `video-embed` have not yet been adapted to select only ready transcode fragments from a growing
-table. Both check the clip schema and read readiness from current values, without requiring transcode publication
-history. Each non-null `span_id` with a null `transcode_error_type` must have a globally unique non-null `clip_id`,
+[Recipes that validate clip readiness](curator-next-checkpoint-recovery.md#expansion-across-curator-next) check the
+clip schema and read readiness from current values across the table, without requiring transcode publication history.
+Each non-null `span_id` with a null `transcode_error_type` must have a globally unique non-null `clip_id`,
 a non-null `clip_uri`, and a positive `clip_size_bytes`. A span with a non-null error type must have a null `clip_id`
 and a nonempty `transcode_error_message`; readers do not enumerate error types. Source outcomes and terminal error
 spans are excluded from clip work. The transcode write path validates the full result row; selecting ready fragments
@@ -337,7 +337,7 @@ the behavior version in
 [`TranscodeConfig.contract_id`](../../../cosmos_curator/next/recipes/video_transcode/config.py), which changes
 `transcode_contract_id` and every derived `clip_id`. The result schema is part of the recovery manifest, which
 separates workspaces and publication receipts created without the terminal fields. A table transcoded before
-`transcode_error_type` and `transcode_error_message` existed is refused by transcode, embed, caption, and decide, and
+`transcode_error_type` and `transcode_error_message` existed is refused by transcode and recipes requiring the canonical clip schema, and
 must be re-created in a new output location. Every source access failure, every source `ProbeError` or non-`InvalidMediaError`
 probe failure, every invalid metadata or configuration resolution failure (outside the `unsupported_frame_rate`
 integer-retime case), and every FFmpeg, clip-probe, and upload failure stops the attempt after its applicable retries

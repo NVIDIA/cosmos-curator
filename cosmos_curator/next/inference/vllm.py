@@ -289,11 +289,15 @@ class VllmProcessorConfig:
             Ray starts at ``floor`` and autoscales up to ``ceiling``, so a
             cluster that gains capacity mid-run can still be used. Recipes
             derive it with ``replica_range``. Pass equal values to pin the pool
-            to a fixed size. CPU stages inherit these bounds from the processor
-            as well.
-        batch_size: Rows handed to the engine stage per call.
-        max_concurrent_batches: In-flight Ray batch calls per replica, so a
-            replica is never idle between calls. Costs host memory, not GPUs.
+            to a fixed size. Media preparation, chat templating, and tokenization
+            inherit these bounds unless ``cpu_stage_concurrency`` is set.
+            Detokenization always inherits the engine bounds.
+        cpu_stage_concurrency: Optional actor pool floor and ceiling for media
+            preparation, chat templating, and tokenization, independent of the engine.
+        batch_size: Rows per engine-stage batch (one UDF invocation).
+        max_concurrent_batches: Maximum concurrent Ray actor calls per engine replica
+            (``max_concurrency``). One call can process multiple inference batches.
+            Costs host memory, not GPUs.
         prepare_multimodal: Whether to run the processor's media preparation
             stage. Any request whose message content references media rather than
             carrying a decoded payload needs it; a text-only request does not.
@@ -329,6 +333,9 @@ class VllmProcessorConfig:
     tensor_parallel_size: int = attrs.field(default=1, validator=_validate_strict_positive_int)
     pipeline_parallel_size: int = attrs.field(default=1, validator=_validate_strict_positive_int)
     concurrency: tuple[int, int] = attrs.field(default=(1, 1), validator=_validate_concurrency)
+    cpu_stage_concurrency: tuple[int, int] | None = attrs.field(
+        default=None, validator=attrs.validators.optional(_validate_concurrency), kw_only=True
+    )
     batch_size: int = attrs.field(default=_DEFAULT_BATCH_SIZE, validator=_validate_strict_positive_int)
     max_concurrent_batches: int = attrs.field(
         default=_DEFAULT_MAX_CONCURRENT_BATCHES,
@@ -687,6 +694,7 @@ def build_vllm_transform(
         prepare_multimodal_stage=(
             PrepareMultimodalStageConfig(
                 enabled=True,
+                concurrency=config.cpu_stage_concurrency,
                 chat_template_content_format=config.prepare_multimodal_content_format,
                 memory=stage_memory.preparation if stage_memory else None,
                 model_config_kwargs={
@@ -708,7 +716,8 @@ def build_vllm_transform(
         # Declared here to carry the reservation (and disable tokenization when
         # the engine owns it): both stages are enabled by default under this
         # pin, and the resolver still fills batch_size, concurrency, runtime_env
-        # and model_source from the processor-level settings above. It does NOT
+        # and model_source from the processor-level settings above when unset
+        # on a stage. It does NOT
         # propagate ``memory``, which is why each stage that holds the media has
         # to name it.
         #
@@ -717,6 +726,7 @@ def build_vllm_transform(
         # are text-sized and Ray's default footprint is the right one.
         chat_template_stage=ChatTemplateStageConfig(
             enabled=True,
+            concurrency=config.cpu_stage_concurrency,
             memory=stage_memory.forwarding if stage_memory else None,
             chat_template_kwargs=copy.deepcopy(config.chat_template_kwargs),
         ),
@@ -725,6 +735,7 @@ def build_vllm_transform(
             if config.tokenize_in_engine
             else TokenizerStageConfig(
                 enabled=True,
+                concurrency=config.cpu_stage_concurrency,
                 memory=stage_memory.forwarding if stage_memory else None,
             )
         ),

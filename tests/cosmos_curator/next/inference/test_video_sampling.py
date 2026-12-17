@@ -3,6 +3,8 @@
 
 """Verify video sampling validation and default delegation to the backend."""
 
+from typing import Any
+
 import pytest
 from pydantic import ValidationError
 
@@ -110,3 +112,45 @@ def test_explicit_video_token_budget_emits_only_the_cap_overrides() -> None:
     video = VideoSamplingConfig(max_video_tokens=512)
 
     assert video.mm_processor_kwargs() == {"cap_pixels_per_frame": True, "max_video_tokens": 512}
+
+
+@pytest.mark.parametrize(
+    ("video", "frame_ceiling", "expected_frames"),
+    [
+        pytest.param(VideoSamplingConfig(fps=2.5, min_frames=4, max_frames=9), None, 9, id="configured-only"),
+        pytest.param(VideoSamplingConfig(fps=2.5, min_frames=4, max_frames=9), 5, 5, id="caller-ceiling-lower"),
+        pytest.param(VideoSamplingConfig(fps=2.5, min_frames=4, max_frames=9), 20, 9, id="configured-ceiling-lower"),
+        pytest.param(VideoSamplingConfig(), 40, 40, id="caller-ceiling-only"),
+    ],
+)
+def test_decoded_media_sizing_takes_the_lowest_known_frame_ceiling(
+    video: VideoSamplingConfig,
+    frame_ceiling: int | None,
+    expected_frames: int,
+    loguru_records: list[dict[str, Any]],
+) -> None:
+    """Size from the lower of the caller and configured ceilings, without the loader-default warning."""
+    assert video.decoded_media_bytes_per_row(640 * 480, frame_ceiling=frame_ceiling) == (
+        expected_frames * 640 * 480 * 3
+    )
+    # Any warning fails: matching the loader-default message would pass silently once its wording changes.
+    assert not [record for record in loguru_records if record["level"].name == "WARNING"]
+
+
+@pytest.mark.parametrize("frame_ceiling", [0, -1])
+def test_decoded_media_sizing_refuses_nonpositive_caller_ceiling(frame_ceiling: int) -> None:
+    """Reject a caller ceiling that cannot size a positive decoded payload."""
+    with pytest.raises(ValueError, match="frame_ceiling must be positive"):
+        VideoSamplingConfig().decoded_media_bytes_per_row(640 * 480, frame_ceiling=frame_ceiling)
+
+
+def test_delegated_media_sizing_warns_about_the_default_frame_assumption(
+    loguru_records: list[dict[str, Any]],
+) -> None:
+    """Size delegated sampling from the loader default and identify the assumption."""
+    video = VideoSamplingConfig()
+
+    assert video.decoded_media_bytes_per_row(frame_pixels=640 * 480) == 32 * 640 * 480 * 3
+    [message] = [record["message"] for record in loguru_records if record["level"].name == "WARNING"]
+    assert "32-frame default" in message
+    assert "honoring num_frames" in message

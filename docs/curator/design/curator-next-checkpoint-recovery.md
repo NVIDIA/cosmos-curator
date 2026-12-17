@@ -6,8 +6,10 @@ index until publication is verified lets a fresh driver or Ray cluster finish th
 work.
 
 The shared implementation covers two kinds of publication. **Enrichment** fills a recipe's owned columns on existing
-Lance rows, one whole fragment at a time; `video-transcode`, `video-embed`, `video-caption`, `clip-scores`, and
-`multimodal-caption` use it. **Append** adds a producer's rows to a Lance table it owns; `video-cut` and `robot-action-split` use it. [The shared
+Lance rows, one whole fragment at a time; `clip-scores`, `multimodal-alpamayo-coc`, `multimodal-caption`,
+`video-caption`, `video-decide`, `video-embed`, `video-task-annotate`, and `video-transcode` use it.
+**Append** adds a producer's rows to a Lance table it owns; `mcap-index`, `multimodal-split`, `robot-action-split`,
+and `video-cut` use it. [The shared
 model](#the-shared-model) describes what both kinds share: assumptions, run sequence, workspaces, failure handling, and
 summaries. [Enrichment
 publication](#enrichment-publication) and [append publication](#append-publication) each describe only what their kind
@@ -49,8 +51,9 @@ their existing behavior until migrated. Migrations must meet these assumptions o
   replay, and required payloads must be durable before their result IDs are checkpointed.
 - **Recovery state survives the cluster.** Results and checkpoint IDs stay together in intact shared storage.
   Enrichment retains the Lance transaction history needed for strict ambiguous-commit reconciliation. Recovery and
-  cleanup read current rows and values, so pruned history never blocks them. Video-caption and video-embed check their
-  input schema and values directly. Old driver memory and Ray lineage are never required.
+  cleanup read current rows and values, so pruned history never blocks them. Recipes that
+  [check clip readiness](#expansion-across-curator-next) read their input schema and values directly.
+  Old driver memory and Ray lineage are never required.
 - **Verify before accepting or cleaning up.** Require exact staged coverage and valid terminal results. A processing
   marker is only an optimization. Before cleanup, enrichment verifies that every selected fragment is terminal and its
   input file layout unchanged; append verifies that every selected item is present in the current table.
@@ -290,7 +293,8 @@ The spec derives `result_schema` for canonical processing results: the non-null 
 `row_offset` fields in `ROW_ADDRESS_FIELDS`, the non-null ID field, and the owned output fields.
 `ProcessingScope.read(columns)` returns the selection's logical IDs, the named input columns, and the original row
 addresses; it reads only declared `input_fields`, so recovery protects every value the plan reads. The recipe keeps the
-ID and row addresses through to `write`. `ProcessingScope.selected_rows` counts the selection's physical rows, an
+ID and row addresses through to `write`.
+`ProcessingScope.selected_rows` counts the selection's physical rows, an
 upper bound on the work that checkpoint filtering and null IDs only lower; video-caption bounds its vLLM replica pool by
 it rather than by a startup snapshot of cluster resources. `validate_batch` receives the ID and output columns, whether
 it is checking existing fragments or staged results. Transcode accepts successful clips and
@@ -319,10 +323,11 @@ by the number of selected rows. It preserves the pinned version and physical row
 credentials from the storage profile. `execution.lance_read_batch_size` sets the rows per scanner batch. Read
 parallelism is independent of publication fragments and checkpoint groups, and does not rely on Ray splitting
 whole-fragment tasks. Ray merges each read task's scanner batches into one block and, without `override_num_blocks`,
-sizes read tasks from the CPUs present when the plan starts. Video-embed, video-caption, and clip-scores therefore
-repartition after the read so each media task gets a fixed number of rows, except for a final partial block.
-Clip-scores sets that number with `execution.rows_per_media_task`; video-embed and video-caption use
-`lance_read_batch_size` for both the scanner batch and the media task size. A media task may emit nothing until it
+sizes read tasks from the CPUs present when the plan starts. Video-embed, video-caption, clip-scores, and
+video-task-annotate therefore repartition after the read so each media task gets a fixed number of rows, except for
+a final partial block. Clip-scores and video-task-annotate set that number with `execution.rows_per_media_task`;
+video-embed and video-caption use `lance_read_batch_size` for both the scanner batch and the media task size.
+A media task may emit nothing until it
 finishes, so size it for the slowest task and its retry to finish well inside Ray Data's
 [no-progress guard](ray-data.md#actor-pools).
 
@@ -828,9 +833,9 @@ by data contracts or measured performance, and document any changed guarantees f
 
 The enrichment publisher supports selections of whole fragments and recovery of their unchanged inputs; the append
 publisher supports selections of discovered items appended to a table one producer owns. Both bound new selections
-through their execution settings. Upstream readiness checks per fragment remain follow-up work. Video-caption and
-video-embed validate clip readiness across the entire pinned table using schema and data checks, without an upstream
-publication receipt.
+through their execution settings. Upstream readiness checks per fragment remain follow-up work. Video-caption,
+video-embed, clip-scores, and video-task-annotate validate clip readiness across the entire pinned table using schema
+and data checks, without an upstream publication receipt.
 Updating selected rows within a fragment, publishing multiple datasets or several field sets in one commit,
 coordinating writers to the same fields or table, or regrouping unfinished work across selections require explicit
 extensions.

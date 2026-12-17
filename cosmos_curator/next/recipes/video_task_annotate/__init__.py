@@ -5,5 +5,5 @@
 
 This package defines the defect questions and their answer schema, renders the annotation prompt, and parses the
 model's response into a task annotation. It declares the persisted result contract and derives a verdict at
-selection time.
+selection time. The ``pipeline`` module runs annotation on a clip table.
 """

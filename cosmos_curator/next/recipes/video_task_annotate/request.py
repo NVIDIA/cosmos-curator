@@ -25,7 +25,8 @@ from cosmos_curator.next.recipes.video_task_annotate.contracts import (
 from cosmos_curator.next.recipes.video_task_annotate.parser import parse_response
 from cosmos_curator.next.recipes.video_task_annotate.prompt import build_prompt
 
-CLIP_BYTES_COLUMN: Final = "clip_bytes"
+_MEDIA_BYTES_COLUMN: Final = "media_bytes"
+_MEDIA_ERROR_COLUMN: Final = "media_error"
 _DOWNLOAD_ERROR_TYPE_COLUMN: Final = "error_type"
 _DOWNLOAD_ERROR_MESSAGE_COLUMN: Final = "error_message"
 INFERENCE_ERROR_COLUMN: Final = "__inference_error__"
@@ -35,25 +36,29 @@ _OUTPUT_TOKENS: Final = "num_generated_tokens"
 _IDENTITY_COLUMNS: Final = ("clip_id", *(field.name for field in ROW_ADDRESS_FIELDS))
 _DOWNLOAD_ERROR_COLUMNS: Final = (_DOWNLOAD_ERROR_TYPE_COLUMN, _DOWNLOAD_ERROR_MESSAGE_COLUMN)
 _GENERATION_COLUMNS: Final = (_GENERATED_TEXT, _INPUT_TOKENS, _OUTPUT_TOKENS)
-# Pass-through columns shared by both hooks.
+# Staged request columns the engine carries through unchanged; read_generation copies them beside the engine's outputs.
 _STAGED_KEYS: Final = (*_IDENTITY_COLUMNS, *_DOWNLOAD_ERROR_COLUMNS)
 
 
 def build_request(row: dict[str, Any], *, contract: TaskAnnotationContract) -> dict[str, Any]:
     """Clear the input row and return the staged engine request or bypass row."""
-    error_type = row[_DOWNLOAD_ERROR_TYPE_COLUMN]
+    media_error = row[_MEDIA_ERROR_COLUMN]
+    error_type = None if media_error is None else media_error["type"]
     staged = {
-        **{name: row[name] for name in _STAGED_KEYS},
+        **{name: row[name] for name in _IDENTITY_COLUMNS},
+        _DOWNLOAD_ERROR_TYPE_COLUMN: error_type,
+        _DOWNLOAD_ERROR_MESSAGE_COLUMN: None if media_error is None else media_error["message"],
         **dict.fromkeys(_GENERATION_COLUMNS),
         # Ray bypasses a row whose marker is not "". error_type must be None for a read clip or a non-empty error name,
         # as the result contract requires of every error row, so only a read clip gets the no-error marker.
         INFERENCE_ERROR_COLUMN: error_type or "",
     }
-    clip_bytes = row[CLIP_BYTES_COLUMN]
+    clip_bytes = row[_MEDIA_BYTES_COLUMN]
     # Ray merges the hook return into the input dict, and a bypass skips postprocess.
     # Mutate the input so neither the raw bytes nor other scanner columns survive that merge.
     row.clear()
     if error_type is not None:
+        logger.warning(f"Could not download clip {staged['clip_id']!r}: {error_type}: {media_error['message']}")
         return staged
 
     url = f"data:{MEDIA_TYPE};base64,{b64encode_as_string(clip_bytes)}"

@@ -38,7 +38,7 @@ processor_config = VllmProcessorConfig(
     max_concurrent_batches=execution.max_concurrent_batches,
     prepare_multimodal=True,
     stage_memory=VllmStageMemory.for_decoded_media(
-        media_bytes_per_row=decoded_media_bytes_per_row,
+        media_bytes_per_row=video.decoded_media_bytes_per_row(source_frame_pixels),
         batch_size=execution.inference_batch_size,
     ),
     chat_template_kwargs=chat_template_kwargs,
@@ -103,6 +103,9 @@ completed work.
   `budget.available_gpus` and `budget.max_gpus`. An uncapped stage can receive
   `max_gpus=None` at zero GPUs or with `allow_oversubscribed_max=True`, so it
   still needs an integer `concurrency` when `rows=None`.
+- Set `cpu_stage_concurrency` when the media preparation, chat templating,
+  and tokenization pools need a different floor or ceiling for placement;
+  detokenization keeps `concurrency`.
 - On vLLM's Ray executor (Ray Data's default above one GPU, or any width with
   `distributed_executor_backend="ray"` in `engine_kwargs`), the transform
   supplies the replica's placement group (one CPU and one GPU per rank, packed)
@@ -118,7 +121,7 @@ completed work.
 
 See [`video_caption/inference.py`](../recipes/video_caption/inference.py) and
 [`robot_action_caption/inference.py`](../recipes/robot_action_caption/inference.py)
-for the two adoptions.
+for example adoptions.
 
 ## Video sampling configuration
 

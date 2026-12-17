@@ -597,6 +597,7 @@ def test_repeated_builds_give_preparation_and_engine_independent_media_kwargs(
         model_config_kwargs: dict[str, Any]
         chat_template_content_format: str
         memory: float | None = None
+        concurrency: tuple[int, int] | None = None
 
     captured_engine_configs: list[dict[str, Any]] = []
 
@@ -718,6 +719,44 @@ def test_build_hands_the_replica_range_to_the_engine_pool_unchanged(
     )
 
     assert captured[0]["concurrency"] == (3, 7)
+
+
+@pytest.mark.parametrize("cpu_range", [None, (1, 7)], ids=["inherit", "independent"])
+def test_cpu_stage_concurrency_can_differ_from_the_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[..., VllmProcessorConfig],
+    cpu_range: tuple[int, int] | None,
+) -> None:
+    """A CPU floor overrides every media-carrying stage without changing the GPU floor."""
+    captured: list[SimpleNamespace] = []
+
+    def capture(config: SimpleNamespace, **_hooks: Any) -> _StubProcessor:  # noqa: ANN401 -- external builder hooks
+        captured.append(config)
+        return _StubProcessor({"vLLMEngineStage": _StubStage({"concurrency": 1})})
+
+    fake_llm = types.ModuleType("ray.data.llm")
+    fake_llm.PrepareMultimodalStageConfig = SimpleNamespace
+    fake_llm.ChatTemplateStageConfig = SimpleNamespace
+    fake_llm.TokenizerStageConfig = SimpleNamespace
+    fake_llm.vLLMEngineProcessorConfig = SimpleNamespace
+    fake_llm.build_processor = capture
+    monkeypatch.setitem(sys.modules, "ray.data.llm", fake_llm)
+    build_vllm_transform(
+        make_config(
+            concurrency=(4, 8),
+            cpu_stage_concurrency=cpu_range,
+            prepare_multimodal=True,
+            stage_memory=_MEDIA_STAGE_MEMORY,
+        ),
+        preprocess=lambda row: row,
+        postprocess=lambda row: row,
+    )
+
+    (config,) = captured
+    assert config.concurrency == (4, 8)
+    assert config.prepare_multimodal_stage.concurrency == cpu_range
+    assert config.chat_template_stage.concurrency == cpu_range
+    assert config.tokenize_stage.concurrency == cpu_range
 
 
 @pytest.mark.parametrize(

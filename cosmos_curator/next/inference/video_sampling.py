@@ -3,11 +3,26 @@
 
 """Configure frame sampling for recipes whose video policy comes from configuration."""
 
-from typing import Any, Self
+from typing import Any, Final, Self
 
+from loguru import logger
 from pydantic import Field, model_validator
 
 from cosmos_curator.next.core.config import ConfigSection
+
+# The loader hands over uint8 RGB, so one pixel costs three bytes in the payload
+# the media-carrying stages queue. This is the payload format, not a tuning knob.
+_BYTES_PER_DECODED_PIXEL: Final = 3
+
+# VideoMediaIO's own ``num_frames`` default, which it hands to whichever backend
+# resolves. Restated here because the payload ceiling depends on it and nothing
+# in this repo would look different if a vLLM release moved it. It bounds the
+# payload only for a backend that HONOURS num_frames; one deriving its count from
+# fps and duration ignores it, and the derived reservation is then too small
+# rather than merely imprecise. Configuring the temporal group avoids the
+# question entirely, which is why taking this path warns. It is not configurable:
+# an override here would size a reservation without changing the backend default.
+_LOADER_DEFAULT_NUM_FRAMES: Final = 32
 
 
 class VideoSamplingConfig(ConfigSection):
@@ -121,3 +136,35 @@ class VideoSamplingConfig(ConfigSection):
             # the contract cannot see.
             kwargs.update(cap_pixels_per_frame=True, max_video_tokens=self.max_video_tokens)
         return kwargs
+
+    def decoded_media_bytes_per_row(self, frame_pixels: int, *, frame_ceiling: int | None = None) -> int:
+        """Size one decoded RGB payload from the source frame pixels and frame ceiling.
+
+        A caller can supply a proven ceiling for its loader and input; it lowers
+        the configured ceiling but never raises it. Without either, warn that
+        the loader default bounds only backends that honor it.
+
+        Raises:
+            ValueError: If the caller supplies a nonpositive ceiling.
+
+        """
+        if frame_ceiling is not None and frame_ceiling <= 0:
+            msg = f"frame_ceiling must be positive, got {frame_ceiling}"
+            raise ValueError(msg)
+        # The CEILING, not a typical row: this sizes a memory reservation, and one
+        # admitting the average row is exceeded by every row above it.
+        frames = min((bound for bound in (self.max_frames, frame_ceiling) if bound is not None), default=None)
+        if frames is not None:
+            return frames * frame_pixels * _BYTES_PER_DECODED_PIXEL
+
+        # Warn rather than refuse: delegating temporal behavior to the backend stays
+        # a supported mode, but the bound below is then read off a dependency default
+        # instead of this run's own config, so an operator should see which of the
+        # two produced the reservation they are being scheduled against.
+        logger.warning(
+            f"video.max_frames is unset, so the media reservation assumes vLLM's own "
+            f"{_LOADER_DEFAULT_NUM_FRAMES}-frame default. That bounds the payload only for a backend "
+            f"honoring num_frames; one sampling by fps and duration can exceed it and overrun the "
+            f"reservation. Set video.fps, video.min_frames and video.max_frames to bound it here."
+        )
+        return _LOADER_DEFAULT_NUM_FRAMES * frame_pixels * _BYTES_PER_DECODED_PIXEL

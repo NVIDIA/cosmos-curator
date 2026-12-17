@@ -172,7 +172,7 @@ when increasing it could admit the object. Exhausted transport retries and syste
 Ray retries interrupted actor tasks through worker loss. A finite
 task retry budget can expire while Ray is still detecting a lost node. Replacement actors reopen their storage clients.
 
-Video-transcode and the TransNetV2 path in video-cut each have one fetch pool. `--set execution.media_concurrency=N`
+Video-transcode, the TransNetV2 path in video-cut, and video-task-annotate each have one fetch pool. `--set execution.media_concurrency=N`
 caps its concurrent reads across all nodes. The default `auto` lets the pool grow as workers join. Multiple fetch
 operators have independent pool limits and share each node's `curator_io` slots. Compare fresh runs on the same
 sources using processed items or rows per processing second. The `Map(FetchMediaBytes)` entry in `processing_stats`

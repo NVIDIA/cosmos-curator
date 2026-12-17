@@ -57,7 +57,7 @@ def selection_datasource(attempt: EnrichmentAttempt, *, columns: Sequence[str]) 
 class ProcessingScope:
     """Both ends of one checkpointed plan from an attempt's selected fragments to staged results.
 
-    Recipes use ``read``, ``write``, and ``result_schema``; ``checkpointed_processing``
+    Recipes use ``read``, ``write``, and ``result_schema``. ``checkpointed_processing``
     owns the attempt and the checkpoint writer behind them. ``run_enrichment``
     reports the executed plan's ``report``.
     """

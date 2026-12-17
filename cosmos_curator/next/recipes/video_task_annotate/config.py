@@ -173,6 +173,10 @@ class VideoTaskAnnotateExecutionConfig(EnrichmentExecutionConfig):
         "max_model_len sequence do not fit in the engine's memory budget on one 80 GB GPU at the default context "
         "length.",
     )
+    media_concurrency: Concurrency = Field(
+        default="auto",
+        description="Maximum concurrent clip download actors across the job. Auto follows live curator_io slots.",
+    )
     media_attempts: int = Field(default=3, ge=1, description="Attempts per clip download for transient storage faults.")
     rows_per_media_task: int = Field(
         default=16,

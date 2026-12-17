@@ -17,6 +17,12 @@ from cosmos_curator.next.recipes.video_task_annotate.contracts import TaskAnnota
 from cosmos_curator.next.recipes.video_task_annotate.prompt import build_prompt
 from cosmos_curator.next.recipes.video_task_annotate.request import build_request, read_generation, terminal_batch
 
+# The fetch outcome MediaFetch records for an unusable clip.
+_DOWNLOAD_FAILURE = {
+    "media_bytes": None,
+    "media_error": {"type": "MediaObjectError", "message": "Missing clip", "code": None},
+}
+
 
 @pytest.fixture
 def config() -> ResolvedVideoTaskAnnotateConfig:
@@ -61,9 +67,8 @@ def clip() -> dict[str, Any]:
         "row_offset": 7,
         "clip_uri": "s3://example-bucket/media/clips/clip-1.mp4",
         "clip_size_bytes": 3,
-        "clip_bytes": b"\x00\x01\x02",
-        "error_type": None,
-        "error_message": None,
+        "media_bytes": b"\x00\x01\x02",
+        "media_error": None,
     }
 
 
@@ -93,23 +98,44 @@ def test_build_request_sends_video_then_prompt(clip: dict[str, Any], contract: T
     assert request["mm_processor_kwargs"] == {"do_sample_frames": False}
 
 
-def test_download_error_bypasses_engine(clip: dict[str, Any], contract: TaskAnnotationContract) -> None:
+def test_download_error_bypasses_engine(
+    clip: dict[str, Any], contract: TaskAnnotationContract, capfd: pytest.CaptureFixture[str]
+) -> None:
     """Set Ray's bypass marker and omit the engine inputs when downloading fails."""
-    request = build_request(
-        clip | {"clip_bytes": None, "error_type": "MediaObjectError", "error_message": "Missing clip"},
-        contract=contract,
-    )
+    request = build_request(clip | _DOWNLOAD_FAILURE, contract=contract)
+    # Unread capfd output goes back to stderr at teardown; reading it keeps the download warning out of pytest -s.
+    capfd.readouterr()
 
     assert request["__inference_error__"]
     assert not {"messages", "sampling_params", "mm_processor_kwargs"} & request.keys()
 
 
-def test_success_and_bypass_leave_only_the_staged_keys(clip: dict[str, Any], contract: TaskAnnotationContract) -> None:
+def test_download_error_logs_the_clip_and_reason(
+    clip: dict[str, Any],
+    contract: TaskAnnotationContract,
+    capfd: pytest.CaptureFixture[str],
+    loguru_records: list[dict[str, Any]],
+) -> None:
+    """Warn with the clip ID and the recorded error type and message."""
+    build_request(clip | _DOWNLOAD_FAILURE, contract=contract)
+    # Unread capfd output goes back to stderr at teardown; reading it keeps the download warning out of pytest -s.
+    capfd.readouterr()
+
+    expected = "Could not download clip 'clip-1': MediaObjectError: Missing clip"
+    assert any(record["level"].name == "WARNING" and record["message"] == expected for record in loguru_records)
+
+
+def test_success_and_bypass_leave_only_the_staged_keys(
+    clip: dict[str, Any], contract: TaskAnnotationContract, capfd: pytest.CaptureFixture[str]
+) -> None:
     """Simulate Ray merging preprocess into its input and bypassing postprocess on errors."""
-    failed = clip | {"clip_bytes": None, "error_type": "MediaObjectError", "error_message": "Missing clip"}
+    failed = clip | _DOWNLOAD_FAILURE
     failed.update(build_request(failed, contract=contract))
+    # Unread capfd output goes back to stderr at teardown; reading it keeps the download warning out of pytest -s.
+    capfd.readouterr()
     clip.update(build_request(clip, contract=contract))
-    assert "clip_bytes" not in clip
+    assert "media_bytes" not in clip
+    assert "media_error" not in clip
     assert "clip_uri" not in clip
     staged = read_generation(clip | {"generated_text": "{}", "num_input_tokens": 23, "num_generated_tokens": 2})
 
@@ -154,8 +180,7 @@ def test_terminal_batch_emits_canonical_rows(
 ) -> None:
     """Publish parse and download outcomes under the same result contract with the appropriate token counts."""
     if text is None:
-        clip.update(clip_bytes=None, error_type="MediaObjectError", error_message="Missing clip")
-        staged = build_request(clip, contract=contract)
+        staged = build_request(clip | _DOWNLOAD_FAILURE, contract=contract)
     else:
         request = build_request(clip, contract=contract)
         staged = read_generation(request | {"generated_text": text, "num_input_tokens": 23, "num_generated_tokens": 9})

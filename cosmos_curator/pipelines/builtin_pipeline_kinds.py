@@ -49,6 +49,7 @@ BUILTIN_PIPELINE_KINDS = PipelineKindRegistry(
         "video-decide": "cosmos_curator.next.recipes.video_decide.pipeline_kind:PIPELINE_KIND",
         "video-dedup": "cosmos_curator.next.recipes.video_dedup.pipeline_kind:PIPELINE_KIND",
         "video-embed": "cosmos_curator.next.recipes.video_embed.pipeline_kind:PIPELINE_KIND",
+        "video-task-annotate": "cosmos_curator.next.recipes.video_task_annotate.pipeline_kind:PIPELINE_KIND",
         "video-transcode": "cosmos_curator.next.recipes.video_transcode.pipeline_kind:PIPELINE_KIND",
         # Deprecated alongside cosmos_curator.pipelines.ray_data; delete these
         # two entries and legacy_kinds.py together with that tree.
