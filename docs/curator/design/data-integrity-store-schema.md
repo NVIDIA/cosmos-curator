@@ -48,7 +48,9 @@ that does not care about sessions never learns they exist. Section 5 is their sp
 │   ├── rate.lance
 │   ├── timestamp_gap.lance
 │   ├── jitter.lance
-│   └── frame_reordering_present.lance
+│   ├── frame_reordering_present.lance
+│   ├── gps_invalid_position.lance   # written only for a GPS sensor that declares it
+│   └── gps_max_speed.lance
 ├── evaluation.lance
 ├── session.lance             # session-grain; absent from a store only re-judges wrote
 ├── session_measurements/
@@ -70,7 +72,7 @@ the current state?" take the newest row per key. Keeps history, keeps it auditab
 
 ### One run, several tables — so a run needs a commit point
 
-A write touches `stream.lance`, five metric tables and `evaluation.lance` in sequence — and, for a session run, the
+A write touches `stream.lance`, the metric tables and `evaluation.lance` in sequence — and, for a session run, the
 three session-grain tables beside them. Kill it halfway and the store holds a *newer* `run_id` for a run that never
 finished — which "newest row per key" would happily serve as current state.
 
@@ -114,9 +116,10 @@ one metric's schema needs no number here, because Lance records that table's own
 | 4 | added `num_unreachable` to `session.lance` | **no**, for session rollups | **no** |
 | 5 | never released; ships as part of 6. Added `sensor_name` to `stream.lance` (and to the `stream_id` hash), `timestamp_field` / `clock` to `stream.lance`, and `sensor_names` / `unmeasured_sensor_names` / `timestamp_source` / `clock` to the session-grain metric tables | yes | **no** |
 | 6 | records sensor inputs: `stream.lance` loses `error` and gains `compared_clock` / `compared_start_ns` / `compared_end_ns`; `session.lance` replaces its stream counts with `num_expected_sensor_inputs` / `num_measured_sensor_inputs` / `unresolved_sensor_names` / `unresolved_reasons`; the session-grain metric and verdict tables gain `group_name`, part of their keys, and lose `unmeasured_sensor_names` | **no**, for session rollups | **no** |
+| 7 | added the two GPS position tables, `gps_invalid_position.lance` and `gps_max_speed.lance`. Their two thresholds change every `policy_id`, so the same limits start a new verdict generation | yes | yes |
 
-Version 2 was additive: a dataset that was never written reads as no rows, so nothing had to change. Version 3 is
-not. Appends go through `lance.write_dataset(..., mode="append")`, which requires the incoming schema to match the
+Versions 2 and 7 were additive: a dataset that was never written reads as no rows, so nothing had to change.
+Version 3 is not. Appends go through `lance.write_dataset(..., mode="append")`, which requires the incoming schema to match the
 dataset's, so a root written at version 1 or 2 rejects new `stream.lance` or `session.lance` rows and needs a fresh
 one. That is a deliberate choice rather than an oversight: migration machinery for a store whose only readers are the
 store's entry points and the rollup would cost more than re-measuring, and re-measuring is cheap because the sources have not
@@ -296,6 +299,8 @@ Every metric table starts with the same identity prefix:
 | `timestamp_gap.lance` | `max_gap_ns` `int64`, `expected_period_ns` `int64`, `expected_hz` `float64`, `num_samples` `int64`, `num_gaps` `int64`, `first_gap_index` `int64?` |
 | `jitter.lance` | `jitter_percent` `float64`, `expected_hz` `float64`, `num_samples` `int64`, `num_intervals` `int64`, `num_filtered` `int64` |
 | `frame_reordering_present.lance` | `has_reordering` `bool?` |
+| `gps_invalid_position.lance` | `num_samples` `int64`, `num_invalid` `int64`, `num_marked_invalid` `int64`, `num_non_finite` `int64`, `num_out_of_range` `int64`, `num_null_island` `int64`, `num_invalid_horizontal` `int64`, `first_invalid_index` `int64?` |
+| `gps_max_speed.lance` | `max_speed_m_s` `float64`, `num_samples` `int64`, `num_pairs` `int64`, `max_speed_index` `int64?`, `max_speed_interval_ns` `int64?` |
 
 (`?` marks nullable. Metric columns are additionally all-null on a "never ran" row — see below.)
 
@@ -319,7 +324,7 @@ on four counts:
 4. **The schema is enforced.** Renaming or re-typing a field fails at write time instead of quietly producing rows
    with a different JSON key.
 
-The cost is more datasets — five now, maybe twenty eventually. That's bounded, and it lands mostly on writes, because
+The cost is more datasets — seven now, maybe twenty eventually. That's bounded, and it lands mostly on writes, because
 the two questions that *would* want a single table both live elsewhere: cross-metric verdicts ("what failed on this
 stream?") and run completeness ("did every metric run?") are answered by `evaluation.lance`, which stays single and
 tall. Metric tables are read for re-evaluation and deep inspection, both of which already know which metric they
@@ -339,7 +344,7 @@ Today the CLI prints `SKIPPED` for two situations that are actually different, a
 That "never ran" row is written deliberately rather than left absent, so *"we considered this metric and it couldn't
 run"* stays distinguishable from *"this metric wasn't part of the run"*.
 
-### The five metrics
+### The per-stream metrics
 
 | `metric_name` | What gets judged | Type | Default threshold |
 |---|---|---|---|
@@ -348,6 +353,10 @@ run"* stays distinguishable from *"this metric wasn't part of the run"*.
 | `timestamp_gap` | `num_gaps` | int | 0 |
 | `jitter` | `jitter_percent` | float | 10.0 |
 | `frame_reordering_present` | `has_reordering` as 0/1 | int | 0 (i.e. not allowed) |
+| `gps_invalid_position` | `invalid_percent` (`num_invalid` over `num_samples`) | float | 0.0 |
+| `gps_max_speed` | `max_speed_m_s` | float | 70.0 |
+
+The last two read GPS positions, so they run only on a `gps` sensor.
 
 ---
 
@@ -385,7 +394,7 @@ reconstructs losslessly: `check_status`, `margin`, `threshold` and `reason` are 
 `margin` is an int for ordering/gap/reordering and a float for rate/jitter. We store `float64` and convert back on
 read using the metric registry, rather than adding a column just to say which.
 
-`metric_name` and `check_status` are plain strings rather than Arrow dictionary (categorical) columns. At five and
+`metric_name` and `check_status` are plain strings rather than Arrow dictionary (categorical) columns. At seven and
 three distinct values the saving is negligible — Lance already compresses low-cardinality string columns — while
 append-only writes produce many fragments, which is exactly where dictionaries have to be unified across fragments.
 Plain strings are also what every other enum-ish column in the repo uses; `ISSUE_SCHEMA.code` is the lone exception.
@@ -558,9 +567,10 @@ a reader that does not care about sessions never learns these tables exist.
 | Never ran (no known rate) | `null` | `null` | all `null` | `SKIPPED` | `null` |
 | Session not measured through (a sensor missing, ambiguous or unreadable) | **set** | *no rows* | *no rows* | *no rows* | — |
 
-Only `rate` and `jitter` ever produce `NaN`. The other three carry real values even when undefined: an undefined
-`timestamp_ordering` still has integer counts, `timestamp_gap` has `max_gap_ns = 0`, and `frame_reordering_present`
-has `has_reordering = null`. So `is_defined = false` does not imply `NaN`.
+Only `rate`, `jitter` and `gps_max_speed` ever produce `NaN`. The others carry real values even when undefined: an
+undefined `timestamp_ordering` still has integer counts, `timestamp_gap` has `max_gap_ns = 0`,
+`frame_reordering_present` has `has_reordering = null`, and `gps_invalid_position` has zero counts. So
+`is_defined = false` does not imply `NaN`.
 
 That last row is why `session.lance` carries `error` and the coverage counts.
 

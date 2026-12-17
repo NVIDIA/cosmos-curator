@@ -39,7 +39,11 @@ from cosmos_curator.sensors.data_integrity.instruments import (
     SESSION_INSTRUMENTS,
     Thresholds,
 )
-from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import incomplete_result, make_result
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import (
+    CAMERA_INSTRUMENTS,
+    incomplete_result,
+    make_result,
+)
 
 SESSION = "/data/session"
 FRONT = f"{SESSION}/front.mp4"
@@ -216,7 +220,7 @@ def test_first_write_creates_the_store(store_root: str) -> None:
         store_schema.SESSION_DATASET,
         store_schema.SESSION_EVALUATION_DATASET,
         store_schema.MANIFEST_NAME,
-        *(store_schema.metric_dataset_path(spec.name) for spec in INSTRUMENTS),
+        *(store_schema.metric_dataset_path(spec.name) for spec in CAMERA_INSTRUMENTS),
         *(store_schema.session_metric_dataset_path(spec.name) for spec in SESSION_INSTRUMENTS),
     ):
         assert (root / name).exists(), name
@@ -394,7 +398,7 @@ def test_the_run_ledger_records_every_finished_run(store_root: str) -> None:
     assert (row["run_id"], row["tool"], row["session_path"]) == (run_id, "di", SESSION)
     assert row["policy_id"] == store.policy_id(DEFAULT_THRESHOLDS)
     assert row["num_streams"] == 2
-    assert row["store_schema_version"] == store_schema.STORE_SCHEMA_VERSION == 6
+    assert row["store_schema_version"] == store_schema.STORE_SCHEMA_VERSION == 7
     assert row["committed_at"] >= row["created_at"]
 
 
@@ -586,7 +590,7 @@ def test_session_rollup_forgets_a_failing_metric_the_newest_run_dropped(store_ro
     _write(store_root, make_result(timeline, thresholds=thresholds), thresholds=thresholds)
     assert store.session_rollup(store_root)["status"] == "FAIL"
 
-    without_rate = tuple(spec for spec in INSTRUMENTS if spec.name != "rate")
+    without_rate = tuple(spec for spec in CAMERA_INSTRUMENTS if spec.name != "rate")
     rerun = make_result(timeline, specs=without_rate, thresholds=thresholds)
     _write(store_root, rerun, thresholds=thresholds, created_at=_LATEST)
     assert store.session_rollup(store_root)["status"] == "PASS"
@@ -697,7 +701,7 @@ def test_session_rollup_refuses_a_store_from_before_schema_6(store_root: str) ->
         num_streams=1,
         storage_options=None,
     )
-    with pytest.raises(ValueError, match="schema 5 or earlier"):
+    with pytest.raises(ValueError, match="schema 5 or earlier; session rollups need schema 6 or later"):
         store.session_rollup(store_root)
 
 

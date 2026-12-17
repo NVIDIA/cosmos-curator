@@ -104,7 +104,12 @@ from cosmos_curator.sensors.data_integrity.instruments import (
 #: ``num_expected_sensor_inputs``, ``num_measured_sensor_inputs`` and the unresolved
 #: sensors. Every session-grain metric and verdict row gains ``group_name``, which joins
 #: their keys so one metric can run in several groups. Not additive: a fresh root.
-STORE_SCHEMA_VERSION = 6
+#:
+#: 7 added the two GPS position datasets, ``gps_invalid_position`` and ``gps_max_speed``.
+#: Additive, like 2: a version-6 store is read and appended to unchanged. Their two
+#: thresholds do change every ``policy_id``, so the same limits open a new verdict
+#: generation in such a store.
+STORE_SCHEMA_VERSION = 7
 
 STREAM_DATASET = "stream.lance"
 EVALUATION_DATASET = "evaluation.lance"

@@ -91,6 +91,7 @@ PIPELINE_KIND = ConfigPipelineKind(
                     "metrics": ["timestamp_ordering", "rate", "timestamp_gap", "jitter", "frame_reordering_present"],
                 },
                 "gps_timing": {"sensor": "gps", "metrics": ["timestamp_ordering", "rate", "timestamp_gap", "jitter"]},
+                "gps_position": {"sensor": "gps", "metrics": ["gps_invalid_position", "gps_max_speed"]},
                 "camera_sync": {
                     "sensors": ["front_camera", "rear_camera"],
                     "metrics": ["multi_sensor_spread", "multi_sensor_overlap"],

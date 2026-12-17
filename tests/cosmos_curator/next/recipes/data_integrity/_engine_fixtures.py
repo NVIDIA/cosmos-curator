@@ -51,7 +51,11 @@ SENSOR_NAME = "camera"
 #: Every per-stream metric a camera can run, in registry order.
 CAMERA_METRICS = ["timestamp_ordering", "rate", "timestamp_gap", "jitter", "frame_reordering_present"]
 GPS_METRICS = ["timestamp_ordering", "rate", "timestamp_gap", "jitter"]
+GPS_POSITION_METRICS = ["gps_invalid_position", "gps_max_speed"]
 SESSION_METRICS = ["multi_sensor_spread", "multi_sensor_overlap"]
+
+#: The per-stream specs a camera can run; the registry also holds GPS-only ones.
+CAMERA_INSTRUMENTS = tuple(spec for spec in INSTRUMENTS if spec.accepts(CameraData))
 
 
 def declared_checks(
@@ -63,6 +67,7 @@ def declared_checks(
     gps_glob: str | None = None,
     gps_topic: str = "/gps",
     gps_expected_hz: float = 1.0,
+    gps_metrics: Sequence[str] = GPS_METRICS,
     cameras: bool = True,
 ) -> dict[str, object]:
     """Return ``sources`` / ``sensors`` / ``metrics`` blocks: every camera metric, plus GPS when ``gps_glob`` is set.
@@ -95,7 +100,7 @@ def declared_checks(
             "expected_hz": gps_expected_hz,
             "container": {"kind": "mcap", "topic": gps_topic},
         }
-        metrics["gps_timing"] = {"sensor": "gps", "metrics": GPS_METRICS}
+        metrics["gps_timing"] = {"sensor": "gps", "metrics": list(gps_metrics)}
     if not cameras:
         del sources["cameras"], sensors[SENSOR_NAME], metrics["camera_timing"], metrics["rig"]
     return {"sources": sources, "sensors": sensors, "metrics": metrics}
@@ -169,7 +174,7 @@ def make_result(
     axes: Mapping[str, TimeAxis] | None = None,
     groups: Mapping[str, Sequence[str]] | None = None,
     clock_mappings: Mapping[str, ClockMapping] | None = None,
-    specs: Sequence[InstrumentSpec] = INSTRUMENTS,
+    specs: Sequence[InstrumentSpec] = CAMERA_INSTRUMENTS,
     thresholds: Thresholds = DEFAULT_THRESHOLDS,
 ) -> SessionResult:
     """Measure and judge a synthetic session of cameras through the real engine.
@@ -242,12 +247,13 @@ def measure(
     *,
     thresholds: Thresholds = DEFAULT_THRESHOLDS,
     clock: str = "vehicle",
+    batch_size: int = 0,
     **read_kwargs: object,
 ) -> tuple[SensorMeasurements, dict[str, EvaluationResult]]:
-    """Open *source* as *sensor* on *clock*, measure *specs* over it alone, and judge them."""
+    """Open *source* as *sensor* on *clock*, measure *specs* over it alone in *batch_size* batches, and judge them."""
     plan = MetricPlan(sensors={SENSOR_NAME: SensorMetrics(sensor.type, tuple(specs), expected_hz=sensor.expected_hz)})
     with open_sensor(source, sensor, clock=clock, **read_kwargs) as opened:  # type: ignore[arg-type]
-        measured = run_metrics({SENSOR_NAME: opened}, plan)
+        measured = run_metrics({SENSOR_NAME: opened}, plan, batch_size=batch_size)
     return measured.sensors[SENSOR_NAME], dict(judge(measured, thresholds).sensors[SENSOR_NAME])
 
 
@@ -257,8 +263,10 @@ def statuses(verdicts: Mapping[str, EvaluationResult]) -> dict[str, str]:
 
 
 __all__ = [
+    "CAMERA_INSTRUMENTS",
     "CAMERA_METRICS",
     "GPS_METRICS",
+    "GPS_POSITION_METRICS",
     "SENSOR_NAME",
     "SESSION_METRICS",
     "FakeSensor",

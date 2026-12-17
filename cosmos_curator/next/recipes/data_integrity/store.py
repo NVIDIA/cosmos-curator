@@ -1251,7 +1251,7 @@ def session_rollup(
         # sensor inputs. Refused rather than guessed at.
         msg = (
             f"store at {root} holds session.lance rows from store schema 5 or earlier; "
-            f"session rollups need schema {store_schema.STORE_SCHEMA_VERSION}, so re-measure into a fresh store root"
+            "session rollups need schema 6 or later, so re-measure into a fresh store root"
         )
         raise ValueError(msg)
     # Every committed verdict, not the newest per key: which ones count depends on the

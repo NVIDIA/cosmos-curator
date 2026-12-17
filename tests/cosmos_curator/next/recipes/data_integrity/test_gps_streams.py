@@ -27,7 +27,7 @@ from mcap import reader as mcap_reader
 from mcap import stream_reader as mcap_stream_reader
 from mcap.writer import CompressionType, Writer
 
-from cosmos_curator.next.recipes.data_integrity import store
+from cosmos_curator.next.recipes.data_integrity import reevaluate, store
 from cosmos_curator.next.recipes.data_integrity.config import ResolvedDataIntegrityConfig, SensorConfig
 from cosmos_curator.next.recipes.data_integrity.gps_streams import (
     DEFAULT_GPS_CLOCK,
@@ -48,7 +48,15 @@ from cosmos_curator.sensors.containers.mcap.container import McapContainer
 from cosmos_curator.sensors.contracts import TimeAxis, TimestampSource
 from cosmos_curator.sensors.data_integrity.evaluation import EvaluationResult, EvaluationStatus
 from cosmos_curator.sensors.data_integrity.identity import SELECTOR_MCAP_TOPIC
-from cosmos_curator.sensors.data_integrity.instruments import NAME_GAP, NAME_ORDERING, instrument
+from cosmos_curator.sensors.data_integrity.instruments import (
+    NAME_GAP,
+    NAME_GPS_INVALID_POSITION,
+    NAME_GPS_MAX_SPEED,
+    NAME_ORDERING,
+    Thresholds,
+    instrument,
+)
+from cosmos_curator.sensors.data_integrity.metrics import GpsInvalidPositionMeasurement, GpsMaxSpeedMeasurement
 from cosmos_curator.sensors.data_integrity.results import (
     SENSOR_TYPE_CAMERA,
     SENSOR_TYPE_GPS,
@@ -57,11 +65,17 @@ from cosmos_curator.sensors.data_integrity.results import (
     SensorMeasurements,
 )
 from tests.cosmos_curator.core.sensors.test_utils import GpsFix, location_fix_descriptor_set, write_location_fix_mcap
-from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import GPS_METRICS, measure, resolved_config
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import (
+    GPS_METRICS,
+    GPS_POSITION_METRICS,
+    measure,
+    resolved_config,
+)
 
 _SECOND = 1_000_000_000
 _ORIGIN_NS = 9_552_949_023_997
 _GPS_SPECS = tuple(instrument(name) for name in GPS_METRICS)
+_GPS_POSITION_SPECS = tuple(instrument(name) for name in GPS_POSITION_METRICS)
 
 
 def _gps_sensor_config(expected_hz: float = 1.0) -> SensorConfig:
@@ -463,3 +477,117 @@ def test_a_gps_sensor_persists_keyed_by_its_topic(tmp_path: pathlib.Path, store_
     assert row["timestamp_source"] == TimestampSource.SENSOR.value
     evaluations = store.read_evaluations(store_root)
     assert sorted(str(evaluation["metric_name"]) for evaluation in evaluations) == sorted(GPS_METRICS)
+
+
+def _measure_positions(path: pathlib.Path, **kwargs: object) -> tuple[SensorMeasurements, dict[str, EvaluationResult]]:
+    return measure(str(path), _gps_sensor_config(), _GPS_POSITION_SPECS, clock=DEFAULT_GPS_CLOCK, **kwargs)
+
+
+def _teleport(fixes: list[GpsFix], index: int) -> None:
+    """Move one fix a degree of latitude (about 111 km) away from its neighbours."""
+    fixes[index] = GpsFix(log_time_ns=fixes[index].log_time_ns, latitude=fixes[index].latitude + 1.0)
+
+
+def test_a_healthy_recording_passes_the_position_metrics(tmp_path: pathlib.Path) -> None:
+    """Fixes about 11 m apart at 1 Hz are valid and well under the speed limit."""
+    sensor, verdicts = _measure_positions(_payload(tmp_path, _fixes()))
+
+    assert _statuses(verdicts) == dict.fromkeys(GPS_POSITION_METRICS, EvaluationStatus.PASS)
+    speed = cast("GpsMaxSpeedMeasurement", sensor.outcomes[NAME_GPS_MAX_SPEED])
+    assert speed.num_pairs == 19
+    assert speed.max_speed_m_s == pytest.approx(11.1, abs=0.1)
+
+
+def test_a_position_jump_fails_the_speed_metric_across_a_batch_boundary(tmp_path: pathlib.Path) -> None:
+    """A fix 111 km from its neighbours is caught whichever batch it lands in."""
+    fixes = _fixes()
+    _teleport(fixes, 4)
+
+    sensor, verdicts = _measure_positions(_payload(tmp_path, fixes), batch_size=4)
+
+    assert verdicts[NAME_GPS_MAX_SPEED].status is EvaluationStatus.FAIL
+    assert verdicts[NAME_GPS_INVALID_POSITION].status is EvaluationStatus.PASS
+    speed = cast("GpsMaxSpeedMeasurement", sensor.outcomes[NAME_GPS_MAX_SPEED])
+    assert (speed.max_speed_index, speed.max_speed_interval_ns) == (4, _SECOND)
+    assert speed.max_speed_m_s > 100_000
+    assert "over 1000.000 ms, 19 pairs" in verdicts[NAME_GPS_MAX_SPEED].reason
+
+
+def test_an_unusable_fix_fails_the_position_metric_without_being_a_jump(tmp_path: pathlib.Path) -> None:
+    """A (0, 0) fix is an invalid position, and is skipped when speeds are compared."""
+    fixes = _fixes()
+    fixes[7] = GpsFix(log_time_ns=fixes[7].log_time_ns, latitude=0.0, longitude=0.0)
+
+    sensor, verdicts = _measure_positions(_payload(tmp_path, fixes))
+
+    assert verdicts[NAME_GPS_INVALID_POSITION].status is EvaluationStatus.FAIL
+    assert verdicts[NAME_GPS_MAX_SPEED].status is EvaluationStatus.PASS
+    invalid = cast("GpsInvalidPositionMeasurement", sensor.outcomes[NAME_GPS_INVALID_POSITION])
+    assert (invalid.num_invalid, invalid.num_null_island, invalid.first_invalid_index) == (1, 1, 7)
+    assert invalid.num_invalid_horizontal == 1
+
+
+def test_a_stored_speed_is_re_judged_under_a_new_limit_without_a_rerun(tmp_path: pathlib.Path, store_root: str) -> None:
+    """The limit is policy: a looser one passes the stored measurement, with the recording never reopened."""
+    session = tmp_path / "session"
+    fixes = _fixes()
+    _teleport(fixes, 4)
+    recording = write_location_fix_mcap(session / "recorder-00" / "gps.mcap", fixes)
+    config = _gps_config(session, gps_metrics=[*GPS_METRICS, *GPS_POSITION_METRICS])
+    result = run_session(str(session), config)
+    assert result.status is OverallStatus.FAIL
+    persist_run(store_root, result, config=config, tool="di")
+    recording.unlink()
+
+    loose = Thresholds(max_gps_speed_m_s=200_000.0)
+    reevaluate.reevaluate(store_root, thresholds=loose)
+
+    verdicts = {
+        str(row["policy_id"]): row["check_status"]
+        for row in store.read_evaluations(store_root, latest=False)
+        if row["metric_name"] == NAME_GPS_MAX_SPEED
+    }
+    assert verdicts == {store.policy_id(Thresholds()): "FAIL", store.policy_id(loose): "PASS"}
+
+
+def test_a_speed_with_no_usable_pair_stays_skipped_through_the_store(tmp_path: pathlib.Path, store_root: str) -> None:
+    """Every fix at (0, 0): the position metric fails, and the speed is stored undefined and re-judged as skipped."""
+    session = tmp_path / "session"
+    fixes = [GpsFix(log_time_ns=fix.log_time_ns, latitude=0.0, longitude=0.0) for fix in _fixes()]
+    write_location_fix_mcap(session / "recorder-00" / "gps.mcap", fixes)
+    config = _gps_config(session, gps_metrics=GPS_POSITION_METRICS)
+    result = run_session(str(session), config)
+    assert result.status is OverallStatus.FAIL
+    persist_run(store_root, result, config=config, tool="di")
+
+    loose = Thresholds(max_gps_speed_m_s=200_000.0)
+    reevaluate.reevaluate(store_root, thresholds=loose)
+
+    verdicts = {
+        str(row["metric_name"]): (row["check_status"], row["reason"])
+        for row in store.read_evaluations(store_root, latest=False)
+        if row["policy_id"] == store.policy_id(loose)
+    }
+    assert verdicts[NAME_GPS_MAX_SPEED] == (
+        "SKIPPED",
+        "measurement undefined (no two usable fixes with advancing time among 20 fixes)",
+    )
+    assert verdicts[NAME_GPS_INVALID_POSITION][0] == "FAIL"
+
+
+def test_position_metrics_are_added_to_a_store_written_without_them(tmp_path: pathlib.Path, store_root: str) -> None:
+    """The position tables are new datasets, so a store holding only timing rows takes them and still rolls up."""
+    session = tmp_path / "session"
+    write_location_fix_mcap(session / "recorder-00" / "gps.mcap", _fixes())
+    timing_only = _gps_config(session)
+    persist_run(store_root, run_session(str(session), timing_only), config=timing_only, tool="di")
+    assert not store.read_measurements(store_root, NAME_GPS_MAX_SPEED)
+
+    with_positions = _gps_config(session, gps_metrics=[*GPS_METRICS, *GPS_POSITION_METRICS])
+    persist_run(store_root, run_session(str(session), with_positions), config=with_positions, tool="di")
+
+    (speed,) = store.read_measurements(store_root, NAME_GPS_MAX_SPEED)
+    assert speed["num_pairs"] == 19
+    stored = {str(row["metric_name"]) for row in store.read_evaluations(store_root)}
+    assert stored == {*GPS_METRICS, *GPS_POSITION_METRICS}
+    assert store.session_rollup(store_root)["status"] == "PASS"

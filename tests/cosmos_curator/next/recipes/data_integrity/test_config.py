@@ -37,7 +37,12 @@ from cosmos_curator.sensors.data_integrity.instruments import (
     SESSION_INSTRUMENTS,
     instrument,
 )
-from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import declared_checks
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import (
+    CAMERA_INSTRUMENTS,
+    GPS_METRICS,
+    GPS_POSITION_METRICS,
+    declared_checks,
+)
 
 
 def _config_data(**overrides: Any) -> dict[str, Any]:  # noqa: ANN401 -- test builder, one block per key
@@ -69,16 +74,15 @@ def test_the_template_resolves() -> None:
 
 
 def test_the_example_config_declares_one_sensor_per_file_and_topic() -> None:
-    """``examples/data-integrity.yaml`` resolves: one sensor per file or topic, and spread in two groups."""
+    """``examples/data-integrity.yaml`` resolves: a sensor per file or topic, GPS positions, spread in two groups."""
     example = pathlib.Path(__file__).parents[5] / "examples" / "data-integrity.yaml"
     resolved = DataIntegrityPipelineConfig.resolve(example)
 
     for camera in ("front_camera", "rear_camera"):
-        assert [spec.name for spec in resolved.stream_specs(camera)] == [spec.name for spec in INSTRUMENTS]
-    for gps in ("gps", "gps_raw"):
-        assert [spec.name for spec in resolved.stream_specs(gps)] == [
-            spec.name for spec in INSTRUMENTS if spec.accepts(GpsData)
-        ]
+        assert [spec.name for spec in resolved.stream_specs(camera)] == [spec.name for spec in CAMERA_INSTRUMENTS]
+    gps_metrics = [spec.name for spec in INSTRUMENTS if spec.accepts(GpsData)]
+    assert [spec.name for spec in resolved.stream_specs("gps")] == gps_metrics
+    assert [spec.name for spec in resolved.stream_specs("gps_raw")] == GPS_METRICS
     assert resolved.sensors["gps"].source == resolved.sensors["gps_raw"].source
     camera_sync, rig_sync = resolved.cross_sensor_groups()
     assert camera_sync.sensors == ("front_camera", "rear_camera")
@@ -309,6 +313,66 @@ def test_a_metric_that_cannot_read_the_sensors_data_is_refused() -> None:
     data = _config_data()
     data["metrics"]["gps_timing"]["metrics"] = ["frame_reordering_present"]
     _refused(data, "reads CameraData batches, but sensor 'gps' yields GpsData")
+
+
+@pytest.mark.parametrize("metric", ["gps_invalid_position", "gps_max_speed"])
+def test_a_gps_position_metric_is_refused_on_a_camera(metric: str) -> None:
+    """The position metrics read GPS batches; a camera yields CameraData."""
+    data = _config_data()
+    data["metrics"]["camera_timing"]["metrics"] = [metric]
+    _refused(data, "reads GpsData batches, but sensor 'camera' yields CameraData")
+
+
+def test_the_gps_position_limits_reach_the_kernel_policy() -> None:
+    """Both limits are stated in the thresholds block and judged by the kernel."""
+    resolved = ResolvedDataIntegrityConfig.resolve_data(
+        _config_data(checks={"thresholds": {"max_invalid_position_percent": 2.5, "max_gps_speed_m_s": 45.0}})
+    )
+
+    thresholds = resolved.checks.thresholds.to_thresholds()
+    assert (thresholds.max_invalid_position_percent, thresholds.max_gps_speed_m_s) == (2.5, 45.0)
+
+
+def test_an_invalid_position_limit_above_a_hundred_percent_is_refused() -> None:
+    """A share cannot exceed 100, so a larger limit is a mistake rather than a looser policy."""
+    with pytest.raises(ValidationError, match="less than or equal to 100"):
+        ResolvedDataIntegrityConfig.resolve_data(
+            _config_data(checks={"thresholds": {"max_invalid_position_percent": 101}})
+        )
+
+
+def test_a_negative_gps_speed_limit_is_refused() -> None:
+    """No speed is below zero, so a negative limit would fail every recording."""
+    with pytest.raises(ValidationError, match="greater than or equal to 0"):
+        ResolvedDataIntegrityConfig.resolve_data(_config_data(checks={"thresholds": {"max_gps_speed_m_s": -1}}))
+
+
+@pytest.mark.parametrize(
+    "thresholds",
+    [{"max_invalid_position_percent": -1}, {"max_gps_speed_m_s": float("inf")}, {"max_gps_speed_m_s": float("nan")}],
+    ids=["negative_share", "infinite_speed", "nan_speed"],
+)
+def test_a_gps_limit_that_is_not_a_usable_number_is_refused(thresholds: dict[str, float]) -> None:
+    """A negative share or a non-finite speed limit judges nothing meaningfully."""
+    with pytest.raises(ValidationError):
+        ResolvedDataIntegrityConfig.resolve_data(_config_data(checks={"thresholds": thresholds}))
+
+
+def test_the_gps_position_metrics_need_no_expected_rate() -> None:
+    """A GPS sensor with no declared rate can still have its positions checked."""
+    data = _config_data(**declared_checks(gps_glob="recorder-*/gps.mcap", gps_metrics=GPS_POSITION_METRICS))
+    data["sensors"]["gps"]["expected_hz"] = None
+
+    resolved = _resolve(data)
+
+    assert [spec.name for spec in resolved.stream_specs("gps")] == list(GPS_POSITION_METRICS)
+
+
+def test_the_template_declares_the_gps_position_metrics() -> None:
+    """A config started from the template checks GPS positions without the user adding them."""
+    resolved = ResolvedDataIntegrityConfig.model_validate(PIPELINE_KIND.template_config())
+
+    assert {"gps_invalid_position", "gps_max_speed"} <= {spec.name for spec in resolved.stream_specs("gps")}
 
 
 def test_a_metric_is_declared_once_per_sensor() -> None:

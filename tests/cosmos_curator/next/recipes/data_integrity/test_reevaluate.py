@@ -27,11 +27,14 @@ from cosmos_curator.sensors.data_integrity import identity
 from cosmos_curator.sensors.data_integrity.engine import REASON_NO_COMMON_CLOCK
 from cosmos_curator.sensors.data_integrity.instruments import (
     DEFAULT_THRESHOLDS,
-    INSTRUMENTS,
     SESSION_INSTRUMENTS,
     Thresholds,
 )
-from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import incomplete_result, make_result
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import (
+    CAMERA_INSTRUMENTS,
+    incomplete_result,
+    make_result,
+)
 
 SESSION = "/data/session"
 SPREAD = SESSION_INSTRUMENTS[0].name
@@ -207,7 +210,7 @@ def test_every_metric_is_re_judged(measured: tuple[str, str]) -> None:
     rejudged = {
         row["metric_name"] for row in store.read_evaluations(root) if row["policy_id"] == store.policy_id(STRICT)
     }
-    assert rejudged == {spec.name for spec in INSTRUMENTS}
+    assert rejudged == {spec.name for spec in CAMERA_INSTRUMENTS}
 
 
 def test_a_metric_that_never_ran_stays_skipped(store_root: str) -> None:

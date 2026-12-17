@@ -31,13 +31,17 @@ import yaml
 from cosmos_curator.next.recipes.data_integrity import pipeline, store
 from cosmos_curator.next.recipes.data_integrity.config import TOOL_NAME, DataIntegrityPipelineConfig
 from cosmos_curator.next.recipes.data_integrity.pipeline_kind import PIPELINE_KIND
-from cosmos_curator.sensors.data_integrity.instruments import INSTRUMENTS, NAME_ORDERING, SESSION_INSTRUMENTS
-from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import CAMERA_METRICS, SESSION_METRICS
+from cosmos_curator.sensors.data_integrity.instruments import NAME_ORDERING, SESSION_INSTRUMENTS
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import (
+    CAMERA_INSTRUMENTS,
+    CAMERA_METRICS,
+    SESSION_METRICS,
+)
 
 #: Three sessions, ``b/nested`` inside ``b``, each holding a front and a rear camera.
 NUM_SESSIONS = 3
 NUM_SENSOR_INPUTS = 6
-NUM_METRICS = len(INSTRUMENTS)
+NUM_METRICS = len(CAMERA_INSTRUMENTS)
 _CAMERAS = ("front", "rear")
 
 
@@ -169,7 +173,7 @@ def test_every_measured_sensor_contributes_a_row_per_metric(summary: dict[str, o
     del summary
     root = str(tmp_path / "di-store")
 
-    for spec in INSTRUMENTS:
+    for spec in CAMERA_INSTRUMENTS:
         assert len(store.read_measurements(root, spec.name)) == NUM_SENSOR_INPUTS, spec.name
     assert len(store.read_evaluations(root)) == NUM_SENSOR_INPUTS * NUM_METRICS
 

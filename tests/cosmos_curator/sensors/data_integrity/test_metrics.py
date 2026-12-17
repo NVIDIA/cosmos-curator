@@ -21,8 +21,14 @@ import warnings
 import numpy as np
 import pytest
 
+from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.data_integrity.metrics import (
+    EARTH_RADIUS_M,
     FrameReorderingPresentMetric,
+    GpsInvalidPositionMeasurement,
+    GpsInvalidPositionMetric,
+    GpsMaxSpeedMeasurement,
+    GpsMaxSpeedMetric,
     JitterMetric,
     MultiSensorOverlapMeasurement,
     MultiSensorOverlapMetric,
@@ -905,3 +911,379 @@ def test_measurement_is_frozen(make_measurement, field) -> None:  # noqa: ANN001
     m = make_measurement()
     with pytest.raises(AttributeError):
         setattr(m, field, 0)
+
+
+# GPS position metrics.
+
+_SECOND_NS = 1_000_000_000
+#: Degrees of latitude that span one metre along a meridian.
+_DEG_PER_M = 180.0 / (math.pi * EARTH_RADIUS_M)
+
+
+def _gps(
+    latitude: list[float],
+    longitude: list[float] | None = None,
+    *,
+    altitude: list[float] | None = None,
+    valid: list[bool] | None = None,
+    times_s: list[int] | None = None,
+    valid_axis: int = 0,
+) -> GpsData:
+    """Build a GPS batch: 1 Hz fixes at the given latitudes, on longitude -122.26 unless stated.
+
+    ``valid`` sets the validity flag of ``valid_axis`` (0 latitude, 1 longitude, 2 altitude).
+    """
+    count = len(latitude)
+    timestamps = _ts([second * _SECOND_NS for second in (times_s if times_s is not None else range(count))])
+    position_valid = np.ones((count, 3), dtype=np.bool_)
+    if valid is not None:
+        position_valid[:, valid_axis] = valid
+    return GpsData(
+        clock="gps",
+        align_timestamps_ns=timestamps,
+        sensor_timestamps_ns=timestamps,
+        latitude_deg=np.array(latitude, dtype=np.float64),
+        longitude_deg=np.array(longitude if longitude is not None else [-122.26] * count, dtype=np.float64),
+        altitude_m=np.array(altitude if altitude is not None else [150.0] * count, dtype=np.float64),
+        position_valid=position_valid,
+    )
+
+
+def _invalid_position(*batches: GpsData) -> GpsInvalidPositionMeasurement:
+    metric = GpsInvalidPositionMetric()
+    for batch in batches:
+        metric.update(batch)
+    return metric.measurement()
+
+
+def _max_speed(*batches: GpsData) -> GpsMaxSpeedMeasurement:
+    metric = GpsMaxSpeedMetric()
+    for batch in batches:
+        metric.update(batch)
+    return metric.measurement()
+
+
+def test_usable_fixes_have_no_invalid_position() -> None:
+    """Healthy fixes count as samples and nothing else."""
+    measured = _invalid_position(_gps([37.4, 37.5, 37.6]))
+
+    assert measured.is_defined
+    assert (measured.num_samples, measured.num_invalid, measured.first_invalid_index) == (3, 0, None)
+    assert measured.invalid_percent == 0.0
+
+
+def test_each_invalid_reason_is_counted() -> None:
+    """Marked invalid, not finite, out of range and (0, 0) each count, and a fix failing two counts once."""
+    measured = _invalid_position(
+        _gps(
+            [37.4, 37.4, math.nan, 91.0, 0.0, 37.4, math.inf],
+            [-122.26, -122.26, -122.26, -122.26, 0.0, -181.0, -122.26],
+            altitude=[150.0, 150.0, 150.0, 150.0, 150.0, 150.0, math.nan],
+            valid=[True, False, True, True, True, True, True],
+        )
+    )
+
+    assert (measured.num_samples, measured.num_invalid, measured.first_invalid_index) == (7, 6, 1)
+    assert measured.num_marked_invalid == 1
+    assert measured.num_non_finite == 2
+    assert measured.num_out_of_range == 2
+    assert measured.num_null_island == 1
+    assert measured.num_invalid_horizontal == 6
+    assert measured.invalid_percent == pytest.approx(100.0 * 6 / 7)
+
+
+def test_a_fix_failing_two_reasons_is_one_invalid_fix() -> None:
+    """Marked invalid and out of range: counted under each reason, and once overall."""
+    measured = _invalid_position(_gps([37.4, 91.0], valid=[True, False]))
+
+    assert (measured.num_marked_invalid, measured.num_out_of_range) == (1, 1)
+    assert (measured.num_invalid, measured.num_invalid_horizontal, measured.first_invalid_index) == (1, 1, 1)
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_either_horizontal_axis_marked_invalid_makes_the_fix_unusable(axis: int) -> None:
+    """A latitude or a longitude marked invalid is counted, and skipped for speed."""
+    batch = _gps([37.4, 38.4, 37.4 + 20 * _DEG_PER_M], valid=[True, False, True], valid_axis=axis)
+
+    invalid = _invalid_position(batch)
+    assert (invalid.num_invalid, invalid.num_marked_invalid, invalid.num_invalid_horizontal) == (1, 1, 1)
+    speed = _max_speed(batch)
+    assert (speed.num_pairs, speed.max_speed_m_s) == (1, pytest.approx(10.0, rel=1e-6))
+
+
+@pytest.mark.parametrize(
+    ("latitude", "longitude"),
+    [(0.0, 10.0), (10.0, 0.0), (90.0, 180.0), (-90.0, -180.0)],
+    ids=["equator", "prime_meridian", "north_pole_antimeridian", "south_pole_antimeridian"],
+)
+def test_a_fix_on_a_boundary_is_a_usable_position(latitude: float, longitude: float) -> None:
+    """Only (0, 0) is null island, and ±90° / ±180° are in range."""
+    batch = _gps([latitude, latitude], [longitude, longitude])
+
+    invalid = _invalid_position(batch)
+    assert (invalid.num_invalid, invalid.num_null_island, invalid.num_out_of_range) == (0, 0, 0)
+    assert _max_speed(batch).num_pairs == 1
+
+
+def test_an_altitude_that_is_not_finite_makes_the_position_invalid() -> None:
+    """A fix with no usable height is not a usable position."""
+    measured = _invalid_position(_gps([37.4, 37.4], altitude=[150.0, math.nan]))
+
+    assert (measured.num_invalid, measured.num_non_finite) == (1, 1)
+
+
+def test_invalid_positions_are_indexed_across_batches() -> None:
+    """The first invalid index counts from the start of the stream, not of its batch."""
+    measured = _invalid_position(_gps([37.4, 37.4]), _gps([37.4, math.nan]))
+
+    assert (measured.num_samples, measured.first_invalid_index) == (4, 3)
+
+
+def test_invalid_position_is_undefined_without_fixes() -> None:
+    """No fixes, no share to report."""
+    measured = _invalid_position()
+
+    assert not measured.is_defined
+    assert math.isnan(measured.invalid_percent)
+
+
+def test_an_altitude_marked_invalid_makes_the_position_invalid_but_is_still_compared_for_speed() -> None:
+    """Altitude counts toward an invalid position; speed reads the horizontal position only."""
+    batch = _gps([0.1, 0.1 + 10 * _DEG_PER_M])
+    altitude_invalid = np.ones((2, 3), dtype=np.bool_)
+    altitude_invalid[:, 2] = False
+    batch = GpsData(
+        clock="gps",
+        align_timestamps_ns=batch.align_timestamps_ns,
+        sensor_timestamps_ns=batch.sensor_timestamps_ns,
+        latitude_deg=batch.latitude_deg,
+        longitude_deg=batch.longitude_deg,
+        altitude_m=batch.altitude_m,
+        position_valid=altitude_invalid,
+    )
+
+    invalid = _invalid_position(batch)
+    assert (invalid.num_invalid, invalid.num_marked_invalid, invalid.num_invalid_horizontal) == (2, 2, 0)
+    assert _max_speed(batch).max_speed_m_s == pytest.approx(10.0, rel=1e-6)
+
+
+def test_max_speed_is_the_fastest_pair() -> None:
+    """Ten metres, then thirty, in a second each: the second pair is the fastest."""
+    measured = _max_speed(_gps([0.1, 0.1 + 10 * _DEG_PER_M, 0.1 + 40 * _DEG_PER_M]))
+
+    assert measured.is_defined
+    assert (measured.num_samples, measured.num_pairs, measured.max_speed_index) == (3, 2, 2)
+    assert measured.max_speed_m_s == pytest.approx(30.0, rel=1e-6)
+    assert measured.max_speed_interval_ns == _SECOND_NS
+
+
+def test_max_speed_measures_east_west_distance_at_the_fixes_latitude() -> None:
+    """At 60° north a degree of longitude is half as long as at the equator."""
+    step_deg = 20 * _DEG_PER_M
+    measured = _max_speed(_gps([60.0, 60.0], [10.0, 10.0 + step_deg]))
+
+    assert measured.max_speed_m_s == pytest.approx(10.0, rel=1e-6)
+
+
+def test_max_speed_reports_the_interval_of_the_pair_that_became_the_fastest() -> None:
+    """A later, faster pair replaces the speed, the index and the interval together, also across batches."""
+    slow = _gps([0.1, 0.1 + 10 * _DEG_PER_M], times_s=[0, 2])
+    fast = _gps([0.1 + 40 * _DEG_PER_M], times_s=[3])
+
+    for measured in (
+        _max_speed(_gps([0.1, 0.1 + 10 * _DEG_PER_M, 0.1 + 40 * _DEG_PER_M], times_s=[0, 2, 3])),
+        _max_speed(slow, fast),
+    ):
+        assert measured.max_speed_m_s == pytest.approx(30.0, rel=1e-6)
+        assert (measured.max_speed_index, measured.max_speed_interval_ns) == (2, _SECOND_NS)
+
+
+def test_max_speed_keeps_the_first_of_two_equally_fast_pairs() -> None:
+    """A tie does not move the index or the interval, within a batch or across batches."""
+    stationary = [0.1, 0.1, 0.1]
+
+    one_batch = _max_speed(_gps(stationary, times_s=[0, 1, 3]))
+    two_batches = _max_speed(_gps(stationary[:2], times_s=[0, 1]), _gps(stationary[2:], times_s=[3]))
+
+    for measured in (one_batch, two_batches):
+        assert measured.max_speed_m_s == 0.0
+        assert (measured.num_pairs, measured.max_speed_index, measured.max_speed_interval_ns) == (2, 1, _SECOND_NS)
+
+
+def test_max_speed_compares_the_pair_spanning_two_batches() -> None:
+    """The last usable fix of one batch is paired with the first of the next."""
+    measured = _max_speed(_gps([0.1, 0.1]), _gps([0.1 + 500 * _DEG_PER_M, 0.1 + 500 * _DEG_PER_M], times_s=[2, 3]))
+
+    assert (measured.num_pairs, measured.max_speed_index) == (3, 2)
+    assert measured.max_speed_m_s == pytest.approx(500.0, rel=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("latitude", "longitude", "valid"),
+    [(0.0, 0.0, True), (math.nan, -122.26, True), (91.0, -122.26, True), (38.4, -122.26, False)],
+    ids=["null_island", "not_finite", "out_of_range", "marked_invalid"],
+)
+def test_max_speed_skips_unusable_fixes(latitude: float, longitude: float, valid: bool) -> None:  # noqa: FBT001
+    """An unusable fix is not a jump: the fixes either side of it are paired instead."""
+    measured = _max_speed(
+        _gps([37.4, latitude, 37.4 + 20 * _DEG_PER_M], [-122.26, longitude, -122.26], valid=[True, valid, True])
+    )
+
+    assert (measured.num_samples, measured.num_pairs, measured.max_speed_index) == (3, 1, 2)
+    assert measured.max_speed_m_s == pytest.approx(10.0, rel=1e-6)
+
+
+@pytest.mark.parametrize("times_s", [[5, 5, 6], [5, 4, 6]], ids=["repeated", "backward"])
+def test_max_speed_leaves_a_pair_whose_time_does_not_advance_to_ordering(times_s: list[int]) -> None:
+    """A repeated or backward timestamp has no speed; the ordering metric reports it."""
+    measured = _max_speed(_gps([0.1, 0.1 + 900 * _DEG_PER_M, 0.1 + 910 * _DEG_PER_M], times_s=times_s))
+
+    assert (measured.num_pairs, measured.max_speed_index) == (1, 2)
+    assert measured.max_speed_m_s == pytest.approx(10.0 / (times_s[2] - times_s[1]), rel=1e-4)
+
+
+def test_max_speed_has_no_minimum_interval() -> None:
+    """Two fixes 5 ms and 1 m apart read as 200 m/s: fixes that close together are a defect in themselves."""
+    timestamps = _ts([0, 5_000_000])
+    batch = _gps([0.1, 0.1 + _DEG_PER_M])
+    batch = GpsData(
+        clock="gps",
+        align_timestamps_ns=timestamps,
+        sensor_timestamps_ns=timestamps,
+        latitude_deg=batch.latitude_deg,
+        longitude_deg=batch.longitude_deg,
+        altitude_m=batch.altitude_m,
+        position_valid=batch.position_valid,
+    )
+
+    measured = _max_speed(batch)
+    assert measured.max_speed_m_s == pytest.approx(200.0, rel=1e-4)
+    assert measured.max_speed_interval_ns == 5_000_000
+
+
+@pytest.mark.parametrize("latitude", [[], [37.4], [math.nan, math.nan]])
+def test_max_speed_is_undefined_without_a_usable_pair(latitude: list[float]) -> None:
+    """Fewer than two usable fixes leave nothing to compare."""
+    measured = _max_speed(_gps(latitude))
+
+    assert not measured.is_defined
+    assert math.isnan(measured.max_speed_m_s)
+    assert (measured.max_speed_index, measured.max_speed_interval_ns) == (None, None)
+
+
+def test_max_speed_refuses_an_interval_beyond_int64() -> None:
+    """A wrapped interval would read as a clean one, so it is refused like the timing metrics refuse it."""
+    batch = _gps([37.4, 37.4])
+    extreme = _ts([np.iinfo(np.int64).min, np.iinfo(np.int64).max])
+    batch = GpsData(
+        clock="gps",
+        align_timestamps_ns=extreme,
+        sensor_timestamps_ns=extreme,
+        latitude_deg=batch.latitude_deg,
+        longitude_deg=batch.longitude_deg,
+        altitude_m=batch.altitude_m,
+        position_valid=batch.position_valid,
+    )
+
+    metric = GpsMaxSpeedMetric()
+    metric.update(_gps([0.1]))
+    with pytest.raises(ValueError, match="exceeds int64"):
+        metric.update(batch)
+
+    # The refused batch left no trace: the next fix pairs with the one before it.
+    metric.update(_gps([0.1 + 5 * _DEG_PER_M], times_s=[1]))
+    measured = metric.measurement()
+    assert (measured.num_samples, measured.num_pairs, measured.max_speed_index) == (2, 1, 1)
+    assert measured.max_speed_m_s == pytest.approx(5.0, rel=1e-4)
+
+
+_FUZZ_COORDINATES = (0.0, 37.4, -37.4, 89.9, 90.0, 90.5, -180.0, 180.5, math.nan, math.inf)
+
+
+def _reference_measurements(
+    fixes: list[tuple[int, float, float, float, tuple[bool, bool, bool]]],
+) -> tuple[tuple[int, ...], int | None, tuple[float, int, int | None, int | None]]:
+    """One fix at a time, in plain Python: the per-reason counts, the first invalid index, and the fastest pair."""
+    counts = [0, 0, 0, 0, 0, 0]  # invalid, marked, non-finite, out of range, null island, horizontal
+    first_invalid: int | None = None
+    last: tuple[int, float, float] | None = None
+    fastest: tuple[float, int, int | None, int | None] = (math.nan, 0, None, None)
+    for index, (time_ns, lat, lon, alt, flags) in enumerate(fixes):
+        out_of_range = (math.isfinite(lat) and abs(lat) > 90) or (math.isfinite(lon) and abs(lon) > 180)
+        horizontal = [
+            not (flags[0] and flags[1]),
+            not (math.isfinite(lat) and math.isfinite(lon)),
+            out_of_range,
+            lat == 0 and lon == 0,
+        ]
+        reasons = [horizontal[0] or not flags[2], horizontal[1] or not math.isfinite(alt), *horizontal[2:]]
+        for slot, hit in enumerate([any(reasons), *reasons, any(horizontal)]):
+            counts[slot] += hit
+        if any(reasons) and first_invalid is None:
+            first_invalid = index
+        if any(horizontal):
+            continue
+        if last is not None and time_ns > last[0]:
+            lat1, lon1, lat2, lon2 = (math.radians(value) for value in (last[1], last[2], lat, lon))
+            chord = (
+                math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+            )
+            distance_m = 2 * EARTH_RADIUS_M * math.asin(math.sqrt(min(1.0, chord)))
+            speed = distance_m / ((time_ns - last[0]) / _SECOND_NS)
+            pairs = fastest[1] + 1
+            if fastest[2] is None or speed > fastest[0]:
+                fastest = (speed, pairs, index, time_ns - last[0])
+            else:
+                fastest = (fastest[0], pairs, fastest[2], fastest[3])
+        last = (time_ns, lat, lon)
+    return tuple(counts), first_invalid, fastest
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_the_gps_metrics_match_a_fix_by_fix_reference_however_the_stream_is_batched(seed: int) -> None:
+    """Random fixes with every defect mixed in, including repeated and backward times, split at a random point."""
+    rng = np.random.default_rng(seed)
+    count = int(rng.integers(2, 16))
+    fixes = [
+        (
+            int(rng.integers(0, 6)) * _SECOND_NS,
+            float(rng.choice(_FUZZ_COORDINATES)) if rng.random() < 0.4 else float(rng.uniform(-80, 80)),
+            float(rng.choice(_FUZZ_COORDINATES)) if rng.random() < 0.4 else float(rng.uniform(-170, 170)),
+            math.nan if rng.random() < 0.1 else 150.0,
+            (bool(rng.random() > 0.1), bool(rng.random() > 0.1), bool(rng.random() > 0.1)),
+        )
+        for _ in range(count)
+    ]
+
+    def _batch(part: list[tuple[int, float, float, float, tuple[bool, bool, bool]]]) -> GpsData:
+        timestamps = _ts([fix[0] for fix in part])
+        return GpsData(
+            clock="gps",
+            align_timestamps_ns=timestamps,
+            sensor_timestamps_ns=timestamps,
+            latitude_deg=np.array([fix[1] for fix in part], dtype=np.float64),
+            longitude_deg=np.array([fix[2] for fix in part], dtype=np.float64),
+            altitude_m=np.array([fix[3] for fix in part], dtype=np.float64),
+            position_valid=np.array([fix[4] for fix in part], dtype=np.bool_).reshape(-1, 3),
+        )
+
+    split = int(rng.integers(1, count))
+    counts, first_invalid, (speed, pairs, speed_index, interval_ns) = _reference_measurements(fixes)
+
+    for batches in ([_batch(fixes)], [_batch(fixes[:split]), _batch(fixes[split:])]):
+        invalid, fastest = _invalid_position(*batches), _max_speed(*batches)
+        assert (
+            invalid.num_invalid,
+            invalid.num_marked_invalid,
+            invalid.num_non_finite,
+            invalid.num_out_of_range,
+            invalid.num_null_island,
+            invalid.num_invalid_horizontal,
+        ) == counts
+        assert invalid.first_invalid_index == first_invalid
+        assert (fastest.num_pairs, fastest.max_speed_index, fastest.max_speed_interval_ns) == (
+            pairs,
+            speed_index,
+            interval_ns,
+        )
+        assert fastest.max_speed_m_s == pytest.approx(speed, rel=1e-9, nan_ok=True)

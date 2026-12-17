@@ -30,8 +30,9 @@ events found. A one-shot measurement over a whole array is a single ``update()``
 followed by ``measurement()``.
 
 Per-stream metrics take ``update(batch)`` with one sensor-data batch and read its
-``sensor_timestamps_ns``; :meth:`fold` takes the bare array. The multi-sensor metrics
-at the end of this module take ``add(start_ns, end_ns)``, once per finished stream.
+``sensor_timestamps_ns``; :meth:`fold` takes the bare array. The GPS metrics also read
+the batch's positions. The multi-sensor metrics at the end of this module take
+``add(start_ns, end_ns)``, once per finished stream.
 
 Time-domain values are nanoseconds in the ``int64`` range, matching ``core.sensors``:
 array fields are ``np.int64``, while scalar discrete fields (``expected_period_ns``,
@@ -45,6 +46,8 @@ from typing import ClassVar, Protocol
 import attrs
 import numpy as np
 from numpy.typing import NDArray
+
+from cosmos_curator.sensors.data.gps import GpsData
 
 # Nanoseconds per second — time-domain fields are int64 ns, matching core.sensors.
 NSEC_PER_SEC = 1_000_000_000
@@ -680,6 +683,223 @@ class FrameReorderingPresentMetric:
         evaluating.
         """
         return FrameReorderingPresentMeasurement(has_reordering=self._has_reordering)
+
+
+#: Mean Earth radius in metres, for great-circle distances between consecutive fixes.
+EARTH_RADIUS_M = 6_371_008.8
+_MAX_ABS_LATITUDE_DEG = 90.0
+_MAX_ABS_LONGITUDE_DEG = 180.0
+
+
+def _horizontal_defects(
+    batch: GpsData,
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_]]:
+    """Per fix, why its latitude/longitude is unusable: marked invalid, not finite, out of range, (0, 0).
+
+    A coordinate that is not finite is not out of range.
+    """
+    latitude, longitude = batch.latitude_deg, batch.longitude_deg
+    marked_invalid = ~(batch.position_valid[:, 0] & batch.position_valid[:, 1])
+    non_finite = ~(np.isfinite(latitude) & np.isfinite(longitude))
+    with np.errstate(invalid="ignore"):
+        out_of_range = (np.isfinite(latitude) & (np.abs(latitude) > _MAX_ABS_LATITUDE_DEG)) | (
+            np.isfinite(longitude) & (np.abs(longitude) > _MAX_ABS_LONGITUDE_DEG)
+        )
+    null_island = (latitude == 0.0) & (longitude == 0.0)
+    return marked_invalid, non_finite, out_of_range, null_island
+
+
+def _usable_horizontal_fix(batch: GpsData) -> NDArray[np.bool_]:
+    """Which fixes have a valid, finite, in-range horizontal position other than (0, 0)."""
+    marked_invalid, non_finite, out_of_range, null_island = _horizontal_defects(batch)
+    usable: NDArray[np.bool_] = ~(marked_invalid | non_finite | out_of_range | null_island)
+    return usable
+
+
+@attrs.define(frozen=True)
+class GpsInvalidPositionMeasurement:
+    """How many GPS fixes have no usable position, by reason.
+
+    A fix is invalid when an axis is marked invalid, a coordinate is not finite,
+    latitude or longitude is out of range, or it is exactly (0, 0). A fix can fail for
+    several reasons, so the per-reason counts can sum to more than ``num_invalid``.
+
+    Attributes:
+        num_samples: fixes seen
+        num_invalid: fixes failing at least one reason
+        num_marked_invalid: fixes with an axis marked invalid
+        num_non_finite: fixes with a NaN or infinite coordinate
+        num_out_of_range: fixes with a finite latitude beyond ±90° or longitude beyond ±180°
+        num_null_island: fixes at exactly (0, 0)
+        num_invalid_horizontal: fixes invalid whatever their altitude: a latitude or
+            longitude that is marked invalid, not finite, out of range, or (0, 0)
+        first_invalid_index: index of the first invalid fix, or ``None``
+
+    """
+
+    num_samples: int
+    num_invalid: int
+    num_marked_invalid: int
+    num_non_finite: int
+    num_out_of_range: int
+    num_null_island: int
+    num_invalid_horizontal: int
+    first_invalid_index: int | None
+
+    @property
+    def invalid_percent(self) -> float:
+        """The invalid share of fixes, in percent, or ``nan`` with no fixes."""
+        return 100.0 * self.num_invalid / self.num_samples if self.num_samples else float("nan")
+
+    @property
+    def is_defined(self) -> bool:
+        """True once at least one fix was seen."""
+        return self.num_samples >= 1
+
+
+class GpsInvalidPositionMetric:
+    """Instrument for :class:`GpsInvalidPositionMeasurement`."""
+
+    def __init__(self) -> None:
+        """Initialize with no fixes seen."""
+        self._num_samples = 0
+        self._num_invalid = 0
+        self._num_marked_invalid = 0
+        self._num_non_finite = 0
+        self._num_out_of_range = 0
+        self._num_null_island = 0
+        self._num_invalid_horizontal = 0
+        self._first_invalid_index: int | None = None
+
+    def update(self, batch: GpsData) -> None:
+        """Fold one batch of positions and their per-axis validity."""
+        marked_invalid, non_finite, out_of_range, null_island = _horizontal_defects(batch)
+        invalid_horizontal = marked_invalid | non_finite | out_of_range | null_island
+        # Altitude adds to the first two reasons only: it has no range, and (0, 0) is horizontal.
+        marked_invalid = marked_invalid | ~batch.position_valid[:, 2]
+        non_finite = non_finite | ~np.isfinite(batch.altitude_m)
+        invalid = np.flatnonzero(marked_invalid | non_finite | out_of_range | null_island)
+        if invalid.size and self._first_invalid_index is None:
+            self._first_invalid_index = self._num_samples + int(invalid[0])
+        self._num_samples += len(batch.latitude_deg)
+        self._num_invalid += int(invalid.size)
+        self._num_marked_invalid += int(marked_invalid.sum())
+        self._num_non_finite += int(non_finite.sum())
+        self._num_out_of_range += int(out_of_range.sum())
+        self._num_null_island += int(null_island.sum())
+        self._num_invalid_horizontal += int(invalid_horizontal.sum())
+
+    def measurement(self) -> GpsInvalidPositionMeasurement:
+        """Finalize the immutable measurement."""
+        return GpsInvalidPositionMeasurement(
+            num_samples=self._num_samples,
+            num_invalid=self._num_invalid,
+            num_marked_invalid=self._num_marked_invalid,
+            num_non_finite=self._num_non_finite,
+            num_out_of_range=self._num_out_of_range,
+            num_null_island=self._num_null_island,
+            num_invalid_horizontal=self._num_invalid_horizontal,
+            first_invalid_index=self._first_invalid_index,
+        )
+
+
+@attrs.define(frozen=True)
+class GpsMaxSpeedMeasurement:
+    """The fastest speed consecutive usable GPS fixes imply.
+
+    Speed is great-circle distance over sensor time. A fix whose horizontal position is
+    unusable is skipped: marked invalid, not finite, out of range, or (0, 0). Altitude is
+    not used, so a fix :class:`GpsInvalidPositionMeasurement` counts for its altitude
+    alone is still compared. A pair whose time does not advance is left to the ordering
+    metric, and no interval is too short: two fixes a millisecond apart are compared.
+
+    Attributes:
+        max_speed_m_s: the fastest pair's speed, or ``nan`` with no pairs
+        num_samples: fixes seen, usable or not
+        num_pairs: usable pairs whose time advanced
+        max_speed_index: index of the later fix of the fastest pair, or ``None``
+        max_speed_interval_ns: the time between the fastest pair's fixes, or ``None``;
+            a short one points at the timestamps rather than the positions
+
+    """
+
+    max_speed_m_s: float
+    num_samples: int
+    num_pairs: int
+    max_speed_index: int | None
+    max_speed_interval_ns: int | None
+
+    @property
+    def is_defined(self) -> bool:
+        """True once at least one pair was compared."""
+        return self.num_pairs >= 1
+
+
+class GpsMaxSpeedMetric:
+    """Instrument for :class:`GpsMaxSpeedMeasurement`.
+
+    Carries the last usable fix across batches, so a pair spanning two batches is compared too.
+    """
+
+    def __init__(self) -> None:
+        """Initialize with no fixes seen."""
+        self._num_samples = 0
+        self._num_pairs = 0
+        self._max_speed_m_s = float("nan")
+        self._max_speed_index: int | None = None
+        self._max_speed_interval_ns: int | None = None
+        # The last usable fix: (index, time ns, latitude, longitude).
+        self._last: tuple[int, int, float, float] | None = None
+
+    def update(self, batch: GpsData) -> None:
+        """Fold one batch of fix times and positions.
+
+        Raises:
+            ValueError: if an interval between usable fixes exceeds int64, before any state changes.
+
+        """
+        usable = np.flatnonzero(_usable_horizontal_fix(batch))
+        indices = self._num_samples + usable
+        times = batch.sensor_timestamps_ns[usable]
+        latitude, longitude = batch.latitude_deg[usable], batch.longitude_deg[usable]
+        if self._last is not None:
+            index, time_ns, lat, lon = self._last
+            indices = np.concatenate(([index], indices))
+            times = np.concatenate((np.array([time_ns], dtype=np.int64), times))
+            latitude = np.concatenate(([lat], latitude))
+            longitude = np.concatenate(([lon], longitude))
+        # Checked before any state changes, so a refused batch leaves the metric as it was.
+        interval_ns = _checked_diffs(times)
+        self._num_samples += len(batch.latitude_deg)
+        if not len(indices):
+            return
+        self._last = (int(indices[-1]), int(times[-1]), float(latitude[-1]), float(longitude[-1]))
+        advanced = interval_ns > 0
+        if not advanced.any():
+            return
+        lat_rad, lon_rad = np.radians(latitude), np.radians(longitude)
+        haversine = (
+            np.sin(np.diff(lat_rad) / 2) ** 2
+            + np.cos(lat_rad[:-1]) * np.cos(lat_rad[1:]) * np.sin(np.diff(lon_rad) / 2) ** 2
+        )
+        distance_m = 2 * EARTH_RADIUS_M * np.arcsin(np.sqrt(np.clip(haversine, 0.0, 1.0)))
+        speed_m_s = distance_m[advanced] / (interval_ns[advanced] / NSEC_PER_SEC)
+        self._num_pairs += int(speed_m_s.size)
+        fastest = int(np.argmax(speed_m_s))
+        if self._max_speed_index is None or speed_m_s[fastest] > self._max_speed_m_s:
+            self._max_speed_m_s = float(speed_m_s[fastest])
+            self._max_speed_index = int(indices[1:][advanced][fastest])
+            self._max_speed_interval_ns = int(interval_ns[advanced][fastest])
+
+    def measurement(self) -> GpsMaxSpeedMeasurement:
+        """Finalize the immutable measurement."""
+        return GpsMaxSpeedMeasurement(
+            max_speed_m_s=self._max_speed_m_s,
+            num_samples=self._num_samples,
+            num_pairs=self._num_pairs,
+            max_speed_index=self._max_speed_index,
+            max_speed_interval_ns=self._max_speed_interval_ns,
+        )
 
 
 def _validate_bounds(start_ns: object, end_ns: object) -> None:

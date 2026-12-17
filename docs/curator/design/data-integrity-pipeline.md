@@ -80,7 +80,7 @@ without touching the kernel:
 | `content_identity` | `store.py:130` | provenance `HEAD` / `stat` for one source; best-effort, never raises |
 | `stream_key` | `store.py` | the dedup key one sensor input's rows agree on |
 | `session_rows` | `store.py` | every store row one session's result produces; both executors use it |
-| `INSTRUMENTS` / `instrument` | `core/sensors/data_integrity/instruments.py:330,341` | the five instrument specs, and the name → spec lookup both row builders take |
+| `INSTRUMENTS` / `instrument` | `sensors/data_integrity/instruments.py` | the per-stream instrument specs, and the name → spec lookup both row builders take |
 | `append_rows` | `store.py:312` | create-or-append rows to one Lance dataset |
 | `commit_run` | `store.py:329` | the commit point; must be the last dataset write |
 | `write_run` | `store.py` | the CLI's one-session path: append the rows, commit, write the manifest |
@@ -257,6 +257,9 @@ metrics:                    # only these run
   gps_timing:
     sensor: gps_sensor      # per-stream metrics: one sensor
     metrics: [timestamp_ordering, rate, timestamp_gap, jitter]
+  gps_position:
+    sensor: gps_sensor      # GPS-only metrics; refused on any other sensor type
+    metrics: [gps_invalid_position, gps_max_speed]
   front_camera_timing:
     sensor: front_camera
     metrics: [timestamp_ordering, rate, timestamp_gap, jitter, frame_reordering_present]
@@ -274,6 +277,8 @@ checks:
     max_gaps: 0
     max_jitter_percent: 10.0
     allow_frame_reordering: false
+    max_invalid_position_percent: 0.0  # GPS: share of fixes with no usable position
+    max_gps_speed_m_s: 70.0            # GPS: fastest speed consecutive fixes may imply
     max_sensor_spread_ns: 1000000000  # session-grain, as is the key below
     max_non_overlap_percent: 5.0
 
@@ -304,7 +309,7 @@ that declares no `clock`, or whose sensors end on different clocks after each on
 [Which clock sensors are compared on](#which-clock-sensors-are-compared-on).
 
 `examples/data-integrity.yaml` declares what the v1 recipe ran implicitly: timing and frame
-reordering on every camera, timing on GPS, and spread/overlap across the cameras.
+reordering on every camera, timing and position checks on GPS, and spread/overlap across the cameras.
 `cosmos-curator pipeline template data-integrity` declares the same checks with
 `timestamp_fields: [eof_ns, edited_pts_ns]`, so a first run can measure ordinary MP4s using
 container presentation times without building an index. To require recorded EOF timestamps,
@@ -331,7 +336,7 @@ sensor without `expected_hz` rather than letting them skip.
 
 **Metrics take sensor-data batches.** Each per-stream metric's `update(batch)` takes the
 sensor library's data class (`GpsData`, `CameraData`) and reads its `sensor_timestamps_ns`,
-the capture clock; for a camera, `container.timestamp_fields` decides which clock fills it.
+the capture clock (the GPS position metrics read its positions too); for a camera, `container.timestamp_fields` decides which clock fills it.
 The engine reads each stream once, feeding each batch to its sensor's per-stream metrics, so
 memory stays bounded by the batch size. A cross-sensor metric then takes each finished
 stream's first and last `sensor_timestamps_ns` with `add(start_ns, end_ns)`; a stream that
@@ -676,7 +681,7 @@ through `write_run`. `storage_options` is built once with
 the profile and endpoint themselves instead:
 
 1. `append_rows(rows, join(root, dataset), schema, storage_options)` per dataset, as
-   batches of finished sessions arrive — `stream.lance`, five `measurements/<metric>.lance`
+   batches of finished sessions arrive — `stream.lance`, the `measurements/<metric>.lance`
    (`store_schema.metric_dataset_path`, one per entry in `INSTRUMENTS`), and
    `evaluation.lance`; then the session-grain three, `session.lance`, two
    `session_measurements/<metric>.lance` (`store_schema.session_metric_dataset_path`, one

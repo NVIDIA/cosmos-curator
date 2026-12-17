@@ -42,11 +42,11 @@ from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex, Mp4Index,
 from cosmos_curator.sensors.containers.mp4.moov import parse_video_track
 from cosmos_curator.sensors.contracts import TimeAxis, TimestampSource
 from cosmos_curator.sensors.data_integrity.evaluation import EvaluationResult, EvaluationStatus
-from cosmos_curator.sensors.data_integrity.instruments import INSTRUMENTS, NAME_ORDERING
+from cosmos_curator.sensors.data_integrity.instruments import NAME_ORDERING
 from cosmos_curator.sensors.data_integrity.results import (
     SensorMeasurements,
 )
-from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import measure
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import CAMERA_INSTRUMENTS, measure
 
 _INDEX_URI = "/data/mp4-index/manifest.lance"
 
@@ -80,7 +80,7 @@ def run_checks(
     return measure(
         source,
         _camera(fields=alignment_fields, indexed=index_lookup is not None),
-        INSTRUMENTS,
+        CAMERA_INSTRUMENTS,
         index_lookups=_lookups(index_lookup),
         stream_wrapper=stream_wrapper,
     )

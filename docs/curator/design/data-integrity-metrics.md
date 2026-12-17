@@ -2,7 +2,7 @@
 
 A reference for the data-integrity metrics: what each one measures, how it works, its measurement fields, and corner cases.
 
-Metrics are pure measurements — each computes a fact about the data and carries no pass/fail policy (that is the evaluators' job). Timestamp metrics take a 1-D array of `int64` nanosecond timestamps; `FrameReorderingPresentMetric` takes a boolean frame-reordering flag. Time-domain values are nanoseconds in the `int64` range, matching `core.sensors`: array fields (the input timestamps) are `np.int64`, while scalar discrete fields (`expected_period_ns`, `max_gap_ns`) are Python `int` constrained to that range. Aggregate statistics computed over them are float nanoseconds, since a mean or spread is not generally an integer (for example `actual_mean_period_ns`).
+Metrics are pure measurements — each computes a fact about the data and carries no pass/fail policy (that is the evaluators' job). Timestamp metrics take a 1-D array of `int64` nanosecond timestamps; `FrameReorderingPresentMetric` takes a boolean frame-reordering flag; the two GPS position metrics take `GpsData` batches. Time-domain values are nanoseconds in the `int64` range, matching `core.sensors`: array fields (the input timestamps) are `np.int64`, while scalar discrete fields (`expected_period_ns`, `max_gap_ns`) are Python `int` constrained to that range. Aggregate statistics computed over them are float nanoseconds, since a mean or spread is not generally an integer (for example `actual_mean_period_ns`).
 
 Every result also reports `is_defined` — whether the input met the metric's computational minimum (for example, ≥2 samples to classify a step, or ≥1 valid interval for a rate). Metrics never raise on thin data; they return a measurement with `is_defined == False`, and callers must check `is_defined` before evaluating. The per-metric corner cases below note each one's minimum.
 
@@ -176,6 +176,58 @@ Records a caller-supplied frame-reordering flag — normally `VideoMetadata.has_
 - video-specific: it consumes a boolean frame-reordering flag (for example `VideoMetadata.has_bframes`), not a timestamp array
 - input errors (non-boolean, or a second `update()`) are covered by the shared [Input contract](#input-contract)
 
+## GpsInvalidPositionMetric
+
+Counts GPS fixes with no usable position. GPS only: it reads `GpsData` batches, so the config refuses it on any other sensor type.
+
+**How it works:** a fix is invalid when any of these holds, and is counted once however many do:
+
+- **marked invalid** — an axis of `position_valid` is false
+- **not finite** — latitude, longitude or altitude is `NaN` or infinite
+- **out of range** — a finite latitude beyond ±90° or a finite longitude beyond ±180°
+- **null island** — latitude and longitude are both exactly 0
+
+**Measurement fields:**
+
+- `num_samples` — fixes seen
+- `num_invalid` — fixes failing at least one reason
+- `num_marked_invalid`, `num_non_finite`, `num_out_of_range`, `num_null_island` — fixes per reason; these can sum to more than `num_invalid`
+- `num_invalid_horizontal` — fixes invalid whatever their altitude: a latitude or longitude that is marked invalid, not finite, out of range, or (0, 0). These are the fixes `GpsMaxSpeedMetric` skips
+- `first_invalid_index` — index of the first invalid fix, or `None`
+
+The judged value is `invalid_percent`, `num_invalid` as a share of `num_samples`.
+
+**Corner cases:**
+
+- no fixes → undefined
+- altitude counts: a fix with a usable horizontal position but no finite altitude is invalid, so a recording of 2D fixes fails at the default limit of 0%. Its `num_invalid_horizontal` stays 0, which tells it apart from a recording with bad positions
+- the `foxglove.LocationFix` mapping marks every position valid, so `num_marked_invalid` stays 0 for those recordings; it counts for mappings that read a validity flag
+- `fix_type` is not read: a fix reported as no-fix there, with its position still marked valid, counts as usable
+
+## GpsMaxSpeedMetric
+
+Measures the fastest speed that consecutive usable GPS fixes imply, which is how a position jump shows up. GPS only, like `GpsInvalidPositionMetric`.
+
+**How it works:** for each pair of consecutive usable fixes, great-circle (haversine) distance over the difference of their sensor timestamps. A fix is usable when its horizontal position passes every `GpsInvalidPositionMetric` reason; altitude is not used. The metric keeps the last usable fix between batches, so a pair that spans two batches is compared too.
+
+The measurement is the speed itself. The limit is a threshold (`max_gps_speed_m_s`, default 70), so a stored measurement can be re-judged under a different limit without re-reading the recording.
+
+**Measurement fields:**
+
+- `max_speed_m_s` — the fastest pair's speed, or `NaN` with no pairs
+- `num_samples` — fixes seen, usable or not
+- `num_pairs` — usable pairs whose time advanced
+- `max_speed_index` — index of the later fix of the fastest pair, or `None`
+- `max_speed_interval_ns` — the time between the fastest pair's fixes, or `None`. An interval far below the expected period points at the timestamps; a normal one points at the positions
+
+**Corner cases:**
+
+- no pair of usable fixes whose time advances → undefined, and the verdict is `SKIPPED` with "no two usable fixes with advancing time among N fixes". A stream of nothing but unusable fixes, or one whose time never advances, therefore does not fail this metric; declare `gps_invalid_position` and `timestamp_ordering` beside it
+- no interval is too short: two usable fixes 5 ms and 1 m apart read as 200 m/s. Fixes that close together are themselves a defect at GPS rates, and `TimestampOrderingMetric` flags only an exact repeat; `max_speed_interval_ns` shows when this is the cause
+- an unusable fix is skipped, and the fixes either side of it are paired; `GpsInvalidPositionMetric` reports the fix
+- a pair whose time does not advance has no speed and is skipped; `TimestampOrderingMetric` reports it. The next pair is measured from that out-of-order fix, so its interval is too long and its speed too low: a jump right after a backward timestamp can go unseen here, which is one more reason to declare `timestamp_ordering` beside this metric
+- an interval between consecutive usable fixes beyond `int64` nanoseconds, forward or backward → `ValueError`, as for the timestamp metrics
+
 ## Ordering policy: non-decreasing vs strict increase
 
 Non-decreasing and strictly increasing are not separate metrics — they are two evaluation policies over the single `TimestampOrderingMetric`, chosen by which field the evaluator reads:
@@ -189,7 +241,7 @@ Keeping the measurement single and the policy in the evaluator keeps the catalog
 
 The two metrics below measure a **session**, not a stream: their subject is a set of sensors, and no one stream in it can carry the answer. They take recording bounds rather than timelines — one `(start_ns, end_ns)` pair per sensor, folded one sensor at a time — so a caller that has just measured a session's streams can feed them what it already has.
 
-They live in a separate registry (`SESSION_INSTRUMENTS`) from the five above, because everything that iterates the per-stream registry does so once per stream. The `di` tool and the Ray pipeline both run them, print or log them, and store them in the three session-grain Lance tables specified in [data-integrity-store-schema.md](data-integrity-store-schema.md) section 5. A failure exits `di` nonzero; the pipeline counts it, since findings never reach its exit status.
+They live in a separate registry (`SESSION_INSTRUMENTS`) from the per-stream metrics above, because everything that iterates the per-stream registry does so once per stream. The `di` tool and the Ray pipeline both run them, print or log them, and store them in the three session-grain Lance tables specified in [data-integrity-store-schema.md](data-integrity-store-schema.md) section 5. A failure exits `di` nonzero; the pipeline counts it, since findings never reach its exit status.
 
 Bounds are validated at the boundary like every other input: a non-integer bound → `TypeError` (a `bool` included, since it is an `int` subclass), one outside `int64` nanoseconds → `ValueError`. Ordering is deliberately *not* required — a sensor whose last sample precedes its first is corrupt rather than unrepresentable, and each metric reports that through its own arithmetic instead of raising, leaving `TimestampOrderingMetric` to name the stream responsible.
 

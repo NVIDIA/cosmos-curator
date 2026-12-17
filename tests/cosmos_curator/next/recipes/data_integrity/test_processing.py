@@ -37,8 +37,12 @@ from cosmos_curator.next.recipes.mp4_index.contracts import CONTAINER_KIND_NONFR
 from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from cosmos_curator.next.utils.uris import normalize_location
 from cosmos_curator.sensors.data_integrity.evaluation import EvaluationStatus
-from cosmos_curator.sensors.data_integrity.instruments import INSTRUMENTS, NAME_ORDERING, SESSION_INSTRUMENTS
-from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import CAMERA_METRICS, SESSION_METRICS
+from cosmos_curator.sensors.data_integrity.instruments import NAME_ORDERING, SESSION_INSTRUMENTS
+from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import (
+    CAMERA_INSTRUMENTS,
+    CAMERA_METRICS,
+    SESSION_METRICS,
+)
 from tests.cosmos_curator.next.recipes.mp4_index._record_fixtures import read_index_rows, write_index_rows
 
 RUN_ID = "0" * 32
@@ -50,7 +54,7 @@ _LATEST = datetime.datetime(2026, 8, 23, tzinfo=datetime.UTC)
 
 #: How many metrics a camera with a usable declared rate produces, and so how many
 #: measurement rows and evaluations it contributes.
-NUM_METRICS = len(INSTRUMENTS)
+NUM_METRICS = len(CAMERA_INSTRUMENTS)
 
 #: Sensor timeline when present, else container PTS. These fixtures are encoded clips with
 #: no recorder clock, so EOF alone would leave every session incomplete; tests about the
@@ -560,7 +564,7 @@ def test_a_session_yields_the_rows_of_every_sensor_it_holds(session: pathlib.Pat
     assert (record["expected_sensor_inputs"], record["measured_sensor_inputs"]) == (2, 2)
     assert len(rows[store_schema.STREAM_DATASET]) == 2
     assert len(rows[store_schema.EVALUATION_DATASET]) == 2 * NUM_METRICS
-    assert sum(len(rows[store_schema.metric_dataset_path(spec.name)]) for spec in INSTRUMENTS) == 2 * NUM_METRICS
+    assert sum(len(rows[store_schema.metric_dataset_path(spec.name)]) for spec in CAMERA_INSTRUMENTS) == 2 * NUM_METRICS
     assert {row["group_name"] for row in rows[store_schema.SESSION_EVALUATION_DATASET]} == {"rig"}
     row = _session_row(record)
     assert (row["error"], row["unresolved_sensor_names"]) == (None, [])

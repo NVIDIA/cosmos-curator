@@ -22,19 +22,26 @@ import pytest
 
 from cosmos_curator.sensors.data.camera import CameraData
 from cosmos_curator.sensors.data.gps import GpsData
+from cosmos_curator.sensors.data_integrity.evaluation import EvaluationStatus
 from cosmos_curator.sensors.data_integrity.instruments import (
     DEFAULT_THRESHOLDS,
     INSTRUMENTS,
+    NAME_GPS_INVALID_POSITION,
+    NAME_GPS_MAX_SPEED,
     NAME_REORDERING,
     SESSION_INSTRUMENTS,
     FieldKind,
     InstrumentSpec,
+    MetricContext,
     Thresholds,
     instrument,
     instrument_versions,
+    judge_metric,
 )
 from cosmos_curator.sensors.data_integrity.metrics import (
     FrameReorderingPresentMeasurement,
+    GpsInvalidPositionMeasurement,
+    GpsMaxSpeedMeasurement,
     JitterMeasurement,
     Measurement,
     MultiSensorOverlapMeasurement,
@@ -116,6 +123,23 @@ _ROUND_TRIP_CASES: list[Measurement] = [
     ),
     FrameReorderingPresentMeasurement(has_reordering=True),
     FrameReorderingPresentMeasurement(has_reordering=None),
+    GpsInvalidPositionMeasurement(
+        num_samples=600,
+        num_invalid=3,
+        num_marked_invalid=1,
+        num_non_finite=1,
+        num_out_of_range=0,
+        num_null_island=2,
+        num_invalid_horizontal=2,
+        first_invalid_index=12,
+    ),
+    GpsMaxSpeedMeasurement(
+        max_speed_m_s=31.5, num_samples=600, num_pairs=599, max_speed_index=88, max_speed_interval_ns=1_000_000_000
+    ),
+    # Undefined: no pair was compared, and the NaN saying so has to survive storage.
+    GpsMaxSpeedMeasurement(
+        max_speed_m_s=float("nan"), num_samples=1, num_pairs=0, max_speed_index=None, max_speed_interval_ns=None
+    ),
     MultiSensorSpreadMeasurement(start_spread_ns=250, stop_spread_ns=400, num_sensors=3),
     MultiSensorOverlapMeasurement(
         overlap_fraction=0.6,
@@ -262,6 +286,116 @@ def test_frame_reordering_accepts_only_camera_data() -> None:
     assert reordering.accepts(CameraData)
     assert not reordering.accepts(GpsData)
     assert all(spec.accepts(GpsData) for spec in INSTRUMENTS if spec is not reordering)
+
+
+def test_the_gps_position_metrics_accept_only_gps_data() -> None:
+    """A camera has no position, so the position metrics refuse its batches."""
+    for name in (NAME_GPS_INVALID_POSITION, NAME_GPS_MAX_SPEED):
+        assert instrument(name).accepts(GpsData)
+        assert not instrument(name).accepts(CameraData)
+
+
+def test_the_gps_speed_limit_is_a_threshold_not_part_of_the_measurement() -> None:
+    """One measured speed passes or fails by the policy it is judged under."""
+    measured = GpsMaxSpeedMeasurement(
+        max_speed_m_s=80.0, num_samples=20, num_pairs=19, max_speed_index=7, max_speed_interval_ns=1_000_000_000
+    )
+
+    failed = judge_metric(NAME_GPS_MAX_SPEED, measured, DEFAULT_THRESHOLDS)
+    passed = judge_metric(NAME_GPS_MAX_SPEED, measured, Thresholds(max_gps_speed_m_s=100.0))
+
+    assert (failed.status, failed.threshold, failed.margin) == (EvaluationStatus.FAIL, 70.0, -10.0)
+    assert failed.reason == "max_speed_m_s=80.00 over 1000.000 ms, 19 pairs (threshold=70.00 m/s)"
+    assert (passed.status, passed.margin) == (EvaluationStatus.PASS, 20.0)
+
+
+def test_gps_limits_are_judged_as_fractions() -> None:
+    """A limit of 45.5 m/s or 0.25% is not rounded to a whole number."""
+    speed = GpsMaxSpeedMeasurement(
+        max_speed_m_s=45.25, num_samples=2, num_pairs=1, max_speed_index=1, max_speed_interval_ns=1_000_000_000
+    )
+    positions = GpsInvalidPositionMeasurement(
+        num_samples=1000,
+        num_invalid=1,
+        num_marked_invalid=1,
+        num_non_finite=0,
+        num_out_of_range=0,
+        num_null_island=0,
+        num_invalid_horizontal=1,
+        first_invalid_index=0,
+    )
+    policy = Thresholds(max_gps_speed_m_s=45.5, max_invalid_position_percent=0.25)
+
+    assert judge_metric(NAME_GPS_MAX_SPEED, speed, policy).margin == pytest.approx(0.25)
+    assert judge_metric(NAME_GPS_INVALID_POSITION, positions, policy).margin == pytest.approx(0.15)
+
+
+def test_a_gps_speed_reason_never_rounds_a_real_value_to_zero() -> None:
+    """A sub-microsecond interval prints in nanoseconds, and a tiny speed in scientific notation."""
+    measured = GpsMaxSpeedMeasurement(
+        max_speed_m_s=0.00012, num_samples=2, num_pairs=1, max_speed_index=1, max_speed_interval_ns=1
+    )
+
+    reason = judge_metric(NAME_GPS_MAX_SPEED, measured, DEFAULT_THRESHOLDS).reason
+
+    assert reason == "max_speed_m_s=1.20e-04 over 1 ns, 1 pair (threshold=70.00 m/s)"
+
+
+def test_the_gps_position_metrics_build_without_an_expected_rate() -> None:
+    """Neither reads the rate, so a GPS sensor with none declared is still measured."""
+    context = MetricContext(expected_hz=None, has_bframes=False)
+
+    for name in (NAME_GPS_INVALID_POSITION, NAME_GPS_MAX_SPEED):
+        assert instrument(name).build(context) is not None
+
+
+def test_a_gps_stream_without_a_usable_pair_skips_the_speed_metric() -> None:
+    """No pair, no speed to judge, and the reason says so rather than counting fixes as if they were enough."""
+    measured = GpsMaxSpeedMeasurement(
+        max_speed_m_s=float("nan"), num_samples=500, num_pairs=0, max_speed_index=None, max_speed_interval_ns=None
+    )
+
+    skipped = judge_metric(NAME_GPS_MAX_SPEED, measured, DEFAULT_THRESHOLDS)
+
+    assert skipped.status is EvaluationStatus.SKIPPED
+    assert skipped.reason == "measurement undefined (no two usable fixes with advancing time among 500 fixes)"
+
+
+def test_gps_reasons_count_one_pair_and_one_fix_in_the_singular() -> None:
+    """A reason reads as a sentence whatever the count."""
+    one_pair = GpsMaxSpeedMeasurement(
+        max_speed_m_s=5.0, num_samples=2, num_pairs=1, max_speed_index=1, max_speed_interval_ns=10_000_000
+    )
+    one_fix = GpsMaxSpeedMeasurement(
+        max_speed_m_s=float("nan"), num_samples=1, num_pairs=0, max_speed_index=None, max_speed_interval_ns=None
+    )
+
+    passed = judge_metric(NAME_GPS_MAX_SPEED, one_pair, DEFAULT_THRESHOLDS)
+    skipped = judge_metric(NAME_GPS_MAX_SPEED, one_fix, DEFAULT_THRESHOLDS)
+
+    assert passed.reason == "max_speed_m_s=5.00 over 10.000 ms, 1 pair (threshold=70.00 m/s)"
+    assert skipped.reason == "measurement undefined (no two usable fixes with advancing time among 1 fix)"
+
+
+def test_invalid_positions_are_judged_as_a_share_of_the_fixes() -> None:
+    """One bad fix in two hundred fails the default of none, and passes a one-percent allowance."""
+    measured = GpsInvalidPositionMeasurement(
+        num_samples=200,
+        num_invalid=1,
+        num_marked_invalid=0,
+        num_non_finite=1,
+        num_out_of_range=0,
+        num_null_island=0,
+        num_invalid_horizontal=0,
+        first_invalid_index=40,
+    )
+
+    failed = judge_metric(NAME_GPS_INVALID_POSITION, measured, DEFAULT_THRESHOLDS)
+    passed = judge_metric(NAME_GPS_INVALID_POSITION, measured, Thresholds(max_invalid_position_percent=1.0))
+
+    assert (failed.status, failed.margin) == (EvaluationStatus.FAIL, -0.5)
+    assert failed.reason == "invalid_percent=0.5000 (1 of 200 fixes, 0 horizontal, threshold=0.0000%)"
+    assert (passed.status, passed.margin) == (EvaluationStatus.PASS, 0.5)
 
 
 def test_every_field_kind_maps_to_a_python_type() -> None:

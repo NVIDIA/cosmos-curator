@@ -1,7 +1,7 @@
 # Data-integrity checks: timing and frame reordering on each camera, timing on two GPS topics
-# of one recording, start/stop agreement across the cameras, and across cameras plus GPS once
-# GPS is mapped onto the vehicle clock. Each source matches exactly one file per session; a
-# source matching none or several leaves that session INCOMPLETE.
+# of one recording and position checks on one of them, start/stop agreement across the cameras,
+# and across cameras plus GPS once GPS is mapped onto the vehicle clock. Each source matches
+# exactly one file per session; a source matching none or several leaves that session INCOMPLETE.
 schema_version: 2
 kind: data-integrity
 input:
@@ -54,6 +54,9 @@ metrics:
   gps_timing:
     sensor: gps
     metrics: [timestamp_ordering, rate, timestamp_gap, jitter]
+  gps_position:
+    sensor: gps
+    metrics: [gps_invalid_position, gps_max_speed]
   gps_raw_timing:
     sensor: gps_raw
     metrics: [timestamp_ordering, rate, timestamp_gap, jitter]

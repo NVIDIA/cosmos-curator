@@ -29,7 +29,7 @@ reading a sensor propagates.
 
 import math
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Protocol
 
@@ -391,6 +391,22 @@ def _video_facts(index: StreamIndex | None) -> tuple[str | None, bool | None, fl
     return metadata.codec_name, offsets is not None and bool(np.any(offsets != 0)), nominal_hz
 
 
+def _require_readable(name: str, specs: Iterable[InstrumentSpec], data_type: type) -> None:
+    """Refuse a metric that reads another sensor type's batches.
+
+    Raises:
+        TypeError: naming the first such metric.
+
+    """
+    for spec in specs:
+        if not spec.accepts(data_type):
+            msg = (
+                f"sensor {name!r}: {spec.name!r} reads {spec.input_type.__name__} batches, "
+                f"but the sensor yields {data_type.__name__}"
+            )
+            raise TypeError(msg)
+
+
 def _measure_sensor(
     name: str,
     sensor: SensorInput,
@@ -402,6 +418,7 @@ def _measure_sensor(
     """Read one sensor once, feeding every per-sensor metric.
 
     Raises:
+        TypeError: on the first batch, if a declared metric cannot read the sensor's data.
         ValueError: if the sensor holds no samples.
 
     """
@@ -413,6 +430,8 @@ def _measure_sensor(
     extent = _Extent()
     t0 = time.perf_counter()
     for batch in sensor.iter_batches(batch_size):
+        if not extent.num_samples:
+            _require_readable(name, metrics.specs, type(batch))
         extent.update(batch.sensor_timestamps_ns)
         for metric in runnable:
             metric.update(batch)
@@ -534,6 +553,7 @@ def run_metrics(  # noqa: PLR0913 -- the sensors, the plan, and one keyword per 
         MissingSensorsError: before reading anything, if the plan needs a sensor not in ``sensors``.
         ValueError: before reading anything, if a sensor is already clock-mapped, or
             ``batch_size`` / ``max_workers`` is invalid; or if a sensor holds no samples.
+        TypeError: on a sensor's first batch, if a declared metric cannot read its data.
 
     """
     workers = validate_positive_int("max_workers", max_workers)

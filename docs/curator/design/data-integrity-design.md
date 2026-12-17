@@ -99,7 +99,8 @@ A per-stream metric's `update(batch)` takes one batch of the sensor library's da
 (`GpsData`, `CameraData`, …) and reads what it needs from it; its constructor takes scalar
 params. Each registry entry declares the data class it accepts (`input_type`): the timing
 metrics accept any sensor's batch and read `sensor_timestamps_ns`, the capture clock, while
-frame reordering accepts only `CameraData`. The recipe config is checked against that before
+frame reordering accepts only `CameraData` and the GPS position metrics, which also read
+positions, only `GpsData`. The recipe config is checked against that before
 anything is read, so a metric cannot be declared on a sensor whose data it cannot read.
 
 ```python

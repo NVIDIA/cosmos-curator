@@ -27,6 +27,7 @@ import pytest
 
 from cosmos_curator.sensors.clocks import ClockMap
 from cosmos_curator.sensors.contracts import TimeAxis, TimestampSource
+from cosmos_curator.sensors.data.camera import CameraData
 from cosmos_curator.sensors.data_integrity.engine import (
     REASON_MISSING_HZ,
     REASON_NO_COMMON_CLOCK,
@@ -41,6 +42,7 @@ from cosmos_curator.sensors.data_integrity.evaluation import EvaluationStatus
 from cosmos_curator.sensors.data_integrity.instruments import (
     INSTRUMENTS,
     NAME_GAP,
+    NAME_GPS_MAX_SPEED,
     NAME_ORDERING,
     NAME_RATE,
     NAME_REORDERING,
@@ -83,7 +85,7 @@ def _batch(*timestamps_s: float) -> _Timeline:
 class _Sensor:
     """Stands in for a composed :class:`~cosmos_curator.sensors.sensor.Sensor`."""
 
-    batches: list[_Timeline]
+    batches: list[_Timeline | CameraData]
     source_time_axis: TimeAxis = _VEHICLE
     mapped_to: TimeAxis | None = None
     index: object | None = None
@@ -93,7 +95,7 @@ class _Sensor:
     def time_axis(self) -> TimeAxis:
         return self.mapped_to or self.source_time_axis
 
-    def iter_batches(self, batch_size: int = 1) -> list[_Timeline]:
+    def iter_batches(self, batch_size: int = 1) -> list[_Timeline | CameraData]:
         assert batch_size > 0
         self.reads += 1
         return self.batches
@@ -166,7 +168,10 @@ def test_rate_dependent_metrics_are_not_measured_without_any_rate() -> None:
 
 def test_video_facts_come_from_the_sensors_index() -> None:
     """Codec, B-frames and the header rate are read from the MP4 index, not supplied separately."""
-    sensor = _Sensor([_batch(1, 2, 3)], index=_video_index(offsets=[0, 2, 0], fps=(30, 1)))
+    timeline = _batch(1, 2, 3).sensor_timestamps_ns
+    # Frame reordering reads camera batches only, so this one is a real CameraData.
+    frames = CameraData(clock="vehicle", align_timestamps_ns=timeline, sensor_timestamps_ns=timeline, walk=iter(()))
+    sensor = _Sensor([frames], index=_video_index(offsets=[0, 2, 0], fps=(30, 1)))
     plan = _plan("front", specs=(*INSTRUMENTS[:4], instrument(NAME_REORDERING)), expected_hz=None)
 
     front = run_metrics({"front": sensor}, plan).sensors["front"]
@@ -201,6 +206,13 @@ def test_a_sensor_without_samples_is_refused() -> None:
         run_metrics({"front": _Sensor([_batch()])}, _plan("front"))
 
 
+def test_a_metric_that_cannot_read_the_sensors_batches_is_refused_on_the_first_batch() -> None:
+    """A position metric on a sensor without positions is named, rather than failing inside the metric."""
+    plan = _plan("front", specs=(instrument(NAME_GPS_MAX_SPEED),))
+    with pytest.raises(TypeError, match="sensor 'front': 'gps_max_speed' reads GpsData batches, but the sensor yields"):
+        run_metrics({"front": _span(1, 2)}, plan)
+
+
 def test_an_invalid_expected_rate_is_refused() -> None:
     """The fail-fast contract an operator gets from the CLI."""
     with pytest.raises(ValueError, match="expected_hz"):
@@ -211,7 +223,7 @@ def test_a_read_error_propagates() -> None:
     """One call is one attempt; the caller decides whether to retry."""
 
     class _Broken(_Sensor):
-        def iter_batches(self, batch_size: int = 1) -> list[_Timeline]:  # noqa: ARG002
+        def iter_batches(self, batch_size: int = 1) -> list[_Timeline | CameraData]:  # noqa: ARG002
             msg = "reset"
             raise ConnectionError(msg)
 

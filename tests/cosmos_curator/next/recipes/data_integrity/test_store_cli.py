@@ -33,8 +33,9 @@ from cosmos_curator.next.recipes.data_integrity.cli_support import (
     PASS_EXIT_CODE,
 )
 from cosmos_curator.next.recipes.data_integrity.session_runner import SessionResult
-from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, INSTRUMENTS, Thresholds
+from cosmos_curator.sensors.data_integrity.instruments import DEFAULT_THRESHOLDS, Thresholds
 from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import (
+    CAMERA_INSTRUMENTS,
     CAMERA_METRICS,
     SENSOR_NAME,
     SESSION_METRICS,
@@ -132,7 +133,7 @@ def test_a_run_persists_the_session_and_its_sensors(
     (row,) = store.read_streams(store_root)
     assert (row["source"], row["session_path"], row["relative_key"]) == (FRONT, SESSION, "front.mp4")
     assert row["sensor_name"] == SENSOR_NAME
-    assert len(store.read_evaluations(store_root)) == len(INSTRUMENTS)
+    assert len(store.read_evaluations(store_root)) == len(CAMERA_INSTRUMENTS)
     assert store.read_manifest(store_root)["tool"] == "di"
 
 

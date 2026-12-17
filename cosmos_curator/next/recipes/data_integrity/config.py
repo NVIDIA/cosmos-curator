@@ -174,6 +174,25 @@ class ThresholdsConfig(ConfigSection):
         default=False,
         description="Pass streams flagged for frame reordering (B-frames); false fails frame_reordering_present.",
     )
+    max_invalid_position_percent: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=MAX_PERCENT,
+        allow_inf_nan=False,
+        description=(
+            "Max percent of a GPS stream's fixes with no usable position: marked invalid, not finite, out of "
+            "range, or exactly (0, 0). Altitude counts, so a recording of 2D fixes fails at the default."
+        ),
+    )
+    max_gps_speed_m_s: float = Field(
+        default=70.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Max speed consecutive usable GPS fixes may imply, in metres per second; faster is a jump. The "
+            "default assumes a road vehicle; set it for anything faster."
+        ),
+    )
     # Session-grain, judging the rig rather than one stream. Here rather than only on the
     # single-session tool because a pipeline run measures sessions too, and a policy it
     # cannot state is a policy it is stuck with.
@@ -201,6 +220,8 @@ class ThresholdsConfig(ConfigSection):
             max_gaps=self.max_gaps,
             max_jitter_percent=self.max_jitter_percent,
             allow_frame_reordering=self.allow_frame_reordering,
+            max_invalid_position_percent=self.max_invalid_position_percent,
+            max_gps_speed_m_s=self.max_gps_speed_m_s,
             max_sensor_spread_ns=self.max_sensor_spread_ns,
             max_non_overlap_percent=self.max_non_overlap_percent,
         )

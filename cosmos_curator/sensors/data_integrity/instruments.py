@@ -45,10 +45,15 @@ from typing import Any, cast
 import attrs
 
 from cosmos_curator.sensors.data.camera import CameraData
+from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.data_integrity.evaluation import EvaluationResult, EvaluationStatus, below_threshold
 from cosmos_curator.sensors.data_integrity.metrics import (
     FrameReorderingPresentMeasurement,
     FrameReorderingPresentMetric,
+    GpsInvalidPositionMeasurement,
+    GpsInvalidPositionMetric,
+    GpsMaxSpeedMeasurement,
+    GpsMaxSpeedMetric,
     JitterMeasurement,
     JitterMetric,
     Measurement,
@@ -76,6 +81,8 @@ NAME_RATE = "rate"
 NAME_GAP = "timestamp_gap"
 NAME_JITTER = "jitter"
 NAME_REORDERING = "frame_reordering_present"
+NAME_GPS_INVALID_POSITION = "gps_invalid_position"
+NAME_GPS_MAX_SPEED = "gps_max_speed"
 
 # Session-grain metric identifiers, kept distinct from every name above because the
 # two grains share a namespace in reports even though they live in separate datasets.
@@ -86,9 +93,10 @@ NAME_SENSOR_SPREAD = "multi_sensor_spread"
 NAME_SENSOR_OVERLAP = "multi_sensor_overlap"
 
 #: Ceiling for a threshold whose measurement is a *share* of something, and so cannot
-#: exceed 100 however bad the data is. Only ``max_non_overlap_percent`` is such a
-#: threshold: the deviation limits beside it (``max_rate_deviation_percent``,
-#: ``max_jitter_percent``) measure how far a value strayed from an expected one, which
+#: exceed 100 however bad the data is. ``max_non_overlap_percent`` and
+#: ``max_invalid_position_percent`` are such thresholds; the deviation limits beside
+#: them (``max_rate_deviation_percent``, ``max_jitter_percent``) measure how far a
+#: value strayed from an expected one, which
 #: is genuinely unbounded -- a stream at a tenth of its nominal rate deviates by 900%.
 #: Stated here, next to the field it constrains, because both surfaces that accept a
 #: policy have to enforce it and neither should be the one that decides what it is.
@@ -100,7 +108,8 @@ class Thresholds:
     """Pass/fail policy applied by the engine.
 
     Defaults are neutral, first-principles limits (an ideal stream is strictly
-    increasing, on-cadence, gap-free), not values tuned on any dataset.
+    increasing, on-cadence, gap-free), not values tuned on any dataset. Two have no
+    such value and are placeholders: ``max_gps_speed_m_s`` and ``max_sensor_spread_ns``.
 
     Attributes:
         max_strict_violations: max allowed ordering violations (backward +
@@ -111,6 +120,11 @@ class Thresholds:
         max_jitter_percent: max inter-sample jitter, in percent of the period.
         allow_frame_reordering: when False (default), a B-frame / frame-reordering
             flag fails the frame-reordering metric.
+        max_invalid_position_percent: max share of a GPS stream's fixes with no usable
+            position, in percent; default 0.
+        max_gps_speed_m_s: max speed consecutive usable GPS fixes may imply, in metres
+            per second. The default assumes a road vehicle, so set it for anything
+            faster; a fix-to-fix speed above it is a position jump.
         max_sensor_spread_ns: max allowed spread between the sensors of one session
             starting, or stopping, whichever end is worse. Unlike the limits above it
             has no first-principles value -- a perfectly synchronised rig spreads by
@@ -130,6 +144,8 @@ class Thresholds:
     max_gaps: int = 0
     max_jitter_percent: float = 10.0
     allow_frame_reordering: bool = False
+    max_invalid_position_percent: float = 0.0
+    max_gps_speed_m_s: float = 70.0
     max_sensor_spread_ns: int = 1_000_000_000
     max_non_overlap_percent: float = 5.0
 
@@ -216,6 +232,8 @@ class InstrumentSpec:
             Kept explicit because the store's ``margin`` column is ``float64`` for
             every metric, and reads have to restore the integer-ness rather than
             silently reporting ``0.0`` where the CLI said ``0``.
+        undefined_detail: says why a measurement is undefined, for a metric whose
+            minimum is not its sample or sensor count; ``None`` reports that count.
 
     """
 
@@ -232,6 +250,7 @@ class InstrumentSpec:
     input_type: type
     build: Callable[[MetricContext], Any]
     cross_sensor: bool = False
+    undefined_detail: Callable[[Any], str] | None = None
 
     def accepts(self, data_type: type) -> bool:
         """Whether ``update`` takes batches of ``data_type``."""
@@ -422,6 +441,82 @@ _REORDERING_SPEC = InstrumentSpec(
     build=lambda ctx: _reordering(has_bframes=ctx.has_bframes),
 )
 
+_NSEC_PER_MSEC = 1_000_000
+_NSEC_PER_USEC = 1_000
+
+
+def _fixes(count: int) -> str:
+    return f"{count} fix" if count == 1 else f"{count} fixes"
+
+
+def _interval(interval_ns: int) -> str:
+    """Milliseconds, or nanoseconds for an interval that would print as 0.000 ms."""
+    if interval_ns < _NSEC_PER_USEC:
+        return f"{interval_ns} ns"
+    return f"{interval_ns / _NSEC_PER_MSEC:.3f} ms"
+
+
+def _speed(speed_m_s: float) -> str:
+    """Two decimals, or scientific notation for a nonzero speed that would print as 0.00."""
+    return f"{speed_m_s:.2f}" if speed_m_s == 0.0 or speed_m_s >= 0.005 else f"{speed_m_s:.2e}"  # noqa: PLR2004
+
+
+_GPS_INVALID_POSITION_SPEC = InstrumentSpec(
+    name=NAME_GPS_INVALID_POSITION,
+    version=1,
+    measurement_cls=GpsInvalidPositionMeasurement,
+    fields=(
+        FieldSpec("num_samples", FieldKind.INT),
+        FieldSpec("num_invalid", FieldKind.INT),
+        FieldSpec("num_marked_invalid", FieldKind.INT),
+        FieldSpec("num_non_finite", FieldKind.INT),
+        FieldSpec("num_out_of_range", FieldKind.INT),
+        FieldSpec("num_null_island", FieldKind.INT),
+        FieldSpec("num_invalid_horizontal", FieldKind.INT),
+        FieldSpec("first_invalid_index", FieldKind.INT, nullable=True),
+    ),
+    requires_expected_hz=False,
+    requires_sensor_timestamps=False,
+    threshold=lambda t: t.max_invalid_position_percent,
+    accessor=lambda m: m.invalid_percent,
+    reason=(
+        lambda m, threshold: (
+            f"invalid_percent={m.invalid_percent:.4f} ({m.num_invalid} of {_fixes(m.num_samples)}, "
+            f"{m.num_invalid_horizontal} horizontal, threshold={threshold:.4f}%)"
+        )
+    ),
+    margin_is_int=False,
+    input_type=GpsData,
+    build=lambda _ctx: GpsInvalidPositionMetric(),
+)
+
+_GPS_MAX_SPEED_SPEC = InstrumentSpec(
+    name=NAME_GPS_MAX_SPEED,
+    version=1,
+    measurement_cls=GpsMaxSpeedMeasurement,
+    fields=(
+        FieldSpec("max_speed_m_s", FieldKind.FLOAT),
+        FieldSpec("num_samples", FieldKind.INT),
+        FieldSpec("num_pairs", FieldKind.INT),
+        FieldSpec("max_speed_index", FieldKind.INT, nullable=True),
+        FieldSpec("max_speed_interval_ns", FieldKind.INT, nullable=True),
+    ),
+    requires_expected_hz=False,
+    requires_sensor_timestamps=False,
+    threshold=lambda t: t.max_gps_speed_m_s,
+    accessor=lambda m: m.max_speed_m_s,
+    reason=(
+        lambda m, threshold: (
+            f"max_speed_m_s={_speed(m.max_speed_m_s)} over {_interval(m.max_speed_interval_ns)}, "
+            f"{m.num_pairs} {'pair' if m.num_pairs == 1 else 'pairs'} (threshold={threshold:.2f} m/s)"
+        )
+    ),
+    margin_is_int=False,
+    input_type=GpsData,
+    build=lambda _ctx: GpsMaxSpeedMetric(),
+    undefined_detail=lambda m: f"no two usable fixes with advancing time among {_fixes(m.num_samples)}",
+)
+
 _SENSOR_SPREAD_SPEC = InstrumentSpec(
     name=NAME_SENSOR_SPREAD,
     version=1,
@@ -473,7 +568,15 @@ _SENSOR_OVERLAP_SPEC = InstrumentSpec(
 )
 
 #: Every per-stream metric of any sensor type, for the store and re-evaluation.
-INSTRUMENTS: tuple[InstrumentSpec, ...] = (_ORDERING_SPEC, _RATE_SPEC, _GAP_SPEC, _JITTER_SPEC, _REORDERING_SPEC)
+INSTRUMENTS: tuple[InstrumentSpec, ...] = (
+    _ORDERING_SPEC,
+    _RATE_SPEC,
+    _GAP_SPEC,
+    _JITTER_SPEC,
+    _REORDERING_SPEC,
+    _GPS_INVALID_POSITION_SPEC,
+    _GPS_MAX_SPEED_SPEC,
+)
 
 #: Every session-grain metric, whose subject is a whole session rather than one stream.
 #:
@@ -538,11 +641,14 @@ def judge_metric(metric: str, outcome: Outcome, thresholds: Thresholds) -> Evalu
         return EvaluationResult(status=EvaluationStatus.SKIPPED, reason=outcome.reason)
     if not outcome.is_defined:
         detail = "insufficient data"
-        for counted in ("num_samples", "num_sensors"):
-            n = getattr(outcome, counted, None)
-            if n is not None:
-                detail = f"{counted}={n}"
-                break
+        if spec.undefined_detail is not None:
+            detail = spec.undefined_detail(outcome)
+        else:
+            for counted in ("num_samples", "num_sensors"):
+                n = getattr(outcome, counted, None)
+                if n is not None:
+                    detail = f"{counted}={n}"
+                    break
         return EvaluationResult(status=EvaluationStatus.SKIPPED, reason=f"measurement undefined ({detail})")
     threshold = spec.threshold(thresholds)
     result = spec.evaluate(outcome, thresholds)
