@@ -35,12 +35,23 @@ class _IndexSink(io.BufferedIOBase):
         self._payload: bytearray | None = None
         self._record_offset = 8
         self._stopped = False
+        self._closing = False
 
     def tell(self) -> int:
         return self._sink.tell()
 
     def writable(self) -> bool:
         return True
+
+    def flush(self) -> None:
+        super().flush()
+        if not self._closing and callable(flush := getattr(self._sink, "flush", None)):
+            flush()
+
+    def close(self) -> None:
+        # BufferedIOBase.close() invokes flush, but the caller owns the sink.
+        self._closing = True
+        super().close()
 
     def write(self, data: Buffer) -> int:  # noqa: C901 -- incremental record framing with bounded retained payloads.
         view = memoryview(data).cast("B")

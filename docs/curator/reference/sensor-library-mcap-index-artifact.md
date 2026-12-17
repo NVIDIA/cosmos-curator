@@ -100,14 +100,34 @@ Data-integrity checks remain separate. Discovery, checkpointing, and catalog pub
 
 ### Collecting an index while writing an MCAP
 
-[`RecordingIndex`](../../../cosmos_curator/sensors/containers/mcap/recording_index.py) collects timelines while
-a caller writes a chunked MCAP with native message indexes. Register every channel and its complete timeline
-declarations, then call `append` once per written message with its payload length and timestamp values. After
-the MCAP writer finishes, `finish` pairs those values with physical locations from the native indexes. It reads
-the summary and message indexes without decompressing media chunks. Wrapping the output with `sink` before
-starting the writer also collects native message-index records as they are written, avoiding their reread.
+Pass a [`RecordingIndex`](../../../cosmos_curator/sensors/containers/mcap/recording_index.py) to
+[`open_mcap_writer`](../../../cosmos_curator/sensors/containers/mcap/writer.py) to collect native message
+locations as the writer flushes chunks. Register each channel's timelines with the collector and call
+`append` after writing each message. `finish` pairs those timestamps with the written locations using the
+completed MCAP's summary. Flush the sink before finalizing the index from a readable, seekable view.
 
-Message metadata is spooled to private temporary files; media payloads are not retained. Serialize the resulting
-`McapIndexArtifact` before closing the collector because its arrays borrow those files. Arrow artifact assembly
-can still allocate memory proportional to the number of indexed messages. The MCAP and Arrow sinks remain
-caller-owned; Arrow serialization also accepts write/tell-only sinks and completes partial writes.
+```python
+from pathlib import Path
+
+from cosmos_curator.sensors.containers.mcap.recording_index import RecordingIndex
+from cosmos_curator.sensors.containers.mcap.writer import open_mcap_writer
+
+with Path("packets.mcap").open("x+b") as sink, RecordingIndex() as collector:
+    with open_mcap_writer(sink, recording_index=collector) as writer:
+        channel = writer.register_channel("/packets", "example.packet", schema_id=0)
+        collector.register(channel, {"log_time_ns": "recorder", "packet_timestamp_ns": "device"})
+        data = b"\x01\x02"
+        writer.add_message(channel, log_time=30, publish_time=25, sequence=1, data=data)
+        collector.append(channel, len(data), {"log_time_ns": 30, "packet_timestamp_ns": 20})
+
+    sink.flush()
+    index = collector.finish(sink, content_contract={})
+    assert index.stream_indexes[channel].timelines["packet_timestamp_ns"].tolist() == [20]
+```
+
+The example uses an empty content contract for in-memory lookup. To create an `McapIndexArtifact`, pass a
+[complete content contract](#content-contract-and-source-compatibility) to `finish` and serialize the artifact
+before closing the collector because its arrays borrow temporary files. The collector spools only message metadata
+to those files. Arrow artifact assembly can still allocate memory proportional to the number of indexed messages.
+The MCAP and Arrow sinks remain caller-owned. Arrow serialization also accepts write/tell-only sinks and
+completes partial writes.

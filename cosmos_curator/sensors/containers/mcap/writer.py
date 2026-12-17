@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Copy MCAP observation intervals and retain their index timelines."""
+"""Write MCAP recordings and copy indexed observation intervals."""
 
 import heapq
 import io
-from collections.abc import Generator, Mapping
-from contextlib import ExitStack, closing
+from collections.abc import Generator, Iterator, Mapping
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
-from typing import BinaryIO, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -15,12 +15,15 @@ from mcap.data_stream import ReadDataStream
 from mcap.opcode import Opcode
 from mcap.reader import make_reader
 from mcap.records import MessageIndex
-from mcap.writer import Writer
+from mcap.writer import CompressionType, Writer
 
 from cosmos_curator.sensors.containers.mcap.container import IndexedMcapPacketProducer, McapContainer
 from cosmos_curator.sensors.containers.mcap.index import McapChunk, McapIndex, McapMessageLocation, McapStreamIndex
 from cosmos_curator.sensors.contracts import Packet, TimeAxis
 from cosmos_curator.sensors.sampling.window import window_positions
+
+if TYPE_CHECKING:
+    from cosmos_curator.sensors.containers.mcap.recording_index import RecordingIndex
 
 _RECORD_HEADER_BYTES = 9
 
@@ -50,6 +53,10 @@ class _BorrowedStream:
     def tell(self) -> int:
         return self.stream.tell()
 
+    def flush(self) -> None:
+        if callable(flush := getattr(self.stream, "flush", None)):
+            flush()
+
     def read(self, size: int = -1) -> bytes:
         return self.stream.read(size)
 
@@ -70,15 +77,52 @@ def _located_packets(
 
 
 def _require_empty_sink(sink: BinaryIO) -> None:
-    if not sink.writable() or sink.tell() != 0:
+    if not getattr(sink, "writable", lambda: True)() or sink.tell() != 0:
         msg = "MCAP sink must be writable and empty at offset zero"
         raise ValueError(msg)
-    if sink.seekable():
+    if getattr(sink, "seekable", lambda: False)():
         size = sink.seek(0, io.SEEK_END)
         sink.seek(0)
         if size:
             msg = "MCAP sink must be empty"
             raise ValueError(msg)
+
+
+@contextmanager
+def open_mcap_writer(
+    sink: BinaryIO,
+    *,
+    recording_index: "RecordingIndex | None" = None,
+    chunk_size: int = 1024 * 1024,
+    compression: CompressionType = CompressionType.ZSTD,
+    library: str = "cosmos_curator",
+) -> Iterator[Writer]:
+    """Start a chunked MCAP on an empty sink providing ``write`` and ``tell``.
+
+    Use the returned MCAP writer to register channels and schemas and write serialized
+    messages, attachments, and metadata. ``chunk_size`` is the target uncompressed chunk
+    size in bytes. The caller provides the message times and sequences.
+
+    With a ``RecordingIndex``, register each channel with the collector and append its
+    timelines after each message write. After the context succeeds, finalize the collector
+    with a readable, seekable view of the completed MCAP.
+
+    Explicit writer flushes reach sinks that support flushing. The writer finishes on
+    successful exit; do not call ``start()`` or ``finish()`` on the returned writer.
+    The context owns those lifecycle calls. The caller owns the sink, final flushing,
+    publication, and cleanup after any exception.
+    """
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+        msg = "MCAP chunk size must be a positive integer"
+        raise ValueError(msg)
+    _require_empty_sink(sink)
+    destination = cast("BinaryIO", _BorrowedStream(sink))
+    if recording_index is not None:
+        destination = recording_index.sink(destination)
+    writer = Writer(destination, chunk_size=chunk_size, compression=compression)
+    writer.start(library=library)
+    yield writer
+    writer.finish()
 
 
 def _window_selections(

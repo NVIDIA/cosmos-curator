@@ -621,6 +621,10 @@ publication, and cleanup of partial outputs:
 
 - `write_mp4` encodes one frame per supplied RGB frame at an explicit constant playback rate. Its sink must be
   seekable. Callers select frames before encoding and retain original source timing in output indexes.
+- `open_mcap_writer` writes serialized messages into one or more MCAP channels, with optional schemas and
+  attachments. The context starts the writer and finishes it on successful exit; callers must not call
+  `start()` or `finish()` on the returned writer. It accepts write/tell-only sinks and can
+  [collect additional clock timelines while writing](../reference/sensor-library-mcap-index-artifact.md#collecting-an-index-while-writing-an-mcap).
 - `write_mcap_window` copies selected encoded messages in a half-open interval, preserving payloads, schemas,
   channel metadata, envelope timestamps, sequences, and recording order. It returns reassigned channel IDs.
 - `slice_mcap_index` retains selected source timelines and extraction settings at the written MCAP's new message
