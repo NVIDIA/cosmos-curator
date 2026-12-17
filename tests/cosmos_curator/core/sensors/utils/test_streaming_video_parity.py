@@ -141,7 +141,7 @@ _CASES: dict[str, tuple[Callable[[], bytes], tuple[Mp4Indexer, ...], frozenset[s
 
 
 def _decoded(frame: av.VideoFrame, pixels: npt.NDArray[np.uint8]) -> DecodedFrame:
-    return frame.pts, pixels, [(item.type.name, bytes(item)) for item in frame.side_data.values()]
+    return frame.pts, pixels, [(item.type.name, bytes(item)) for item in frame.side_data[:]]
 
 
 def _properties(frame: av.VideoFrame) -> set[str]:
