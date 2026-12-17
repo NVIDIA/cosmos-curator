@@ -260,6 +260,7 @@ def test_apply_split_stage_wires_transnetv2_actor_resources() -> None:
     assert kwargs["runtime_env"].get("env_vars") == {
         "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "0",
         "VLLM_CACHE_ROOT": "/tmp/vllm",  # noqa: S108
+        "TRITON_HOME": "/tmp/triton",  # noqa: S108
     }
     assert kwargs["scheduling_strategy"] == "DEFAULT"
 

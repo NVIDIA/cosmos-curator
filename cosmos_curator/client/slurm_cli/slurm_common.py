@@ -464,7 +464,10 @@ def _get_cache_environment() -> dict[str, str]:
         "UV_CACHE_DIR": str(pixi_cache_dir / "uv-cache"),
         "PIP_CACHE_DIR": str(_CACHE_MOUNT_PATH / "pip"),
         "TORCH_HOME": str(_CACHE_MOUNT_PATH / "torch"),
-        "TRITON_HOME": str(_CACHE_MOUNT_PATH / "triton"),
+        # Keep Triton's compile cache node-local: concurrent cross-node
+        # os.replace() writes into shared /cache race on distributed
+        # filesystems with client dentry caching.
+        "TRITON_HOME": "/tmp/triton",  # noqa: S108
         "CUDA_CACHE_PATH": str(_CACHE_MOUNT_PATH / "nv" / "ComputeCache"),
         "HF_HOME": str(_CACHE_MOUNT_PATH / "huggingface"),
         "LAION_CACHE_HOME": str(_CACHE_MOUNT_PATH / "laion"),

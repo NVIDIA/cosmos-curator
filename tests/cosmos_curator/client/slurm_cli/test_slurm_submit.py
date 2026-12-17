@@ -469,7 +469,7 @@ def test_submit_uses_shared_defaults_for_container_runtime(
     assert env_vars["PIXI_CACHE_DIR"] == "/cache/rattler/cache"
     assert env_vars["UV_CACHE_DIR"] == "/cache/rattler/cache/uv-cache"
     assert env_vars["TORCH_HOME"] == "/cache/torch"
-    assert env_vars["TRITON_HOME"] == "/cache/triton"
+    assert env_vars["TRITON_HOME"] == "/tmp/triton"  # noqa: S108
     assert env_vars["HF_HOME"] == "/cache/huggingface"
     assert env_vars["LAION_CACHE_HOME"] == "/cache/laion"
     assert env_vars["CONDA_OVERRIDE_CUDA"] == "13.2.1"

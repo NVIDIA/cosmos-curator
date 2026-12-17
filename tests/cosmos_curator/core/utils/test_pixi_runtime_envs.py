@@ -55,6 +55,13 @@ def test_ray_data_gpu_runtime_env_pins_a_node_local_vllm_cache_root() -> None:
     assert env["env_vars"]["VLLM_CACHE_ROOT"] == "/tmp/vllm"  # noqa: S108
 
 
+def test_ray_data_gpu_runtime_env_pins_a_node_local_triton_home() -> None:
+    """Ray Data GPU runtime envs keep the Triton cache off the shared cluster filesystem."""
+    env = ray_data_gpu_runtime_env("default")
+
+    assert env["env_vars"]["TRITON_HOME"] == "/tmp/triton"  # noqa: S108
+
+
 def test_ray_data_gpu_runtime_env_merges_extra_env_vars() -> None:
     """GPU runtime env callers can pass additional actor environment variables."""
     env = ray_data_gpu_runtime_env("default", env_vars={"EXTRA": "1"})
