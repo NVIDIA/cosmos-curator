@@ -423,6 +423,45 @@ index, source reads scan and materialize observations before selection. Indexed 
 chunks, retaining one chunk per active iterator. Indexing supports stateless decoding with one observation per
 message; it preserves source timestamps rather than evaluating their quality.
 
+### Encode Curator Protobuf measurements
+
+Use `encode_gps_batch`, `encode_imu_batch`, or `encode_ego_trajectory_batch` from
+`cosmos_curator.sensors.encoders.curator_protobuf` to produce one payload per batch row in input order.
+For MCAP, register the schema with `writer.register_schema(*protobuf_schema(GpsSample))` (or the
+corresponding IMU or trajectory class); it supplies the name, the `"protobuf"` encoding, and the
+descriptor bytes.
+
+The payload stores nonnegative `sensor_timestamps_ns` unchanged on the batch's `clock`.
+Readers interpret their epoch and counting rules using source-format or ingestion context,
+including the clock declared in reader configuration or a measurement index. Apply an explicit
+clock mapping when a downstream consumer needs another timeline. Supply MCAP `log_time` and
+`publish_time` separately when writing.
+The payload has no fields for alignment timestamps, altitude reference, coordinate frames, or
+extrinsics. Preserve the applicable metadata separately and supply it to the reader.
+For ego trajectory v1, supply sensor-body poses in clip-local ENU. The encoder checks the batch's
+world frame against `enu_world_frame` (default `"world_enu"`). If the batch sets `body_frame`, it must
+equal the declared `sensor_body_frame`, so vehicle or rig poses are not written as sensor poses;
+rebase them onto the sensor first. An unlabeled batch is encoded as given. Callers establish what those labels
+mean and convert timestamps and poses upstream as needed.
+
+The encoders preserve measurements and validity supported by both the batch and the schema.
+GPS ENU velocity is encoded as course (degrees clockwise from north), horizontal speed, and climb.
+Speed requires valid east and north components and a finite result. Course also requires nonzero
+horizontal motion. Climb requires a valid, finite up component. The reference GPS mapping does
+not read these fields back into `GpsData`.
+
+The encoder checks sensor timestamps on call, before yielding any payloads. Keep the batch's
+backing arrays unchanged from the call until iteration finishes.
+
+GPS covariance, fix type, sequence, and interpolation brackets, along with IMU orientation
+and covariance, are outside the encoded representation. Absent optional measurements read as zero
+with false validity when the reader maps both the measurement and its validity field. Use the full
+[IMU mapping](../../../cosmos_curator/sensors/examples/imu_protobuf_mapping.yaml) to preserve
+encoded validity flags. Mappings that omit validity fields use reader defaults; for example,
+the minimal IMU mapping reads an absent temperature as zero with validity true.
+An absent sequence counter reads as zero when mapped. Omit the mapping if the channel has no
+sequence counter, since these Protobuf scalars do not distinguish absence from an explicit zero.
+
 ### GPS altitude and validity
 
 All heights in a `GpsData` batch share its `altitude_reference`. The default is

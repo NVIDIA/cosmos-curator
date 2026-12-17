@@ -21,7 +21,7 @@ package cosmos_curator.sensors.egotrajectory.v1;
 
 // One time-stamped sensor-native pose in a clip-local ENU world frame.
 message EgotrajectorySample {
-  // Source-measurement time in Unix nanoseconds.
+  // Source pose measurement time in nanoseconds.
   uint64 sensor_timestamp_ns = 1;
   reserved 2;
   reserved "host_timestamp_ns";
