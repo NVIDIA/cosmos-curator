@@ -15,6 +15,13 @@ import pytest
 from ray.data.context import DataContext
 
 from cosmos_curator.next.core import recovery_bindings
+from cosmos_curator.next.core.ray_autoscaling import (
+    GpuStageBudget,
+    GpuStageRequest,
+    ReleasePendingDownloadActors,
+    allocate_gpu_budgets,
+    configure_download_actor_autoscaling,
+)
 from cosmos_curator.next.enrichment import execution, inputs
 from cosmos_curator.next.enrichment.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.enrichment.execution import checkpointed_processing
@@ -209,3 +216,109 @@ def test_captions_from_per_fragment_publication_remain_complete(
 
     assert (summary["selected_fragments"], summary["remaining_fragments"]) == (0, 0)
     assert summary["clips_lance_version"] == lance.dataset(dataset.uri).version
+
+
+@pytest.mark.parametrize(("total_gpus", "expected_range"), [(4.0, (3, 6)), (0.0, (1, 6))])
+def test_caption_rows_honors_gpu_budget_unknown_rows_and_combined_autoscaling(
+    config: ResolvedVideoCaptionConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    total_gpus: float,
+    expected_range: tuple[int, int],
+) -> None:
+    """In a shared plan, caption_rows composes with MediaFetch autoscaling and respects its GPU budget."""
+    budgets = allocate_gpu_budgets(
+        [GpuStageRequest("embed", 1.0), GpuStageRequest("caption", 1.0, max_gpus=6.0)],
+        total_gpus=total_gpus,
+        allow_oversubscribed_max=True,
+    )
+    plan = Mock()
+    plan.context = DataContext()
+    configure_download_actor_autoscaling(plan.context)
+    for method in ("map", "map_batches", "repartition"):
+        getattr(plan, method).return_value = plan
+
+    available_resources = Mock(return_value={"GPU": total_gpus})
+    build_processor = Mock(return_value=Mock(return_value=plan))
+    monkeypatch.setattr(inference.ray, "available_resources", available_resources)
+    monkeypatch.setattr(inference, "_build_llm_processor", build_processor)
+
+    request = inference.CaptionRequest(
+        media=inference.MediaColumns(uri="clip_uri", size="clip_size_bytes"),
+        identity_columns=("clip_id",),
+        prompt_template="prompt",
+        build_terminal_row=Mock(),
+        result_schema=pa.schema([]),
+        inference=QWEN3_8_INFERENCE,
+    )
+    inference.caption_rows(
+        plan,
+        request,
+        config.execution,
+        Path("/unused-model"),
+        max_rows=None,
+        gpu_budget=budgets["caption"],
+    )
+
+    available_resources.assert_not_called()
+    build_processor.assert_called_once()
+    assert build_processor.call_args.kwargs["concurrency"] == expected_range
+    assert plan.context.autoscaling_config.actor_pool_util_downscaling_threshold == 0.0
+    assert plan.context.autoscaling_config.actor_pool_max_upscaling_delta == 1
+    assert plan.context.custom_execution_callback_classes.count(ReleasePendingDownloadActors) == 1
+
+
+@pytest.mark.parametrize(
+    ("execution_updates", "max_rows", "gpu_budget", "message"),
+    [
+        ({"tensor_parallel_size": 2}, 64, GpuStageBudget("caption", 1, 4, 6), "each caption replica requires 2"),
+        (
+            {"tensor_parallel_size": 2},
+            64,
+            GpuStageBudget("caption", 2, 4, 1),
+            "max_gpus .* is smaller than gpus_per_actor",
+        ),
+        (
+            {},
+            None,
+            GpuStageBudget("caption", 1, 4, None),
+            "rows=None requires an integer concurrency or max_gpus bound",
+        ),
+        (
+            {},
+            64,
+            GpuStageBudget("caption", 1, float("inf"), None),
+            "available_gpus must be a non-negative finite number",
+        ),
+    ],
+)
+def test_caption_rows_validates_replica_range_before_mutating_context(
+    config: ResolvedVideoCaptionConfig,
+    execution_updates: dict[str, object],
+    max_rows: int | None,
+    gpu_budget: GpuStageBudget,
+    message: str,
+) -> None:
+    """Invalid GPU budgets or unbounded unknown rows fail without mutating the caller's DataContext."""
+    plan = Mock()
+    plan.context = DataContext()
+    configure_download_actor_autoscaling(plan.context)
+    original_downscale = plan.context.autoscaling_config.actor_pool_util_downscaling_threshold
+    original_max_delta = plan.context.autoscaling_config.actor_pool_max_upscaling_delta
+    original_callbacks = list(plan.context.custom_execution_callback_classes)
+
+    execution_cfg = config.execution.model_copy(update=execution_updates)
+    with pytest.raises(ValueError, match=message):
+        inference.caption_rows(
+            plan,
+            Mock(),
+            execution_cfg,
+            Path("/unused-model"),
+            max_rows=max_rows,
+            gpu_budget=gpu_budget,
+        )
+
+    assert plan.context.autoscaling_config.actor_pool_util_downscaling_threshold == original_downscale
+    assert plan.context.autoscaling_config.actor_pool_max_upscaling_delta == original_max_delta
+    assert plan.context.custom_execution_callback_classes == original_callbacks
+    assert plan.context.get_config("cosmos_curator.download_downscaling_threshold", None) is None
+    plan.repartition.assert_not_called()

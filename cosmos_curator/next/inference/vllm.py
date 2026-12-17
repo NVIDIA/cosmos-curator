@@ -540,49 +540,65 @@ def _timed_hook(
     return timed
 
 
-def replica_range(
+def replica_range(  # noqa: PLR0913 -- explicit sizing and GPU budget inputs
     concurrency: Concurrency,
     *,
-    rows: int,
+    rows: int | None,
     batch_size: int,
     gpus_per_replica: int,
     available_gpus: float,
+    max_gpus: float | None = None,
 ) -> tuple[int, int]:
     """Return the ``(floor, ceiling)`` engine replicas for ``VllmProcessorConfig.concurrency``.
 
-    The ceiling is ``actor_pool_ceiling``: at most one replica per batch of the rows
-    this plan sends, lowered by a configured cap. It comes from the work, never
-    from a snapshot of cluster GPUs, so replicas can join as GPUs do.
+    The ceiling delegates to ``actor_pool_ceiling``: the tightest finite bound among
+    batches of ``rows``, a configured ``concurrency`` cap, and ``max_gpus``. Pass
+    ``rows=None`` when upstream fan-out makes the row count unknown; that requires an
+    integer ``concurrency`` or finite ``max_gpus`` (not an uncapped ``max_gpus=None``
+    from ``allocate_gpu_budgets``).
 
-    The floor starts every replica the GPUs free at build time can hold. An engine
-    takes minutes to load, and Ray otherwise adds replicas a few at a time, because
-    replicas still loading count against the utilization it scales on. Ray never
-    scales the pool below the floor until its inputs run out, so those GPUs stay
-    reserved for the run; on Slurm that costs nothing, since the job holds its
-    allocation either way. A floor taken while workers are still joining covers
-    only the GPUs registered so far; the rest join the pool as it grows toward the
-    ceiling.
+    The floor starts as many replicas as ``available_gpus`` and the ceiling allow,
+    since engines take minutes to load and Ray otherwise scales gradually.
+    Because Ray never scales below the floor while inputs remain, shared
+    plans must pass the stage's budgeted ``available_gpus`` and ``max_gpus`` together
+    rather than cluster-wide free GPUs. Standalone plans pass
+    ``ray.available_resources().get("GPU", 0.0)`` with ``max_gpus=None``. Replicas for
+    workers that join later grow toward the ceiling without raising the floor.
 
     Args:
         concurrency: The recipe's replica cap, a positive count or ``auto``.
         rows: Rows the plan sends to the engine, such as
-            ``ProcessingScope.selected_rows``.
+            ``ProcessingScope.selected_rows``, or ``None`` when unknown.
         batch_size: Rows per engine batch.
-        gpus_per_replica: GPUs one replica reserves, its tensor-parallel size
-            times its pipeline-parallel size.
-        available_gpus: GPUs Ray reports free when the plan is built. Passed in
-            so the range never depends on a live cluster.
+        gpus_per_replica: GPUs one replica reserves (TP times PP).
+        available_gpus: Startup GPUs available to this stage at plan build. Passed in
+            so sizing never depends on a live cluster.
+        max_gpus: Optional GPU ceiling bounding both ``floor`` and ``ceiling``.
 
     Returns:
         ``(floor, ceiling)``, both at least one and ``floor <= ceiling``.
 
     """
     _require_strict_positive_int("gpus_per_replica", gpus_per_replica)
-    ceiling = actor_pool_ceiling(concurrency, rows=rows, batch_size=batch_size)
-    floor = min(ceiling, max(1, int(max(0.0, available_gpus) // gpus_per_replica)))
+    if not isinstance(available_gpus, (int, float)) or isinstance(available_gpus, bool):
+        msg = f"available_gpus must be a non-negative finite number, got {available_gpus!r}"
+        raise TypeError(msg)
+    if not math.isfinite(available_gpus) or available_gpus < 0:
+        msg = f"available_gpus must be a non-negative finite number, got {available_gpus!r}"
+        raise ValueError(msg)
+    ceiling = actor_pool_ceiling(
+        concurrency,
+        rows=rows,
+        batch_size=batch_size,
+        gpus_per_actor=gpus_per_replica,
+        max_gpus=max_gpus,
+    )
+    floor = min(ceiling, max(1, int(available_gpus) // gpus_per_replica))
+    work = f"{rows} row(s)" if rows is not None else "streaming rows"
+    budget_note = f" (budgeted to {max_gpus:g} GPU(s))" if max_gpus is not None else ""
     logger.info(
-        f"vLLM engine pool for {rows} row(s) in batches of {batch_size}: starting {floor} replica(s) on the "
-        f"{available_gpus:g} GPU(s) Ray reports free now and scaling to at most {ceiling}, each on "
+        f"vLLM engine pool for {work} in batches of {batch_size}: starting {floor} replica(s) with "
+        f"{available_gpus:g} available GPU(s){budget_note} and scaling to at most {ceiling}, each on "
         f"{gpus_per_replica} GPU(s). GPUs that register later join as the pool grows, but never raise the floor."
     )
     return floor, ceiling

@@ -22,7 +22,7 @@ import ray
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.core.utils.pixi_runtime_envs import ray_data_gpu_runtime_env
-from cosmos_curator.next.core.ray_autoscaling import configure_model_actor_autoscaling
+from cosmos_curator.next.core.ray_autoscaling import GpuStageBudget, configure_model_actor_autoscaling
 from cosmos_curator.next.inference.vllm import (
     VllmProcessorConfig,
     VllmStageMemory,
@@ -336,22 +336,48 @@ def canonicalize_llm_batch(
     return pa.Table.from_pylist(rows, schema=request.result_schema)
 
 
-def caption_rows(
+def caption_rows(  # noqa: PLR0913 -- plan inputs and optional stage budget
     rows: ray.data.Dataset,
     request: CaptionRequest,
     execution: CaptionExecution,
     model_dir: Path,
     *,
-    max_rows: int,
+    max_rows: int | None,
+    gpu_budget: GpuStageBudget | None = None,
 ) -> ray.data.Dataset:
     """Fetch each row's media, caption it with vLLM, and return terminal rows in ``request.result_schema``.
 
     Each media-fetch task takes ``execution.lance_read_batch_size`` rows.
-    ``max_rows`` bounds the replica pool by the work rather than by a snapshot of
-    cluster GPUs. The plan's context gets the shared model-pool autoscaling.
-    Deterministic per-item media failures become terminal error rows; shared
-    storage, multimodal preparation, and inference failures raise.
+    For shared plans, pass this stage's ``gpu_budget`` from ``allocate_gpu_budgets``.
+    Standalone plans size the startup pool from the cluster's free GPUs.
+    When upstream fan-out makes the row count unknown, pass ``max_rows=None`` with
+    a finite ``gpu_budget.max_gpus`` or integer ``execution.inference_concurrency``.
+
+    Replica sizing runs before the plan's autoscaling settings change. Deterministic
+    per-item media failures become terminal error rows. Shared storage, multimodal
+    preparation, and inference failures raise.
     """
+    gpus_per_replica = execution.tensor_parallel_size * execution.pipeline_parallel_size
+    if gpu_budget is None:
+        available_gpus = float(ray.available_resources().get("GPU", 0.0))  # type: ignore[no-untyped-call]
+        max_gpus = None
+    else:
+        if gpu_budget.gpus_per_actor != gpus_per_replica:
+            msg = (
+                f"Stage {gpu_budget.name!r} budgets {gpu_budget.gpus_per_actor:g} GPUs per actor "
+                f"but each caption replica requires {gpus_per_replica}"
+            )
+            raise ValueError(msg)
+        available_gpus = gpu_budget.available_gpus
+        max_gpus = gpu_budget.max_gpus
+    concurrency = replica_range(
+        execution.inference_concurrency,
+        rows=max_rows,
+        batch_size=execution.inference_batch_size,
+        gpus_per_replica=gpus_per_replica,
+        available_gpus=available_gpus,
+        max_gpus=max_gpus,
+    )
     configure_model_actor_autoscaling(rows.context)
     media_compute = (
         None if execution.media_concurrency == "auto" else ray.data.TaskPoolStrategy(size=execution.media_concurrency)
@@ -384,13 +410,6 @@ def caption_rows(
             resources=_MEDIA_FETCH_RESOURCES,
             compute=media_compute,
         )
-    concurrency = replica_range(
-        execution.inference_concurrency,
-        rows=max_rows,
-        batch_size=execution.inference_batch_size,
-        gpus_per_replica=execution.tensor_parallel_size * execution.pipeline_parallel_size,
-        available_gpus=float(ray.available_resources().get("GPU", 0.0)),  # type: ignore[no-untyped-call]
-    )
     processor = _build_llm_processor(
         execution,
         model_dir,

@@ -91,11 +91,18 @@ completed work.
 - `chat_template_kwargs` defaults to an empty mapping. Thinking policy,
   assistant prefills, sampling, and frame policy belong to the recipe/model
   contract. The shared builder imports no recipe defaults.
-- `concurrency` is `(floor, ceiling)` for Ray's actor pools. Derive it with
-  `replica_range`: the ceiling allows one replica per batch of the plan's rows,
-  lowered by a configured cap, and the floor starts every replica the GPUs free
-  at build time can hold. TP and PP determine the GPU width of one replica. Ray
-  owns replication; engine-side `data_parallel_size` is rejected.
+- Derive `concurrency` as `(floor, ceiling)` with `replica_range`. The ceiling
+  takes the tightest bound among batches of `rows`, a configured `concurrency`
+  cap, and a `max_gpus` budget. When upstream fan-out makes the row count unknown,
+  pass `rows=None` with an integer `concurrency` or a finite `max_gpus` cap.
+  The floor starts as many replicas as the stage's `available_gpus` and ceiling
+  allow, with a minimum of one. TP and PP determine each replica's GPU count.
+  Ray owns replication and the builder rejects engine-side `data_parallel_size`.
+- In a shared plan, pass the stage's `GpuStageBudget` from `allocate_gpu_budgets`
+  to `caption_rows` as `gpu_budget`. If calling `replica_range` directly, pass both
+  `budget.available_gpus` and `budget.max_gpus`. An uncapped stage can receive
+  `max_gpus=None` at zero GPUs or with `allow_oversubscribed_max=True`, so it
+  still needs an integer `concurrency` when `rows=None`.
 - On vLLM's Ray executor (Ray Data's default above one GPU, or any width with
   `distributed_executor_backend="ray"` in `engine_kwargs`), the transform
   supplies the replica's placement group (one CPU and one GPU per rank, packed)

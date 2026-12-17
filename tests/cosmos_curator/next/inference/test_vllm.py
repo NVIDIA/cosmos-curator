@@ -781,6 +781,74 @@ def test_replica_range_rejects_invalid_inputs(
         )
 
 
+@pytest.mark.parametrize(
+    ("concurrency", "rows", "available_gpus", "gpus_per_replica", "max_gpus", "expected"),
+    [
+        ("auto", 64_000, 8.0, 1, 4.0, (4, 4)),  # Budget caps both floor and ceiling on an 8-GPU node.
+        ("auto", 64_000, 2.0, 1, 6.0, (2, 6)),  # Late-joining workers grow from live GPUs up to max_gpus.
+        ("auto", 64_000, 0.0, 1, 6.0, (1, 6)),  # No workers registered yet: floor 1, ceiling from budget.
+        ("auto", None, 8.0, 1, 4.0, (4, 4)),  # Unknown 1-to-N fan-out bounded by max_gpus.
+        ("auto", None, 8.0, 2, 6.0, (3, 3)),  # Multi-GPU replica width divides max_gpus cleanly.
+        (2, None, 8.0, 1, 4.0, (2, 2)),  # Explicit concurrency tighter than max_gpus.
+        (5, None, 2.0, 1, None, (2, 5)),  # Unknown fan-out bounded by concurrency without max_gpus.
+        ("auto", 32, 8.0, 1, 4.0, (1, 1)),  # Work still bounds a small run below max_gpus.
+        ("auto", None, 1.0, 1, 2.0, (1, 2)),  # Stage startup availability keeps floor below oversubscribed max_gpus.
+    ],
+)
+def test_replica_range_respects_gpu_budget_and_unknown_fanout(
+    concurrency: int | str,
+    rows: int | None,
+    available_gpus: float,
+    gpus_per_replica: int,
+    max_gpus: float | None,
+    expected: tuple[int, int],
+) -> None:
+    """Shared multi-GPU plans bound vLLM's floor and ceiling without starving upstream stages."""
+    assert (
+        replica_range(
+            concurrency,  # type: ignore[arg-type]
+            rows=rows,
+            batch_size=32,
+            gpus_per_replica=gpus_per_replica,
+            available_gpus=available_gpus,
+            max_gpus=max_gpus,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "rows", "available_gpus", "gpus_per_replica", "max_gpus", "error", "message"),
+    [
+        ("auto", None, 8.0, 1, None, ValueError, "rows=None requires an integer concurrency or max_gpus bound"),
+        ("auto", 64, 8.0, 2, 1.0, ValueError, "max_gpus .* is smaller than gpus_per_actor"),
+        ("auto", 64, -1.0, 1, None, ValueError, "available_gpus must be a non-negative finite number"),
+        ("auto", 64, float("inf"), 1, None, ValueError, "available_gpus must be a non-negative finite number"),
+        ("auto", 64, float("nan"), 1, None, ValueError, "available_gpus must be a non-negative finite number"),
+        ("auto", 64, True, 1, None, TypeError, "available_gpus must be a non-negative finite number"),
+    ],
+)
+def test_replica_range_rejects_invalid_budget_inputs(
+    concurrency: object,
+    rows: object,
+    available_gpus: object,
+    gpus_per_replica: int,
+    max_gpus: object,
+    error: type[Exception],
+    message: str,
+) -> None:
+    """Unbounded unknown fan-out, undersized GPU budgets, and non-finite GPU counts fail fast."""
+    with pytest.raises(error, match=message):
+        replica_range(
+            concurrency,  # type: ignore[arg-type]
+            rows=rows,  # type: ignore[arg-type]
+            batch_size=32,
+            gpus_per_replica=gpus_per_replica,
+            available_gpus=available_gpus,  # type: ignore[arg-type]
+            max_gpus=max_gpus,  # type: ignore[arg-type]
+        )
+
+
 class _ReplayStage:
     """Stage description shaped like the pinned ``StatefulStage``."""
 

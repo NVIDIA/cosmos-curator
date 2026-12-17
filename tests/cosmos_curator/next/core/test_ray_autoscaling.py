@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Actor-pool sizing and the plan-scoped autoscaling for model and download pools."""
+"""Actor-pool sizing, multi-stage GPU budgeting, and plan-scoped autoscaling."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,8 +18,11 @@ from ray.data._internal.execution.operators.actor_pool_map_operator import Actor
 from ray.data.context import DataContext
 
 from cosmos_curator.next.core.ray_autoscaling import (
+    GpuStageBudget,
+    GpuStageRequest,
     ReleasePendingDownloadActors,
     actor_pool_ceiling,
+    allocate_gpu_budgets,
     configure_download_actor_autoscaling,
     configure_model_actor_autoscaling,
 )
@@ -44,20 +47,392 @@ def test_actor_pool_ceiling_allows_one_actor_per_batch(
 
 
 @pytest.mark.parametrize(
-    ("concurrency", "rows", "batch_size", "message"),
+    ("concurrency", "rows", "batch_size", "gpus_per_actor", "max_gpus", "expected"),
     [
-        (0, 10, 2, "concurrency must be a positive actor count or auto"),
-        ("eager", 10, 2, "concurrency must be a positive actor count or auto"),
-        ("auto", -1, 2, "rows must not be negative"),
-        ("auto", 10, 0, "batch_size must be positive"),
+        ("auto", 1000, 32, 1.0, 4.0, 4),  # GPU budget caps auto concurrency.
+        ("auto", 64, 32, 1.0, 4.0, 2),  # Work still caps below the GPU budget.
+        ("auto", 0, 32, 1.0, 4.0, 1),  # Zero rows still yields a non-zero pool.
+        (3, 1000, 32, 1.0, 4.0, 3),  # Concurrency cap tighter than GPU budget.
+        (6, 1000, 32, 1.0, 4.0, 4),  # GPU budget tighter than concurrency cap.
+        ("auto", None, 32, 1.0, 6.0, 6),  # Unknown fan-out bounded by max_gpus.
+        (5, None, 32, None, None, 5),  # Unknown fan-out bounded by integer concurrency.
+        (5, None, 32, 1.0, 3.0, 3),  # Unknown fan-out takes tighter of concurrency and max_gpus.
+        ("auto", None, 1, 0.25, 1.0, 4),  # Fractional GPU actors pack cleanly.
+        ("auto", None, 1, 0.1, 0.3, 3),  # Base-10 GPU math avoids binary float drift (0.3 // 0.1 == 3).
+        ("auto", None, 32, 2.0, 5.0, 2),  # Partial multi-GPU replica does not count.
+    ],
+)
+def test_actor_pool_ceiling_respects_gpu_budget_and_unknown_rows(
+    concurrency: int | str,
+    rows: int | None,
+    batch_size: int,
+    gpus_per_actor: float | None,
+    max_gpus: float | None,
+    expected: int,
+) -> None:
+    """GPU budgets and unknown 1-to-N fan-out counts take the tightest finite bound."""
+    assert (
+        actor_pool_ceiling(
+            concurrency,  # type: ignore[arg-type]
+            rows=rows,
+            batch_size=batch_size,
+            gpus_per_actor=gpus_per_actor,
+            max_gpus=max_gpus,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "rows", "batch_size", "gpus_per_actor", "max_gpus", "error", "message"),
+    [
+        (0, 10, 2, None, None, ValueError, "concurrency must be a positive actor count or auto"),
+        (True, 10, 2, None, None, ValueError, "concurrency must be a positive actor count or auto"),
+        ("eager", 10, 2, None, None, ValueError, "concurrency must be a positive actor count or auto"),
+        ("auto", -1, 2, None, None, ValueError, "rows must not be negative"),
+        ("auto", True, 2, None, None, ValueError, "rows must not be negative"),
+        ("auto", 10, 0, None, None, ValueError, "batch_size must be positive"),
+        (5, None, 0, None, None, ValueError, "batch_size must be positive"),
+        ("auto", 10, True, None, None, ValueError, "batch_size must be positive"),
+        ("auto", None, 32, None, None, ValueError, "rows=None requires an integer concurrency or max_gpus bound"),
+        ("auto", 10, 2, None, 2.0, ValueError, "max_gpus requires gpus_per_actor"),
+        ("auto", 10, 2, 2.0, 1.0, ValueError, "max_gpus .* is smaller than gpus_per_actor"),
+        ("auto", 10, 2, 0.0, 1.0, ValueError, "gpus_per_actor must be a positive finite number"),
+        ("auto", 10, 2, 1e-8, 1.0, ValueError, r"gpus_per_actor must be at least 0\.0001"),
+        ("auto", 10, 2, 1.5, 3.0, ValueError, "whole number of GPUs"),
+        ("auto", 10, 2, 1.5, None, ValueError, "whole number of GPUs"),
+        ("auto", 10, 2, 1.0, float("inf"), ValueError, "max_gpus must be a positive finite number"),
+        ("auto", 10, 2, True, 1.0, TypeError, "gpus_per_actor must be a positive finite number"),
     ],
 )
 def test_actor_pool_ceiling_rejects_invalid_inputs(
-    concurrency: object, rows: int, batch_size: int, message: str
+    concurrency: object,
+    rows: object,
+    batch_size: object,
+    gpus_per_actor: object,
+    max_gpus: object,
+    error: type[Exception],
+    message: str,
 ) -> None:
-    """Direct callers get a clear error instead of a pool Ray cannot use."""
-    with pytest.raises(ValueError, match=message):
-        actor_pool_ceiling(concurrency, rows=rows, batch_size=batch_size)  # type: ignore[arg-type]
+    """Direct callers get a clear error instead of a pool Ray cannot use or an impossible GPU budget."""
+    with pytest.raises(error, match=message):
+        actor_pool_ceiling(
+            concurrency,  # type: ignore[arg-type]
+            rows=rows,  # type: ignore[arg-type]
+            batch_size=batch_size,  # type: ignore[arg-type]
+            gpus_per_actor=gpus_per_actor,  # type: ignore[arg-type]
+            max_gpus=max_gpus,  # type: ignore[arg-type]
+        )
+
+
+def test_allocate_gpu_budgets_handles_empty_and_zero_gpu_startup() -> None:
+    """Empty stage lists succeed, and 0 live GPUs (managed Ray startup) preserve explicit caps."""
+    assert allocate_gpu_budgets([], total_gpus=8.0) == {}
+
+    stages = [
+        GpuStageRequest("transnetv2", gpus_per_actor=0.25, max_gpus=0.5),
+        GpuStageRequest("embed", gpus_per_actor=1.0, max_gpus=1.0),
+        GpuStageRequest("caption", gpus_per_actor=1.0, max_gpus=None),
+    ]
+    assert allocate_gpu_budgets(stages, total_gpus=0.0) == {
+        "transnetv2": GpuStageBudget("transnetv2", gpus_per_actor=0.25, available_gpus=0.0, max_gpus=0.5),
+        "embed": GpuStageBudget("embed", gpus_per_actor=1.0, available_gpus=0.0, max_gpus=1.0),
+        "caption": GpuStageBudget("caption", gpus_per_actor=1.0, available_gpus=0.0, max_gpus=None),
+    }
+
+
+def test_managed_gpu_budgets_wait_for_enough_workers_to_fit_all_minimums() -> None:
+    """The driver can build the same plan before, during, or after worker registration."""
+    stages = [GpuStageRequest("embed", 1.0), GpuStageRequest("caption", 1.0, max_gpus=4.0)]
+    for total in (0.0, 1.0):
+        assert allocate_gpu_budgets(stages, total_gpus=total, allow_oversubscribed_max=True) == {
+            "embed": GpuStageBudget("embed", 1.0, available_gpus=0.0, max_gpus=None),
+            "caption": GpuStageBudget("caption", 1.0, available_gpus=0.0, max_gpus=4.0),
+        }
+    assert allocate_gpu_budgets(stages, total_gpus=2.0, allow_oversubscribed_max=True) == {
+        "embed": GpuStageBudget("embed", 1.0, available_gpus=1.0, max_gpus=None),
+        "caption": GpuStageBudget("caption", 1.0, available_gpus=1.0, max_gpus=4.0),
+    }
+    with pytest.raises(ValueError, match="Minimum GPU requirements"):
+        allocate_gpu_budgets(stages, total_gpus=1.0)
+
+
+def test_allocate_gpu_budgets_packs_fractional_and_whole_gpu_stages() -> None:
+    """Fractional stages share physical GPUs; whole-GPU vLLM receives only remaining whole GPUs."""
+    # Single 0.25-GPU stage occupies 1 physical GPU partially -> 8 - 1 - 1 = 6 whole GPUs left for vLLM.
+    budgets = allocate_gpu_budgets(
+        [
+            GpuStageRequest("transnetv2", gpus_per_actor=0.25, max_gpus=0.25),
+            GpuStageRequest("embed", gpus_per_actor=1.0, max_gpus=1.0),
+            GpuStageRequest("caption", gpus_per_actor=1.0),
+        ],
+        total_gpus=8.0,
+    )
+    assert budgets == {
+        "transnetv2": GpuStageBudget("transnetv2", gpus_per_actor=0.25, available_gpus=0.25, max_gpus=0.25),
+        "embed": GpuStageBudget("embed", gpus_per_actor=1.0, available_gpus=1.0, max_gpus=1.0),
+        "caption": GpuStageBudget("caption", gpus_per_actor=1.0, available_gpus=6.0, max_gpus=6.0),
+    }
+
+    # Three fractional stages summing to 1.0 pack onto 1 physical GPU -> 7 whole GPUs left for vLLM.
+    packed = allocate_gpu_budgets(
+        [
+            GpuStageRequest("transnetv2", gpus_per_actor=0.25, max_gpus=0.25),
+            GpuStageRequest("filter", gpus_per_actor=0.25, max_gpus=0.25),
+            GpuStageRequest("embed", gpus_per_actor=0.5, max_gpus=0.5),
+            GpuStageRequest("caption", gpus_per_actor=1.0),
+        ],
+        total_gpus=8.0,
+    )
+    assert packed["caption"] == GpuStageBudget("caption", gpus_per_actor=1.0, available_gpus=7.0, max_gpus=7.0)
+
+    # Multi-GPU vLLM (tp=2) receives whole-replica multiples only (5 remaining whole GPUs -> 4 GPUs / 2 replicas).
+    tp2 = allocate_gpu_budgets(
+        [
+            GpuStageRequest("transnetv2", gpus_per_actor=0.25, max_gpus=0.25),
+            GpuStageRequest("embed", gpus_per_actor=1.0, max_gpus=1.0),
+            GpuStageRequest("caption", gpus_per_actor=2.0),
+        ],
+        total_gpus=7.0,
+    )
+    assert tp2["caption"] == GpuStageBudget("caption", gpus_per_actor=2.0, available_gpus=4.0, max_gpus=4.0)
+
+    # Fractional cluster availability (7.5 GPUs): two 0.25 actors fit in the 0.5 partial GPU, leaving 7 whole GPUs.
+    partial = allocate_gpu_budgets(
+        [
+            GpuStageRequest("transnetv2", gpus_per_actor=0.25, max_gpus=0.5),
+            GpuStageRequest("caption", gpus_per_actor=1.0),
+        ],
+        total_gpus=7.5,
+    )
+    assert partial["caption"] == GpuStageBudget("caption", gpus_per_actor=1.0, available_gpus=7.0, max_gpus=7.0)
+
+
+def test_best_fit_fills_one_of_two_equal_remainders_first() -> None:
+    """Both 0.2 actors go beside one 0.6, leaving room for all three 0.13 actors on the other GPU."""
+    budgets = allocate_gpu_budgets(
+        [
+            GpuStageRequest("a", gpus_per_actor=0.6, min_actors=2, max_gpus=1.2),
+            GpuStageRequest("b", gpus_per_actor=0.2, min_actors=2, max_gpus=0.4),
+            GpuStageRequest("c", gpus_per_actor=0.13, min_actors=3, max_gpus=0.39),
+        ],
+        total_gpus=2.0,
+    )
+    assert budgets == {
+        "a": GpuStageBudget("a", gpus_per_actor=0.6, available_gpus=1.2, max_gpus=1.2),
+        "b": GpuStageBudget("b", gpus_per_actor=0.2, available_gpus=0.4, max_gpus=0.4),
+        "c": GpuStageBudget("c", gpus_per_actor=0.13, available_gpus=0.39, max_gpus=0.39),
+    }
+
+
+def test_allocate_gpu_budgets_bfd_packs_divisible_mixes_and_stays_conservative() -> None:
+    """BFD packs realistic divisible fractional shares cleanly and rejects razor-thin multi-size mixes."""
+    divisible = allocate_gpu_budgets(
+        [
+            GpuStageRequest("a", gpus_per_actor=0.5, min_actors=1, max_gpus=0.5),
+            GpuStageRequest("b", gpus_per_actor=0.25, min_actors=1, max_gpus=0.25),
+            GpuStageRequest("c", gpus_per_actor=0.125, min_actors=2, max_gpus=0.25),
+            GpuStageRequest("caption", gpus_per_actor=1.0),
+        ],
+        total_gpus=4.0,
+    )
+    assert divisible["caption"] == GpuStageBudget("caption", gpus_per_actor=1.0, available_gpus=3.0, max_gpus=3.0)
+
+    # Zero-slack mixes that defeat greedy BFD (and are fragile under Ray's online placement) are rejected.
+    tight_mix = [
+        GpuStageRequest("s1", gpus_per_actor=0.6),
+        GpuStageRequest("s2", gpus_per_actor=0.5),
+        GpuStageRequest("s3", gpus_per_actor=0.3),
+        GpuStageRequest("s4", gpus_per_actor=0.2, min_actors=3),
+    ]
+    with pytest.raises(ValueError, match="Minimum GPU requirements"):
+        allocate_gpu_budgets(tight_mix, total_gpus=2.0)
+
+
+@pytest.mark.parametrize(
+    ("gpus_per_actor", "min_actors", "total_gpus"),
+    [
+        (0.0001, 1, 0.0001),  # Smallest GPU share Ray accepts.
+        (0.3333333333333333, 9, 3.0),
+        (1 / 6, 12, 2.0),
+        (1 / 7, 14, 2.0),
+        (1 / 9, 18, 2.0),
+    ],
+)
+def test_allocate_gpu_budgets_preserves_actor_count_across_float_round_trip(
+    gpus_per_actor: float,
+    min_actors: int,
+    total_gpus: float,
+) -> None:
+    """Float conversion on returned budgets never rounds down below the allocated actor count."""
+    budget = allocate_gpu_budgets(
+        [GpuStageRequest("stage", gpus_per_actor=gpus_per_actor, min_actors=min_actors)],
+        total_gpus=total_gpus,
+    )["stage"]
+    assert budget.max_gpus is not None
+    assert (
+        actor_pool_ceiling(
+            "auto",
+            rows=None,
+            batch_size=1,
+            gpus_per_actor=budget.gpus_per_actor,
+            max_gpus=budget.max_gpus,
+        )
+        == min_actors
+    )
+    assert (
+        actor_pool_ceiling(
+            "auto",
+            rows=None,
+            batch_size=1,
+            gpus_per_actor=budget.gpus_per_actor,
+            max_gpus=budget.available_gpus,
+        )
+        == min_actors
+    )
+
+
+def test_allocate_gpu_budgets_distributes_remaining_gpus_by_weight() -> None:
+    """Unbudgeted stages share GPUs in whole-actor increments by weight without stranding partial GPU slots."""
+    weighted = allocate_gpu_budgets(
+        [
+            GpuStageRequest("transnetv2", gpus_per_actor=0.25, weight=0.5),
+            GpuStageRequest("embed", gpus_per_actor=1.0, weight=1.0),
+            GpuStageRequest("caption", gpus_per_actor=1.0, weight=6.0),
+        ],
+        total_gpus=8.0,
+    )
+    # 6 whole GPUs to caption, 1 whole GPU to embed, and transnetv2 fills its 1 physical GPU (4 x 0.25 = 1.0).
+    assert weighted == {
+        "transnetv2": GpuStageBudget("transnetv2", gpus_per_actor=0.25, available_gpus=1.0, max_gpus=1.0),
+        "embed": GpuStageBudget("embed", gpus_per_actor=1.0, available_gpus=1.0, max_gpus=1.0),
+        "caption": GpuStageBudget("caption", gpus_per_actor=1.0, available_gpus=6.0, max_gpus=6.0),
+    }
+
+    equal_tp2 = allocate_gpu_budgets(
+        [
+            GpuStageRequest("embed", gpus_per_actor=1.0, weight=1.0),
+            GpuStageRequest("caption", gpus_per_actor=2.0, weight=1.0),
+        ],
+        total_gpus=8.0,
+    )
+    assert equal_tp2["embed"].available_gpus == 4.0
+    assert equal_tp2["caption"].available_gpus == 4.0
+
+
+def test_weighted_allocation_skips_unplaceable_actor_and_breaks_ties_in_request_order() -> None:
+    """The highest-weight pool cannot use the final GPU, so the first tied pool receives it."""
+    budgets = allocate_gpu_budgets(
+        [
+            GpuStageRequest("caption", 2.0, weight=10.0),
+            GpuStageRequest("embed", 1.0),
+            GpuStageRequest("filter", 1.0),
+        ],
+        total_gpus=5.0,
+    )
+    assert budgets["caption"].available_gpus == 2.0
+    assert budgets["embed"].available_gpus == 2.0
+    assert budgets["filter"].available_gpus == 1.0
+
+
+def test_allocate_gpu_budgets_rejects_deadlocking_and_oversubscribed_plans() -> None:
+    """Physical bin-packing catches impossible fractional and whole-GPU combinations before Ray starts."""
+    # Naive sum is 1.8 <= 2.0, but three 0.6-GPU actors require 3 physical GPUs.
+    with pytest.raises(ValueError, match="Minimum GPU requirements"):
+        allocate_gpu_budgets(
+            [
+                GpuStageRequest("s1", gpus_per_actor=0.6),
+                GpuStageRequest("s2", gpus_per_actor=0.6),
+                GpuStageRequest("s3", gpus_per_actor=0.6),
+            ],
+            total_gpus=2.0,
+        )
+
+    # Explicit budgets exceeding total_gpus fail fast by default.
+    with pytest.raises(ValueError, match="Explicit GPU stage budgets"):
+        allocate_gpu_budgets(
+            [
+                GpuStageRequest("embed", gpus_per_actor=1.0, max_gpus=4.0),
+                GpuStageRequest("caption", gpus_per_actor=1.0, max_gpus=6.0),
+            ],
+            total_gpus=8.0,
+        )
+
+    # Managed-Ray late-worker sizing scales startup available_gpus to live GPUs while keeping target max_gpus.
+    managed = allocate_gpu_budgets(
+        [
+            GpuStageRequest("transnetv2", gpus_per_actor=0.25, max_gpus=1.0),
+            GpuStageRequest("embed", gpus_per_actor=1.0, max_gpus=1.0),
+            GpuStageRequest("caption", gpus_per_actor=1.0, max_gpus=6.0),
+        ],
+        total_gpus=4.0,
+        allow_oversubscribed_max=True,
+    )
+    assert managed == {
+        "transnetv2": GpuStageBudget("transnetv2", gpus_per_actor=0.25, available_gpus=1.0, max_gpus=1.0),
+        "embed": GpuStageBudget("embed", gpus_per_actor=1.0, available_gpus=1.0, max_gpus=1.0),
+        "caption": GpuStageBudget("caption", gpus_per_actor=1.0, available_gpus=2.0, max_gpus=6.0),
+    }
+
+
+def test_allocate_gpu_budgets_oversubscribed_allocates_remaining_startup_to_uncapped() -> None:
+    """In oversubscribed mode, leftover startup capacity goes to uncapped stages after explicit stages settle."""
+    # On 4 live GPUs, a second 2-GPU caption actor does not fit beside the fractional pool,
+    # so caption keeps 2 GPUs at startup (preserving max_gpus=4 for late workers) while
+    # the uncapped 0.25-GPU pool claims the remaining 2 GPUs.
+    mixed = allocate_gpu_budgets(
+        [
+            GpuStageRequest("caption", gpus_per_actor=2.0, max_gpus=4.0),
+            GpuStageRequest("transnetv2", gpus_per_actor=0.25, max_gpus=None),
+        ],
+        total_gpus=4.0,
+        allow_oversubscribed_max=True,
+    )
+    assert mixed == {
+        "caption": GpuStageBudget("caption", gpus_per_actor=2.0, available_gpus=2.0, max_gpus=4.0),
+        "transnetv2": GpuStageBudget("transnetv2", gpus_per_actor=0.25, available_gpus=2.0, max_gpus=None),
+    }
+
+    # Multiple uncapped stages share remaining startup GPUs by weight without losing their uncapped ceilings.
+    weighted_uncapped = allocate_gpu_budgets(
+        [
+            GpuStageRequest("caption", gpus_per_actor=4.0, max_gpus=8.0),
+            GpuStageRequest("embed", gpus_per_actor=1.0, max_gpus=None, weight=2.0),
+            GpuStageRequest("filter", gpus_per_actor=1.0, max_gpus=None, weight=1.0),
+        ],
+        total_gpus=8.0,
+        allow_oversubscribed_max=True,
+    )
+    assert weighted_uncapped == {
+        "caption": GpuStageBudget("caption", gpus_per_actor=4.0, available_gpus=4.0, max_gpus=8.0),
+        "embed": GpuStageBudget("embed", gpus_per_actor=1.0, available_gpus=3.0, max_gpus=None),
+        "filter": GpuStageBudget("filter", gpus_per_actor=1.0, available_gpus=1.0, max_gpus=None),
+    }
+
+
+def test_gpu_stage_request_and_budget_validation() -> None:
+    """Invalid GPU shapes, duplicate stage names, and impossible stage caps raise clear errors."""
+    with pytest.raises(ValueError, match="stage name"):
+        GpuStageRequest(" ", gpus_per_actor=1.0)
+    with pytest.raises(ValueError, match=r"gpus_per_actor must be at least 0\.0001"):
+        GpuStageRequest("filter", gpus_per_actor=1e-8)
+    with pytest.raises(ValueError, match="whole number of GPUs"):
+        GpuStageRequest("vllm", gpus_per_actor=1.5)
+    with pytest.raises(ValueError, match="cannot satisfy min_actors"):
+        GpuStageRequest("vllm", gpus_per_actor=2.0, min_actors=2, max_gpus=3.0)
+    with pytest.raises(TypeError, match="min_actors must be a positive integer"):
+        GpuStageRequest("vllm", gpus_per_actor=1.0, min_actors=True)
+    with pytest.raises(ValueError, match="weight must be a positive finite number"):
+        GpuStageRequest("vllm", gpus_per_actor=1.0, weight=0.0)
+    with pytest.raises(ValueError, match="duplicate GPU stage name"):
+        allocate_gpu_budgets(
+            [GpuStageRequest("dup", gpus_per_actor=1.0), GpuStageRequest("dup", gpus_per_actor=1.0)],
+            total_gpus=4.0,
+        )
+    with pytest.raises(ValueError, match="total_gpus must be a non-negative finite number"):
+        allocate_gpu_budgets([GpuStageRequest("embed", gpus_per_actor=1.0)], total_gpus=-1.0)
+    with pytest.raises(TypeError, match="total_gpus must be a non-negative finite number"):
+        allocate_gpu_budgets([GpuStageRequest("embed", gpus_per_actor=1.0)], total_gpus=True)
 
 
 def test_model_autoscaling_configuration_is_scoped() -> None:

@@ -172,9 +172,9 @@ Shared execution code hands a recipe values for its own Ray Data calls, such as 
 runtime environment. It never wraps those calls or takes the recipe's function, so the plan stays readable in the
 recipe. Leave `max_restarts` and `max_task_retries` unset: Ray Data's unlimited defaults are the restart policy for
 every actor pool. Size a model pool with
-[`actor_pool_ceiling`](core/ray_autoscaling.py), or `replica_range` for vLLM, and call
-`configure_model_actor_autoscaling` on the plan's context (it composes with `MediaFetch`'s download-pool autoscaling in
-either order). See
+[`actor_pool_ceiling`](core/ray_autoscaling.py) (or `replica_range` for vLLM), budget shared multi-GPU plans with
+`allocate_gpu_budgets`, and call `configure_model_actor_autoscaling` on the plan's context (it composes with
+`MediaFetch`'s download-pool autoscaling in either order). See
 [actor pools](../../docs/curator/design/ray-data.md#actor-pools) for the reasons.
 
 For serial per-row media work, size tasks with a recipe-owned `execution.rows_per_media_task`, not the [scanner batch](../../docs/curator/design/curator-next-checkpoint-recovery.md#enrichment-contract) `lance_read_batch_size`, so the slowest task and its retry finish well inside Ray Data's no-progress timeout.

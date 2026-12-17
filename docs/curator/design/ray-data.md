@@ -232,16 +232,41 @@ Measured on Ray 2.60 with these defaults:
   the OOM killer during a model load, retries until nothing else moves. Ray Data's no-progress guard then fails the
   run. The guard waits 30 minutes by default and is off in plans with an all-to-all operator.
 
-Model pools are sized from selected work. `next.core.ray_autoscaling.actor_pool_ceiling` sets a ceiling of one actor per
-batch (at least one actor), using counts such as `enrichment.ProcessingScope.selected_rows` or
-`append.ProcessingScope.selected_items`. With `auto`, queued work and available resources drive scaling up to that
-ceiling; a configured actor count can lower it. The ceiling is fixed at plan build so a large cluster does not load more
-model actors than a small run can use. Video-cut's TransNetV2 planner and each configured GPU-filter pool use the
-append selection's source count. On resume, checkpoint filtering can skip completed work, so the selection count
-remains an upper bound on pending work. vLLM recipes use `next.inference.vllm.replica_range`, which adds a floor:
-the replicas that the GPUs free at build time can hold start at once, because engines take minutes to load and Ray adds
-actors only as utilization rises. The embeddings fill remains the exception: it sizes its pool from the resources the
-cluster shows at startup.
+Model pools are sized from selected work and optional GPU budgets. `next.core.ray_autoscaling.actor_pool_ceiling`
+sets a ceiling of one actor per batch (at least one actor), using counts such as
+`enrichment.ProcessingScope.selected_rows` or `append.ProcessingScope.selected_items`. With `auto`, queued work and
+available resources drive scaling up to that ceiling; a configured actor count or `max_gpus` cap (with
+`gpus_per_actor`) can lower it. When an upstream 1-to-N fan-out makes the downstream row count unknown at plan build,
+pass `rows=None` together with an integer `concurrency` or `max_gpus`. The ceiling is fixed at plan build so a large
+cluster does not load more model actors than a small run can use. Video-cut's TransNetV2 planner and each configured
+GPU-filter pool use the append selection's source count. On resume, checkpoint filtering can skip completed work, so the
+selection count remains an upper bound on pending work. vLLM recipes use `next.inference.vllm.replica_range`, which
+adds a floor: the replicas that the GPUs available to the stage at build time can hold start at once, because engines
+take minutes to load and Ray adds actors only as utilization rises. The embeddings fill sizes its pool from the
+resources the cluster shows at startup.
+
+When multiple GPU pools share one plan, call `next.core.ray_autoscaling.allocate_gpu_budgets`. Each actor can request
+a GPU share in `[0.0001, 1]` or a whole number of GPUs. For captioning, set `gpus_per_actor` to the tensor-parallel
+size times the pipeline-parallel size and pass `gpu_budget=budgets["caption"]` to `caption_rows` for a stage named
+`caption`. Direct callers of `replica_range` pass both the stage's startup `available_gpus` and its `max_gpus`
+(including `None` when uncapped).
+
+Set `max_gpus` on a stage's `GpuStageRequest` when you know it can use only a few actors. The allocator cannot
+redistribute GPUs after `actor_pool_ceiling` applies row or concurrency limits. For example, with eight idle GPUs,
+uncapped TransNetV2 and caption pools of equal weight get four GPUs each. A single source uses just one 0.25-GPU
+TransNetV2 actor. Setting `max_gpus=0.25` for TransNetV2 leaves seven whole GPUs for captioning.
+
+For `total_gpus`, count idle GPUs plus any free fraction on **one** additional device. Summing free fractions across
+devices can overstate capacity. For example, two half-free devices cannot host a whole-GPU actor. Best-Fit Decreasing
+packs single or divisible fractional sizes exactly and can reject tight mixes of other sizes. Ray chooses placement
+online, so actor startup order can still leave unusable gaps on each GPU.
+
+On managed Ray, set `allow_oversubscribed_max=True` to keep configured caps as workers join. Until all stage minimums
+fit, each stage receives the same zero startup budget as when no GPU workers have registered. Ray can still request
+the pools' minimum actors and wait for capacity. In this mode (and at zero GPUs) uncapped stages receive
+`max_gpus=None`: `weight` only shapes startup `available_gpus` rather than late-worker growth among uncapped stages,
+and any downstream stage with `rows=None` and `concurrency="auto"` still needs an explicit `max_gpus` or integer
+`concurrency`. By default, a positive GPU count that cannot fit the minimums or explicit caps raises an error.
 
 Ray never scales a pool below its minimum size until the plan's inputs run out. Above it, Ray removes an idle actor
 whenever pool utilization falls to the downscaling threshold, 0.5 by default, so replicas added for workers that joined
