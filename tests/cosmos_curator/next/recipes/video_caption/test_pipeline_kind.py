@@ -20,7 +20,7 @@ def _write_config(path: Path) -> None:
                 "schema_version": 1,
                 "kind": "video-caption",
                 "input": {"media_root": str(path.parent / "media")},
-                "model": {"variant": "qwen3_8_27b_fp8"},
+                "model": {"name": "qwen3_8_27b_fp8"},
             }
         ),
         encoding="utf-8",
@@ -28,12 +28,12 @@ def _write_config(path: Path) -> None:
 
 
 def test_template_payload_names_the_inputs_a_user_supplies() -> None:
-    """The model section is required. Its variant has a default."""
+    """The model section is required. Its name has a default."""
     assert PIPELINE_KIND.template_payload()["required_fields"] == [
         {"path": "schema_version", "example": 1},
         {"path": "kind", "example": "video-caption"},
         {"path": "input.media_root", "example": "s3://example-bucket/curated/video-transcode"},
-        {"path": "model", "example": {"variant": "qwen3_8_27b_fp8"}},
+        {"path": "model", "example": {"name": "qwen3_8_27b_fp8"}},
     ]
 
 

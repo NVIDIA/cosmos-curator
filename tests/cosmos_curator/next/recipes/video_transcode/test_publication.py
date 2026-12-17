@@ -59,7 +59,7 @@ def test_publication_feeds_caption(
             "schema_version": 1,
             "kind": "video-caption",
             "input": {"media_root": config.input.media_root, "clips_lance_uri": published.uri},
-            "model": {"variant": "qwen3_8_27b_fp8"},
+            "model": {"name": "qwen3_8_27b_fp8"},
         }
     )
     captioned = inputs.open_enrichment_input(resolve_caption_bindings(caption_config))

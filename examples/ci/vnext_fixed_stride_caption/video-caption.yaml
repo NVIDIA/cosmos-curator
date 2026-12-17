@@ -9,7 +9,7 @@ kind: video-caption
 input:
   media_root: ${VNEXT_MEDIA_ROOT}
 model:
-  variant: qwen3_8_27b_fp8
+  name: qwen3_8_27b_fp8
 execution:
   storage_profile: default
   inference_concurrency: 1

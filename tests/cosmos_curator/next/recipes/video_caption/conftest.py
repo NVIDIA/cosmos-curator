@@ -39,7 +39,7 @@ def config(tmp_path: Path) -> ResolvedVideoCaptionConfig:
             "schema_version": 1,
             "kind": "video-caption",
             "input": {"media_root": str(tmp_path / "media")},
-            "model": {"variant": "qwen3_8_27b_fp8"},
+            "model": {"name": "qwen3_8_27b_fp8"},
             "execution": {
                 "rows_per_checkpoint": 1,
                 "lance_read_batch_size": 2,
@@ -54,7 +54,7 @@ def config(tmp_path: Path) -> ResolvedVideoCaptionConfig:
 @pytest.fixture
 def caption_spec(config: ResolvedVideoCaptionConfig) -> CaptionModelSpec:
     """Resolve the same pinned model used by the recipe."""
-    return resolve_model_spec(config.model.variant)
+    return resolve_model_spec(config.model.name)
 
 
 @pytest.fixture
@@ -202,7 +202,7 @@ def _retune(config: ResolvedVideoCaptionConfig) -> ResolvedVideoCaptionConfig:
 
 
 def _recontract(config: ResolvedVideoCaptionConfig) -> ResolvedVideoCaptionConfig:
-    return config.model_copy(update={"model": config.model.model_copy(update={"variant": "qwen3_8_27b"})})
+    return config.model_copy(update={"model": config.model.model_copy(update={"name": "qwen3_8_27b"})})
 
 
 # How the shared conformance suite and fresh-cluster scenario drive this recipe.

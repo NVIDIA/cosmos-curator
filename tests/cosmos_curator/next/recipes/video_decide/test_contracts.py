@@ -215,7 +215,7 @@ def test_caption_readiness_requires_a_terminal_caption_for_every_clip(config: Re
     pending = lance.write_dataset(
         pa.Table.from_pylist(rows, schema=schema), config.input.clips_lance_uri, mode="overwrite"
     )
-    with pytest.raises(ValueError, match="1 clip"):
+    with pytest.raises(ValueError, match=rf"1 clip.*model\.name={spec.variant}"):
         validate_caption_readiness(pending, contract=contract)
 
 

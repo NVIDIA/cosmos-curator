@@ -16,14 +16,29 @@ def _run(config: ResolvedVideoCaptionConfig) -> PipelineRunOutput:
     return PipelineRunOutput(json_payload=summary, message=summary_message("video-caption", summary))
 
 
+_ENDPOINT_TEMPLATE_COMMENTS = """\
+To run against a remote OpenAI-compatible endpoint (0 GPUs) instead of local vLLM:
+1. Configure endpoints.default (base_url and optional api_key) in
+   ~/.config/cosmos_curator/config.yaml.
+2. Switch backend and model.name (writes caption_endpoint_<slug>_v1):
+
+backend: endpoint
+model:
+  name: example/nim-vlm
+  # Defaults: sampling.max_tokens=8192, sampling.reasoning_effort=none
+execution:
+  endpoint_profile: default"""
+
+
 PIPELINE_KIND = ConfigPipelineKind(
     model=ResolvedVideoCaptionConfig,
     template=ConfigTemplate(
         description="Caption complete video-transcode clips and atomically enrich their canonical Lance rows.",
         example={
             "input": {"media_root": "s3://example-bucket/curated/video-transcode"},
-            "model": {"variant": "qwen3_8_27b_fp8"},
+            "model": {"name": "qwen3_8_27b_fp8"},
         },
+        comments=_ENDPOINT_TEMPLATE_COMMENTS,
     ),
     run=_run,
 )

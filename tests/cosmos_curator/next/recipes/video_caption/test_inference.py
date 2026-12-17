@@ -487,7 +487,7 @@ def test_llm_processor_max_model_len_resolution(
                 "media_root": str(tmp_path / "media"),
                 "clips_lance_uri": str(tmp_path / "clips.lance"),
             },
-            "model": {"variant": caption_spec.variant},
+            "model": {"name": caption_spec.variant},
             "output": {"staging_root_uri": str(tmp_path / "staging")},
             "execution": execution,
         }
@@ -520,7 +520,7 @@ def test_llm_processor_deep_copies_model_engine_kwargs(
                 "media_root": str(tmp_path / "media"),
                 "clips_lance_uri": str(tmp_path / "clips.lance"),
             },
-            "model": {"variant": caption_spec.variant},
+            "model": {"name": caption_spec.variant},
             "output": {"staging_root_uri": str(tmp_path / "staging")},
         }
     )
@@ -573,7 +573,7 @@ def test_llm_processor_rejects_model_overrides_of_shared_engine_settings(
                 "media_root": str(tmp_path / "media"),
                 "clips_lance_uri": str(tmp_path / "clips.lance"),
             },
-            "model": {"variant": caption_spec.variant},
+            "model": {"name": caption_spec.variant},
             "output": {"staging_root_uri": str(tmp_path / "staging")},
         }
     )
@@ -602,7 +602,7 @@ def test_llm_processor_rejects_model_override_of_shared_preparation_setting(
                 "media_root": str(tmp_path / "media"),
                 "clips_lance_uri": str(tmp_path / "clips.lance"),
             },
-            "model": {"variant": caption_spec.variant},
+            "model": {"name": caption_spec.variant},
             "output": {"staging_root_uri": str(tmp_path / "staging")},
         }
     )

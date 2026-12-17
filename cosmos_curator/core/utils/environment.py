@@ -44,6 +44,9 @@ DEFAULT_CURATOR_IO_SLOTS_PER_NODE = 16
 # instead of requiring a symlink or bind mount at /opt/cosmos-curator.
 CONTAINER_PATHS_CODE_DIR = pathlib.Path(os.getenv("COSMOS_CURATOR_CODE_DIR", "/opt/cosmos-curator"))
 
+# Optional environment override for the cosmos_curator runtime config file path.
+COSMOS_CURATOR_CONFIG_FILE_ENV_VAR = "COSMOS_CURATOR_CONFIG_FILE"
+
 # Local cosmos_curator config file path.
 LOCAL_COSMOS_CURATOR_CONFIG_FILE = pathlib.Path("~/.config/cosmos_curator/config.yaml").expanduser()
 

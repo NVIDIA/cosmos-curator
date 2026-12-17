@@ -110,7 +110,7 @@ K8S_OUTPUT_PATH="${S3_OUTPUT_PATH}/jobs/${CI_JOB_ID}/k8s-gpu-extended/${SCENARIO
 if [ "${SCENARIO}" = "vnext_fixed_stride_caption" ]; then
     VNEXT_CONFIG_DIR="${REPO_ROOT}/examples/ci/${SCENARIO}"
     export VNEXT_MEDIA_ROOT="${K8S_OUTPUT_PATH}/media"
-    # Must match model.variant in video-caption.yaml.
+    # Must match model.name in video-caption.yaml.
     CAPTION_VARIANT="qwen3_8_27b_fp8"
 
     pixi run --as-is -e model-download python "${REPO_ROOT}/.gitlab/scripts/stage_ngc_model.py" "${CAPTION_VARIANT}"

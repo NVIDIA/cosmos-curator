@@ -274,3 +274,23 @@ def test_load_config_mapping_reports_bad_files(tmp_path: Path) -> None:
     # An OSError, which the CLI and the packaged runtime report as a config fault.
     with pytest.raises(IsADirectoryError):
         load_config_mapping(tmp_path)
+
+
+def test_template_yaml_appends_optional_footer_comments_without_changing_parsed_config() -> None:
+    """Template footer comments appear in YAML output while leaving parsed YAML and JSON payload unchanged."""
+    commented = ConfigPipelineKind(
+        model=ToyConfig,
+        template=ConfigTemplate(
+            description="Sample toys into a table.",
+            example={"output": {"root": "s3://bucket/out"}},
+            comments="Alternate mode:\n\nmethod:\n  method: exact",
+        ),
+        run=_summary,
+    )
+
+    rendered = commented.template_yaml()
+    assert "# Alternate mode:" in rendered
+    assert "# method:" in rendered
+    assert "#   method: exact" in rendered
+    assert yaml.safe_load(rendered) == commented.template_payload()["config"]
+    assert commented.template_payload()["description"] == "Sample toys into a table."

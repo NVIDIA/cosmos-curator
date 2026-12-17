@@ -276,3 +276,203 @@ def test_model_directory_must_contain_config_and_weights(
 
     (model_dir / "model.safetensors").write_bytes(b"weights")
     assert validate_model_directory(caption_spec) == model_dir
+
+
+def test_endpoint_spec_isolates_fields_and_records_honest_provenance() -> None:
+    """Endpoint fields live under caption_endpoint_<key>_v1 with no fabricated revision or endpoint topology."""
+    from cosmos_curator.next.recipes.video_caption.config import (  # noqa: PLC0415
+        EndpointCaptionModelConfig,
+        EndpointSamplingConfig,
+    )
+    from cosmos_curator.next.recipes.video_caption.contracts import (  # noqa: PLC0415
+        ENDPOINT_BACKEND,
+        endpoint_caption_contract_digest,
+        normalized_endpoint_caption_contract,
+        resolve_endpoint_spec,
+    )
+
+    model = EndpointCaptionModelConfig(
+        # Even choosing a remote model whose stripped name matches a pinned local variant stays isolated.
+        name="Qwen/Qwen3.8-27B-FP8",
+        sampling=EndpointSamplingConfig(
+            max_tokens=512,
+            temperature=0.2,
+            reasoning_effort="none",
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        ),
+    )
+    spec = resolve_endpoint_spec(model)
+    local_spec = resolve_model_spec("qwen3_8_27b_fp8")
+
+    assert spec.caption_field_name == "caption_endpoint_qwen3_8_27b_fp8_v1"
+    assert spec.metadata_field_name == "caption_endpoint_qwen3_8_27b_fp8_v1_metadata"
+    assert spec.caption_field_name != local_spec.caption_field_name
+    assert spec.metadata_field_name != local_spec.metadata_field_name
+
+    caption, metadata = spec.fields
+    assert caption.type == pa.large_string()
+    assert caption.nullable is True
+    assert metadata.nullable is True
+    assert (
+        caption.metadata
+        == metadata.metadata
+        == {
+            OWNER_METADATA: b"video-caption",
+            FIELD_SET_METADATA: spec.caption_field_name.encode(),
+        }
+    )
+    assert [(child.name, child.nullable) for child in metadata.type] == [
+        ("caption_schema_version", False),
+        ("contract_digest", False),
+        ("status", False),
+        ("backend", False),
+        ("model_id", False),
+        ("response_model_id", True),
+        ("finish_reason", True),
+        ("prompt", False),
+        ("prompt_token_count", True),
+        ("generated_token_count", True),
+        ("error_type", True),
+        ("error_message", True),
+    ]
+
+    contract = normalized_endpoint_caption_contract(spec)
+    assert contract["backend"] == ENDPOINT_BACKEND
+    assert contract["model"] == {"id": "Qwen/Qwen3.8-27B-FP8"}
+    assert contract["sampling"] == {
+        "max_tokens": 512,
+        "temperature": 0.2,
+        "reasoning_effort": "none",
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+    }
+    assert contract["video"] == {
+        "container": "exact_clip_mp4",
+        "transport": "video_url_data_url",
+        "client_frame_extraction": False,
+    }
+    assert endpoint_caption_contract_digest(spec) != caption_contract_digest(local_spec)
+
+
+def test_endpoint_contract_digest_tracks_result_settings_and_ignores_execution_tuning() -> None:
+    """Changing prompt, model.name, or sampling changes the digest; endpoint profile and retries do not."""
+    from cosmos_curator.next.recipes.video_caption.bindings import resolve_bindings  # noqa: PLC0415
+    from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig  # noqa: PLC0415
+
+    base_raw = {
+        "schema_version": 1,
+        "kind": "video-caption",
+        "backend": "endpoint",
+        "input": {"media_root": "s3://example-bucket/media"},
+        "model": {
+            "name": "example/nim-vlm",
+            "prompt": "Describe the clip.",
+            "sampling": {"max_tokens": 512},
+        },
+    }
+    base = resolve_bindings(ResolvedVideoCaptionConfig.resolve_data(base_raw)).spec.contract_digest
+    retuned = resolve_bindings(
+        ResolvedVideoCaptionConfig.resolve_data(
+            base_raw
+            | {
+                "execution": {
+                    "endpoint_profile": "other_profile",
+                    "inference_concurrency": 4,
+                    "inference_batch_size": 8,
+                    "max_concurrent_requests": 16,
+                    "request_timeout_s": 60.0,
+                    "max_request_attempts": 2,
+                }
+            }
+        )
+    ).spec.contract_digest
+    assert retuned == base
+
+    for overrides in (
+        ["model.name=example/nim-vlm-v2"],
+        ["model.name=other-org/nim-vlm"],
+        ["model.prompt=Summarize the clip."],
+        ["model.sampling.max_tokens=1024"],
+        ["model.sampling.temperature=0.3"],
+        ["model.sampling.reasoning_effort=low"],
+        ["model.sampling.reasoning_effort=null"],
+        ["model.sampling.extra_body.fps=2"],
+    ):
+        changed = resolve_bindings(
+            ResolvedVideoCaptionConfig.resolve_data(base_raw, overrides=overrides)
+        ).spec.contract_digest
+        assert changed != base, f"Expected override {overrides} to change contract digest"
+
+
+def test_endpoint_terminal_value_validation() -> None:
+    """Endpoint terminal states validate finish_reason-based truncation, success, and error invariants."""
+    from cosmos_curator.next.recipes.video_caption.config import EndpointCaptionModelConfig  # noqa: PLC0415
+    from cosmos_curator.next.recipes.video_caption.contracts import (  # noqa: PLC0415
+        EndpointCaptionOutcome,
+        build_endpoint_terminal_result_row,
+        endpoint_caption_contract_digest,
+        resolve_endpoint_spec,
+        validate_endpoint_terminal_batch,
+        validate_endpoint_terminal_value,
+    )
+
+    spec = resolve_endpoint_spec(EndpointCaptionModelConfig(name="example/nim-vlm"))
+    digest = endpoint_caption_contract_digest(spec)
+
+    outcomes = (
+        EndpointCaptionOutcome(
+            caption="a caption",
+            status="success",
+            response_model_id="example/nim-vlm-2026",
+            finish_reason="stop",
+            prompt_token_count=40,
+            generated_token_count=3_000,  # allowed when server reports finish_reason="stop"
+        ),
+        EndpointCaptionOutcome(
+            caption="partial",
+            status="truncated",
+            response_model_id="example/nim-vlm",
+            finish_reason="length",
+            prompt_token_count=40,
+            generated_token_count=128,  # allowed when server stops early with finish_reason="length"
+        ),
+        EndpointCaptionOutcome(
+            caption=None,
+            status="error",
+            response_model_id="example/nim-vlm",
+            finish_reason="content_filter",
+            prompt_token_count=40,
+            generated_token_count=0,
+            error_type="ContentFilterError",
+            error_message="blocked by server policy",
+        ),
+    )
+    rows = [
+        build_endpoint_terminal_result_row(
+            {"fragment_id": 0, "row_offset": index, "clip_id": f"clip-{index}"},
+            spec=spec,
+            digest=digest,
+            outcome=outcome,
+        )
+        for index, outcome in enumerate(outcomes)
+    ]
+    schema = pa.schema([pa.field("clip_id", pa.string()), *spec.fields])
+    batch = pa.RecordBatch.from_pylist(rows, schema=schema)
+    validate_endpoint_terminal_batch(batch, spec=spec, digest=digest)
+
+    ok_meta = rows[0][spec.metadata_field_name]
+    assert ok_meta["response_model_id"] == "example/nim-vlm-2026"
+    assert ok_meta["prompt_token_count"] == 40
+    assert ok_meta["generated_token_count"] == 3_000
+    for caption, changes, match in (
+        ("   ", {}, "non-empty caption"),
+        ("partial", {"status": "truncated", "finish_reason": "stop"}, "finish_reason='length'"),
+        ("done", {"status": "success", "finish_reason": "length"}, "finish_reason='length'"),
+        ("done", {"status": "success", "finish_reason": "content_filter"}, "content_filter"),
+        ("done", {"backend": "local"}, "backend"),
+        ("done", {"model_id": "other/model"}, "model_id"),
+        ("done", {"prompt": "other prompt"}, "prompt"),
+        ("done", {"response_model_id": ""}, "response_model_id"),
+        (None, {"status": "error", "error_type": "X", "error_message": ""}, "error_type/error_message"),
+    ):
+        with pytest.raises((TypeError, ValueError), match=match):
+            validate_endpoint_terminal_value(caption, ok_meta | changes, spec=spec, digest=digest)

@@ -164,8 +164,8 @@ def validate_caption_readiness(dataset: lance.LanceDataset, *, contract: Decisio
     pending = dataset.count_rows(filter=f"clip_id IS NOT NULL AND {contract.caption.metadata_field_name} IS NULL")
     if pending:
         msg = (
-            f"{pending} clip(s) have no terminal {contract.caption.caption_field_name} caption; run video-caption "
-            f"with model.variant={contract.caption.variant} on the whole table first"
+            f"{pending} clip(s) have no terminal {contract.caption.caption_field_name} caption. Run video-caption "
+            f"with model.name={contract.caption.variant} on the whole table first"
         )
         raise ValueError(msg)
 

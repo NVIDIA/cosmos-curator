@@ -16,6 +16,7 @@ from functools import partial
 
 from loguru import logger
 
+from cosmos_curator.core.utils.config.config import resolve_endpoint_profile
 from cosmos_curator.next.core.ray_runtime import (
     configure_ray_data_progress,
     configure_ray_data_stability,
@@ -25,17 +26,26 @@ from cosmos_curator.next.core.ray_runtime import (
 from cosmos_curator.next.enrichment.contracts import EnrichmentBindings
 from cosmos_curator.next.enrichment.execution import ProcessingScope, run_enrichment
 from cosmos_curator.next.recipes.video_caption.bindings import resolve_bindings
-from cosmos_curator.next.recipes.video_caption.config import ResolvedVideoCaptionConfig
+from cosmos_curator.next.recipes.video_caption.config import (
+    EndpointCaptionModelConfig,
+    EndpointVideoCaptionExecutionConfig,
+    ResolvedVideoCaptionConfig,
+    VideoCaptionExecutionConfig,
+)
 from cosmos_curator.next.recipes.video_caption.contracts import (
     DEFAULT_PROMPT,
     QWEN3_8_INFERENCE,
     READ_COLUMNS,
     CaptionModelSpec,
+    EndpointCaptionSpec,
     build_terminal_result_row,
     caption_contract_digest,
+    endpoint_caption_contract_digest,
+    resolve_endpoint_spec,
     resolve_model_spec,
     validate_model_directory,
 )
+from cosmos_curator.next.recipes.video_caption.endpoint import caption_rows_via_endpoint
 from cosmos_curator.next.recipes.video_caption.inference import CaptionRequest, MediaColumns, caption_rows
 
 
@@ -52,7 +62,8 @@ def start_ray(bindings: EnrichmentBindings, config: ResolvedVideoCaptionConfig) 
 
 
 def caption_clips(processing: ProcessingScope, config: ResolvedVideoCaptionConfig, spec: CaptionModelSpec) -> None:
-    """Stream fetched clips through vLLM to durable terminal captions."""
+    """Stream fetched clips through local vLLM to durable terminal captions."""
+    assert isinstance(config.execution, VideoCaptionExecutionConfig)
     execution = config.execution
     model_dir = validate_model_directory(spec)
     digest = caption_contract_digest(spec, max_model_len=execution.max_model_len)
@@ -68,13 +79,42 @@ def caption_clips(processing: ProcessingScope, config: ResolvedVideoCaptionConfi
     processing.write(caption_rows(clips, request, execution, model_dir, max_rows=processing.selected_rows))
 
 
+def caption_clips_via_endpoint(
+    processing: ProcessingScope,
+    config: ResolvedVideoCaptionConfig,
+    spec: EndpointCaptionSpec,
+) -> None:
+    """Stream fetched clips through CPU endpoint actors to durable terminal captions."""
+    assert isinstance(config.execution, EndpointVideoCaptionExecutionConfig)
+    execution = config.execution
+    # Validate the endpoint profile eagerly on the driver before submitting Ray tasks.
+    resolve_endpoint_profile(execution.endpoint_profile)
+    digest = endpoint_caption_contract_digest(spec)
+    clips = processing.read(READ_COLUMNS)
+    processing.write(
+        caption_rows_via_endpoint(
+            clips,
+            spec=spec,
+            digest=digest,
+            execution=execution,
+            result_schema=processing.result_schema,
+            max_rows=processing.selected_rows,
+        )
+    )
+
+
 def run_config(config: ResolvedVideoCaptionConfig) -> dict[str, object]:
     """Resume compatible caption work, publish once, and clean verified recovery state."""
-    spec = resolve_model_spec(config.model.variant)
+    if isinstance(config.model, EndpointCaptionModelConfig):
+        endpoint_spec = resolve_endpoint_spec(config.model)
+        process = partial(caption_clips_via_endpoint, config=config, spec=endpoint_spec)
+    else:
+        spec = resolve_model_spec(config.model.name)
+        process = partial(caption_clips, config=config, spec=spec)
     outcome = run_enrichment(
         resolve_bindings(config),
         start_ray=partial(start_ray, config=config),
-        process=partial(caption_clips, config=config, spec=spec),
+        process=process,
     )
     summary: dict[str, object] = {
         **outcome.summary(),

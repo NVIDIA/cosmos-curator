@@ -46,12 +46,15 @@ class ConfigTemplate:
             cannot express. For example, ``a|b+c`` means a user may supply
             ``a`` or supply ``b`` and ``c`` together. The example supplies the
             first path. Ordinary required fields come from the model.
+        comments: Optional footer text appended as YAML comments by
+            ``template_yaml`` (for example, showing an alternate backend).
 
     """
 
     description: str
     example: Mapping[str, Any]
     required: tuple[str, ...] = ()
+    comments: str = ""
 
 
 @dataclass(frozen=True)
@@ -125,7 +128,11 @@ class ConfigPipelineKind[ConfigT: RecipeConfig]:
         """Write the example in the same public input form as the JSON template."""
         header = "".join(f"# {line}\n" for line in self.template.description.splitlines())
         header += f"# Run `cosmos-curator pipeline schema {self.name}` for all settings.\n\n"
-        return header + yaml.safe_dump(self.template_config(), sort_keys=False, allow_unicode=True)
+        body = yaml.safe_dump(self.template_config(), sort_keys=False, allow_unicode=True)
+        if not self.template.comments:
+            return header + body
+        footer = "".join(f"# {line}\n" if line else "#\n" for line in self.template.comments.splitlines())
+        return f"{header}{body}\n{footer}"
 
     def _template_inputs(self) -> dict[str, Any]:
         """Return a fresh copy of the example with its discriminators, safe for a caller to edit."""

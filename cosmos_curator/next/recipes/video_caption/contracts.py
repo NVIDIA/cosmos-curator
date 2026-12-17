@@ -1,27 +1,39 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned model identities, Arrow fields, and caption-result semantics."""
+"""Pinned local and remote endpoint caption contracts, Arrow fields, and terminal-result rules."""
 
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import pyarrow as pa
 
 from cosmos_curator.core.utils import environment
 from cosmos_curator.next.enrichment.contracts import owned_fields
-from cosmos_curator.next.recipes.video_caption.config import ModelVariant
+from cosmos_curator.next.recipes.video_caption.config import (
+    DEFAULT_PROMPT as _DEFAULT_PROMPT,
+)
+from cosmos_curator.next.recipes.video_caption.config import (
+    MAX_OUTPUT_TOKENS as _MAX_OUTPUT_TOKENS,
+)
+from cosmos_curator.next.recipes.video_caption.config import (
+    EndpointCaptionModelConfig,
+    EndpointSamplingConfig,
+    ModelVariant,
+    endpoint_model_slug,
+)
 from cosmos_curator.next.utils.identity import canonical_digest
 
 CAPTION_SCHEMA_VERSION: Final = 1
-DEFAULT_PROMPT: Final = "Elaborate on the visual and narrative elements of the video in detail."
+DEFAULT_PROMPT: Final = _DEFAULT_PROMPT
+MAX_OUTPUT_TOKENS: Final = _MAX_OUTPUT_TOKENS
+ENDPOINT_BACKEND: Final = "endpoint"
 # Clip columns processing reads besides clip_id and row addresses.
 READ_COLUMNS: Final = ("clip_uri", "clip_size_bytes")
-MAX_OUTPUT_TOKENS: Final = 2_048
 SAMPLING_PARAMS: Final[dict[str, float | int]] = {
     "temperature": 0.7,
     "top_p": 0.8,
@@ -118,6 +130,49 @@ class CaptionModelSpec:
         )
 
 
+@dataclass(frozen=True)
+class EndpointCaptionSpec:
+    """One remote OpenAI-compatible caption contract and its isolated versioned output fields."""
+
+    model_id: str
+    prompt: str
+    sampling: EndpointSamplingConfig
+    caption_field_name: str
+    metadata_field_name: str
+
+    def normalized_sampling(self) -> dict[str, Any]:
+        """Return the exact result-defining generation parameters sent to the endpoint."""
+        sampling = self.sampling.model_dump(exclude_none=True)
+        if not sampling["extra_body"]:
+            del sampling["extra_body"]
+        return sampling
+
+    @property
+    def fields(self) -> pa.Schema:
+        """Return the owned endpoint caption and honest-provenance metadata fields."""
+        metadata = pa.struct(
+            [
+                pa.field("caption_schema_version", pa.int32(), nullable=False),
+                pa.field("contract_digest", pa.string(), nullable=False),
+                pa.field("status", pa.string(), nullable=False),
+                pa.field("backend", pa.string(), nullable=False),
+                pa.field("model_id", pa.string(), nullable=False),
+                pa.field("response_model_id", pa.string()),
+                pa.field("finish_reason", pa.string()),
+                pa.field("prompt", pa.large_string(), nullable=False),
+                pa.field("prompt_token_count", pa.int64()),
+                pa.field("generated_token_count", pa.int64()),
+                pa.field("error_type", pa.string()),
+                pa.field("error_message", pa.large_string()),
+            ]
+        )
+        return owned_fields(
+            pa.schema([(self.caption_field_name, pa.large_string()), (self.metadata_field_name, metadata)]),
+            owner="video-caption",
+            field_set=self.caption_field_name,
+        )
+
+
 _VARIANT_FIELDS: Final[dict[ModelVariant, tuple[str, str]]] = {
     "qwen3_8_27b_fp8": ("caption_qwen3_8_27b_fp8_v1", "caption_qwen3_8_27b_fp8_v1_metadata"),
     "qwen3_8_27b": ("caption_qwen3_8_27b_v1", "caption_qwen3_8_27b_v1_metadata"),
@@ -153,6 +208,19 @@ def resolve_model_spec(variant: ModelVariant) -> CaptionModelSpec:
         precision=precision,
         caption_field_name=caption_field,
         metadata_field_name=metadata_field,
+    )
+
+
+def resolve_endpoint_spec(model: EndpointCaptionModelConfig) -> EndpointCaptionSpec:
+    """Resolve an endpoint model contract to its isolated versioned output fields."""
+    slug = endpoint_model_slug(model.name)
+    caption_field = f"caption_endpoint_{slug}_v1"
+    return EndpointCaptionSpec(
+        model_id=model.name,
+        prompt=model.prompt,
+        sampling=model.sampling,
+        caption_field_name=caption_field,
+        metadata_field_name=f"{caption_field}_metadata",
     )
 
 
@@ -230,6 +298,70 @@ def caption_contract_digest(spec: CaptionModelSpec, *, max_model_len: int | None
     return canonical_digest(normalized_caption_contract(spec, max_model_len=max_model_len))
 
 
+def normalized_endpoint_caption_contract(spec: EndpointCaptionSpec) -> dict[str, Any]:
+    """Return every result-defining endpoint value, excluding endpoint URLs, credentials, and execution tuning."""
+    return {
+        "caption_schema_version": CAPTION_SCHEMA_VERSION,
+        "backend": ENDPOINT_BACKEND,
+        "model": {
+            "id": spec.model_id,
+        },
+        "message": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "video_url", "video_url": {"url": "<exact-clip-mp4-data-url>"}},
+                    {"type": "text", "text": spec.prompt},
+                ],
+            }
+        ],
+        "sampling": spec.normalized_sampling(),
+        "video": {
+            "container": "exact_clip_mp4",
+            "transport": "video_url_data_url",
+            "client_frame_extraction": False,
+        },
+        "fields": [_arrow_field_contract(field) for field in spec.fields],
+        "token_counts": {
+            "prompt_token_count": {"type": "integer", "nullable": True, "minimum": 0},
+            "generated_token_count": {"type": "integer", "nullable": True, "minimum": 0},
+        },
+        "failure_policy": {
+            "item_media": "terminal_error",
+            "content_filter": "terminal_error",
+            "payload_too_large": "terminal_error",
+            "transient_endpoint_exhausted": "fail_phase",
+            "endpoint_request_or_auth": "fail_phase",
+            "empty_output": "fail_phase",
+            "shared_runtime_or_storage": "fail_phase",
+        },
+        "terminal_states": {
+            "success": {
+                "caption": "non_empty_string",
+                "finish_reason": "not_length_or_content_filter",
+                "error_type": "null",
+                "error_message": "null",
+            },
+            "truncated": {
+                "caption": "non_empty_string",
+                "finish_reason": "length",
+                "error_type": "null",
+                "error_message": "null",
+            },
+            "error": {
+                "caption": "null",
+                "error_type": "non_empty_string",
+                "error_message": "non_empty_string",
+            },
+        },
+    }
+
+
+def endpoint_caption_contract_digest(spec: EndpointCaptionSpec) -> str:
+    """Hash the normalized remote-endpoint caption result contract with canonical JSON rules."""
+    return canonical_digest(normalized_endpoint_caption_contract(spec))
+
+
 def _arrow_field_contract(field: pa.Field) -> dict[str, Any]:
     field_type: dict[str, Any]
     if pa.types.is_struct(field.type):
@@ -272,7 +404,7 @@ def terminal_metadata(  # noqa: PLR0913 -- each argument maps to a persisted fie
     error_type: str | None,
     error_message: str | None,
 ) -> dict[str, Any]:
-    """Build one canonical terminal metadata value."""
+    """Build one canonical local terminal metadata value."""
     return {
         "caption_schema_version": CAPTION_SCHEMA_VERSION,
         "contract_digest": digest,
@@ -299,7 +431,7 @@ def build_terminal_result_row(  # noqa: PLR0913 -- each argument maps to a persi
     error_type: str | None,
     error_message: str | None,
 ) -> dict[str, Any]:
-    """Build one clip-owned staged terminal row from shared inference values."""
+    """Build one clip-owned staged terminal row from shared local inference values."""
     return {
         "fragment_id": int(row["fragment_id"]),
         "row_offset": int(row["row_offset"]),
@@ -317,6 +449,50 @@ def build_terminal_result_row(  # noqa: PLR0913 -- each argument maps to a persi
     }
 
 
+@dataclass(frozen=True, kw_only=True)
+class EndpointCaptionOutcome:
+    """One clip's terminal caption or per-item failure, including media fetch failures."""
+
+    caption: str | None
+    status: Literal["success", "truncated", "error"]
+    response_model_id: str | None = None
+    finish_reason: str | None = None
+    prompt_token_count: int | None = None
+    generated_token_count: int | None = None
+    error_type: str | None = None
+    error_message: str | None = None
+
+
+def build_endpoint_terminal_result_row(
+    row: Mapping[str, Any],
+    *,
+    spec: EndpointCaptionSpec,
+    digest: str,
+    outcome: EndpointCaptionOutcome,
+) -> dict[str, Any]:
+    """Build one clip-owned staged terminal row from remote-endpoint inference values."""
+    return {
+        "fragment_id": int(row["fragment_id"]),
+        "row_offset": int(row["row_offset"]),
+        "clip_id": str(row["clip_id"]),
+        spec.caption_field_name: outcome.caption,
+        spec.metadata_field_name: {
+            "caption_schema_version": CAPTION_SCHEMA_VERSION,
+            "contract_digest": digest,
+            "status": outcome.status,
+            "backend": ENDPOINT_BACKEND,
+            "model_id": spec.model_id,
+            "response_model_id": outcome.response_model_id,
+            "finish_reason": outcome.finish_reason,
+            "prompt": spec.prompt,
+            "prompt_token_count": outcome.prompt_token_count,
+            "generated_token_count": outcome.generated_token_count,
+            "error_type": outcome.error_type,
+            "error_message": outcome.error_message,
+        },
+    }
+
+
 def validate_terminal_value(
     caption: object,
     metadata: dict[str, Any] | None,
@@ -324,31 +500,26 @@ def validate_terminal_value(
     spec: CaptionModelSpec,
     digest: str,
 ) -> None:
-    """Validate one published/staged terminal value against the selected contract."""
-    if metadata is None:
-        msg = "terminal caption metadata must not be null"
+    """Validate one published/staged local terminal value against the selected contract."""
+    checked, status = _validate_metadata_header(
+        metadata,
+        expected={
+            "caption_schema_version": CAPTION_SCHEMA_VERSION,
+            "contract_digest": digest,
+            "model_id": spec.model_id,
+            "model_revision": spec.revision,
+            "prompt": DEFAULT_PROMPT,
+        },
+    )
+    if _validate_common_outcome(caption, checked, status=status, require_non_empty_caption=False):
+        return
+    generated = checked.get("generated_token_count")
+    if status == "truncated" and generated is not None and generated < MAX_OUTPUT_TOKENS:
+        msg = "truncated captions with a token count must reach max output tokens"
         raise ValueError(msg)
-    schema_version = metadata.get("caption_schema_version")
-    if not isinstance(schema_version, int) or isinstance(schema_version, bool):
-        msg = "terminal caption metadata caption_schema_version must be an integer"
-        raise TypeError(msg)
-    expected = {
-        "caption_schema_version": CAPTION_SCHEMA_VERSION,
-        "contract_digest": digest,
-        "model_id": spec.model_id,
-        "model_revision": spec.revision,
-        "prompt": DEFAULT_PROMPT,
-    }
-    mismatched = [name for name, value in expected.items() if metadata.get(name) != value]
-    if mismatched:
-        msg = f"terminal caption metadata has incompatible value(s): {', '.join(mismatched)}"
+    if status == "success" and generated is not None and generated >= MAX_OUTPUT_TOKENS:
+        msg = "captions that reach max output tokens must use truncated status"
         raise ValueError(msg)
-    status = metadata.get("status")
-    if status not in TERMINAL_STATUSES:
-        msg = f"terminal caption metadata has unsupported status {status!r}"
-        raise ValueError(msg)
-    _validate_token_counts(metadata)
-    _validate_terminal_outcome(caption, metadata, status=str(status))
 
 
 def validate_terminal_row(
@@ -357,7 +528,7 @@ def validate_terminal_row(
     spec: CaptionModelSpec,
     digest: str,
 ) -> None:
-    """Validate one clip-owned staged or published terminal row."""
+    """Validate one clip-owned staged or published local terminal row."""
     validate_terminal_value(
         row.get(spec.caption_field_name),
         row.get(spec.metadata_field_name),
@@ -367,21 +538,89 @@ def validate_terminal_row(
 
 
 def validate_terminal_batch(batch: pa.RecordBatch, *, spec: CaptionModelSpec, digest: str) -> None:
-    """Validate every caption in the publisher's bounded batches against the selected contract."""
+    """Validate every local caption in the publisher's bounded batches against the selected contract."""
     captions = batch.column(spec.caption_field_name).to_pylist()
     for caption, metadata in zip(captions, batch.column(spec.metadata_field_name).to_pylist(), strict=True):
         validate_terminal_value(caption, metadata, spec=spec, digest=digest)
 
 
-def _validate_token_counts(metadata: dict[str, Any]) -> None:
+def validate_endpoint_terminal_value(
+    caption: object,
+    metadata: dict[str, Any] | None,
+    *,
+    spec: EndpointCaptionSpec,
+    digest: str,
+) -> None:
+    """Validate one published/staged remote-endpoint terminal value against the selected contract."""
+    checked, status = _validate_metadata_header(
+        metadata,
+        expected={
+            "caption_schema_version": CAPTION_SCHEMA_VERSION,
+            "contract_digest": digest,
+            "backend": ENDPOINT_BACKEND,
+            "model_id": spec.model_id,
+            "prompt": spec.prompt,
+        },
+    )
+    for optional_text in ("response_model_id", "finish_reason"):
+        value = checked.get(optional_text)
+        if value is not None and (not isinstance(value, str) or not value):
+            msg = f"terminal caption metadata {optional_text} must be a non-empty string or null"
+            raise ValueError(msg)
+    if _validate_common_outcome(caption, checked, status=status, require_non_empty_caption=True):
+        return
+    finish_reason = checked.get("finish_reason")
+    if status == "truncated" and finish_reason != "length":
+        msg = "truncated endpoint captions must record finish_reason='length'"
+        raise ValueError(msg)
+    if status == "success" and finish_reason in {"length", "content_filter"}:
+        msg = f"success endpoint captions cannot record finish_reason={finish_reason!r}"
+        raise ValueError(msg)
+
+
+def validate_endpoint_terminal_batch(batch: pa.RecordBatch, *, spec: EndpointCaptionSpec, digest: str) -> None:
+    """Validate every endpoint caption in the publisher's bounded batches against the selected contract."""
+    captions = batch.column(spec.caption_field_name).to_pylist()
+    for caption, metadata in zip(captions, batch.column(spec.metadata_field_name).to_pylist(), strict=True):
+        validate_endpoint_terminal_value(caption, metadata, spec=spec, digest=digest)
+
+
+def _validate_metadata_header(
+    metadata: dict[str, Any] | None,
+    *,
+    expected: Mapping[str, Any],
+) -> tuple[dict[str, Any], str]:
+    if metadata is None:
+        msg = "terminal caption metadata must not be null"
+        raise ValueError(msg)
+    schema_version = metadata.get("caption_schema_version")
+    if not isinstance(schema_version, int) or isinstance(schema_version, bool):
+        msg = "terminal caption metadata caption_schema_version must be an integer"
+        raise TypeError(msg)
+    mismatched = [name for name, value in expected.items() if metadata.get(name) != value]
+    if mismatched:
+        msg = f"terminal caption metadata has incompatible value(s): {', '.join(mismatched)}"
+        raise ValueError(msg)
+    status = metadata.get("status")
+    if status not in TERMINAL_STATUSES:
+        msg = f"terminal caption metadata has unsupported status {status!r}"
+        raise ValueError(msg)
     for count_name in ("prompt_token_count", "generated_token_count"):
         count = metadata.get(count_name)
         if count is not None and (not isinstance(count, int) or isinstance(count, bool) or count < 0):
             msg = f"terminal caption metadata {count_name} must be a non-negative integer or null"
             raise ValueError(msg)
+    return metadata, str(status)
 
 
-def _validate_terminal_outcome(caption: object, metadata: dict[str, Any], *, status: str) -> None:
+def _validate_common_outcome(
+    caption: object,
+    metadata: dict[str, Any],
+    *,
+    status: str,
+    require_non_empty_caption: bool,
+) -> bool:
+    """Validate shared error/non-error invariants and return True for terminal error rows."""
     error_type = metadata.get("error_type")
     error_message = metadata.get("error_message")
     if status == "error":
@@ -394,14 +633,12 @@ def _validate_terminal_outcome(caption: object, metadata: dict[str, Any], *, sta
         ):
             msg = "error captions require a null caption and non-empty error_type/error_message"
             raise ValueError(msg)
-        return
-    if not isinstance(caption, str) or error_type is not None or error_message is not None:
+        return True
+    if require_non_empty_caption:
+        if not isinstance(caption, str) or not caption.strip() or error_type is not None or error_message is not None:
+            msg = f"{status} captions require a non-empty caption and null error fields"
+            raise ValueError(msg)
+    elif not isinstance(caption, str) or error_type is not None or error_message is not None:
         msg = f"{status} captions require a non-null caption and null error fields"
         raise ValueError(msg)
-    generated = metadata.get("generated_token_count")
-    if status == "truncated" and generated is not None and generated < MAX_OUTPUT_TOKENS:
-        msg = "truncated captions with a token count must reach max output tokens"
-        raise ValueError(msg)
-    if status == "success" and generated is not None and generated >= MAX_OUTPUT_TOKENS:
-        msg = "captions that reach max output tokens must use truncated status"
-        raise ValueError(msg)
+    return False

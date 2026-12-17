@@ -33,7 +33,7 @@ def _config(media_root: Path, staging_root: Path | str) -> ResolvedVideoCaptionC
             "schema_version": 1,
             "kind": "video-caption",
             "input": {"media_root": str(media_root)},
-            "model": {"variant": "qwen3_8_27b_fp8"},
+            "model": {"name": "qwen3_8_27b_fp8"},
             "output": {"staging_root_uri": str(staging_root)},
         }
     )
