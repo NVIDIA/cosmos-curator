@@ -10,7 +10,7 @@ staging root, and execution settings; ``run_append`` does the rest.
 """
 
 import json
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any
 
 import attrs
@@ -26,6 +26,19 @@ from cosmos_curator.next.core.fanout_checkpoints import (
 from cosmos_curator.next.core.ray_checkpoints import VALIDATION_BATCH_SIZE
 from cosmos_curator.next.core.recovery_bindings import RecoveryBindings
 from cosmos_curator.next.utils.identity import canonical_digest, json_snapshot
+
+
+@attrs.frozen
+class DeferredItems:
+    """Discover IDs first when the full input rows are expensive to read.
+
+    ``ids`` contains only the spec's ID field. ``load`` receives the selected IDs
+    in order and must return exactly those items in ``input_fields`` from the
+    same source snapshot. Only the complete items enter recovery state.
+    """
+
+    ids: pa.Table
+    load: Callable[[Sequence[str]], pa.Table]
 
 
 @attrs.frozen

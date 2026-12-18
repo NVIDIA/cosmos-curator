@@ -47,6 +47,41 @@ def test_limit_bounds_only_a_new_selection(bindings: contracts.AppendBindings, i
     assert select(bindings, items).workspace == limited.workspace
 
 
+def test_deferred_items_load_only_new_selected_ids(
+    bindings: contracts.AppendBindings, items: pa.Table, results: pa.Table
+) -> None:
+    """Excluded, completed and already snapshotted IDs never require another source read."""
+    publish_attempt(select(bindings, items, max_items=1), results)
+    limited = attrs.evolve(bindings, execution=AppendExecutionConfig(max_items=1))
+    load = Mock(side_effect=make_items)
+    discover = Mock(return_value=contracts.DeferredItems(items.select(["item_id"]), load))
+    attempt = attempts.reconcile_and_select_attempt(limited, discover)
+    assert attempt.counts() == {"input_items": 3, "selected_items": 1, "remaining_items": 1}
+    assert attempt.selection.equals(make_items(["b"]))
+    resumed = attempts.reconcile_and_select_attempt(bindings, discover)
+    assert resumed.selection.equals(attempt.selection)
+    discover.assert_called_once_with()
+    load.assert_called_once_with(["b"])
+    publish_attempt(resumed, results)
+    last = attempts.reconcile_and_select_attempt(bindings, discover)
+    assert last.selected == ("c",)
+    publish_attempt(last, results)
+    empty = attempts.reconcile_and_select_attempt(bindings, discover)
+    assert empty.selection.equals(bindings.spec.input_fields.empty_table())
+    assert load.call_count == 2
+
+
+@pytest.mark.parametrize("loaded_ids", [["a", "b"], ["a", "b", "d"], ["a", "b", "b"], ["a", "b", "c", "d"]])
+def test_deferred_items_require_exact_coverage_before_saving(
+    bindings: contracts.AppendBindings, items: pa.Table, loaded_ids: list[str]
+) -> None:
+    """A missing, swapped, duplicate or extra ID cannot enter the recovery snapshot."""
+    deferred = contracts.DeferredItems(items.select(["item_id"]), lambda _: make_items(loaded_ids))
+    with pytest.raises(ValueError, match=r"selected IDs exactly|must be unique"):
+        attempts.reconcile_and_select_attempt(bindings, lambda: deferred)
+    assert not Path(bindings.staging_root).exists()
+
+
 def test_unfinished_selection_resumes_before_new_items(
     bindings: contracts.AppendBindings, items: pa.Table, results: pa.Table
 ) -> None:

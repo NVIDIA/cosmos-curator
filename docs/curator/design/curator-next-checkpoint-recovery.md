@@ -604,6 +604,11 @@ streams batches, and can use a Lance scalar index if present. It does not read p
 Without an index, this is an ID-column scan; `max_items` does not bound discovery or that scan. A single predicate
 avoids repeatedly scanning the table for chunks of candidate IDs.
 
+For wide inputs, discovery can return `DeferredItems` with a one-column table of IDs and a `load` callback.
+Pin the input datasets during discovery. The callback reads only the selected IDs from those snapshots, after
+excluding published IDs and applying `max_items`. Append validates the full input schema and exact ID coverage
+before saving the normal selection snapshot. An empty selection skips loading. A resume skips both callbacks.
+
 An unfinished selection resumes its saved items without discovery. Input and remaining counts are unknown until a
 later invocation discovers new work. A new selection contains every pending item unless `execution.max_items` caps
 it, in item-ID order. Rerun while `remaining_items` is nonzero or null.

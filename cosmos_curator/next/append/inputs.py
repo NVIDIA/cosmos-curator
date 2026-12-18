@@ -101,14 +101,15 @@ def open_target(bindings: AppendBindings) -> lance.LanceDataset:
     )
 
 
-def validate_items(items: pa.Table, spec: AppendSpec) -> pa.Table:
+def validate_items(items: pa.Table, spec: AppendSpec, *, ids_only: bool = False) -> pa.Table:
     """Require the declared fields, non-null required fields, and unique IDs; return the items in ID order.
 
     Metadata is not compared: items read from a table, such as another append's
     output, carry that table's metadata. Validated items take the declared
     schema, metadata included, so a saved selection is always canonical.
     """
-    if not items.schema.equals(spec.input_fields):
+    fields = pa.schema([spec.input_fields.field(spec.id_column)]) if ids_only else spec.input_fields
+    if not items.schema.equals(fields):
         msg = "Work items do not match the append's input fields"
         raise ValueError(msg)
     validate_required_fields(items, subject="Work item")
@@ -116,7 +117,7 @@ def validate_items(items: pa.Table, spec: AppendSpec) -> pa.Table:
     if pc.count_distinct(ids).as_py() != items.num_rows:
         msg = f"Work item {spec.id_column} values must be unique"
         raise ValueError(msg)
-    return items.cast(spec.input_fields).sort_by(spec.id_column).combine_chunks()
+    return items.cast(fields).sort_by(spec.id_column).combine_chunks()
 
 
 def published_item_ids(dataset: lance.LanceDataset, bindings: AppendBindings, item_ids: Sequence[str]) -> set[str]:

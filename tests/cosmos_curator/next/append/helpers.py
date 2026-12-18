@@ -212,15 +212,17 @@ def replace_ray(
 
     def run_append(
         bindings: contracts.AppendBindings,
-        discover: Callable[[], pa.Table],
+        discover: Callable[[], pa.Table | contracts.DeferredItems],
         **kwargs: Any,  # noqa: ANN401
     ) -> execution.AppendOutcome:
-        def discover_items() -> pa.Table:
-            items = discover()
-            if runs.discovered is not None:
-                id_column = bindings.spec.id_column
-                items = items.filter(pc.is_in(items[id_column], value_set=runs.discovered[id_column].combine_chunks()))
-            return items
+        def discover_items() -> pa.Table | contracts.DeferredItems:
+            discovered = discover()
+            if runs.discovered is None:
+                return discovered
+            id_column = bindings.spec.id_column
+            items = discovered.ids if isinstance(discovered, contracts.DeferredItems) else discovered
+            subset = items.filter(pc.is_in(items[id_column], value_set=runs.discovered[id_column].combine_chunks()))
+            return attrs.evolve(discovered, ids=subset) if isinstance(discovered, contracts.DeferredItems) else subset
 
         def stage(processing: execution.ProcessingScope) -> None:
             if results is None:

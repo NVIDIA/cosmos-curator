@@ -20,7 +20,7 @@ import pyarrow.compute as pc
 from loguru import logger
 
 from cosmos_curator.next.append import inputs
-from cosmos_curator.next.append.contracts import AppendBindings, AppendSpec
+from cosmos_curator.next.append.contracts import AppendBindings, AppendSpec, DeferredItems
 from cosmos_curator.next.append.selection import SelectionSnapshot
 from cosmos_curator.next.core.recovery_workspace import RecoveryStateError, RecoveryWorkspace
 
@@ -80,7 +80,9 @@ def _recorded_selection(snapshot: SelectionSnapshot, spec: AppendSpec, root: str
         raise RecoveryStateError(msg) from exc
 
 
-def reconcile_and_select_attempt(bindings: AppendBindings, discover: Callable[[], pa.Table]) -> AppendAttempt:
+def reconcile_and_select_attempt(
+    bindings: AppendBindings, discover: Callable[[], pa.Table | DeferredItems]
+) -> AppendAttempt:
     """Resume saved work, or clear its verified publication before selecting new items.
 
     One fixed workspace holds this table and contract's selection. Its snapshot,
@@ -118,12 +120,25 @@ def reconcile_and_select_attempt(bindings: AppendBindings, discover: Callable[[]
             )
             return AppendAttempt(dataset, bindings, selection, saved_workspace, None, None)
 
-    items = inputs.validate_items(discover(), spec)
+    discovered = discover()
+    if isinstance(discovered, DeferredItems):
+        items = inputs.validate_items(discovered.ids, spec, ids_only=True)
+    else:
+        items = inputs.validate_items(discovered, spec)
     published = inputs.published_item_ids(dataset, bindings, items[id_column].to_pylist())
     known = pa.array(list(published), type=items.schema.field(id_column).type)
     pending_items = items.filter(pc.invert(pc.is_in(items[id_column], value_set=known)))
     max_items = bindings.execution.max_items
     selection = pending_items if max_items is None else pending_items.slice(0, max_items)
+    if isinstance(discovered, DeferredItems):
+        selected_ids = selection[id_column]
+        if selection.num_rows:
+            selection = inputs.validate_items(discovered.load(selected_ids.to_pylist()), spec)
+            if not selection[id_column].equals(selected_ids):
+                msg = "Loaded work items must match the selected IDs exactly"
+                raise ValueError(msg)
+        else:
+            selection = spec.input_fields.empty_table()
     workspace = None
     if selection.num_rows:
         snapshot = SelectionSnapshot.from_table(selection)

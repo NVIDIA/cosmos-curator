@@ -27,6 +27,7 @@ from cosmos_curator.next.core.pipeline_kind import PipelineKindRegistry
 
 BUILTIN_PIPELINE_KINDS = PipelineKindRegistry(
     {
+        "caption-judge": "cosmos_curator.next.recipes.caption_judge.pipeline_kind:PIPELINE_KIND",
         "clip-scores": "cosmos_curator.next.recipes.clip_scores.pipeline_kind:PIPELINE_KIND",
         "curate": "cosmos_curator.next.recipes.curation.pipeline_kind:PIPELINE_KIND",
         "data-integrity": "cosmos_curator.next.recipes.data_integrity.pipeline_kind:PIPELINE_KIND",

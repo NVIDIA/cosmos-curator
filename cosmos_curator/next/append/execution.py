@@ -442,16 +442,16 @@ def publish_append(attempt: AppendAttempt) -> AppendOutcome:
 
 def run_append(
     bindings: contracts.AppendBindings,
-    discover: Callable[[], pa.Table],
+    discover: Callable[[], pa.Table | contracts.DeferredItems],
     *,
     start_ray: Callable[[contracts.AppendBindings], None],
     process: Callable[[ProcessingScope], None],
 ) -> AppendOutcome:
     """Open the target, resume saved work or select pending items, process what is missing, and publish once.
 
-    ``discover`` returns work items in ``input_fields`` only when no unfinished
-    selection exists. Resumption needs no source listing and reports unknown
-    input and remaining counts.
+    ``discover`` returns work items in ``input_fields`` or ``DeferredItems`` to load
+    full rows after selection. Resumption needs neither discovery nor loading
+    and reports unknown input and remaining counts.
     ``start_ray`` initializes the recipe's Ray runtime whenever items are
     selected, even when a valid processing marker skips ``process``: publication
     prepares and stages fragments with Ray Data. It receives the bindings, whose

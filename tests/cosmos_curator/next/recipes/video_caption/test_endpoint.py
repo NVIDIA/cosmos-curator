@@ -4,7 +4,6 @@
 """Unit tests for CPU-only remote OpenAI-compatible endpoint captioning."""
 
 import asyncio
-import datetime
 import json
 import threading
 import time
@@ -30,6 +29,13 @@ from cosmos_curator.next.core import ray_runtime
 from cosmos_curator.next.enrichment import execution, inputs
 from cosmos_curator.next.enrichment.attempts import reconcile_and_select_attempt
 from cosmos_curator.next.enrichment.execution import checkpointed_processing
+from cosmos_curator.next.inference.chat_completions import (
+    EndpointConfigurationError,
+    EndpointRequestError,
+    EndpointTransientError,
+    RetryableResponseError,
+    chat_completions_url,
+)
 from cosmos_curator.next.recipes.video_caption import pipeline
 from cosmos_curator.next.recipes.video_caption.bindings import resolve_bindings
 from cosmos_curator.next.recipes.video_caption.config import (
@@ -46,17 +52,10 @@ from cosmos_curator.next.recipes.video_caption.contracts import (
 )
 from cosmos_curator.next.recipes.video_caption.endpoint import (
     EndpointCaptionActor,
-    EndpointConfigurationError,
-    EndpointRequestError,
     EndpointResponseError,
-    EndpointTransientError,
-    _RetryableResponseError,
     build_chat_completions_payload,
     caption_rows_via_endpoint,
-    chat_completions_url,
-    compute_retry_delay_s,
     parse_chat_completions_response,
-    parse_retry_after_seconds,
     request_clip_caption,
 )
 from cosmos_curator.next.recipes.video_caption.inference import MediaColumns, fetch_media_batch
@@ -165,14 +164,6 @@ def _fetched_batch(rows: list[dict[str, Any]]) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
-@pytest.mark.parametrize("path", ["/v1", "/v1/", "/v1/chat/completions", "/v1/chat/completions/"])
-@pytest.mark.parametrize("query", ["", "?api-version=1&route=video/"])
-def test_chat_completions_url_normalization(path: str, query: str) -> None:
-    """Append the chat route once and leave query parameters intact."""
-    base_url = f"https://nim.example.com{path}{query}"
-    assert chat_completions_url(base_url) == f"https://nim.example.com/v1/chat/completions{query}"
-
-
 def test_build_chat_completions_payload_omits_unset_fields_and_merges_extra_body() -> None:
     """Default endpoint sampling sets max_tokens=8192 and reasoning_effort='none'; null omits optional fields."""
     default_payload = build_chat_completions_payload(
@@ -218,34 +209,6 @@ def test_build_chat_completions_payload_omits_unset_fields_and_merges_extra_body
     payload = build_chat_completions_payload(spec, video_data_url="data:video/mp4;base64,AAAA")
     assert spec.normalized_sampling() == contract
     assert payload == {**minimal, **sampling, **extras}
-
-
-def test_retry_after_parsing_and_backoff_bounds() -> None:
-    """Retry-After parses delta-seconds and HTTP-dates and is capped by retry_max_backoff_s."""
-    assert parse_retry_after_seconds(None) is None
-    assert parse_retry_after_seconds("") is None
-    assert parse_retry_after_seconds("not-a-date") is None
-    assert parse_retry_after_seconds("2.5") == 2.5
-    assert parse_retry_after_seconds("-3") == 0.0
-
-    now = 1_700_000_000.0
-    future = datetime.datetime.fromtimestamp(now + 12.0, tz=datetime.UTC)
-    assert parse_retry_after_seconds(future.strftime("%a, %d %b %Y %H:%M:%S GMT"), now=now) == pytest.approx(12.0)
-
-    assert compute_retry_delay_s(attempt=1, initial_backoff_s=1.0, max_backoff_s=10.0, jitter_factor=1.0) == 1.0
-    assert compute_retry_delay_s(attempt=3, initial_backoff_s=1.0, max_backoff_s=10.0, jitter_factor=0.5) == 2.0
-    assert (
-        compute_retry_delay_s(
-            attempt=1, initial_backoff_s=1.0, max_backoff_s=10.0, retry_after_s=7.0, jitter_factor=1.0
-        )
-        == 7.0
-    )
-    assert (
-        compute_retry_delay_s(
-            attempt=1, initial_backoff_s=1.0, max_backoff_s=10.0, retry_after_s=999.0, jitter_factor=1.0
-        )
-        == 10.0
-    )
 
 
 def test_parse_chat_completions_response_normalizes_all_outcomes() -> None:
@@ -304,15 +267,15 @@ def test_parse_chat_completions_response_normalizes_all_outcomes() -> None:
             {"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": ""}}]}
         )
 
-    with pytest.raises(_RetryableResponseError, match="empty caption content"):
+    with pytest.raises(RetryableResponseError, match="empty caption content"):
         parse_chat_completions_response(
             {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "   "}}]}
         )
 
-    with pytest.raises(_RetryableResponseError, match="no choices"):
+    with pytest.raises(RetryableResponseError, match="no choices"):
         parse_chat_completions_response({"choices": []})
 
-    with pytest.raises(_RetryableResponseError, match="no message object"):
+    with pytest.raises(RetryableResponseError, match="no message object"):
         parse_chat_completions_response({"choices": [{"finish_reason": "stop", "message": None}]})
 
     mixed_parts = parse_chat_completions_response(
@@ -330,7 +293,7 @@ def test_parse_chat_completions_response_normalizes_all_outcomes() -> None:
     )
     assert (mixed_parts.status, mixed_parts.caption) == ("success", "Valid caption")
 
-    with pytest.raises(_RetryableResponseError, match="empty caption content"):
+    with pytest.raises(RetryableResponseError, match="empty caption content"):
         parse_chat_completions_response(
             {
                 "choices": [

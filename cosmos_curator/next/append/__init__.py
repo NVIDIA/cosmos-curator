@@ -9,7 +9,8 @@ Recipes use this API, imported from its defining modules:
   appended rows, result contract, terminal validation, expansion (or opt-in
   1-to-N ``FanOutSpec`` flat staging), and the optional terminal error column;
   ``AppendBindings`` binds the spec to one invocation's table, staging root, and
-  execution settings
+  execution settings. Discovery can return ``DeferredItems`` to load complete
+  inputs only for the IDs selected for a new attempt.
 - ``execution``: ``run_append``, whose ``discover`` callback runs only for a new
   selection and whose ``process`` callback receives a ``ProcessingScope``
   that exposes the selected count, reads those items, and writes canonical rows
