@@ -218,6 +218,26 @@ class IndexedDecoder[BatchT](Protocol):
         ...
 
 
+@runtime_checkable
+class BoundIndexedDecoder[BatchT](Protocol):
+    """A decoder bound to its own indexed media source."""
+
+    @property
+    def index(self) -> StreamIndex:
+        """The index of the stream bound to this decoder."""
+        ...
+
+    def decode_positions(
+        self,
+        positions: npt.NDArray[np.int64],
+        *,
+        time_axis: TimeAxis,
+        reference_timestamps_ns: npt.NDArray[np.int64] | None = None,
+    ) -> BatchT:
+        """Return the selected observations in the source clock with optional alignment times."""
+        ...
+
+
 class Sampler[BatchT](Protocol):
     """A modality-specific alignment operation over typed source data."""
 

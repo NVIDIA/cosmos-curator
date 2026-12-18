@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Source reads and aligned sampling over composable packet decoders."""
+"""Source reads and aligned sampling over composable sensor decoders."""
 
 from collections.abc import Generator, Iterator
 from contextlib import ExitStack, closing
-from typing import Literal, cast
+from dataclasses import dataclass
+from typing import Literal, cast, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -13,6 +14,7 @@ from cosmos_curator.sensors.calibration.binding import batch_extrinsics, bind_ex
 from cosmos_curator.sensors.calibration.pose import NCoreEdge, validate_static_edge
 from cosmos_curator.sensors.clocks import ClockMapping
 from cosmos_curator.sensors.contracts import (
+    BoundIndexedDecoder,
     Decoder,
     IndexedDecoder,
     IndexedPacketProducer,
@@ -32,6 +34,31 @@ from cosmos_curator.sensors.sampling.spec import SamplingSpec
 from cosmos_curator.sensors.sampling.window import window_positions
 
 
+@dataclass(frozen=True)
+class _IndexedDecoderAdapter[BatchT]:
+    packets: IndexedPacketProducer
+    decoder: IndexedDecoder[BatchT]
+
+    @property
+    def index(self) -> StreamIndex:
+        return self.packets.index
+
+    def decode_positions(
+        self,
+        positions: npt.NDArray[np.int64],
+        *,
+        time_axis: TimeAxis,
+        reference_timestamps_ns: npt.NDArray[np.int64] | None = None,
+    ) -> BatchT:
+        return self.decoder.decode_indexed(
+            self.packets.read(positions),
+            index=self.index,
+            positions=positions,
+            time_axis=time_axis,
+            reference_timestamps_ns=reference_timestamps_ns,
+        )
+
+
 class Sensor[SampleT, BatchT]:
     """Read or sample typed measurements on a declared, optionally mapped timeline.
 
@@ -43,35 +70,68 @@ class Sensor[SampleT, BatchT]:
     times and tolerances. Inputs and lazy camera buffers retain their ownership.
     """
 
+    @overload
+    def __init__(
+        self,
+        *,
+        decoder: Decoder[SampleT, BatchT] | IndexedDecoder[BatchT],
+        time_axis: TimeAxis,
+        packets: PacketProducer,
+        sampler: Sampler[BatchT] | IndexedSampler | None = None,
+        extrinsics: NCoreEdge | None = None,
+        clock_mapping: ClockMapping | None = None,
+        coverage: Literal["require_full", "supported_interval"] = "require_full",
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        *,
+        decoder: BoundIndexedDecoder[BatchT],
+        time_axis: TimeAxis,
+        packets: None = None,
+        sampler: Sampler[BatchT] | IndexedSampler | None = None,
+        extrinsics: NCoreEdge | None = None,
+        clock_mapping: ClockMapping | None = None,
+        coverage: Literal["require_full", "supported_interval"] = "require_full",
+    ) -> None: ...
+
     def __init__(  # noqa: PLR0913 -- independent composition and clock-coverage settings.
         self,
         *,
-        packets: PacketProducer,
-        decoder: Decoder[SampleT, BatchT] | IndexedDecoder[BatchT],
+        decoder: Decoder[SampleT, BatchT] | IndexedDecoder[BatchT] | BoundIndexedDecoder[BatchT],
         time_axis: TimeAxis,
+        packets: PacketProducer | None = None,
         sampler: Sampler[BatchT] | IndexedSampler | None = None,
         extrinsics: NCoreEdge | None = None,
         clock_mapping: ClockMapping | None = None,
         coverage: Literal["require_full", "supported_interval"] = "require_full",
     ) -> None:
-        """Bind a producer, decoder, clock, sampling policy, and optional mounting.
+        """Bind a decoder to a clock and an optional sampling policy.
 
+        Supply packets unless the decoder implements BoundIndexedDecoder and reads its own media.
         Extrinsics is caller-selected metadata carried on emitted batches.
         Reading and sampling do not numerically transform the measurements.
         """
-        if isinstance(packets, IndexedPacketProducer):
-            axes = packets.index.time_axes
-        else:
-            if isinstance(decoder, IndexedDecoder):
-                msg = "indexed decoding requires an indexed packet producer"
+        self._decoder: Decoder[SampleT, BatchT] | BoundIndexedDecoder[BatchT]
+        self._packets: PacketProducer | None = None
+        if isinstance(decoder, BoundIndexedDecoder):
+            if packets is not None:
+                msg = "omit packets when the decoder provides its own source"
                 raise TypeError(msg)
-            axes = decoder.time_axes
-        if axes.get(time_axis.field) != time_axis.clock:
-            msg = f"stream does not declare time axis {time_axis.field!r} on clock {time_axis.clock!r}"
-            raise ValueError(msg)
-        if not isinstance(decoder, IndexedDecoder) and decoder.time_axes.get(time_axis.field) != time_axis.clock:
-            msg = f"decoder does not declare time axis {time_axis}"
-            raise ValueError(msg)
+            self._decoder = decoder
+        elif packets is None:
+            msg = "packets are required for packet-based reads"
+            raise TypeError(msg)
+        elif isinstance(decoder, IndexedDecoder):
+            if not isinstance(packets, IndexedPacketProducer):
+                msg = "indexed decoding requires a stream index"
+                raise TypeError(msg)
+            self._decoder = _IndexedDecoderAdapter(packets, decoder)
+        else:
+            self._packets = packets
+            self._decoder = decoder
+        self._validate_time_axis(time_axis)
         if coverage not in {"require_full", "supported_interval"}:
             msg = "Unknown clock coverage policy"
             raise ValueError(msg)
@@ -82,8 +142,6 @@ class Sensor[SampleT, BatchT]:
             raise ValueError(msg)
         self._coverage = coverage
         self.omitted_observations = 0
-        self._packets = packets
-        self._decoder = decoder
         if clock_mapping is not None and clock_mapping.source_clock != time_axis.clock:
             msg = "clock mapping source must match the selected source time axis"
             raise ValueError(msg)
@@ -113,8 +171,24 @@ class Sensor[SampleT, BatchT]:
 
     @property
     def index(self) -> StreamIndex | None:
-        """The stream index of an indexed packet producer, or ``None`` for a scan-only one."""
+        """Return the stream index when the sensor has one."""
+        if isinstance(self._decoder, BoundIndexedDecoder):
+            return self._decoder.index
         return self._packets.index if isinstance(self._packets, IndexedPacketProducer) else None
+
+    def _validate_time_axis(self, time_axis: TimeAxis) -> None:
+        index = self.index
+        decoder = self._decoder
+        if index is not None and index.time_axes.get(time_axis.field) != time_axis.clock:
+            msg = f"stream does not declare time axis {time_axis.field!r} on clock {time_axis.clock!r}"
+            raise ValueError(msg)
+        if isinstance(decoder, BoundIndexedDecoder):
+            if index is None:
+                msg = "indexed decoding requires a stream index"
+                raise TypeError(msg)
+        elif decoder.time_axes.get(time_axis.field) != time_axis.clock:
+            msg = f"decoder does not declare time axis {time_axis}"
+            raise ValueError(msg)
 
     def _map_times(self, timestamps: npt.NDArray[np.int64]) -> npt.NDArray[np.int64]:
         if self._clock_mapping is None:
@@ -164,9 +238,10 @@ class Sensor[SampleT, BatchT]:
         return selected
 
     def _source_positions(self, time_axis: TimeAxis | None = None) -> npt.NDArray[np.int64]:
-        assert isinstance(self._packets, IndexedPacketProducer)
+        index = self.index
+        assert index is not None
         axis = time_axis or self._source_time_axis
-        native = self._packets.index.timestamps_ns(axis)
+        native = index.timestamps_ns(axis)
         if axis not in self._mapped_positions:
             self._mapped_positions[axis] = np.flatnonzero(self._supported(native))
         self.omitted_observations = len(native) - len(self._mapped_positions[axis])
@@ -188,21 +263,20 @@ class Sensor[SampleT, BatchT]:
         self, positions: npt.NDArray[np.int64] | None = None, *, time_axis: TimeAxis | None = None
     ) -> Generator[Observation[SampleT]]:
         decoder = self._decoder
-        if isinstance(decoder, IndexedDecoder):
+        if isinstance(decoder, BoundIndexedDecoder):
             msg = "indexed decoding selects observations before reading source packets"
             raise TypeError(msg)
+        assert self._packets is not None
         expected = None
         axis = time_axis or self._source_time_axis
-        if positions is not None:
-            assert isinstance(self._packets, IndexedPacketProducer)
-            positions = self._native_positions(positions, axis)
-            expected = self._packets.index.timestamps_ns(axis)[positions]
         count = 0
         with ExitStack() as resources:
             if positions is None:
                 packets = self._packets.scan()
             else:
                 assert isinstance(self._packets, IndexedPacketProducer)
+                positions = self._native_positions(positions, axis)
+                expected = self._packets.index.timestamps_ns(axis)[positions]
                 packets = self._packets.read(positions)
             if close := getattr(packets, "close", None):
                 resources.callback(close)
@@ -279,14 +353,12 @@ class Sensor[SampleT, BatchT]:
             msg = "batch_size must be positive"
             raise ValueError(msg)
         self.omitted_observations = 0
-        if isinstance(self._decoder, IndexedDecoder):
-            assert isinstance(self._packets, IndexedPacketProducer)
+        if isinstance(self._decoder, BoundIndexedDecoder):
             timestamps = self._timestamps()
             for start in range(0, len(timestamps), batch_size):
                 positions = np.arange(start, min(start + batch_size, len(timestamps)), dtype=np.int64)
                 yield self._indexed_batch(positions)
             return
-        assert not isinstance(self._decoder, IndexedDecoder)
         with ExitStack() as resources:
             observations = self._stream_observations()
             resources.callback(observations.close)
@@ -301,8 +373,9 @@ class Sensor[SampleT, BatchT]:
 
     def _timestamps(self, time_axis: TimeAxis | None = None) -> npt.NDArray[np.int64]:
         axis = time_axis or self._source_time_axis
-        if isinstance(self._packets, IndexedPacketProducer):
-            native = self._packets.index.timestamps_ns(axis)
+        index = self.index
+        if index is not None:
+            native = index.timestamps_ns(axis)
             return native if self._clock_mapping is None else self._map_times(native[self._source_positions(axis)])
         return self._source(time_axis=axis)[1]
 
@@ -313,18 +386,16 @@ class Sensor[SampleT, BatchT]:
         *,
         time_axis: TimeAxis | None = None,
     ) -> BatchT:
-        if not isinstance(self._packets, IndexedPacketProducer):
-            msg = "indexed reads require an indexed packet producer"
+        if self.index is None:
+            msg = "indexed reads require a stream index"
             raise TypeError(msg)
-        if not isinstance(self._decoder, IndexedDecoder):
+        decoder = self._decoder
+        if not isinstance(decoder, BoundIndexedDecoder):
             axis = time_axis or self._source_time_axis
             observations, _ = self._source(positions, time_axis=axis)
-            return self._map_batch(self._decoder.batch(observations, time_axis=axis), references_ns)
-        positions = self._native_positions(positions)
-        source = self._decoder.decode_indexed(
-            self._packets.read(positions),
-            index=self._packets.index,
-            positions=positions,
+            return self._map_batch(decoder.batch(observations, time_axis=axis), references_ns)
+        source = decoder.decode_positions(
+            self._native_positions(positions),
             time_axis=self._source_time_axis,
             reference_timestamps_ns=references_ns if self._clock_mapping is None else None,
         )
@@ -370,18 +441,17 @@ class Sensor[SampleT, BatchT]:
             raise ValueError(msg)
         if exclusive_end_ns > start_ns:
             self._require_query_support(np.array([start_ns, exclusive_end_ns - 1], dtype=np.int64))
-        if isinstance(self._packets, IndexedPacketProducer):
+        if self.index is not None:
             timestamps = self._timestamps()
             observations = None
         else:
             observations, timestamps = self._source()
         positions = window_positions(timestamps, start_ns, exclusive_end_ns)
         if len(positions):
-            if isinstance(self._packets, IndexedPacketProducer):
+            if observations is None:
                 yield self._indexed_batch(positions)
             else:
-                assert observations is not None
-                assert not isinstance(self._decoder, IndexedDecoder)
+                assert not isinstance(self._decoder, BoundIndexedDecoder)
                 yield self._map_batch(
                     self._decoder.batch(
                         [observations[int(index)] for index in positions], time_axis=self._source_time_axis
@@ -399,7 +469,7 @@ class Sensor[SampleT, BatchT]:
         if sampler is None or not sampler.supports(policy):
             msg = f"sensor does not support sampling policy {type(policy).__name__}"
             raise TypeError(msg)
-        if isinstance(self._decoder, IndexedDecoder):
+        if isinstance(self._decoder, BoundIndexedDecoder):
             if not isinstance(sampler, IndexedSampler):
                 msg = "indexed sampling requires an index selection operation"
                 raise TypeError(msg)

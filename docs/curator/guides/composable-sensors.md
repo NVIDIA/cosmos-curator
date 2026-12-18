@@ -368,6 +368,29 @@ close it while its container is open. Frame buffers are borrowed until iteration
 pixels to retain them. `sampling.camera.read_camera_windows` shares a decode pass across consecutive
 half-open intervals; consume each window before requesting the next.
 
+Use an FFmpeg-backed sensor as a reference for indexed MP4 reads and nearest sampling.
+With `ffprobe` and `ffmpeg` on PATH, pass `FfmpegMp4Decoder` directly to `Sensor` and omit
+`packets`.
+
+Constructing `FfmpegMp4Decoder` stages the MP4 once and runs `ffprobe` to **decode every frame
+of the selected track**. This establishes presentation order for `decoder.index` independently
+of `Mp4Container`. For each batch whose frames you consume, `ffmpeg` decodes the staged MP4
+again from the start of the track to produce RGB pixels. Keep the decoder open while iterating.
+
+```python
+from cosmos_curator.sensors.containers.mp4.ffmpeg import FfmpegMp4Decoder
+from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.sampling.nearest import NearestTimestampSampler
+from cosmos_curator.sensors.sensor import Sensor
+
+axis = TimeAxis("pts_ns", "media")
+with FfmpegMp4Decoder(source_io, time_axes=[axis]) as decoder:
+    camera = Sensor(decoder=decoder, time_axis=axis, sampler=NearestTimestampSampler())
+    for batch in camera.read(start_ns, exclusive_end_ns):
+        for reference_ns, source_ns, pixels in batch.frames():
+            consume(pixels)
+```
+
 ## Protobuf measurements
 
 ```python

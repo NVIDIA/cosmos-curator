@@ -18,7 +18,13 @@ from mcap.writer import CompressionType, IndexType, Writer
 
 from cosmos_curator.sensors.calibration.pose import NCoreEdge
 from cosmos_curator.sensors.containers.mcap.container import McapContainer
-from cosmos_curator.sensors.contracts import IndexedPacketProducer, Observation, TimeAxis
+from cosmos_curator.sensors.contracts import (
+    IndexedDecoder,
+    IndexedPacketProducer,
+    Observation,
+    PacketProducer,
+    TimeAxis,
+)
 from cosmos_curator.sensors.data.ego_trajectory import EgoTrajectory
 from cosmos_curator.sensors.data.gps import GpsData
 from cosmos_curator.sensors.data.imu import ImuData
@@ -400,6 +406,14 @@ def test_iter_batches_yields_before_eof_and_closes_active_iterators(*, fail_batc
     if indexed:
         producer.scan.assert_not_called()
         producer.read.assert_called_once()
+
+
+def test_indexed_decoder_rejects_scan_only_packets() -> None:
+    """Binding an indexed decoder requires a stream index before any packet reads."""
+    packets = Mock(spec=PacketProducer)
+    with pytest.raises(TypeError, match="indexed decoding requires a stream index"):
+        Sensor(packets=packets, decoder=Mock(spec=IndexedDecoder), time_axis=_AXIS)
+    packets.scan.assert_not_called()
 
 
 def test_iter_batches_supports_indexed_decoders_incrementally() -> None:
