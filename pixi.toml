@@ -68,11 +68,12 @@ websockets = "<16" # google-genai requires websockets<16
 [feature.core.pypi-dependencies]
 azure-identity = "*" # conda-forge's msal_extensions pins portalocker<4, conflicting with vLLM 0.35's flashinfer-python>=0.7.6.post1 (portalocker>=4.4.2); PyPI msal-extensions leaves portalocker as an unused extra
 cosmos-xenna = "==0.6.0"
-foxglove-schemas-protobuf = "*"
+foxglove-schemas-protobuf = ">=0.4.0"
 google-genai = ">=1.59.0" # conda-forge package is too old
 msgpack = ">=1.2.3" # CVE remediation: 1.2.3 fixes CVE-2026-114613 (no conda-forge build; pypi-only dep)
 ngcsdk = "*" # not available on conda-forge
 pillow = ">=13.0.0"  # CVE remediation: 13.0.0 fixes the 12.3.0 advisory set (CVE-2026-96639, CVE-2026-112398, and the rest); vLLM 0.33 already requires this floor
+protobuf = ">=5.29.6" # Foxglove generated bindings require a runtime at least as new as their generator.
 pyarrow = ">=23.0.1" # CVE-2026-25087: require patched Arrow floor; PyPI wheel omits jemalloc (mimalloc-only), avoiding conda-forge aarch64 libarrow LG_PAGE=12 warnings on 64 KiB ARM64 nodes
 pyasn1 = ">=0.6.5" # CVE remediation: 0.6.5 fixes CVE-2026-119194/119195/119196/119197
 pybase64 = ">=1.5.0" # SIMD base64 for bulk per-row data-URL encode; matches the version vllm already pins

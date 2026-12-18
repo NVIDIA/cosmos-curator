@@ -498,6 +498,30 @@ specifies meters, which the [Foxglove 3D panel](https://docs.foxglove.dev/docs/v
 interprets as WGS-84 ellipsoidal height. The example `LocationFix` mapping assumes
 valid position coordinates.
 
+### Encode Foxglove Protobuf measurements
+
+Use `encode_location_fix_batch(gps, frame_id="gnss")` or `encode_pose_in_frame_batch(trajectory)`
+from `cosmos_curator.sensors.encoders.foxglove_protobuf` to produce one payload per batch row in
+input order. Register the schema with `writer.register_schema(*protobuf_schema(LocationFix))`
+or the corresponding `PoseInFrame` class. `protobuf_schema` includes all descriptor dependencies.
+
+The encoders preserve `sensor_timestamps_ns`. Callers apply any clock mapping upstream.
+Supply MCAP `log_time` and `publish_time` separately and keep the batch arrays unchanged
+until iteration finishes.
+
+`LocationFix` requires valid WGS-84 coordinates and ellipsoidal altitude. `frame_id` names the
+GNSS sensor frame. A valid satellite count is written as metadata. `PoseInFrame` preserves
+position and XYZW orientation and uses the batch's parent frame as `frame_id`.
+
+On readback, both shipped mappings default alignment time to sensor time. The GPS mapping
+ignores the sensor frame and satellite count metadata. The trajectory decoder takes the parent
+frame from its configuration and leaves the body frame unset. Preserve distinct alignment times
+and any frame information you need separately.
+
+Both encoders reject a batch containing invalid measurements before yielding any payloads.
+To skip invalid measurements instead, select valid rows and their MCAP timestamps together
+before encoding.
+
 ## Static extrinsics
 
 A static extrinsic transform maps coordinates from a named source frame into a named target frame.

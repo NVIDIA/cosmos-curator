@@ -28792,7 +28792,7 @@ packages:
   - attrs
   - click>=8.4.1
   - fabric>=3.2.2,<4.0.0
-  - foxglove-schemas-protobuf
+  - foxglove-schemas-protobuf>=0.4.0
   - huggingface-hub
   - jinja2
   - loguru
@@ -28801,7 +28801,7 @@ packages:
   - ngcsdk
   - numpy
   - psutil
-  - protobuf>=5,<7
+  - protobuf>=5.29.6,<7
   - pyarrow
   - pydantic>=2.12,<3
   - pyopenssl
