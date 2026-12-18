@@ -2,6 +2,12 @@
 
 ## Latest
 
+## [2.12.0]
+
+### Released
+
+- 2026-12-18
+
 ### Breaking Changes
 
 - Rename the `style-transfer` Pixi environment to `vllm-omni`. That environment
@@ -18,6 +24,13 @@
   alternative only when mounted with `--pixi-path`; with `--curator-path` alone the
   image's baked environments are used, so the image must still be rebuilt. The
   `--style-transfer` CLI flag and `style_transfer` pipeline stage are unchanged.
+- Move `data-integrity` and `di` to config `schema_version: 2`, with explicit `sources`,
+  `sensors`, and `metrics` declarations. Regenerate configs and remeasure into a fresh store
+  root; the store advances to schema version 7.
+- Update `video-cut` span and `video-transcode` result contracts, including terminal transcode
+  error fields. Re-create older outputs in a new location before continuing the video workflow.
+  See the [cut](docs/curator/design/curator-next-video-cut.md) and
+  [transcode](docs/curator/design/curator-next-video-transcode.md) compatibility notes.
 - Move `multimodal-caption` to shared enrichment recovery. Each nonempty selection publishes in one result commit;
   no-op reruns make no result commit. Set `execution.max_fragments` to publish sooner and rerun while
   `remaining_fragments` is nonzero.
@@ -27,6 +40,60 @@
   legacy work restarts. The current caption result-field contract is targeted for retirement in the first release
   after January 31, 2027; further enrichment will then require fresh caption pairs. Existing columns will remain
   readable. See the [cutover contract](docs/curator/design/multimodal-av-captioning.md#result-contract).
+- Remove composable GPS, IMU, and ego-trajectory protobuf `host_timestamp_ns` mappings and time
+  axes. Use MCAP recording timestamps for arrival timing; see the
+  [sensor migration notes](docs/curator/guides/composable-sensors.md).
+- Remove Slurm's job-wide `--gpus` option. Use `--gpus-per-node` or `--gres` instead.
+- Remove `make_index_and_metadata`, `video_probe`, `VideoIndex`, `VideoMetadata`, and
+  `VideoIndexCreationMethod.AUTO` from the composable sensor library, plus the
+  `data-integrity` `check_video_index` diagnostic. Migrate custom callers to indexed sensor
+  APIs or the shared video packet index.
+
+### Added
+
+- Add `video-task-annotate` for structured clip annotations and selection verdicts.
+- Add `caption-judge` to compare captions from one or two clip tables through an
+  OpenAI-compatible multimodal endpoint, publishing resumable pairwise judgments to Lance.
+- Add `FfmpegMp4Decoder`, an FFmpeg reference backend for MP4 indexing and on-demand RGB
+  decoding through `Sensor`, with conformance checks against the packet-based camera path.
+- Add `multimodal-multiview-caption` for joint captions across synchronized cameras, and
+  `multimodal-alpamayo-coc` for driving-event labeling with video and ego-motion context.
+- Add an OpenAI-compatible endpoint backend to `video-caption`.
+- Add source metadata gates and frame filters to `video-cut`, plus `clip-scores` for scoring
+  encoded clips. Shared plugins cover blockiness, motion, aesthetics, and object presence.
+- Extend composable sensors with Hesai P128 and NovAtel decoding, LiDAR motion compensation,
+  measured clock mappings, PPS data, selected-stream MCAP reads, streaming MCAP writing, and
+  Curator/Foxglove protobuf encoders.
+- Add GPS invalid-position and maximum-speed metrics to data-integrity checks.
+
+### Fixed
+
+- Harden MP4 indexing and keyframe seeking, correcting composition timestamps, sample durations,
+  box bounds, and selected-packet coverage. Restore MCAP reads without a `DataEnd` record.
+- Start multi-GPU vLLM replicas correctly and keep Triton compile caches local to each node.
+- Resolve Lance S3 regions from the bucket and preserve sensitive-file permissions during copies.
+- Improve managed Slurm Ray teardown, node exclusions, mount checks, and persistent head logs.
+- Measure only playback-presented frames in data-integrity checks using `edited_pts_ns`,
+  excluding samples trimmed by MP4 edit lists. Rerun affected measurements to refresh results.
+
+### Changed
+
+- Make transcoded clips frame-exact, with optional integer frame rates and source-relative bitrates.
+- Share MP4 packet indexing across video cutting, clip scoring, and transcoding, reading
+  container boxes without scanning media payloads while preserving playback timing.
+- Support in-memory media handoff and append-mode passthrough across video stages, fan-out
+  checkpointing, and coordinated model-pool autoscaling with shared GPU budgets.
+- Upgrade Ray to 2.61.0, Lance to 15.x, vLLM to 0.35.0,
+  vLLM-Omni to 0.35.0rc1, CUDA to 13.2.1, and Pixi to 0.87.0. Raise PyAV and FFmpeg baselines
+  and refresh image security dependencies.
+- Provision shared Ray authentication tokens in Slurm submission and managed Ray runs. The
+  fallback launcher disables authentication for unconfigured multi-node runs; configure a shared
+  token to enable authentication there.
+
+### Documentation
+
+- Document the new recipes, filtering and scoring, sensor clocks and decoding, and
+  Ray Data performance tuning.
 
 ## [2.11.0]
 
