@@ -161,19 +161,19 @@ Measures short-term variation (spread) in inter-sample timing, independent of th
 
 ## FrameReorderingPresentMetric
 
-Records a caller-supplied frame-reordering flag — normally `VideoMetadata.has_bframes`, which reflects whether a video's header signals B-frames (for H.264). The metric never opens a video itself; it just carries the flag. B-frames complicate frame-accurate seeking and GPU decode scheduling.
+Records a caller-supplied frame-reordering flag — normally whether the video's MP4 index carries a nonzero composition offset, which B-frames require. The metric never opens a video itself; it just carries the flag. B-frames complicate frame-accurate seeking and GPU decode scheduling.
 
-**How it works:** records the frame-reordering flag the caller supplies as a plain boolean — normally `VideoMetadata.has_bframes`, which is libavcodec's `has_b_frames` (the reorder-buffer size the decoder parses from the header). The metric itself sees only that boolean: it does not open the video, read a header, or scan the stream. For H.264/AVC a non-empty reorder buffer reliably indicates B-frames. An authoritative maximum-consecutive count would require a whole-stream pass over every frame's type (far more than the single header field behind this flag), and the encoder's configured maximum (libavcodec `max_b_frames`) is unusable here because it is "decoding: unused" — `0` on a decoded stream.
+**How it works:** records the frame-reordering flag the caller supplies as a plain boolean — normally whether the video's MP4 index carries a nonzero composition offset, the caller's proxy for presentation order differing from decode order. The metric itself sees only that boolean: it does not open the video, read a header, or scan the stream. An authoritative maximum-consecutive count would require a whole-stream pass over every frame's type (far more than the single header field behind this flag), and the encoder's configured maximum (libavcodec `max_b_frames`) is unusable here because it is "decoding: unused" — `0` on a decoded stream.
 
 **Measurement fields:**
 
-- `has_reordering` — the supplied frame-reordering flag (B-frames for H.264; normally `VideoMetadata.has_bframes`)
+- `has_reordering` — the supplied frame-reordering flag (B-frames for H.264; normally a nonzero composition offset in the MP4 index)
 
 **Corner cases:**
 
 - no `update()` call → an undefined measurement (`has_reordering is None`, `is_defined == False`), like the other metrics on thin data (its minimum is one `update()`)
 - reports presence, not a count of B-frames actually emitted or their longest run
-- video-specific: it consumes a boolean frame-reordering flag (for example `VideoMetadata.has_bframes`), not a timestamp array
+- video-specific: it consumes a boolean frame-reordering flag (for example from the MP4 index's composition offsets), not a timestamp array
 - input errors (non-boolean, or a second `update()`) are covered by the shared [Input contract](#input-contract)
 
 ## GpsInvalidPositionMetric

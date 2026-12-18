@@ -45,9 +45,12 @@ def _probe_array_lengths(instance: _HasVideoProbeArrays, _attribute: object, val
 class VideoProbe:
     """One video stream's per-sample packet index and stream properties, as PyAV's demuxer reports them.
 
-    Unlike :class:`VideoIndex`, arrays stay in decode order with one entry per sample, and
-    timestamps stay in stream ticks, unshifted by any edit list. Every value is copied out of
-    PyAV before its container closes; PyAV objects read after that return garbage silently.
+    Arrays stay in decode order with one row per entry the probe method returns, and timestamps stay in
+    stream ticks. When the container is opened with ``ignore_editlist``, that is one row per stored
+    sample, unshifted by any edit list. Otherwise libav applies the edit list: it shifts timestamps,
+    marks retained samples it does not present as discarded, and may omit stored samples entirely, so
+    row numbers are not stored-sample positions. Every value is copied out of PyAV before its
+    container closes; PyAV objects read after that return garbage silently.
 
     Attributes:
         index_method: ``FROM_HEADER`` or ``FULL_DEMUX``, whichever built the arrays.

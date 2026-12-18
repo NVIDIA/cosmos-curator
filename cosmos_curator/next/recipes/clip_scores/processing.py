@@ -19,7 +19,7 @@ from cosmos_curator.next.filters.contracts import FILTER_RESULTS_FIELD, FilterRe
 from cosmos_curator.next.filters.frames import GPU_FRAMES_TYPE, frames_column
 from cosmos_curator.next.filters.plugins import build_filter
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError
-from cosmos_curator.next.media.packet_index import filter_index
+from cosmos_curator.next.media.packet_index import index_packets
 from cosmos_curator.next.recipes.clip_scores.config import ClipScoresExecutionConfig
 from cosmos_curator.next.recipes.clip_scores.contracts import ScoreError, ScoreStatus, score_field_name
 from cosmos_curator.next.utils.media_reader import MediaObjectError, MediaObjectReader, MediaObjectReaderReport
@@ -65,7 +65,7 @@ class _ClipDecoder:
         duration_ns = row["clip_duration_ns"]
         try:
             with self._reader.local_path(uri) as path:
-                index, _ = filter_index(path)
+                index = index_packets(path)
                 collector = FilterFrameCollector(self._plugins, index, duration_ns)
                 decode_clip(path, collector)
         except MediaObjectError as exc:

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared ``UnindexableVideoError`` base, frame byte-range refusal, and PyAV stream refusals.
 
-Holds the stream refusals raised for any container on ``make_index_and_metadata`` and ``video_probe`` paths;
-box-parser refusals stay beside the parser that raises them.
+Holds the stream refusals raised for any container that libav opens, by this package's PyAV readers and by
+callers indexing their probes; box-parser refusals stay beside the parser that raises them.
 """
 
 

@@ -13,30 +13,22 @@ import numpy.typing as npt
 
 
 class VideoIndexCreationMethod(enum.Enum):
-    """How packet-level metadata is collected when building a video index.
+    """How packet-level metadata is collected when probing a video stream.
 
     ``FROM_HEADER`` reads the stream's index entries parsed from the container
-    header (fast), but the entry timestamps are decode timestamps (DTS). For
-    B-frame video DTS != PTS, so a header-built index is sorted by DTS and does
-    not match the true presentation order — producing wrong decode plans and
-    spurious header-vs-demux mismatches. The header index is also trusted only
-    when its final indexed packet reaches the stream's declared duration, which
+    header (fast), but the entry timestamps are decode timestamps (DTS), so they
+    carry no presentation order. The header index can be trusted to be complete
+    only when its final indexed packet reaches the stream's declared duration, which
     a classic MP4 or MOV sample table normally does. A fragmented MP4 without a
     ``sidx`` normally passes because libav indexes every fragment at open; one
     with a ``sidx`` normally fails because its open-time index ends early.
 
     ``FULL_DEMUX`` walks every packet via demux (slow, I/O heavy) and reads each
     packet's PTS, so it is always correct.
-
-    ``AUTO`` (default) reads ``FROM_HEADER`` when it can show the fast path is
-    exact (no B-frames, complete duration coverage, and no composition offset in
-    a bounded packet prefix). It uses ``FULL_DEMUX`` for reordered or non-MOV/MP4
-    streams and refuses a MOV/MP4 header index that ends before the stream.
     """
 
     FROM_HEADER = "from_header"
     FULL_DEMUX = "full_demux"
-    AUTO = "auto"
 
 
 def _timestamp_ns(name: str, value: int) -> int:

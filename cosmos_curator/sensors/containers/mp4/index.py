@@ -16,9 +16,19 @@ import numpy.typing as npt
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from cosmos_curator.sensors.containers.mp4.box_primitives import VIDEO_FOURCC_CODEC_NAMES
+from cosmos_curator.sensors.containers.mp4.box_primitives import (
+    ENTRY_COUNT_HEADER_BYTES,
+    VIDEO_FOURCC_CODEC_NAMES,
+    BoxNotFoundError,
+    MalformedBoxHeaderError,
+    find_all_boxes,
+    find_box,
+    iter_child_boxes,
+    read_box_header,
+    require_header_within_box,
+)
 from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
-from cosmos_curator.sensors.containers.mp4.moov_track import VideoTrack
+from cosmos_curator.sensors.containers.mp4.moov_track import VideoTrack, movie_timescale, trak_track_id
 from cosmos_curator.sensors.containers.mp4.probe import VideoProbe
 from cosmos_curator.sensors.contracts import TimeAxis, VideoCodecSetup
 from cosmos_curator.sensors.data._arrays import as_readonly_view
@@ -86,8 +96,18 @@ def _edit_list_media_time_ticks(elst_bytes: bytes | None) -> int:
         UnsupportedEditListError: see that class's own docstring.
 
     """
-    if elst_bytes is None:
-        return 0
+    return 0 if elst_bytes is None else _edit_list_entry(elst_bytes)[1]
+
+
+def _edit_list_entry(elst_bytes: bytes) -> tuple[int, int]:
+    """Return the single supported ``elst`` entry's ``(segment_duration, media_time)``.
+
+    ``segment_duration`` is in the movie (``mvhd``) timescale; ``media_time`` in the media timescale.
+
+    Raises:
+        UnsupportedEditListError: see that class's own docstring.
+
+    """
     try:
         version = elst_bytes[8]
         entry_count = struct.unpack_from(">I", elst_bytes, 12)[0]
@@ -95,9 +115,9 @@ def _edit_list_media_time_ticks(elst_bytes: bytes | None) -> int:
             msg = f"elst has {entry_count} entries -- only a single-entry edit list is supported"
             raise UnsupportedEditListError(msg)
         if version == 1:
-            _segment_duration, media_time, rate_integer, rate_fraction = struct.unpack_from(">Qqhh", elst_bytes, 16)
+            segment_duration, media_time, rate_integer, rate_fraction = struct.unpack_from(">Qqhh", elst_bytes, 16)
         else:
-            _segment_duration, media_time, rate_integer, rate_fraction = struct.unpack_from(">Iihh", elst_bytes, 16)
+            segment_duration, media_time, rate_integer, rate_fraction = struct.unpack_from(">Iihh", elst_bytes, 16)
     except (struct.error, IndexError) as exc:
         msg = f"elst ({len(elst_bytes)} byte(s)) is truncated or corrupt -- cannot read its own entries"
         raise UnsupportedEditListError(msg) from exc
@@ -107,7 +127,7 @@ def _edit_list_media_time_ticks(elst_bytes: bytes | None) -> int:
     if (rate_integer, rate_fraction) != _ELST_NORMAL_RATE:
         msg = f"elst's single entry plays at rate {rate_integer}.{rate_fraction} -- only normal (1x) rate is supported"
         raise UnsupportedEditListError(msg)
-    return int(media_time)
+    return int(segment_duration), int(media_time)
 
 
 #: Bounds `avg_frame_rate`'s denominator (after `Fraction.limit_denominator`) so its
@@ -578,6 +598,65 @@ class IndexedVideo:
     moov_bytes: bytes
 
 
+def _moov_sample_count(moov_bytes: bytes, track_id: int, start: int, end: int) -> int:
+    """Return the ``stsz`` or ``stz2`` sample count of the ``trak`` whose ``tkhd`` has *track_id*, or 0 if neither."""
+    for trak_start, trak_end in find_all_boxes(moov_bytes, "trak", start, end):
+        if trak_track_id(moov_bytes, trak_start, trak_end) == track_id:
+            for table in ("stsz", "stz2"):
+                try:
+                    table_start, table_end = find_box(moov_bytes, ("mdia", "minf", "stbl", table), trak_start, trak_end)
+                except BoxNotFoundError:
+                    continue
+                # Both tables hold version/flags and one more word before the sample count.
+                require_header_within_box(ENTRY_COUNT_HEADER_BYTES + 4, table_start, table_end)
+                count: int = struct.unpack_from(">I", moov_bytes, table_start + 8)[0]
+                return count
+            # A fragmented track may omit both tables; libav then reads every sample from fragments.
+            return 0
+    msg = f"moov has no trak with track ID {track_id}"
+    raise BoxNotFoundError(msg)
+
+
+def _presented_samples(video: IndexedVideo, elst_bytes: bytes) -> npt.NDArray[np.bool_]:
+    """Return a decode-order mask of the samples libav presents under the track's single edit."""
+    segment_duration, media_time = _edit_list_entry(elst_bytes)
+    frame_index, moov_bytes = video.frame_index, video.moov_bytes
+    if not moov_bytes:
+        msg = "presentation selection under an edit list needs the moov box the index describes, and it has none"
+        raise ValueError(msg)
+    try:
+        _, moov_size, header_len = read_box_header(moov_bytes, 0, len(moov_bytes))
+        # An mvex permits fragments without proving any exist; a track whose samples all sit in moov trims as usual.
+        if any(box_type == "mvex" for box_type, _, _ in iter_child_boxes(moov_bytes, header_len, moov_size)):
+            moov_sample_count = _moov_sample_count(moov_bytes, video.metadata.track_id, header_len, moov_size)
+            if not moov_sample_count:
+                # libav applies only the edit's start shift to fragmented tracks; it trims no sample.
+                return np.ones(len(frame_index), dtype=np.bool_)
+            if moov_sample_count < len(frame_index):
+                msg = "edit list on a track with samples in both moov and fragments; libav trims only the moov samples"
+                raise UnsupportedEditListError(msg)
+        movie_ticks_per_second = movie_timescale(moov_bytes, *find_box(moov_bytes, ("mvhd",), header_len, moov_size))
+    except (struct.error, IndexError) as exc:
+        msg = f"moov ({len(moov_bytes)} byte(s)) is truncated or corrupt: {exc}"
+        raise MalformedBoxHeaderError(msg) from exc
+    if not segment_duration:
+        msg = "elst's single entry has a zero segment_duration, so libav presents no sample of this track"
+        raise UnsupportedEditListError(msg)
+    if not movie_ticks_per_second:
+        msg = "mvhd timescale is 0 -- cannot convert the edit's segment_duration"
+        raise UnsupportedEditListError(msg)
+    # Mirror libav in media ticks: rescale the segment from the movie timescale rounding half up, then
+    # keep presentation ticks in [media_time, media_time + segment).
+    scale = movie_ticks_per_second * frame_index.time_base_num
+    segment_ticks = (segment_duration * frame_index.time_base_den + scale // 2) // scale
+    pts_ticks = (
+        frame_index.dts_ticks
+        if frame_index.composition_offset_ticks is None
+        else frame_index.dts_ticks.astype(object) + frame_index.composition_offset_ticks
+    )
+    return (pts_ticks >= media_time) & (pts_ticks < media_time + segment_ticks)
+
+
 _TIMESTAMP_FIELDS = frozenset({"dts_ns", "pts_ns", "edited_pts_ns", "eof_ns", "sof_ns", "moe_ns"})
 
 
@@ -631,6 +710,35 @@ class Mp4Index:
     def observation_ids(self) -> npt.NDArray[np.int64]:
         """Decode-order sample IDs arranged in presentation order."""
         return self.video.frame_index.pts_sort_order
+
+    def presentation_positions(self) -> npt.NDArray[np.int64]:
+        """Return the observation-order positions of the samples a sequential libav decode presents.
+
+        Without an edit list, every sample. A track whose samples ``moov`` lists in full, with or without an
+        ``mvex``, presents those whose presentation ticks fall in ``[media_time, media_time + segment_duration)``,
+        the segment rescaled from the movie timescale to the media timescale, rounding half up. A fragmented
+        track (``moov`` holds an ``mvex`` and none of its samples, in an empty or absent ``stsz``/``stz2``)
+        presents every sample; its edit only shifts ``edited_pts_ns``. Timelines stay complete and unselected
+        samples stay readable for decoding; select with ``timestamps_ns(axis)[positions]`` or
+        ``observation_ids[positions]``.
+
+        Raises:
+            ValueError: The track has an edit list but this index holds no ``moov`` box.
+            UnsupportedEditListError: A nonfragmented track's edit has a zero ``segment_duration`` or its
+                ``mvhd`` timescale is 0, or the track keeps samples in both ``moov`` and fragments.
+            BoxNotFoundError: ``moov`` lacks the ``mvhd`` or the track's ``trak``.
+            MalformedBoxHeaderError: ``moov`` is truncated or corrupt.
+
+        """
+        frame_index = self.video.frame_index
+        positions: npt.NDArray[np.int64]
+        if frame_index.elst_bytes is None:
+            positions = np.arange(len(frame_index), dtype=np.int64)
+        else:
+            presented = _presented_samples(self.video, frame_index.elst_bytes)
+            positions = np.flatnonzero(presented[self.observation_ids]).astype(np.int64, copy=False)
+        positions.flags.writeable = False
+        return positions
 
     def timestamps_ns(self, time_axis: TimeAxis) -> npt.NDArray[np.int64]:
         """Return a complete declared timeline in presentation order."""

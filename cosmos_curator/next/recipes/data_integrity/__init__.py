@@ -20,8 +20,7 @@ per-stream engine that runs them -- lives in
 :mod:`cosmos_curator.sensors.data_integrity`. What lives here is everything
 that makes those metrics a Cosmos Curator workflow: the ``di`` tool and the
 ``data-integrity`` pipeline, their shared config, cloud/local stream discovery, the
-concurrent session runner, report rendering, the Lance-backed result store, and the
-``check_video_index`` diagnostic.
+concurrent session runner, report rendering, and the Lance-backed result store.
 
 See ``docs/curator/design/data-integrity-design.md`` for the architecture and the
 metric catalog. Callers import from concrete module paths; this package does not

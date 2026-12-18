@@ -38,7 +38,7 @@ from cosmos_curator.next.recipes.data_integrity.sources import (
     open_source,
 )
 from cosmos_curator.sensors.containers.mp4.box_locate import get_moov_auto
-from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex, Mp4Index, Mp4Metadata
+from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4FrameIndex, Mp4Metadata
 from cosmos_curator.sensors.containers.mp4.moov import parse_video_track
 from cosmos_curator.sensors.contracts import TimeAxis, TimestampSource
 from cosmos_curator.sensors.data_integrity.evaluation import EvaluationResult, EvaluationStatus
@@ -47,6 +47,7 @@ from cosmos_curator.sensors.data_integrity.results import (
     SensorMeasurements,
 )
 from tests.cosmos_curator.next.recipes.data_integrity._engine_fixtures import CAMERA_INSTRUMENTS, measure
+from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as rf
 
 _INDEX_URI = "/data/mp4-index/manifest.lance"
 
@@ -217,8 +218,8 @@ def test_container_pts_is_measured_from_the_media_without_an_index(
     assert sensor.time_axis == TimeAxis(field, media_clock(str(clip)))
 
 
-def _index_for(video_bytes: bytes) -> tuple[Mp4FrameIndex, Mp4Metadata]:
-    """Build the index and metadata mp4-index would store for *video_bytes*.
+def _index_for(video_bytes: bytes) -> IndexedVideo:
+    """Build the index, metadata, and ``moov`` mp4-index would store for *video_bytes*.
 
     Parses the real boxes rather than hand-writing a row, so these tests go through the
     same arithmetic a manifest row did.
@@ -227,8 +228,11 @@ def _index_for(video_bytes: bytes) -> tuple[Mp4FrameIndex, Mp4Metadata]:
     def _fetch(offset: int, length: int) -> bytes:
         return video_bytes[offset : offset + length]
 
-    track = parse_video_track(get_moov_auto(len(video_bytes), _fetch))
-    return Mp4FrameIndex.from_video_track(track), Mp4Metadata.from_video_track(track, ftyp_bytes=None)
+    moov = get_moov_auto(len(video_bytes), _fetch)
+    track = parse_video_track(moov)
+    return IndexedVideo(
+        Mp4FrameIndex.from_video_track(track), Mp4Metadata.from_video_track(track, ftyp_bytes=None), moov
+    )
 
 
 class _StubLookup:
@@ -244,17 +248,19 @@ class _StubLookup:
 
     def __init__(self, covered: str, video_bytes: bytes, *, eof_ns: npt.NDArray[np.int64] | None = None) -> None:
         self._covered = covered
-        index, metadata = _index_for(video_bytes)
-        self._record = (attrs.evolve(index, eof_ns=eof_ns) if eof_ns is not None else index, metadata)
+        video = _index_for(video_bytes)
+        self._record = (
+            video if eof_ns is None else attrs.evolve(video, frame_index=attrs.evolve(video.frame_index, eof_ns=eof_ns))
+        )
         self.asked: list[str] = []
         self.sizes: list[int | None] = []
 
-    def index_for(
+    def indexed_video_for(
         self,
         source: str,
         *,
         media_size_bytes: int | None,
-    ) -> tuple[Mp4FrameIndex, Mp4Metadata] | None:
+    ) -> IndexedVideo | None:
         self.asked.append(source)
         self.sizes.append(media_size_bytes)
         if source != self._covered:
@@ -323,9 +329,10 @@ def test_a_composed_camera_exposes_its_mp4_index(
     clip.write_bytes(h264_video(frames=30, bframes=bframes))
 
     with open_sensor(str(clip), _camera(fields=("edited_pts_ns",)), clock="vehicle") as sensor:
-        index = sensor.index
-        assert isinstance(index, Mp4Index)
-        assert index.video.metadata.codec_name == "h264"
+        # The engine reads codec and reordering through the index's video, as it does here.
+        video = getattr(sensor.index, "video", None)
+        assert isinstance(video, IndexedVideo)
+        assert video.metadata.codec_name == "h264"
         assert sensor.time_axis == sensor.source_time_axis, "the recipe hands the engine unmapped sensors"
 
     measured, _ = run_checks(str(clip), alignment_fields=("edited_pts_ns",))
@@ -440,7 +447,7 @@ def test_indexed_and_walked_container_pts_measure_identically(
     )
 
     if bframes:
-        offsets = _index_for(video_bytes)[0].composition_offset_ticks
+        offsets = _index_for(video_bytes).frame_index.composition_offset_ticks
         assert offsets is not None
         assert len(np.unique(offsets)) == 1, "the fixture is the uniform-offset case, not per-frame offsets"
         assert offsets[0] != 0
@@ -449,6 +456,45 @@ def test_indexed_and_walked_container_pts_measure_identically(
     # Outcomes compared through their verdicts: measurements are attrs classes with eq=False.
     assert attrs.evolve(indexed, outcomes={}) == attrs.evolve(walked, outcomes={})
     assert indexed_verdicts == walked_verdicts
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_edited_pts_measures_only_the_presented_frames_of_a_trimmed_video(
+    tmp_path: pathlib.Path,
+    indexed: bool,  # noqa: FBT001
+) -> None:
+    """A trim between keyframes keeps 12 lead-in samples for decoding; only the 31 presented frames are measured.
+
+    ``pts_ns`` is the stored timeline and still measures every sample.
+    """
+    clip = tmp_path / "front.mp4"
+    video_bytes = rf.lead_in_clip()
+    clip.write_bytes(video_bytes)
+
+    def _measure(field: str) -> SensorMeasurements:
+        lookup = _StubLookup(str(clip), video_bytes) if indexed else None
+        return run_checks(str(clip), alignment_fields=(field,), index_lookup=lookup)[0]
+
+    edited, stored = _measure("edited_pts_ns"), _measure("pts_ns")
+
+    assert (edited.num_samples, edited.start_ns) == (31, 0)
+    assert stored.num_samples == 43
+
+
+def test_edited_pts_selection_is_gathered_once(tmp_path: pathlib.Path) -> None:
+    """Every batch shares one read-only gather of the presented frames' IDs and timeline."""
+    clip = tmp_path / "front.mp4"
+    clip.write_bytes(rf.lead_in_clip())
+
+    with open_sensor(str(clip), _camera(fields=("edited_pts_ns",)), clock="vehicle") as sensor:
+        index, axis = sensor.index, sensor.source_time_axis
+        timeline, observation_ids = index.timestamps_ns(axis), index.observation_ids
+
+        assert timeline is index.timestamps_ns(axis)
+        assert observation_ids is index.observation_ids
+        assert observation_ids.tolist() == list(range(12, 43))
+        assert not timeline.flags.writeable
+        assert not observation_ids.flags.writeable
 
 
 def test_the_index_is_told_how_large_the_video_is_now(
@@ -503,7 +549,7 @@ def test_camera_timing_never_decodes_a_frame(
         alignment_fields=(field,),
         index_lookup=_StubLookup(str(clip), video_bytes) if indexed else None,
     )
-    assert sensor.num_samples == len(_index_for(video_bytes)[0])
+    assert sensor.num_samples == len(_index_for(video_bytes).frame_index)
     assert sensor.timestamp_source is TimestampSource.CONTAINER_PTS
 
 
@@ -513,8 +559,7 @@ def test_index_count_mismatch_falls_back_to_media(tmp_path: pathlib.Path, h264_v
     video_bytes = h264_video(frames=30)
     clip.write_bytes(video_bytes)
     lookup = _StubLookup(str(clip), video_bytes)
-    index, metadata = lookup._record
-    lookup._record = (index, attrs.evolve(metadata, frame_count=31))
+    lookup._record = attrs.evolve(lookup._record, metadata=attrs.evolve(lookup._record.metadata, frame_count=31))
     opened: list[str] = []
 
     sensor, _ = run_checks(
@@ -550,8 +595,10 @@ def test_invalid_indexed_pts_is_rejected_before_measurement(
     """An index row with non-integer timestamps is refused rather than measured."""
     clip = tmp_path / "front.mp4"
     lookup = _StubLookup(str(clip), h264_video(frames=30))
-    index, metadata = lookup._record
-    lookup._record = (attrs.evolve(index, pts_ns=index.pts_ns.astype(np.float64)), metadata)
+    index = lookup._record.frame_index
+    lookup._record = attrs.evolve(
+        lookup._record, frame_index=attrs.evolve(index, pts_ns=index.pts_ns.astype(np.float64))
+    )
 
     with pytest.raises(ValueError, match="int64"):
         run_checks(str(clip), alignment_fields=("pts_ns",), index_lookup=lookup)

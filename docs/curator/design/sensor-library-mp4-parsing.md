@@ -23,6 +23,14 @@ composition offsets, byte ranges, and durations from a full demux. The container
 FFmpeg's `ignore_editlist`, leaving timestamps unshifted by edit lists. `video_probe` is a separate
 wrapper that opens a source before probing it.
 
+In `cosmos_curator.sensors.containers.mp4`, `index_from_boxes(..., apply_edit_list=True)` opens the same
+boxes without `ignore_editlist`, as an `av.open()` of the source reads them, including an empty edit ahead
+of a media edit: timestamps are shifted, retained samples libav does not present are marked discarded, and
+samples libav does not need may be omitted entirely, so probe rows are not stored-sample positions.
+Keyframes and checks are unchanged. `indexing.read_box_index` first reads the boxes from a borrowed
+stream, seeking past media. Curator Next's packet index applies the edit list through it to list the frames
+a sequential decode presents.
+
 The implementation lives in `cosmos_curator.core.sensors.mp4`; its typed metadata and frame-index
 views live in `cosmos_curator.core.sensors.data.mp4`. Callers supply the inputs and decide how to
 store and use the results.
@@ -181,6 +189,36 @@ Packets are built from the index and carry no per-packet side data, so a track w
 several sample descriptions decodes every sample with libav's initial configuration. The box parser
 refuses such tracks at indexing; PyAV indexing does not.
 
+### Complete timelines and presentation selection
+
+The index and its timelines always list every encoded sample, including samples an edit list excludes
+from playback but that later frames need to decode. `Mp4Index.presentation_positions()` returns, in
+presentation order, the positions of the samples a sequential libav decode presents. Select those
+frames with `timestamps_ns(axis)[positions]` or `observation_ids[positions]`. Pass the positions to
+an indexed read, which still reads from the preceding keyframe. Nothing is stored; the selection is
+derived from the edit list each time it is requested.
+
+The selection matches libav. Without an edit list, every sample is presented. A track whose samples
+`moov` lists in full presents the samples whose presentation ticks fall in
+`[media_time, media_time + segment_duration)`. `segment_duration` is rescaled from the `mvhd`
+timescale to the media timescale, rounding half up as libav does, and compared in ticks so that
+nanosecond flooring cannot move a boundary frame. A stream-copy trim between keyframes, for example,
+indexes 43 samples and presents the last 31. libav applies only the start shift to fragmented
+tracks, whose `moov` has an `mvex` and lists none of their samples, in an empty or absent `stsz` or
+`stz2`. Those tracks present every sample,
+including samples with negative `edited_pts_ns`, and ignore `segment_duration`. An `mvex` alone does
+not make a track fragmented: selection compares the track's `moov` sample count with the indexed
+sample count, so a track muxed for fragmentation whose samples all landed in `moov` is trimmed like
+any nonfragmented track. A zero `segment_duration` on a nonfragmented track presents nothing in
+libav, so selection raises `UnsupportedEditListError`. Selection also refuses an edit list on a
+track with samples in both `moov` and fragments, where libav trims only the `moov` samples. Selection under an edit list needs
+the `moov` the index was built from and raises `ValueError` when the index has none; index
+construction is unaffected by all of these refusals.
+
+`edited_pts_ns` equals libav's presented timestamps when the edit starts on a frame. When it starts
+mid-frame, libav restarts its first presented frame at zero, so its timestamps differ from
+`edited_pts_ns` by that constant while the presented frames are the same.
+
 ## Sampling windows and decoded-frame memory
 
 A clip is a logical output span; sampling windows partition delivery of its reference timestamps.
@@ -335,7 +373,8 @@ is missing, the parser estimates it from the mean decode interval; a single samp
 duration or zero. This avoids relying on a potentially stale `mdhd.duration`.
 
 Presentation-time interpretation supports a single edit-list entry at normal playback rate with
-nonnegative `media_time`. It applies that shift but does not trim samples using `segment_duration`.
+nonnegative `media_time`. It applies that shift but does not trim samples using `segment_duration`;
+[presentation selection](#complete-timelines-and-presentation-selection) applies the segment instead.
 Multiple entries, empty edits, and other playback rates are rejected.
 
 ### Size-0 boxes

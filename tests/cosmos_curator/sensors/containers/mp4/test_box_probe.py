@@ -51,7 +51,6 @@ from cosmos_curator.sensors.containers.mp4.probing import (
     IncompletePacketError,
     probe_open_video_stream,
 )
-from cosmos_curator.sensors.containers.video import make_index_and_metadata, video_probe
 from cosmos_curator.sensors.contracts import VideoIndexCreationMethod
 from tests.cosmos_curator.sensors.containers.mp4 import _box_fixtures as bf
 from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as real_mp4
@@ -96,7 +95,7 @@ def _assert_same_samples(actual: VideoProbe, expected: VideoProbe) -> None:
 def test_index_from_boxes_reads_the_samples_a_full_demux_of_the_source_reads(name: str, data: bytes) -> None:
     """The boxes alone index every sample as the whole file does: media bytes never enter the index."""
     del name
-    from_source = video_probe(io.BytesIO(data), index_method=VideoIndexCreationMethod.FULL_DEMUX)
+    from_source = real_mp4.source_probe(data)
 
     _assert_same_samples(_probe(*_boxes(data)), from_source)
 
@@ -107,14 +106,14 @@ def test_index_from_boxes_reads_the_samples_a_full_demux_of_the_source_reads(nam
 def test_index_from_boxes_takes_an_mpeg4_part2_frame_size_from_the_sample_entry(movflags: str) -> None:
     """Libav learns an ``mp4v`` frame size only from frame data, which the boxes lack; ``stsd`` states it."""
     data = real_mp4.mpeg4_part2_clip(movflags)
-    _source_index, source_metadata = make_index_and_metadata(io.BytesIO(data))
+    from_source = real_mp4.source_probe(data)
 
     index = index_from_boxes(*_boxes(data))
 
     assert index.metadata.codec_name == "mpeg4"
-    assert (index.probe.width, index.probe.height) == (source_metadata.width, source_metadata.height)
-    assert (index.metadata.width, index.metadata.height) == (source_metadata.width, source_metadata.height)
-    _assert_same_samples(index.probe, video_probe(io.BytesIO(data), index_method=VideoIndexCreationMethod.FULL_DEMUX))
+    assert (index.probe.width, index.probe.height) == (from_source.width, from_source.height)
+    assert (index.metadata.width, index.metadata.height) == (from_source.width, from_source.height)
+    _assert_same_samples(index.probe, from_source)
 
 
 def test_index_from_boxes_publishes_libavs_timestamps_for_negative_ctts() -> None:
@@ -161,7 +160,7 @@ def test_index_from_boxes_indexes_the_video_stream_libav_ranks_best() -> None:
         best = container.streams.best("video")
         assert best is not None
         position = [stream.index for stream in container.streams.video].index(best.index)
-    from_source = video_probe(io.BytesIO(data), stream_idx=position, index_method=VideoIndexCreationMethod.FULL_DEMUX)
+    from_source = real_mp4.source_probe(data, stream_idx=position)
 
     index = index_from_boxes(*_boxes(data))
 
@@ -259,6 +258,19 @@ def test_index_from_boxes_refuses_a_track_id_several_traks_share() -> None:
 
     with pytest.raises(BoxProbeMismatchError, match="2 traks share that track ID"):
         index_from_boxes(len(data), bytes(moov), real_mp4.moof_rows(data))
+
+
+@pytest.mark.parametrize("apply_edit_list", [False, True])
+def test_index_from_boxes_refuses_track_id_zero(apply_edit_list: bool) -> None:  # noqa: FBT001
+    """MP4 forbids track ID 0, so it is refused as unindexable media rather than failing metadata validation."""
+    data = real_mp4.CLIP.read_bytes()
+    moov = bytearray(real_mp4.moov_box(data))
+    for trak_start, trak_end in find_all_boxes(moov, "trak", 8, len(moov)):
+        tkhd_start, _tkhd_end = find_box(moov, ("tkhd",), trak_start, trak_end)
+        struct.pack_into(">I", moov, tkhd_start + (20 if moov[tkhd_start] == 1 else 12), 0)
+
+    with pytest.raises(BoxProbeMismatchError, match="track ID 0"):
+        index_from_boxes(len(data), bytes(moov), apply_edit_list=apply_edit_list)
 
 
 def test_trak_boxes_refuses_a_track_id_no_trak_declares() -> None:
@@ -533,8 +545,8 @@ def test_index_from_boxes_warns_and_returns_libavs_index_for_a_sample_table_shor
     moov = _replace_stbl_child(_TABLES_MOOV, box_type, replace)
     data = bf.synthetic_nonfragmented_mp4(moov, frame_count=16)
     from_source = attrs.evolve(
-        video_probe(io.BytesIO(data), index_method=VideoIndexCreationMethod.FULL_DEMUX),
-        is_keyframe=video_probe(io.BytesIO(data), index_method=VideoIndexCreationMethod.FROM_HEADER).is_keyframe,
+        real_mp4.source_probe(data),
+        is_keyframe=real_mp4.source_probe(data, index_method=VideoIndexCreationMethod.FROM_HEADER).is_keyframe,
     )
 
     _assert_same_samples(_probe(len(data), moov), from_source)

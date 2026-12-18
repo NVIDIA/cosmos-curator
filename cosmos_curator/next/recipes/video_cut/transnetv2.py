@@ -17,7 +17,7 @@ publication.
 
 The PyAV path processes each source in this order:
 
-    probe -> metadata gates -> [packet_index.filter_index if a bit-rate gate or filter is set] -> [bit-rate gate]
+    probe -> metadata gates -> [packet_index.index_packets if a bit-rate gate or filter is set] -> [bit-rate gate]
           -> decode + sample filters -> normalize timestamps -> finish samples
           -> CPU filter decision -> GPU filter stages -> combined filter decision
           -> inference -> scene_spans(last_frame_end_ns)
@@ -58,7 +58,7 @@ from cosmos_curator.next.media.decoded_frames import DECODED_FRAMES_TYPE, Decode
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError
 from cosmos_curator.next.media.fetch import MediaFetch
 from cosmos_curator.next.media.ffmpeg import probe_video_path
-from cosmos_curator.next.media.packet_index import filter_index
+from cosmos_curator.next.media.packet_index import index_packets
 from cosmos_curator.next.media.spans import (
     Span,
     fixed_stride_spans,
@@ -216,7 +216,7 @@ def decode_source_frames(
                 if frame.pts is None or not frame_time_base:
                     msg = "Decoded video frame has no presentation timestamp"
                     raise InvalidMediaError(msg)
-                # Filters match raw stream PTS from the sensor index. TransNetV2
+                # Filters match raw stream PTS from the packet index. TransNetV2
                 # retains normalized nanoseconds, so the two timelines never mix.
                 if collector is not None and collector.wants(frame.pts):
                     collector.offer(frame.pts, frame)
@@ -307,8 +307,8 @@ def _decode_source(
                 return result | media | {"rejection_reason": str(reason)}, None
             error_stage = "source-decode"
             if block is not None or (gates is not None and gates.min_bit_rate_bps is not None):
-                index, video_bit_rate = filter_index(path)
-                if gates is not None and (reason := bit_rate_rejection(video_bit_rate, gates)) is not None:
+                index = index_packets(path)
+                if gates is not None and (reason := bit_rate_rejection(index.bit_rate_bps, gates)) is not None:
                     return result | media | {"rejection_reason": str(reason)}, None
                 if block is not None:
                     duration_ns = cast("int", media["source_duration_ns"])

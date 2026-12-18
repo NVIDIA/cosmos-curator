@@ -464,15 +464,15 @@ def offset_rig(
 
 def _deny_camera(monkeypatch: pytest.MonkeyPatch, video: pathlib.Path) -> None:
     """Inject an access failure at lookup; indexed checks do not open media."""
-    original = Mp4IndexLookup.index_for
+    original = Mp4IndexLookup.indexed_video_for
 
-    def _index_for(lookup: Mp4IndexLookup, source: str, *, media_size_bytes: int | None = None) -> object:
+    def _indexed_video_for(lookup: Mp4IndexLookup, source: str, *, media_size_bytes: int | None = None) -> object:
         if source == str(video):
             message = f"access denied: {source}"
             raise PermissionError(message)
         return original(lookup, source, media_size_bytes=media_size_bytes)
 
-    monkeypatch.setattr(Mp4IndexLookup, "index_for", _index_for)
+    monkeypatch.setattr(Mp4IndexLookup, "indexed_video_for", _indexed_video_for)
 
 
 def test_a_rerun_that_cannot_read_a_camera_cannot_turn_a_failed_session_into_a_pass(

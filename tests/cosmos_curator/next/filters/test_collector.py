@@ -24,12 +24,12 @@ from cosmos_curator.next.filters.contracts import FilterResult
 from cosmos_curator.next.filters.motion.config import MotionFilterConfig
 from cosmos_curator.next.media.failures import InvalidMediaError, UnsupportedMediaError
 from cosmos_curator.next.media.ffmpeg import probe_video_path
+from cosmos_curator.next.media.packet_index import PacketIndex, index_packets
 from cosmos_curator.pipelines.video.utils.decoder_utils import sample_closest
-from cosmos_curator.sensors.containers.video import make_index_and_metadata
-from cosmos_curator.sensors.data.video import VideoIndex
 from cosmos_curator.sensors.sampling.grid import make_ts_grid
 from tests.cosmos_curator.next.filters.helpers import PlainConfig, SideDataProbe, VectorConfig
 from tests.cosmos_curator.next.gpu_filter_fakes import FakeGpuFilterConfig, stub_gpu_filter
+from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as rf
 
 
 @attrs.define
@@ -64,21 +64,28 @@ class _RecordingFilter:
         )
 
 
-def _index(timestamps_ns: npt.NDArray[np.int64], *, discard: Sequence[bool] | None = None) -> VideoIndex:
-    count = len(timestamps_ns)
-    is_keyframe = np.zeros(count, dtype=np.bool_)
-    is_keyframe[0] = True
-    return VideoIndex(
-        offset=np.arange(count, dtype=np.int64),
-        size=np.ones(count, dtype=np.int64),
-        pts_ns=timestamps_ns,
-        pts_stream=np.arange(count, dtype=np.int64),
-        is_keyframe=is_keyframe,
-        is_discard=np.asarray(discard if discard is not None else [False] * count, dtype=np.bool_),
-        kf_pts_ns=timestamps_ns[:1],
-        kf_pts_stream=np.array([0], dtype=np.int64),
+def _index(timestamps_ns: npt.NDArray[np.int64]) -> PacketIndex:
+    """Index frames presented at *timestamps_ns*, whose stream PTS are their positions."""
+    return PacketIndex(
         time_base=Fraction(1, 1),
+        display_pts_stream=np.arange(len(timestamps_ns), dtype=np.int64),
+        display_pts_ns=timestamps_ns,
+        keyframe_ticks=np.array([0], dtype=np.int64),
+        codec_name="h264",
+        bit_rate_bps=None,
     )
+
+
+def _collect_decoded(path: Path, plugin: _RecordingFilter) -> _RecordingFilter:
+    """Sample *path* inside a PyAV decode, as hosts do."""
+    collector = FilterFrameCollector([plugin], index_packets(path), probe_video_path(path).duration_ns)
+    with av.open(str(path)) as container:
+        for frame in container.decode(container.streams.video[0]):
+            if frame.pts is not None and collector.wants(frame.pts):
+                collector.offer(frame.pts, frame)
+    collector.finish()
+    collector.cpu_results(FilterBlockConfig(filters=(plugin.config,)))
+    return plugin
 
 
 def _plugin(
@@ -236,11 +243,21 @@ def test_held_tail_weight_matches_grid_when_boundary_marker_rounds_inward() -> N
     assert int(collector._samples[0].weights.sum()) == len(full_grid_ns)
 
 
-def test_discard_flagged_packet_is_not_a_sampling_target() -> None:
-    """Only display packets from the sensor index can be selected."""
-    index = _index(np.array([0, 500_000_000, 1_000_000_000], dtype=np.int64), discard=[False, True, False])
-    collector = FilterFrameCollector([_plugin()], index, 1_000_000_000)
-    assert not collector.wants(1)
+@pytest.mark.parametrize(
+    "media_time",
+    [12 * rf.CLIP_FRAME_TICKS, 12 * rf.CLIP_FRAME_TICKS + 200],
+    ids=["edit-on-a-frame", "edit-mid-frame"],
+)
+def test_frames_an_edit_list_leaves_out_are_not_sampling_targets(tmp_path: Path, media_time: int) -> None:
+    """A trim's lead-in is decoded but never presented, so every target is a frame the decoder outputs."""
+    path = tmp_path / "source.mp4"
+    path.write_bytes(rf.with_edit(rf.lead_in_clip(), segment_duration=100_000, media_time=media_time))
+    with av.open(str(path)) as container:
+        first_frame = next(container.decode(container.streams.video[0])).to_ndarray(format="rgb24")
+
+    result = _collect_decoded(path, _plugin(sample_fps=2.0))
+
+    assert result.values[0] == first_frame[0, 0, 0]
 
 
 def test_missing_sampled_frame_is_an_invalid_media_error() -> None:
@@ -256,16 +273,8 @@ def test_missing_sampled_frame_is_an_invalid_media_error() -> None:
 
 
 def test_b_frame_index_targets_match_real_pyav_decode() -> None:
-    """The sensor index and PyAV decoder agree on sampled raw stream PTS."""
-    path = Path("tests/cosmos_curator/pipelines/video/data/test_clip_10s_bframes.mp4")
-    with path.open("rb") as stream:
-        index, _ = make_index_and_metadata(stream)
-    collector = FilterFrameCollector([_plugin(sample_fps=2.0)], index, probe_video_path(path).duration_ns)
-    with av.open(str(path)) as container:
-        for frame in container.decode(container.streams.video[0]):
-            if frame.pts is not None and collector.wants(frame.pts):
-                collector.offer(frame.pts, frame)
-    collector.finish()
+    """The packet index and PyAV decoder agree on sampled raw stream PTS."""
+    _collect_decoded(rf.BFRAME_CLIP, _plugin(sample_fps=2.0))
 
 
 def test_min_samples_yields_at_least_requested_distinct_frames() -> None:
@@ -421,8 +430,8 @@ def test_resolvable_sampling_cases_keep_their_selected_frames_and_weights(
 
 
 def test_collector_refuses_an_empty_display_timeline() -> None:
-    """Refuse an all-discard index with the shared invalid-media message."""
-    index = _index(np.array([0], dtype=np.int64), discard=[True])
+    """Refuse an index presenting no frame with the shared invalid-media message."""
+    index = _index(np.array([], dtype=np.int64))
     with pytest.raises(InvalidMediaError, match="Source has no displayable frames in its packet index"):
         FilterFrameCollector([_plugin()], index, 1_000)
 

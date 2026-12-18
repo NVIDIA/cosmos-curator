@@ -260,8 +260,8 @@ def _validate_integer_frame_rate(
     # The recorded rate can describe only the first MP4 fragment. Start times omit the final frame's duration,
     # so bound it by the preceding interval plus one tick: rounding to ticks can lengthen the final sample.
     # Using the longest interval could admit a long final hold after a long pause.
-    # The index's measured final duration (VideoIndex.last_display_sample_duration_ticks) is not used either:
-    # a long final hold would widen the band to admit a much lower rate.
+    # A measured final-sample duration is not used either: a long final hold would widen the band to admit a
+    # much lower rate.
     extent = (pts[-1] - pts[0]) * timeline.time_base
     last_frame_bound = (pts[-1] - pts[-2] + 1) * timeline.time_base
     half_fps = Fraction(1, 2)

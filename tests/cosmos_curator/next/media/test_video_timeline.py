@@ -10,13 +10,17 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import av
+import numpy as np
 import pytest
 
 from cosmos_curator.next.media import video_timeline
 from cosmos_curator.next.media.failures import InvalidMediaError, ProbeError
+from cosmos_curator.next.media.packet_index import PacketIndex
 from cosmos_curator.next.media.spans import Span
 from cosmos_curator.next.media.video_timeline import IndexedSpanTimeline
+from cosmos_curator.sensors.containers.mp4 import box_probe
 from cosmos_curator.sensors.containers.mp4.errors import InvalidFrameByteRangeError, NoKeyframeError
+from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as rf
 
 type TimelineFactory = Callable[[int, Fraction, tuple[int, ...]], IndexedSpanTimeline]
 
@@ -86,12 +90,29 @@ def test_probe_returns_canonical_codec_for_decoder_alias(tmp_path: Path, monkeyp
     """Return the canonical AV1 name when the packet index reports the decoder alias."""
     source = tmp_path / "source.mp4"
     source.touch()
-    index = Mock(kf_pts_stream=(0,), display_pts_stream=(0,))
-    metadata = Mock(codec_name="libdav1d", bit_rate_bps=1_000_000)
+    ticks = np.zeros(1, dtype=np.int64)
+    index = PacketIndex(Fraction(1, 1_000), ticks, ticks, ticks, codec_name="libdav1d", bit_rate_bps=1_000_000)
     monkeypatch.setattr(video_timeline, "_first_frame_time", Mock(return_value=(0, Fraction(1, 1_000))))
-    monkeypatch.setattr(video_timeline, "make_index_and_metadata", Mock(return_value=(index, metadata)))
+    monkeypatch.setattr(video_timeline, "index_packets", Mock(return_value=index))
 
     assert video_timeline.probe_video(source).video_codec == "av1"
+
+
+def test_probe_follows_the_decoders_timeline_through_a_mid_frame_edit(tmp_path: Path) -> None:
+    """Libav restarts an edit beginning mid-frame at zero; display and keyframe ticks follow it."""
+    source = tmp_path / "source.mp4"
+    source.write_bytes(
+        rf.with_edit(rf.lead_in_clip(), segment_duration=100_000, media_time=12 * rf.CLIP_FRAME_TICKS + 200)
+    )
+    with av.open(str(source)) as container:
+        decoded_pts = tuple(frame.pts for frame in container.decode(container.streams.video[0]))
+
+    timeline = video_timeline.probe_video(source).timeline
+
+    assert decoded_pts[0] == 0
+    assert (timeline.start_ns, timeline.display_pts_stream) == (0, decoded_pts)
+    # The clip's only keyframe opens the 13-frame lead-in the edit leaves unpresented.
+    assert timeline.keyframe_ticks == (-13 * rf.CLIP_FRAME_TICKS,)
 
 
 @pytest.mark.parametrize(
@@ -110,13 +131,13 @@ def test_index_timeline_maps_typed_media_refusals_to_invalid_media(
 ) -> None:
     """Convert typed sensor refusals and PyAV InvalidDataError to InvalidMediaError."""
     source = tmp_path / "source.mp4"
-    source.write_bytes(b"placeholder")
+    source.write_bytes(rf.CLIP.read_bytes())
 
     def fail_index(*_args: object, **_kwargs: object) -> object:
         raise refusal
 
-    monkeypatch.setattr(video_timeline, "make_index_and_metadata", fail_index)
-    with pytest.raises(InvalidMediaError, match="Source cannot be indexed"):
+    monkeypatch.setattr(box_probe, "probe_open_video_stream", fail_index)
+    with pytest.raises(InvalidMediaError, match="Source cannot be packet-indexed"):
         video_timeline._index_timeline(source)
 
 
@@ -132,11 +153,11 @@ def test_index_timeline_propagates_non_media_errors(
 ) -> None:
     """Leave plain ValueError and OS failures unclassified so they stop the attempt."""
     source = tmp_path / "source.mp4"
-    source.write_bytes(b"placeholder")
+    source.write_bytes(rf.CLIP.read_bytes())
 
     def fail_index(*_args: object, **_kwargs: object) -> object:
         raise fault
 
-    monkeypatch.setattr(video_timeline, "make_index_and_metadata", fail_index)
+    monkeypatch.setattr(box_probe, "probe_open_video_stream", fail_index)
     with pytest.raises(type(fault), match=str(fault)):
         video_timeline._index_timeline(source)

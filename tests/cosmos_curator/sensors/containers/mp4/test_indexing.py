@@ -3,10 +3,13 @@
 
 """Build sensor indexes directly from MP4 sources without extracted artifacts."""
 
+import functools
 import io
 import struct
+from collections.abc import Callable
 from unittest.mock import Mock
 
+import av
 import numpy as np
 import pytest
 
@@ -17,8 +20,9 @@ from cosmos_curator.sensors.containers.mp4.box_primitives import (
     BoxTooLargeError,
     MalformedBoxHeaderError,
 )
-from cosmos_curator.sensors.containers.mp4.indexing import Mp4Indexer, index_video
-from cosmos_curator.sensors.containers.video import video_probe
+from cosmos_curator.sensors.containers.mp4.indexing import Mp4Indexer, index_video, read_box_index
+from cosmos_curator.sensors.containers.mp4.probe import VideoProbe
+from cosmos_curator.sensors.containers.mp4.probing import probe_open_video_stream
 from cosmos_curator.sensors.contracts import VideoIndexCreationMethod
 from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as real_mp4
 
@@ -29,7 +33,7 @@ def test_index_video_reads_sources_without_box_artifacts(indexer: Mp4Indexer, *,
     """Both backends produce usable indexes for regular and fragmented videos, with the source's moov."""
     data = real_mp4.fragmented_clip() if fragmented else real_mp4.CLIP.read_bytes()
     video = index_video(io.BytesIO(data), indexer=indexer)
-    expected = video_probe(io.BytesIO(data), index_method=VideoIndexCreationMethod.FULL_DEMUX)
+    expected = real_mp4.source_probe(data)
     assert video.metadata.frame_count == len(video.frame_index) == len(expected)
     assert video.metadata.codec_name == expected.codec_name
     assert (video.metadata.width, video.metadata.height) == (expected.width, expected.height)
@@ -105,9 +109,17 @@ def test_index_video_rejects_a_box_extending_beyond_the_source() -> None:
         index_video(io.BytesIO(struct.pack(">I4s", 1000, b"moov")))
 
 
-def test_index_video_seeks_past_source_media_payloads(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "index",
+    [index_video, functools.partial(read_box_index, apply_edit_list=True)],
+    ids=["index-video", "read-box-index-applying-edits"],
+)
+def test_indexing_seeks_past_source_media_payloads(
+    monkeypatch: pytest.MonkeyPatch, index: Callable[..., object]
+) -> None:
     """Source reads contain box metadata and header probes rather than compressed media."""
-    stream = io.BytesIO(real_mp4.CLIP.read_bytes())
+    source_bytes = real_mp4.CLIP.read_bytes()
+    stream = io.BytesIO(source_bytes)
     original_read = stream.read
     bytes_read = 0
 
@@ -118,8 +130,86 @@ def test_index_video_seeks_past_source_media_payloads(monkeypatch: pytest.Monkey
         return data
 
     monkeypatch.setattr(stream, "read", read)
-    frame_index = index_video(stream).frame_index
-    assert bytes_read < int(frame_index.size.sum())
+    index(stream)
+    assert bytes_read < len(source_bytes) // 100
+
+
+def _decoder_probe(data: bytes) -> VideoProbe:
+    """Return libav's full demux of the whole of *data*, with the edit list applied as a decode applies it."""
+    with av.open(io.BytesIO(data)) as container:
+        return probe_open_video_stream(container, 0, VideoIndexCreationMethod.FULL_DEMUX)
+
+
+def _fragmented_lead_in_clip() -> bytes:
+    return real_mp4.with_edit(
+        real_mp4.lead_in_clip("frag_keyframe+empty_moov+default_base_moof"),
+        segment_duration=646,
+        media_time=12 * real_mp4.CLIP_FRAME_TICKS,
+    )
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(real_mp4.CLIP.read_bytes, id="ordinary"),
+        pytest.param(real_mp4.BFRAME_CLIP.read_bytes, id="bframes-priming-edit"),
+        pytest.param(real_mp4.empty_edit_clip, id="empty-edit-then-media-edit"),
+        pytest.param(real_mp4.lead_in_clip, id="trimmed-between-keyframes"),
+        pytest.param(
+            lambda: real_mp4.with_edit(
+                real_mp4.lead_in_clip(), segment_duration=100_000, media_time=12 * real_mp4.CLIP_FRAME_TICKS + 200
+            ),
+            id="edit-mid-frame",
+        ),
+        pytest.param(
+            lambda: real_mp4.with_edit(real_mp4.lead_in_clip(), segment_duration=646), id="segment-ends-early"
+        ),
+        pytest.param(lambda: real_mp4.with_edit(real_mp4.lead_in_clip(), segment_duration=0), id="zero-length-segment"),
+        pytest.param(real_mp4.fragmented_clip, id="fragmented"),
+        pytest.param(real_mp4.gop_fragmented_clip, id="fragmented-bframes"),
+        pytest.param(_fragmented_lead_in_clip, id="fragmented-edit"),
+        pytest.param(real_mp4.moov_and_fragments_clip, id="moov-and-fragments"),
+        pytest.param(real_mp4.edited_moov_and_fragments_clip, id="moov-and-fragments-edit"),
+        pytest.param(real_mp4.sidx_moov_and_fragments_clip, id="moov-and-fragments-global-sidx"),
+        pytest.param(
+            lambda: real_mp4.with_edit(real_mp4.mvex_without_fragments_clip(), segment_duration=646),
+            id="mvex-without-fragments",
+        ),
+        pytest.param(lambda: real_mp4.mpeg4_part2_clip(max_b_frames=2), id="mpeg4-part2"),
+        pytest.param(real_mp4.audio_then_two_video_tracks_clip, id="audio-track-first"),
+    ],
+)
+def test_read_box_index_applying_edits_matches_a_full_demux_of_the_source(build: Callable[[], bytes]) -> None:
+    """From the boxes alone, every packet's timestamps, byte range, and flags are those demuxed from the source."""
+    data = build()
+    expected = _decoder_probe(data)
+
+    probe = read_box_index(io.BytesIO(data), apply_edit_list=True).probe
+
+    for name in ("dts", "offset", "size", "is_keyframe", "is_discard"):
+        np.testing.assert_array_equal(getattr(probe, name), getattr(expected, name), err_msg=name)
+    np.testing.assert_array_equal(
+        probe.dts if probe.composition_offset is None else probe.dts + probe.composition_offset,
+        expected.dts if expected.composition_offset is None else expected.dts + expected.composition_offset,
+    )
+    assert (probe.time_base, probe.codec_name, probe.width, probe.height) == (
+        expected.time_base,
+        expected.codec_name,
+        expected.width,
+        expected.height,
+    )
+
+
+def test_applying_edits_can_omit_stored_samples() -> None:
+    """An all-intra track's edit leaves out the samples before it rather than marking them discarded."""
+    data = real_mp4.mpeg4_part2_clip(gop_size=1)
+    stored = read_box_index(io.BytesIO(data)).probe
+    edited_data = real_mp4.with_edit(data, segment_duration=1_000_000, media_time=int(stored.dts[8]))
+
+    assert len(read_box_index(io.BytesIO(edited_data)).probe) == len(stored) == 24
+    edited = read_box_index(io.BytesIO(edited_data), apply_edit_list=True).probe
+    np.testing.assert_array_equal(edited.offset, stored.offset[8:])
+    assert not edited.is_discard.any()
 
 
 def test_custom_indexing_refuses_ambiguous_video_stream_selection() -> None:

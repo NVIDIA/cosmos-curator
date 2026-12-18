@@ -10,11 +10,10 @@ Two readers list one video stream's packets without decoding:
       +--> full demux (FULL_DEMUX): every packet, in decode order
              -> always complete, at the cost of reading the whole stream
 
-This module owns the rule that decides when a header index may stand in for a full demux. The
-``video`` module reads the header index through :func:`_get_video_index_from_header` for its
-presentation-order ``VideoIndex`` and chooses between the readers for ``AUTO``;
-:func:`probe_open_video_stream` returns the decode-order ``VideoProbe`` with stored timestamps.
-Full demux takes any container libav opens; only the MOV/MP4 demuxer uses the trusted header path.
+This module owns the rule that decides when a header index may stand in for a full demux.
+:func:`probe_open_video_stream` returns the decode-order ``VideoProbe``, with stored timestamps when
+the container is opened with ``ignore_editlist``. Full demux takes any container libav opens; only the
+MOV/MP4 demuxer uses the trusted header path.
 """
 
 from fractions import Fraction
@@ -199,8 +198,8 @@ def _average_frame_rate(video_stream: av.video.stream.VideoStream) -> Fraction:
 class IncompletePacketError(ValueError):
     """A demuxed packet lacks its decode timestamp, presentation timestamp, or byte position.
 
-    :func:`video_probe` refuses the stream rather than dropping the packet: an index with
-    one row per sample would silently misdescribe every sample after a dropped one.
+    :func:`probe_open_video_stream` refuses the stream rather than dropping the packet: an index
+    with one row per sample would silently misdescribe every sample after a dropped one.
     """
 
 
@@ -285,12 +284,14 @@ def probe_open_video_stream(
     *,
     require_complete_header: bool = True,
 ) -> VideoProbe:
-    """Index one video stream of an already-open container as :func:`video_probe` does, without fallback.
+    """Index one video stream of an already-open container in decode order, without fallback.
 
     ``FROM_HEADER`` reads the last indexed packet for its completeness check and seeks back to the
     first, so a ``FULL_DEMUX`` of the same container afterwards still sees every packet.
     ``FULL_DEMUX`` needs the demuxer still at the first packet. Open the container with
-    ``ignore_editlist`` for :func:`video_probe`'s stored timestamps.
+    ``ignore_editlist`` for one row per stored sample with stored timestamps; otherwise libav applies
+    the edit list, shifting timestamps, marking retained samples it does not present as discarded,
+    and possibly omitting stored samples entirely.
 
     Args:
         container: already-open container holding the stream.
@@ -305,7 +306,8 @@ def probe_open_video_stream(
 
     Raises:
         HeaderIndexUnavailableError: ``FROM_HEADER`` and the stream's header index is missing, empty,
-            or, with *require_complete_header*, cannot be shown to list every packet.
+            or, with *require_complete_header*, cannot be shown to list every packet; retry with
+            ``FULL_DEMUX`` for a full scan.
         IncompletePacketError: a demuxed packet lacks dts, pts, or byte position.
         MissingTimeBaseError: the stream declares no time base.
         ValueError: *index_method* is neither ``FROM_HEADER`` nor ``FULL_DEMUX``.
@@ -347,5 +349,5 @@ def probe_open_video_stream(
                 is_discard=is_discard,
             )
         case _:
-            msg = f"unsupported index_method: {index_method!r}"
-            raise ValueError(msg)
+            # mypy accepts an unreachable guard only as a lone raise statement.
+            raise ValueError(f"unsupported index_method: {index_method!r}")  # noqa: EM102

@@ -10,7 +10,7 @@ kept beyond what its plugin asked for.
 
 ::
 
-    VideoIndex + duration
+    PacketIndex + duration
           |  __init__: per plugin, choose target frames + weights (a sampling grid, or every display frame)
           v
     host, before decode: configure_decoder(codec_context) -> record the stream codec and enable declared side data
@@ -39,8 +39,8 @@ Planning, per plugin:
 A plugin without a ``RateSampledFilterConfig`` takes every display frame once with weight 1, and
 ``finish`` then requires every display frame to have been decoded.
 
-Matching uses two timelines. Selection runs on the sensor library's display timeline (``display_pts_ns``), but a
-decoded frame is matched by its raw stream PTS (``display_pts_stream``), the value the decoder reports. A selected
+Matching uses two timelines. Selection runs on the packet index's presented frames (``display_pts_ns``), but a decoded
+frame is matched by its raw stream PTS (``display_pts_stream``), the value the decoder reports. A selected
 frame the decoder never produces means the container index and the packet stream disagree, which ``finish`` treats as
 invalid media and not as a partial filter result.
 
@@ -66,8 +66,8 @@ from cosmos_curator.next.filters.contracts import FilterResult
 from cosmos_curator.next.filters.decision import should_evaluate
 from cosmos_curator.next.filters.frames import GpuFrames
 from cosmos_curator.next.media.failures import InvalidMediaError, UnsupportedMediaError
+from cosmos_curator.next.media.packet_index import PacketIndex
 from cosmos_curator.next.media.spans import validate_display_extent
-from cosmos_curator.sensors.data.video import VideoIndex
 from cosmos_curator.sensors.sampling.grid import make_ts_grid, ts_grid_timestamp_count
 from cosmos_curator.sensors.sampling.nearest import nearest_timestamp_indices
 
@@ -152,20 +152,20 @@ def _plan_rate_sampled_frames(
 class FilterFrameCollector:
     """Prepare selected native-resolution frames during one host decode.
 
-    Each plugin selects against the sensor library's display timeline. Decoded
+    Each plugin selects against the packet index's presented frames. Decoded
     frames match those targets by exact stream PTS. CPU plugins retain only
     prepared values; GPU plugins retain only their selected prepared frames.
     """
 
-    def __init__(self, plugins: Sequence[FrameFilter[Any]], index: VideoIndex, duration_ns: int) -> None:
+    def __init__(self, plugins: Sequence[FrameFilter[Any]], index: PacketIndex, duration_ns: int) -> None:
         """Plan every plugin's distinct target frames before decoding starts.
 
         A plugin without a ``RateSampledFilterConfig`` plans every display frame with weight 1.
 
         Args:
             plugins: Built plugins in their block's order, CPU plugins first.
-            index: Packet index of the media item; grids sample its display timeline, and decoded frames match its
-                stream PTS.
+            index: Packet index of the media item; grids sample its presented frames, and decoded frames match
+                their stream PTS.
             duration_ns: Probed media duration. It bounds the span ``min_samples`` is spread over and extends the
                 grid to the first display timestamp plus this duration, but never stops the grid before the last
                 display frame. Construction refuses a display span past this duration, so each rate-sampled plugin

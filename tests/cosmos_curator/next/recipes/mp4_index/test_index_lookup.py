@@ -442,6 +442,18 @@ def test_lookup_serves_the_frame_index_for_an_indexed_video(tmp_path: pathlib.Pa
     assert index.dts_ns.tolist() == [_expected_ns(position * FRAME_TICKS) for position in range(3)]
 
 
+def test_optional_lookup_keeps_the_artifact_moov(tmp_path: pathlib.Path) -> None:
+    """The optional lookup's record carries the moov presentation selection needs, and misses stay ``None``."""
+    video = tmp_path / "front.mp4"
+    lookup = Mp4IndexLookup.open_required(_write_manifest(tmp_path, [_manifest_row(str(video))]))
+
+    indexed = lookup.indexed_video_for(str(video), media_size_bytes=INDEXED_SIZE_BYTES)
+
+    assert indexed is not None
+    assert indexed.moov_bytes == _MOOV
+    assert lookup.indexed_video_for(str(video), media_size_bytes=INDEXED_SIZE_BYTES + 1) is None
+
+
 def test_lookup_returns_none_for_a_video_the_manifest_does_not_hold(tmp_path: pathlib.Path) -> None:
     """Only part of a dataset is ever indexed, so a miss is ordinary and the caller opens the media."""
     uri = _write_manifest(tmp_path, [_manifest_row(str(tmp_path / "front.mp4"))])

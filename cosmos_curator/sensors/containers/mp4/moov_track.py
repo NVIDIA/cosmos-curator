@@ -38,6 +38,12 @@ _MVHD_LAYOUTS = (
 )
 
 
+_MVHD_TIMESCALE_LAYOUTS = (
+    struct.Struct(">12xI"),  # version/flags, creation_time, modification_time, timescale
+    struct.Struct(">20xI"),
+)
+
+
 _TKHD_TRACK_ID_LAYOUTS = (
     struct.Struct(">4xIII"),  # version/flags, creation_time, modification_time, track_ID
     struct.Struct(">4xQQI"),
@@ -403,6 +409,17 @@ class MovieHeader:
         """
         creation_time, modification_time = _unpack_versioned(_MVHD_LAYOUTS, buf, start, end)
         return cls(creation_time=creation_time, modification_time=modification_time)
+
+
+def movie_timescale(buf: bytes, start: int, end: int) -> int:
+    """Return the timescale of the ``mvhd`` content [*start*, *end*), the unit of ``elst`` segment durations.
+
+    Raises:
+        MalformedBoxHeaderError: the content ends before the timescale.
+
+    """
+    timescale: int = _unpack_versioned(_MVHD_TIMESCALE_LAYOUTS, buf, start, end)[0]
+    return timescale
 
 
 @attrs.define(frozen=True)

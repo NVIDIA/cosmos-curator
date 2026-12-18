@@ -9,8 +9,8 @@ temporary file and probes it locally before planning. Local sources are probed
 in place without copying. The CPU reservation bounds task concurrency; source
 bytes stay out of Ray and no download actor pool is needed. Sources with a
 probed frame count stay probe-only; an unknown count (missing, or discarded by
-the probe when it falls short of the stream duration) triggers a full-demux
-packet scan that caps the source timeline at its final frame.
+the probe when it falls short of the stream duration) triggers a packet scan
+that caps the source timeline at its final frame.
 
 Duration, stride, and minimum duration are times, not frame counts.
 ``seconds_to_nanoseconds`` converts them with half-even rounding, so a span edge
@@ -32,7 +32,7 @@ from cosmos_curator.core.utils.storage.s3_client import S3Prefix
 from cosmos_curator.next.core.fanout_checkpoints import FANOUT_RESUME_COLUMN, FANOUT_RESUME_FIELD
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError, ProbeError
 from cosmos_curator.next.media.ffmpeg import VideoMetadata, probe_video_path, probe_video_source
-from cosmos_curator.next.media.packet_index import filter_index
+from cosmos_curator.next.media.packet_index import index_packets
 from cosmos_curator.next.media.spans import (
     fixed_stride_spans,
     last_frame_end_ns,
@@ -145,13 +145,13 @@ def _source_extent_ns(
     path: Path | None = None,
 ) -> int:
     """Return the probed extent, capped by packet timing when the probe has no frame count."""
-    # A full-demux packet scan reads the whole source, so only a source whose
+    # A packet scan needs the whole source staged locally, so only a source whose
     # probe leaves frame_count unknown pays that cost. A classic MP4 whose moov
     # lists every sample keeps its probed count, and its duration covers those
     # frames. A fragmented MP4 without a count, or a hybrid whose moov lists
     # only its first fragment (discarded by the probe as short of the stream's
     # duration), has frame_count=None; its duration can count from container
-    # zero or extend one frame past packets, so full demux finds its final frame.
+    # zero or extend one frame past packets, so the packet scan finds its final frame.
     if metadata.frame_count is not None:
         return metadata.duration_ns
 
@@ -163,14 +163,14 @@ def _source_extent_ns(
             )
             remote = uri_scheme(uri) == "s3"
             path = stack.enter_context(reader.local_path(uri, max_bytes=execution.source_max_bytes if remote else None))
-        index, _video_bit_rate = filter_index(path, metadata.duration_ns)
-    # Display views exclude packets decoded but not displayed. Stream ticks are
+        index = index_packets(path, metadata.duration_ns)
+    # Presented frames exclude packets decoded but not displayed. Stream ticks are
     # rounded as decoders do, because the index's floored nanoseconds can place
     # the same frame on the other side of the probed duration. The first
-    # displayed packet stands in for the first decoded frame, the timeline origin.
+    # presented frame stands in for the first decoded frame, the timeline origin.
     first_ns = round_pts_to_ns(int(index.display_pts_stream[0]), index.time_base)
     timestamps_ns = np.array(
-        [round_pts_to_ns(int(pts), index.time_base) - first_ns for pts in index.display_pts_stream],
+        [round_pts_to_ns(int(ticks), index.time_base) - first_ns for ticks in index.display_pts_stream],
         dtype=np.int64,
     )
     # last_frame_end_ns owns the final-frame boundary because only the packet

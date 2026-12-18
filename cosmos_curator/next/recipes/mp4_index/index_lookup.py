@@ -201,6 +201,10 @@ class Mp4IndexLookup:
         indexed = self._indexed_video_for(source, media_size_bytes=media_size_bytes, required=required)
         return None if indexed is None else (indexed.frame_index, indexed.metadata)
 
+    def indexed_video_for(self, source: str, *, media_size_bytes: int | None) -> IndexedVideo | None:
+        """Return *source*'s record as :meth:`index_for` does, with its ``moov``, or ``None`` if unusable."""
+        return self._indexed_video_for(source, media_size_bytes=media_size_bytes, required=False)
+
     @overload
     def _indexed_video_for(
         self, source: str, *, media_size_bytes: int | None, required: Literal[True], client: StorageClient | None = None

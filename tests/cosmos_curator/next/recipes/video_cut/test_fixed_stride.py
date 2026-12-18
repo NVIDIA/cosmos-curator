@@ -14,6 +14,7 @@ from unittest.mock import Mock
 
 import av
 import numpy as np
+import numpy.typing as npt
 import pyarrow as pa
 import pytest
 from botocore.exceptions import ClientError
@@ -22,19 +23,36 @@ from cosmos_curator.next.core.fanout_checkpoints import FANOUT_RESUME_COLUMN, FA
 from cosmos_curator.next.media import ffmpeg, packet_index
 from cosmos_curator.next.media.failures import InvalidMediaError, MediaError, ProbeError, UnsupportedMediaError
 from cosmos_curator.next.media.ffmpeg import VideoMetadata
+from cosmos_curator.next.media.packet_index import PacketIndex
 from cosmos_curator.next.media.spans import last_frame_end_ns
 from cosmos_curator.next.recipes.video_cut import fixed_stride, pipeline
 from cosmos_curator.next.recipes.video_cut.config import ExecutionConfig, ResolvedVideoCutConfig
 from cosmos_curator.next.recipes.video_cut.contracts import INPUT_SCHEMA, SOURCE_SCHEMA, make_source_id
 from cosmos_curator.next.recipes.video_cut.transnetv2 import decode_source_frames
 from cosmos_curator.next.utils import media_reader
-from cosmos_curator.sensors.containers.video import pts_to_ns
-from cosmos_curator.sensors.data.video import VideoIndex
 from tests.cosmos_curator.next.recipes.video_cut.conftest import probed_source
 
 _URI = "s3://test-bucket/source.mp4"
 _SIGNED = "https://private.invalid/source.mp4?signature=secret"
 _METADATA = VideoMetadata(5_000_000_000, 64, 48, 30.0, 150, "h264")
+
+
+def _index(display_pts_stream: npt.NDArray[np.int64], time_base: Fraction) -> PacketIndex:
+    """Index frames presented at *display_pts_stream*, the first one a keyframe."""
+    return PacketIndex(
+        time_base=time_base,
+        display_pts_stream=display_pts_stream,
+        display_pts_ns=display_pts_stream * 1_000_000_000 * time_base.numerator // time_base.denominator,
+        keyframe_ticks=display_pts_stream[:1],
+        codec_name="h264",
+        bit_rate_bps=2_000,
+    )
+
+
+def _fake_sensor_index(monkeypatch: pytest.MonkeyPatch, index: PacketIndex) -> None:
+    """Fake the sensor-library probe below ``index_packets``, keeping its extent check."""
+    monkeypatch.setattr(packet_index, "read_box_index", Mock())
+    monkeypatch.setattr(packet_index, "_packet_index", Mock(return_value=index))
 
 
 def _input(uri: str = _URI) -> pa.Table:
@@ -143,20 +161,8 @@ def test_fragmented_late_start_source_stops_at_its_last_frame(
     metadata = VideoMetadata(525_200_000_000, 64, 48, 30.0, None, "h264")
     monkeypatch.setattr(fixed_stride, "probe_source", Mock(return_value=(metadata, path.stat().st_size)))
     timestamps_ns = np.array([378_666_000_000, 379_166_000_000, 379_666_000_000], dtype=np.int64)
-    packet_pts_stream = timestamps_ns.copy()
-    frame_count = len(timestamps_ns)
-    index = VideoIndex(
-        offset=np.arange(frame_count, dtype=np.int64),
-        size=np.ones(frame_count, dtype=np.int64),
-        pts_ns=timestamps_ns,
-        pts_stream=packet_pts_stream,
-        is_keyframe=np.array([True, False, False]),
-        is_discard=np.zeros(frame_count, dtype=np.bool_),
-        kf_pts_ns=timestamps_ns[:1],
-        kf_pts_stream=packet_pts_stream[:1],
-        time_base=Fraction(1, 1_000_000_000),
-    )
-    monkeypatch.setattr(fixed_stride, "filter_index", Mock(return_value=(index, 2_000)))
+    index = _index(timestamps_ns, Fraction(1, 1_000_000_000))
+    monkeypatch.setattr(fixed_stride, "index_packets", Mock(return_value=index))
 
     row = _cut(config, str(path))
 
@@ -195,29 +201,18 @@ def test_fragmented_mp4_extent_ends_with_the_last_decoded_frame(tmp_path: Path) 
     assert extent_ns == decoded_end_ns
 
 
-def test_fragmented_extent_uses_the_first_nondiscard_packet_as_its_origin(
+def test_fragmented_extent_uses_the_first_presented_frame_as_its_origin(
     config: ResolvedVideoCutConfig,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A leading discard packet stays outside the display-relative source extent."""
+    """A leading packet the index does not present stays outside the display-relative source extent."""
     path = tmp_path / "source.mp4"
     path.write_bytes(b"fragmented source")
     metadata = VideoMetadata(3_000_000_000, 64, 48, 1.0, None, "h264")
     monkeypatch.setattr(fixed_stride, "probe_source", Mock(return_value=(metadata, path.stat().st_size)))
-    timestamps_ns = np.array([0, 1_000_000_000, 2_000_000_000], dtype=np.int64)
-    index = VideoIndex(
-        offset=np.arange(3, dtype=np.int64),
-        size=np.ones(3, dtype=np.int64),
-        pts_ns=timestamps_ns,
-        pts_stream=timestamps_ns,
-        is_keyframe=np.array([True, False, False]),
-        is_discard=np.array([True, False, False]),
-        kf_pts_ns=timestamps_ns[:1],
-        kf_pts_stream=timestamps_ns[:1],
-        time_base=Fraction(1, 1_000_000_000),
-    )
-    monkeypatch.setattr(fixed_stride, "filter_index", Mock(return_value=(index, 2_000)))
+    index = _index(np.array([1_000_000_000, 2_000_000_000], dtype=np.int64), Fraction(1, 1_000_000_000))
+    monkeypatch.setattr(fixed_stride, "index_packets", Mock(return_value=index))
 
     row = _cut(config, str(path))
 
@@ -237,7 +232,7 @@ def test_nonfragmented_source_keeps_probe_only_spans(
     media_reader_instance = Mock(side_effect=AssertionError("a stated frame count stays probe-only"))
     monkeypatch.setattr(fixed_stride, "MediaObjectReader", media_reader_instance)
     packet_index = Mock(side_effect=AssertionError("a stated frame count stays probe-only"))
-    monkeypatch.setattr(fixed_stride, "filter_index", packet_index)
+    monkeypatch.setattr(fixed_stride, "index_packets", packet_index)
 
     row = _cut(config, str(path))
 
@@ -263,7 +258,7 @@ def test_fragmented_source_packet_index_failure_becomes_source_error(
     message = "Source cannot be packet-indexed: broken packet index"
     monkeypatch.setattr(
         fixed_stride,
-        "filter_index",
+        "index_packets",
         Mock(side_effect=InvalidMediaError(message)),
     )
 
@@ -284,21 +279,9 @@ def test_fragmented_source_whose_final_frame_starts_at_the_probed_duration_becom
     metadata = VideoMetadata(duration_ns, 64, 48, 30.0, None, "h264")
     monkeypatch.setattr(fixed_stride, "probe_source", Mock(return_value=(metadata, path.stat().st_size)))
     timestamps_ns = np.array([0, duration_ns], dtype=np.int64)
-    index = VideoIndex(
-        offset=np.arange(2, dtype=np.int64),
-        size=np.ones(2, dtype=np.int64),
-        pts_ns=timestamps_ns,
-        pts_stream=timestamps_ns,
-        is_keyframe=np.array([True, False]),
-        is_discard=np.zeros(2, dtype=np.bool_),
-        kf_pts_ns=timestamps_ns[:1],
-        kf_pts_stream=timestamps_ns[:1],
-        time_base=Fraction(1, 1_000_000_000),
-    )
-    # Faked below filter_index, whose extent check admits a span equal to the duration.
-    monkeypatch.setattr(
-        packet_index, "make_index_and_metadata", Mock(return_value=(index, SimpleNamespace(bit_rate_bps=2_000)))
-    )
+    index = _index(timestamps_ns, Fraction(1, 1_000_000_000))
+    # Faked below index_packets, whose extent check admits a span equal to the duration.
+    _fake_sensor_index(monkeypatch, index)
 
     row = _cut(config, str(path))
 
@@ -316,25 +299,13 @@ def test_fragmented_source_rejects_a_final_frame_whose_rounded_start_equals_the_
     path.write_bytes(b"fragmented source")
     time_base = Fraction(1, 3)
     pts_stream = np.array([0, 2], dtype=np.int64)
-    timestamps_ns = pts_to_ns(pts_stream, time_base)
+    timestamps_ns = pts_stream * 1_000_000_000 * time_base.numerator // time_base.denominator
     duration_ns = round(int(pts_stream[-1]) * time_base * 1_000_000_000)
     assert int(timestamps_ns[-1]) == duration_ns - 1
     metadata = VideoMetadata(duration_ns, 64, 48, 30.0, None, "h264")
     monkeypatch.setattr(fixed_stride, "probe_source", Mock(return_value=(metadata, path.stat().st_size)))
-    index = VideoIndex(
-        offset=np.arange(2, dtype=np.int64),
-        size=np.ones(2, dtype=np.int64),
-        pts_ns=timestamps_ns,
-        pts_stream=pts_stream,
-        is_keyframe=np.array([True, False]),
-        is_discard=np.zeros(2, dtype=np.bool_),
-        kf_pts_ns=timestamps_ns[:1],
-        kf_pts_stream=pts_stream[:1],
-        time_base=time_base,
-    )
-    monkeypatch.setattr(
-        packet_index, "make_index_and_metadata", Mock(return_value=(index, SimpleNamespace(bit_rate_bps=2_000)))
-    )
+    index = _index(pts_stream, time_base)
+    _fake_sensor_index(monkeypatch, index)
     cut_config = ResolvedVideoCutConfig.resolve_data(
         config.model_dump(mode="json"), overrides=["split.min_duration_s=0.1"]
     )
@@ -355,7 +326,7 @@ def test_fragmented_source_plans_a_final_frame_whose_rounded_start_precedes_the_
     path.write_bytes(b"fragmented source")
     time_base = Fraction(1, 3)
     pts_stream = np.array([2, 4], dtype=np.int64)
-    timestamps_ns = pts_to_ns(pts_stream, time_base)
+    timestamps_ns = pts_stream * 1_000_000_000 * time_base.numerator // time_base.denominator
     duration_ns = int(timestamps_ns[-1] - timestamps_ns[0])
     rounded_start_ns = round(int(pts_stream[-1]) * time_base * 1_000_000_000) - round(
         int(pts_stream[0]) * time_base * 1_000_000_000
@@ -363,20 +334,8 @@ def test_fragmented_source_plans_a_final_frame_whose_rounded_start_precedes_the_
     assert rounded_start_ns == duration_ns - 1
     metadata = VideoMetadata(duration_ns, 64, 48, 30.0, None, "h264")
     monkeypatch.setattr(fixed_stride, "probe_source", Mock(return_value=(metadata, path.stat().st_size)))
-    index = VideoIndex(
-        offset=np.arange(2, dtype=np.int64),
-        size=np.ones(2, dtype=np.int64),
-        pts_ns=timestamps_ns,
-        pts_stream=pts_stream,
-        is_keyframe=np.array([True, False]),
-        is_discard=np.zeros(2, dtype=np.bool_),
-        kf_pts_ns=timestamps_ns[:1],
-        kf_pts_stream=pts_stream[:1],
-        time_base=time_base,
-    )
-    monkeypatch.setattr(
-        packet_index, "make_index_and_metadata", Mock(return_value=(index, SimpleNamespace(bit_rate_bps=2_000)))
-    )
+    index = _index(pts_stream, time_base)
+    _fake_sensor_index(monkeypatch, index)
     cut_config = ResolvedVideoCutConfig.resolve_data(
         config.model_dump(mode="json"), overrides=["split.min_duration_s=0.1"]
     )
@@ -435,22 +394,11 @@ def test_remote_fallback_reuses_staged_file_for_unknown_frame_count(
             yield staged_path
 
     metadata = VideoMetadata(2_000_000_000, 64, 48, 1.0, None, "h264")
-    timestamps_ns = np.array([0, 1_000_000_000], dtype=np.int64)
-    index = VideoIndex(
-        offset=np.arange(2, dtype=np.int64),
-        size=np.ones(2, dtype=np.int64),
-        pts_ns=timestamps_ns,
-        pts_stream=np.arange(2, dtype=np.int64),
-        is_keyframe=np.array([True, False]),
-        is_discard=np.zeros(2, dtype=np.bool_),
-        kf_pts_ns=timestamps_ns[:1],
-        kf_pts_stream=np.array([0], dtype=np.int64),
-        time_base=Fraction(1, 1),
-    )
+    index = _index(np.arange(2, dtype=np.int64), Fraction(1, 1))
     monkeypatch.setattr(fixed_stride, "MediaObjectReader", CountingReader)
     monkeypatch.setattr(fixed_stride, "probe_video_source", Mock(side_effect=ProbeError("HTTP probe failed")))
     monkeypatch.setattr(fixed_stride, "probe_video_path", Mock(return_value=metadata))
-    monkeypatch.setattr(fixed_stride, "filter_index", Mock(return_value=(index, 2_000)))
+    monkeypatch.setattr(fixed_stride, "index_packets", Mock(return_value=index))
 
     row = _cut(config)
 

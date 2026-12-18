@@ -16,22 +16,26 @@
 
 import io
 import pathlib
+from collections.abc import Callable
 from fractions import Fraction
 from functools import partial
 from typing import Any, cast
 
 import attrs
+import av
 import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
 import pytest
 
 from cosmos_curator.sensors.containers.mp4.box_primitives import read_box_header
+from cosmos_curator.sensors.containers.mp4.container import Mp4Container
 from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
 from cosmos_curator.sensors.containers.mp4.fragment_table import parse_fragment_table
 from cosmos_curator.sensors.containers.mp4.index import (
     InvalidTimeBaseError,
     Mp4FrameIndex,
+    Mp4Index,
     Mp4Metadata,
     UnsupportedEditListError,
     _stream_rate_stats,
@@ -44,11 +48,13 @@ from cosmos_curator.sensors.containers.mp4.index_artifact import (
     read_index_artifact,
     write_index_artifact,
 )
+from cosmos_curator.sensors.containers.mp4.indexing import Mp4Indexer, index_video
 from cosmos_curator.sensors.containers.mp4.moov import parse_video_track
 from cosmos_curator.sensors.containers.mp4.probe import VideoProbe
-from cosmos_curator.sensors.containers.video import make_index_and_metadata
-from cosmos_curator.sensors.contracts import VideoIndexCreationMethod
+from cosmos_curator.sensors.contracts import TimeAxis, VideoIndexCreationMethod
+from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecodeConfig, CpuVideoDecoder
 from tests.cosmos_curator.sensors.containers.mp4 import _box_fixtures as bf
+from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as rf
 
 #: Same real, checked-in B-frame clip core.sensors.video's own tests use
 #: (tests/cosmos_curator/core/sensors/video/conftest.py) -- reused here, not
@@ -438,29 +444,37 @@ def test_mp4_frame_index_matches_pyav_on_real_fixtures(mp4_path: pathlib.Path) -
 
     Every other parser test in this package uses hand-packed synthetic boxes, which checks this
     reader against our own reading of the spec, not against real files. This checks it against
-    PyAV -- the VideoIndex CameraSensor/multimodal_split already use today -- matched by byte
-    offset (a unique key into either index) since the two readers order their arrays differently
-    (decode order here, presentation order there).
+    a sequential PyAV demux, which applies the edit list, matched by byte offset (a unique key
+    into either reading).
     """
     mp4_bytes = mp4_path.read_bytes()
     moov_bytes = _extract_top_level_box(mp4_bytes, "moov")
     video_track = parse_video_track(moov_bytes)
     frame_index = Mp4FrameIndex.from_video_track(video_track)
 
-    pyav_index, _metadata = make_index_and_metadata(
-        io.BytesIO(mp4_bytes), index_method=VideoIndexCreationMethod.FULL_DEMUX
-    )
-
-    def _by_offset(
-        offset: np.ndarray, size: np.ndarray, is_keyframe: np.ndarray, pts_ns: np.ndarray
-    ) -> dict[int, tuple[int, bool, int]]:
-        return {
-            int(o): (int(s), bool(k), int(p))
-            for o, s, k, p in zip(offset.tolist(), size.tolist(), is_keyframe.tolist(), pts_ns.tolist(), strict=True)
+    ours = {
+        int(offset): (int(size), bool(is_keyframe), int(pts_ns))
+        for offset, size, is_keyframe, pts_ns in zip(
+            frame_index.offset.tolist(),
+            frame_index.size.tolist(),
+            frame_index.is_keyframe.tolist(),
+            frame_index.edited_pts_ns.tolist(),
+            strict=True,
+        )
+    }
+    with av.open(io.BytesIO(mp4_bytes)) as container:
+        stream = container.streams.video[0]
+        assert stream.time_base is not None
+        time_base = stream.time_base
+        pyav = {
+            int(packet.pos): (
+                packet.size,
+                packet.is_keyframe,
+                packet.pts * 1_000_000_000 * time_base.numerator // time_base.denominator,
+            )
+            for packet in container.demux(stream)
+            if packet.pts is not None and packet.pos is not None
         }
-
-    ours = _by_offset(frame_index.offset, frame_index.size, frame_index.is_keyframe, frame_index.edited_pts_ns)
-    pyav = _by_offset(pyav_index.offset, pyav_index.size, pyav_index.is_keyframe, pyav_index.pts_ns)
     assert ours == pyav
 
 
@@ -1049,3 +1063,155 @@ def test_composition_offset_outside_int64_nanoseconds_raises(*, via_artifact: bo
     """Decode and presentation times fit int64 nanoseconds, but their 1e19 ns difference does not."""
     with pytest.raises(OverflowError, match="composition offset"):
         _offset_frame_index([-5_000_000_000], [10_000_000_000], time_base_den=1, via_artifact=via_artifact)
+
+
+_EDITED_AXIS = TimeAxis("edited_pts_ns", "container")
+_FRAGMENTED = "frag_keyframe+empty_moov+default_base_moof"
+
+
+def _presentation(
+    data: bytes, *, indexer: Mp4Indexer = Mp4Indexer.PYAV, stream_idx: int = 0
+) -> tuple[Mp4Index, npt.NDArray[np.int64]]:
+    index = Mp4Index(
+        index_video(io.BytesIO(data), indexer=indexer, stream_idx=stream_idx), {"edited_pts_ns": "container"}
+    )
+    return index, index.presentation_positions()
+
+
+def _sequential_decode(data: bytes, stream_idx: int = 0) -> tuple[list[int], list[npt.NDArray[np.uint8]]]:
+    """Return every frame libav presents, as floored nanoseconds of its edited stream ticks, and its RGB pixels.
+
+    These equal ``edited_pts_ns`` when the edit starts on a frame; libav restarts an edit beginning mid-frame at zero.
+    """
+    with av.open(io.BytesIO(data)) as container:
+        stream = container.streams.video[stream_idx]
+        frames = [
+            (
+                frame.pts * 1_000_000_000 * frame.time_base.numerator // frame.time_base.denominator,
+                frame.to_ndarray(format="rgb24"),
+            )
+            for frame in container.decode(stream)
+        ]
+    return [timestamp for timestamp, _ in frames], [pixels for _, pixels in frames]
+
+
+def _fragmented_lead_in_clip(segment_duration: int) -> bytes:
+    """Fragment :func:`rf.lead_in_clip` and give it an edit skipping the lead-in, lasting *segment_duration*."""
+    return rf.with_edit(
+        rf.lead_in_clip(_FRAGMENTED), segment_duration=segment_duration, media_time=12 * rf.CLIP_FRAME_TICKS
+    )
+
+
+_BOTH_INDEXERS = (Mp4Indexer.PYAV, Mp4Indexer.CUSTOM)
+
+
+@pytest.mark.parametrize(
+    ("build", "indexers", "stream_idx", "counts"),
+    [
+        pytest.param(rf.CLIP.read_bytes, _BOTH_INDEXERS, 0, (240, 240), id="ordinary"),
+        pytest.param(rf.BFRAME_CLIP.read_bytes, _BOTH_INDEXERS, 0, (240, 240), id="bframes-priming-edit"),
+        pytest.param(rf.lead_in_clip, _BOTH_INDEXERS, 0, (43, 31), id="trimmed-between-keyframes"),
+        pytest.param(
+            lambda: rf.with_edit(rf.lead_in_clip(), segment_duration=646),
+            _BOTH_INDEXERS,
+            0,
+            (43, 16),
+            id="segment-ends-early",
+        ),
+        *(
+            pytest.param(
+                partial(_fragmented_lead_in_clip, segment),
+                _BOTH_INDEXERS,
+                0,
+                (43, 43),
+                id=f"fragmented-segment-{segment}",
+            )
+            for segment in (0, 646)
+        ),
+        pytest.param(
+            lambda: rf.without_stsz(_fragmented_lead_in_clip(646)),
+            _BOTH_INDEXERS,
+            0,
+            (43, 43),
+            id="fragmented-without-sample-size-table",
+        ),
+        pytest.param(rf.audio_then_two_video_tracks_clip, (Mp4Indexer.PYAV,), 0, (30, 30), id="video-stream-0-mjpeg"),
+        pytest.param(rf.audio_then_two_video_tracks_clip, (Mp4Indexer.PYAV,), 1, (240, 240), id="video-stream-1-h264"),
+    ],
+)
+def test_presentation_positions_select_the_frames_sequential_pyav_presents(
+    build: Callable[[], bytes], indexers: tuple[Mp4Indexer, ...], stream_idx: int, counts: tuple[int, int]
+) -> None:
+    """Selected edited timestamps equal sequential PyAV's; the complete timeline keeps every sample."""
+    data = build()
+    expected_ns, _pixels = _sequential_decode(data, stream_idx)
+    for indexer in indexers:
+        index, positions = _presentation(data, indexer=indexer, stream_idx=stream_idx)
+
+        assert (len(index.timestamps_ns(_EDITED_AXIS)), len(positions)) == counts
+        assert index.timestamps_ns(_EDITED_AXIS)[positions].tolist() == expected_ns
+        assert not positions.flags.writeable
+
+
+def test_presentation_positions_keep_prerequisite_samples_and_decode_the_presented_pixels() -> None:
+    """A trim between keyframes leaves 12 lead-in samples indexed, read for decoding, and never presented."""
+    data = rf.lead_in_clip()
+    expected_ns, expected_pixels = _sequential_decode(data)
+    index, positions = _presentation(data)
+
+    assert positions.tolist() == list(range(12, 43))
+    assert index.observation_ids[positions].tolist() == list(range(12, 43))
+    assert index.timestamps_ns(_EDITED_AXIS)[positions].tolist() == expected_ns
+    assert int((index.timestamps_ns(_EDITED_AXIS) < 0).sum()) == 12
+    with Mp4Container(io.BytesIO(data), index=index) as container:
+        packets = list(container.packets(track_id=index.video.metadata.track_id).read(positions))
+        camera = CpuVideoDecoder(CpuVideoDecodeConfig(thread_count=1)).decode_indexed(
+            iter(packets), index=index, positions=positions, time_axis=_EDITED_AXIS
+        )
+        decoded = [pixels for _, _, pixels in camera.frames()]
+
+    assert [packet.identity for packet in packets] == list(range(43))
+    np.testing.assert_array_equal(np.stack(decoded), np.stack(expected_pixels))
+
+
+@pytest.mark.parametrize("indexer", _BOTH_INDEXERS)
+def test_presentation_positions_refuse_a_zero_length_edit_segment_that_still_indexes(indexer: Mp4Indexer) -> None:
+    """A nonfragmented track whose only edit lasts zero presents no frame in libav."""
+    data = rf.with_edit(rf.lead_in_clip(), segment_duration=0)
+    index = Mp4Index(index_video(io.BytesIO(data), indexer=indexer), {})
+
+    assert len(index.video.frame_index) == 43
+    assert _sequential_decode(data)[0] == []
+    with pytest.raises(UnsupportedEditListError, match="zero segment_duration"):
+        index.presentation_positions()
+
+
+def test_presentation_positions_refuse_an_edit_list_over_moov_and_fragment_samples() -> None:
+    """A track with samples in both moov and fragments is refused: libav trims only the moov samples."""
+    index = Mp4Index(index_video(io.BytesIO(rf.edited_moov_and_fragments_clip())), {})
+
+    with pytest.raises(UnsupportedEditListError, match="both moov and fragments"):
+        index.presentation_positions()
+
+
+@pytest.mark.parametrize("indexer", _BOTH_INDEXERS)
+def test_presentation_positions_apply_the_segment_to_an_mvex_track_with_no_fragments(indexer: Mp4Indexer) -> None:
+    """An ``mvex`` beside a ``moov`` listing every sample is not fragmented: the edit's segment end still trims."""
+    data = rf.with_edit(rf.mvex_without_fragments_clip(), segment_duration=646)
+    expected_ns, _pixels = _sequential_decode(data)
+    index, positions = _presentation(data, indexer=indexer)
+
+    assert b"mvex" in rf.moov_box(data)
+    assert not rf.moof_rows(data)
+    assert (len(index.video.frame_index), len(positions)) == (43, 16)
+    assert index.timestamps_ns(_EDITED_AXIS)[positions].tolist() == expected_ns
+
+
+def test_presentation_positions_need_the_moov_only_under_an_edit_list() -> None:
+    """An index without its moov selects every sample of an unedited track and refuses an edited one."""
+    edited = attrs.evolve(index_video(io.BytesIO(rf.lead_in_clip())), moov_bytes=b"")
+    unedited = attrs.evolve(index_video(io.BytesIO(rf.fragmented_clip())), moov_bytes=b"")
+
+    with pytest.raises(ValueError, match="needs the moov box"):
+        Mp4Index(edited, {}).presentation_positions()
+    assert Mp4Index(unedited, {}).presentation_positions().tolist() == list(range(len(unedited.frame_index)))

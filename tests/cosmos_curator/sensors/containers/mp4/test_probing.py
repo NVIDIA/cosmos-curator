@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for PyAV video stream probing."""
 
+import io
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -11,6 +12,17 @@ import pytest
 from cosmos_curator.sensors.containers.mp4.errors import MissingTimeBaseError
 from cosmos_curator.sensors.containers.mp4.probing import probe_open_video_stream
 from cosmos_curator.sensors.contracts import VideoIndexCreationMethod
+from tests.cosmos_curator.sensors.containers.mp4 import _real_fixtures as rf
+
+
+@pytest.mark.parametrize("index_method", ["full_demux", None])
+def test_probe_open_video_stream_refuses_an_invalid_index_method(index_method: object) -> None:
+    """Anything but a ``VideoIndexCreationMethod`` member, its string value included, is a caller fault."""
+    with (
+        av.open(io.BytesIO(rf.CLIP.read_bytes())) as container,
+        pytest.raises(ValueError, match="unsupported index_method"),
+    ):
+        probe_open_video_stream(container, 0, cast("VideoIndexCreationMethod", index_method))
 
 
 @pytest.mark.parametrize("time_base", [None, av.AVRational(0, 1)])

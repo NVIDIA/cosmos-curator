@@ -397,7 +397,7 @@ def test_source_index_plain_value_error_propagates(
         msg = "internal bug"
         raise ValueError(msg)
 
-    monkeypatch.setattr(video_timeline, "make_index_and_metadata", fail_bug)
+    monkeypatch.setattr(video_timeline, "index_packets", fail_bug)
     with pytest.raises(ValueError, match="internal bug"):
         list(processing.transcode_source(dict(source), config=config))
 

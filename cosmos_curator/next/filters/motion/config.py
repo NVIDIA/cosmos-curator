@@ -26,7 +26,7 @@ class MotionFilterConfig(FilterConfigBase):
     # Bump when the same stream and settings could receive a different score, null or decision: a change to the
     # domain (codecs, picture types, interlacing), frame selection or eligibility, the
     # per-frame metric or its normalization, the null rule, the threshold comparison, what FFmpeg reports for the
-    # vectors, picture types, interlacing or frame size, or the display timestamps the video index derives.
+    # vectors, picture types, interlacing or frame size, or the display timestamps the packet index derives.
     CONTRACT_VERSION: ClassVar[int] = 1
 
     kind: Literal["motion"] = Field(description="Selects the motion frame-filter plugin.")

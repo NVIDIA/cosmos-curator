@@ -159,6 +159,9 @@ def _index_video_stream(
         raise BoxNotFoundError(msg)
     position = [video.index for video in container.streams.video].index(stream.index)
     track_id = mp4_track_id(stream)
+    if track_id == 0:
+        msg = "libav lists a video stream for track ID 0, which MP4 does not allow"
+        raise BoxProbeMismatchError(msg)
     trak = _trak_boxes(moov_bytes, track_id)
     _warn_on_sample_tables_past_their_boxes(moov_bytes, trak.trak_start, trak.trak_end, track_id)
     if not 0 < trak.timescale < _LIBAV_TIMESCALE_LIMIT:
@@ -198,13 +201,14 @@ def _index_video_stream(
     return BoxIndex(probe=probe, metadata=metadata)
 
 
-def index_from_boxes(
+def index_from_boxes(  # noqa: PLR0913
     file_size: int,
     moov_bytes: bytes,
     moof_rows: Sequence[tuple[int, bytes]] = (),
     *,
     ftyp_bytes: bytes | None = None,
     stream_idx: int | None = None,
+    apply_edit_list: bool = False,
 ) -> BoxIndex:
     """Index and describe one video stream with PyAV from its extracted boxes.
 
@@ -216,13 +220,18 @@ def index_from_boxes(
     The header index and the demux share one open of the boxes, since libav parses every
     ``moof`` while opening them.
 
+    By default libav is opened with ``ignore_editlist``, so the probe has one row per stored
+    sample, with stored decode times. With ``apply_edit_list``, libav applies the edit list as a
+    playback ``av.open()`` does, including an empty edit ahead of a media edit: it shifts
+    timestamps, marks retained samples it does not present as discarded, and may omit stored
+    samples entirely, so probe rows are then not stored-sample positions.
+
     The metadata is
-    :meth:`~cosmos_curator.sensors.containers.mp4.index.Mp4Metadata.from_video_probe`'s, apart from the
-    stream's ``edts/elst`` box, copied verbatim from its ``trak``: libav is opened without reading
-    the edit list, so that decode times are the stored ones. When libav reports a width or height
-    of 0, both come from the first sample entry of that ``trak``'s ``stsd``. A warning is logged
-    when one of that ``trak``'s ``stbl`` sample tables declares entries past its box; libav reads
-    them from the bytes that follow, and its index is returned as read.
+    :meth:`~cosmos_curator.sensors.containers.mp4.index.Mp4Metadata.from_video_probe`'s of that probe,
+    apart from the stream's ``edts/elst`` box, copied verbatim from its ``trak``. When libav reports
+    a width or height of 0, both come from the first sample entry of that ``trak``'s ``stsd``. A
+    warning is logged when one of that ``trak``'s ``stbl`` sample tables declares entries past its
+    box; libav reads them from the bytes that follow, and its index is returned as read.
     ``ftyp_bytes`` is laid out ahead of ``moov`` and recorded in the metadata verbatim.
 
     ``stream_idx`` selects a stream by video-stream position. When omitted, libav's
@@ -244,8 +253,9 @@ def index_from_boxes(
 
     """
     boxes = boxes_only_stream(file_size, moov_bytes, moof_rows, ftyp_bytes=ftyp_bytes)
+    options = None if apply_edit_list else {"ignore_editlist": "1"}
     try:
-        with av.open(boxes, mode="r", options={"ignore_editlist": "1"}) as container:
+        with av.open(boxes, mode="r", options=options) as container:
             return _index_video_stream(container, file_size, moov_bytes, ftyp_bytes, stream_idx)
     except (av.error.FFmpegError, IncompletePacketError) as exc:
         msg = f"libav cannot index the extracted boxes: {exc}"

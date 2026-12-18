@@ -94,8 +94,8 @@ which frames are scored; it need not pick the same frames as the legacy pipeline
 
 - **What.** Score how much the picture moves, from the motion vectors the decoder exports, with no RGB conversion.
 - **How.** [`motion/plugin.py`](../../../cosmos_curator/next/filters/motion/plugin.py) takes every display frame
-  the packet index lists; the index skips a packet without a timestamp or byte position,
-  so motion never reads its frame.
+  the packet index lists; the index lists only the frames a decode presents after the edit list,
+  so motion never reads a frame the edit list hides.
   A frame's score is its mean vector length per pixel divided by `W + H`, a fraction of the frame's
   width plus height: each block adds its clipped area times its vector length, and area no vector covers adds 0.
   The item score averages frames with vectors, excluding the first frame and any frame whose preceding timestamp step
@@ -365,10 +365,11 @@ two kinds with `rejection_reason LIKE 'filter:%'`.
 4. `evaluate(prepared, sample)` receives each distinct frame's parallel `pts_ns` and `weights`, and returns one
    `FilterResult` for the media item being evaluated, either in the CPU host or in the plugin's GPU stage.
 
-For frame filters, video-cut builds the sensor `VideoIndex` with `FULL_DEMUX` (demuxing every video packet without
-decoding) before the pixel decode. The collector derives each rate-sampled filter's grid from `display_pts_ns` and
-selects nearest display frames. An every-frame filter selects the entire display timeline directly. In both cases the
-collector matches the raw decoded `frame.pts` to `display_pts_stream`.
+For frame filters, video-cut builds the [shared packet index](../../../cosmos_curator/next/media/packet_index.py)
+(from the source's MP4 boxes, without decoding) before the pixel decode. The collector derives each rate-sampled
+filter's grid from the presented frames' `display_pts_ns` and selects nearest presented frames. An every-frame filter
+selects every presented frame directly. In both cases the collector matches the raw decoded `frame.pts` to
+`display_pts_stream`.
 That raw stream timeline is only for filter matching; TransNetV2 continues to receive timestamps normalized to its
 first decoded frame. A sampled PTS absent from the decode is terminal invalid media, not a partial filter result.
 
@@ -479,7 +480,7 @@ The video-cut host:
 
 1. exposes `FilterBlockConfig`, refuses it on paths that cannot run it, and adds its `contract` to the result binding;
 2. calls each plugin's `preflight()` on the driver;
-3. builds `FilterFrameCollector` from the source's sensor index and duration; construction validates the display
+3. builds `FilterFrameCollector` from the source's packet index and duration; construction validates the display
    extent before planning any samples or allocating per-plugin buffers;
 4. calls `configure_decoder` on the stream's codec context before the first decode (when a plugin declares side
    data, `offer` raises if the call is missing, but a call after decoding started goes undetected and enables no

@@ -819,6 +819,19 @@ own index, without and with the edit list; a non-MP4/MOV file is an error naming
 container. `dts_ns` is not offered, because decode order
 always ascends and so cannot fail the ordering metric.
 
+**Presented frames on `edited_pts_ns`.** `edited_pts_ns` measures only the frames a sequential
+decode presents (`Mp4Index.presentation_positions()`), so samples an edit list trims, such as a
+stream-copy trim's lead-in, are left out whether the timeline comes from a manifest row or the
+video. The measured timestamps keep the edit shift; an edit starting mid-frame is not rebased so
+that the first presented frame sits at zero. `pts_ns` measures every sample. Selection refuses the
+layouts listed under
+[presentation selection](sensor-library-mp4-parsing.md#complete-timelines-and-presentation-selection)
+— a zero-length edit segment on a nonfragmented track, and an edit list on a track with samples in
+both `moov` and fragments — which leaves an `edited_pts_ns` session INCOMPLETE like any other read
+failure. Earlier releases measured the full edit-shifted timeline on `edited_pts_ns` on both paths,
+trimmed samples included. Re-evaluation only rejudges stored measurements, so rerun measurement on
+affected streams to refresh their sample counts and bounds.
+
 **Timestamp-only access.** A camera is a composed sensorlib `Sensor` over an `Mp4Index`
 (`Mp4Container` + `CpuVideoDecoder`); its batches carry the index's timestamps in presentation
 order, and the container's source refuses every read, so decoding a frame raises. A file with

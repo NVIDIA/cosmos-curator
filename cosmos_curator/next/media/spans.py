@@ -117,7 +117,7 @@ def validate_display_extent(display_pts_ns: npt.NDArray[np.int64], duration_ns: 
 def round_pts_to_ns(pts: int, time_base: Fraction) -> int:
     """Convert a stream PTS to nanoseconds, with halves rounded to even.
 
-    The sensor index's ``pts_to_ns`` floors instead, so an index time can sit
+    The packet index floors instead, so an index time can sit
     1 ns below this value, enough to place one frame on opposite sides of the
     probed duration.
     """

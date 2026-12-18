@@ -24,15 +24,20 @@ which is why this sits in the recipe.
 * An MP4 sensor (camera) is an indexed sensor whose frames are never read. With
   ``container.index_uri``, a covered file is described by its mp4-index row and the
   video is never opened. Otherwise the video's header is indexed for ``pts_ns`` /
-  ``edited_pts_ns``; EOF/SOF/MOE clocks require the index.
+  ``edited_pts_ns``; EOF/SOF/MOE clocks require the index. ``edited_pts_ns`` covers
+  only the frames a sequential decode presents; every other field covers every sample.
 """
 
 import io
 import pathlib
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, BinaryIO, cast
 
+import numpy as np
+import numpy.typing as npt
 from loguru import logger
 
 from cosmos_curator.core.utils.storage.storage_utils import is_remote_path
@@ -48,10 +53,10 @@ from cosmos_curator.next.recipes.mp4_index.index_lookup import Mp4IndexLookup
 from cosmos_curator.next.recipes.mp4_index.timestamp_field_selection import first_complete_alignment_field
 from cosmos_curator.sensors.containers.mcap.container import McapContainer
 from cosmos_curator.sensors.containers.mp4.box_primitives import BoxNotFoundError, MalformedBoxHeaderError
-from cosmos_curator.sensors.containers.mp4.container import Mp4Container
-from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4FrameIndex, Mp4Index, Mp4Metadata
+from cosmos_curator.sensors.containers.mp4.container import Mp4Container, Mp4PacketProducer
+from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4Index
 from cosmos_curator.sensors.containers.mp4.indexing import index_video
-from cosmos_curator.sensors.contracts import TimeAxis
+from cosmos_curator.sensors.contracts import IndexedPacketProducer, Packet, TimeAxis, VideoCodecSetup
 from cosmos_curator.sensors.data.camera import CameraData
 from cosmos_curator.sensors.decoders.cpu_video import CpuVideoDecoder
 from cosmos_curator.sensors.sensor import Sensor
@@ -222,9 +227,9 @@ def _camera_axis(source: str, field: str, clock: str) -> TimeAxis:
 
 
 def _indexed_video(
-    source: str, record: tuple[Mp4FrameIndex, Mp4Metadata], fields: Sequence[str], clock: str
+    source: str, video: IndexedVideo, fields: Sequence[str], clock: str
 ) -> tuple[Mp4Index, TimeAxis] | None:
-    """Build the index for *record* on its first complete field, or ``None`` when the row cannot describe the stream.
+    """Build the index for *video* on its first complete field, or ``None`` when the row cannot describe the stream.
 
     A row with none of *fields* raises: the row is current, and the video could not
     supply a sensor clock the index lacks. A row whose frame count disagrees with its
@@ -234,7 +239,7 @@ def _indexed_video(
         ValueError: if the row populates none of *fields* for every frame.
 
     """
-    frame_index, metadata = record
+    frame_index, metadata = video.frame_index, video.metadata
     field = first_complete_alignment_field(frame_index, fields)
     if field is None:
         msg = (
@@ -246,17 +251,83 @@ def _indexed_video(
         logger.debug("mp4-index row for {} cannot answer; opening the video", source)
         return None
     axis = _camera_axis(source, field, clock)
-    return Mp4Index(IndexedVideo(frame_index, metadata, b""), {axis.field: axis.clock}), axis
+    return Mp4Index(video, {axis.field: axis.clock}), axis
+
+
+@dataclass(frozen=True)
+class _PresentedIndex:
+    """The frames of an MP4 index that a sequential decode presents, as a stream index.
+
+    The selected IDs and every declared timeline are gathered once, as read-only arrays.
+    """
+
+    index: Mp4Index
+    positions: npt.NDArray[np.int64]
+    observation_ids: npt.NDArray[np.int64] = field(init=False)
+    _timelines: Mapping[TimeAxis, npt.NDArray[np.int64]] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        selected_ids = self.index.observation_ids[self.positions]
+        timelines = {
+            axis: self.index.timestamps_ns(axis)[self.positions]
+            for axis in (TimeAxis(name, clock) for name, clock in self.index.time_axes.items())
+        }
+        for array in (selected_ids, *timelines.values()):
+            array.flags.writeable = False
+        object.__setattr__(self, "observation_ids", selected_ids)
+        object.__setattr__(self, "_timelines", MappingProxyType(timelines))
+
+    @property
+    def video(self) -> IndexedVideo:
+        return self.index.video
+
+    @property
+    def time_axes(self) -> Mapping[str, str]:
+        return self.index.time_axes
+
+    @property
+    def decoder_config(self) -> VideoCodecSetup:
+        return self.index.decoder_config
+
+    def timestamps_ns(self, time_axis: TimeAxis) -> npt.NDArray[np.int64]:
+        if time_axis not in self._timelines:
+            msg = f"index does not declare time axis {time_axis}"
+            raise ValueError(msg)
+        return self._timelines[time_axis]
+
+
+@dataclass(frozen=True)
+class _PresentedPackets:
+    """An MP4 packet producer whose observations are the frames a sequential decode presents."""
+
+    packets: Mp4PacketProducer
+    index: _PresentedIndex
+
+    def scan(self) -> Iterator[Packet]:
+        return self.packets.scan()
+
+    def read(self, positions: npt.NDArray[np.int64]) -> Iterator[Packet]:
+        return self.packets.read(self.index.positions[positions])
 
 
 def camera_sensor(index: Mp4Index, axis: TimeAxis) -> Sensor[Any, CameraData]:
-    """Compose an indexed camera whose batches carry ``axis`` timestamps and whose frames are never read."""
+    """Compose an indexed camera whose batches carry ``axis`` timestamps and whose frames are never read.
+
+    On ``edited_pts_ns`` the camera holds only the frames a sequential decode presents, leaving out samples an
+    edit list trims; on every other field it holds every sample.
+
+    Raises:
+        UnindexableVideoError: ``edited_pts_ns`` is requested and the edit list cannot be applied.
+
+    """
     container = Mp4Container(cast("BinaryIO", _TimestampsOnlySource()), index=index)
-    return Sensor(
-        packets=container.packets(track_id=index.video.metadata.track_id),
-        decoder=CpuVideoDecoder(),
-        time_axis=axis,
+    producer = container.packets(track_id=index.video.metadata.track_id)
+    packets: IndexedPacketProducer = (
+        _PresentedPackets(producer, _PresentedIndex(index, index.presentation_positions()))
+        if axis.field == "edited_pts_ns"
+        else producer
     )
+    return Sensor(packets=packets, decoder=CpuVideoDecoder(), time_axis=axis)
 
 
 def _container_field(source: str, fields: Sequence[str]) -> str:
@@ -322,7 +393,7 @@ def open_sensor(  # noqa: PLR0913 -- the source, its sensor, and the read settin
     indexed = None
     lookup = (index_lookups or {}).get(container.index_uri) if container.index_uri is not None else None
     if lookup is not None:
-        record = lookup.index_for(
+        record = lookup.indexed_video_for(
             source,
             media_size_bytes=observed_size_bytes(
                 source,

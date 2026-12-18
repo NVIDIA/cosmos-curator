@@ -18,7 +18,7 @@ from cosmos_curator.next.filters.motion.config import MotionFilterConfig
 from cosmos_curator.next.filters.motion.plugin import MotionFilter, frame_motion
 from cosmos_curator.next.filters.plugins import build_filter
 from cosmos_curator.next.media.ffmpeg import probe_video_path
-from cosmos_curator.sensors.containers.video import make_index_and_metadata
+from cosmos_curator.next.media.packet_index import index_packets
 
 # PyAV's MotionVectors.to_ndarray() record layout.
 _VECTOR_DTYPE = np.dtype(
@@ -166,9 +166,7 @@ def _encode(
 def _collector_score(path: Path) -> float | None:
     """Score a clip through the collector, which configures the decoder to export motion vectors."""
     plugin = build_filter(MotionFilterConfig(kind="motion", name="motion"))
-    with path.open("rb") as stream:
-        index, _ = make_index_and_metadata(stream)
-    collector = FilterFrameCollector([plugin], index, probe_video_path(path).duration_ns)
+    collector = FilterFrameCollector([plugin], index_packets(path), probe_video_path(path).duration_ns)
     with av.open(str(path)) as container:
         video = container.streams.video[0]
         collector.configure_decoder(video.codec_context)

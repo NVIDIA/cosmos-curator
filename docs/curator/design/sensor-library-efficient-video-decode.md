@@ -11,7 +11,9 @@ timestamp and keyframe flag, read from the container index (moov/cues atom) with
 demuxing.  This lets us pre-compute a complete seek plan as a pure numpy operation
 before opening the decoder at all.
 
-**Primary location**: `cosmos_curator/core/sensors/utils/video.py`
+**Primary location**: `cosmos_curator/core/sensors/utils/video.py`, in the legacy `cosmos_curator.core.sensors`
+package. The composable `cosmos_curator.sensors` package indexes MP4 sources from their boxes instead; see
+[Composable sensor library](#composable-sensor-library).
 
 ## Problem Statement
 
@@ -128,35 +130,19 @@ in a few milliseconds.
 
 ### `FROM_HEADER` vs `FULL_DEMUX`
 
-`make_index_and_metadata` exposes this via `VideoIndexCreationMethod`:
+The legacy `make_index_and_metadata` exposes this via `VideoIndexCreationMethod`:
 
 - **`FROM_HEADER`**: libavformat reads the `stbl` sub-boxes from `moov` as
   described above, then reads the last indexed packet to prove duration coverage
   and seeks back to the first. No full scan or frame decoding. Milliseconds, O(MB).
 
 - **`FULL_DEMUX`**: walks every packet in the file, building the index from actual
-  demuxed packet headers. Index equality compares packet data and time axes; it
-  ignores the optional last display sample duration. `FULL_DEMUX` requires reading
+  demuxed packet headers. `FULL_DEMUX` requires reading
   and partially parsing the entire file. `AUTO` picks it whenever the header index
   cannot be trusted: a container outside the MOV/MP4 demuxer, signaled B-frames,
   or a composition offset in the probed prefix. A MOV/MP4 header index that ends before
   the stream is refused instead of triggering a full read. `FULL_DEMUX` is also the only
   choice for containers without a complete `stbl`, such as MPEG-TS.
-
-In `cosmos_curator.sensors.containers`, before choosing an index method, the sensor library checks every libav index
-entry of the selected MOV/MP4 video stream against the source size, and it checks again once the index is read,
-because, in a fragmented MP4 with a `sidx`, libav lists a fragment's samples only when demuxing reaches that fragment.
-An entry that names bytes past the source
-end is invalid media under `FROM_HEADER`, `FULL_DEMUX`, and `AUTO`; the library refuses it rather than salvaging the
-packets a full demux can still read. In that package, `make_index_and_metadata` refuses media it cannot index with
-`UnindexableVideoError` subclasses (`NoVideoStreamError`, `InvalidFrameByteRangeError`, `MissingTimeBaseError`,
-`InvalidVideoDimensionsError`, `NoValidPtsError`, `NoKeyframeError`, and `DuplicatePtsError`), and media libav cannot
-open or demux raises libav's own `av.FFmpegError`, whose `InvalidDataError` is also a `ValueError`.
-`HeaderIndexUnavailableError` is a `ValueError` as well, yet neither a caller fault nor unindexable media: `AUTO`
-raises it when a MOV/MP4 header index ends before the stream, while explicit `FROM_HEADER` still falls back unless
-`allow_header_fallback=False`. A plain `ValueError` from `make_index_and_metadata` means a caller fault, such as a
-source that is not readable and seekable or an unsupported index method; `video_probe` raises
-`MissingTimeBaseError` for a stream with no time base.
 
 `FROM_HEADER` is used, and `AUTO` (the default) picks it, only when the final indexed packet reaches the stream's
 declared duration. A classic MP4 or MOV, a fragmented MP4 without `sidx`, and a hybrid without `sidx` normally pass.
@@ -168,13 +154,41 @@ per-frame PTS and keyframe information needed for a complete seek plan. Its boun
 completeness check reads one indexed packet to verify duration coverage, then seeks
 back; it still avoids a full scan and frame decoding.
 
+### Composable sensor library
+
+`cosmos_curator.sensors.containers.mp4` indexes an MP4 from its `ftyp`, `moov`, and `moof` boxes alone, seeking past
+the media. `index_from_boxes`, and `read_box_index` for a borrowed stream, take each sample's timestamps and byte range
+from libav's full demux of those boxes and its keyframe flag from libav's header index of the same boxes, refusing the
+file when the two disagree. By default libav ignores the edit list, so the index lists every stored sample, as indexed
+sensor reads need. `apply_edit_list=True` gives FFmpeg's playback timeline, as the Curator Next video recipes need;
+libav may then omit stored samples as well as mark retained ones discarded. `index_video` builds an `Mp4Index` from
+the default reading, and `Mp4Index.presentation_positions()` selects the samples a sequential decode presents. See
+[MP4 parsing](sensor-library-mp4-parsing.md).
+
+`probe_open_video_stream` lists one stream's packets of an already-open container in decode order with `FROM_HEADER`
+or `FULL_DEMUX`, and never falls back from one to the other. `open_video_container` checks every libav index entry of
+the selected MOV/MP4 video stream against the source size when the container opens, and again when it closes, because,
+in a fragmented MP4 with a `sidx`, libav lists a fragment's samples only when demuxing reaches that fragment. Callers
+handle these failures:
+
+- `UnindexableVideoError` subclasses refuse the media; for example, `InvalidFrameByteRangeError` names bytes past the
+  source end rather than salvaging the packets a full demux can still read.
+- `HeaderIndexUnavailableError`: a strict `FROM_HEADER` probe found the header index missing, empty, or ending before
+  the declared duration, as in a fragmented MP4 with a `sidx`, whose index at open does not yet cover it. It is
+  neither an `UnindexableVideoError` nor an `av.FFmpegError`; retry with `FULL_DEMUX` for a full scan. Box indexing
+  compares the header index with a full demux instead, so it does not raise this.
+- `IncompletePacketError`: a demuxed packet lacks its decode timestamp, presentation timestamp, or byte position. It
+  subclasses only `ValueError`, so catch it by name to avoid also swallowing the `ValueError` for an invalid
+  `index_method`.
+- `av.FFmpegError`: libav cannot open or demux the media. Its `InvalidDataError` is also a `ValueError`.
+
 ## Architecture
 
 ```text
 VideoIndex (pts_ns, pts_stream, kf_pts_stream, time_base)
         │
         ▼
-sample_closest_indices(pts_ns, grid) → indices, counts
+sample_window_indices(timeline_ns, window, policy) → indices, counts
         │  pure numpy, no I/O
         ▼
 pts_stream[indices] → sampled_pts_stream
@@ -186,7 +200,7 @@ make_decode_plan(kf_pts_stream, sampled_pts_stream, counts)
 list[(kf_pts_stream, group_targets)]  ← one entry per unique governing GOP
         │
         ▼
-decode_closest_frames(source, decode_plan, time_base)
+decoder.decode(decode_plan)   (CpuVideoDecoder or GpuVideoDecoder)
         │  one seek + forward decode per entry
         ▼
 list[(target_ns, actual_ns, rgb24_array)]
@@ -206,16 +220,10 @@ entries (no full demux required) or from demuxed packets. The fields used by the
 | `is_keyframe` | `ndarray[bool]` | True for I-frame packets |
 | `offset` | `ndarray[int64]` | Byte position in the file of each packet (per-packet lookup, not scan order) |
 
-In the same demux pass, `FULL_DEMUX` (including a fallback from `FROM_HEADER`) records
-`last_display_sample_duration_ticks` from the non-discard packet at `display_pts_stream[-1]`.
-This duration uses the index's native `time_base` and does not change with a timestamp offset.
-It is `None` if the header read succeeds, no packet is displayable, or the last display packet
-has no positive duration. Earlier packets do not supply a substitute.
-
 All arrays are sorted by PTS before being stored.  For non-B-frame video this is a
 no-op.  For B-frame video, the container stores packets in decode order (DTS order),
 which produces a non-monotonic PTS sequence such as `[0, 3, 1, 2, 6, 4, 5, ...]`.
-`get_video_index` argsorts by PTS so that `pts_ns` is always monotonically
+`make_index_and_metadata` argsorts by PTS so that `pts_ns` is always monotonically
 increasing and `pts_ns[-1]` is always the true last presentation timestamp.
 
 A side-effect of this sort is that `offset` is **not** monotonically increasing for
@@ -270,7 +278,7 @@ Silent clamping for out-of-range targets was rejected because it produces subtly
 output at scale — a target at t=0.05s silently returning the frame at t=0.10s is harder
 to debug than a loud error.
 
-### `decode_closest_frames`
+### Decoding a plan (`CpuVideoDecoder.decode`)
 
 For each `(kf_pts_stream, group_targets)` in the plan:
 
@@ -323,8 +331,8 @@ which converts to `pts_ns=166_666_666`, which converts back via
 5.  At 30 fps this causes seeks to land in the wrong GOP and decode extra frames.
 
 Instead, `pts_stream` and `kf_pts_stream` are preserved verbatim from the container
-index and flow through `sample_closest_indices` → `make_decode_plan` →
-`decode_closest_frames` without ever being converted back.
+index and flow through `sample_window_indices` → `make_decode_plan` →
+`decoder.decode` without ever being converted back.
 
 ## Indexed Input Views
 

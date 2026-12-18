@@ -318,8 +318,8 @@ def test_ungated_decode_skips_indexing_without_carrying_the_video_bit_rate(monke
         "h264",
     )
     monkeypatch.setattr(transnetv2, "probe_video_path", Mock(return_value=metadata))
-    index_source = Mock(return_value=(Mock(), 2000))
-    monkeypatch.setattr(transnetv2, "filter_index", index_source)
+    index_source = Mock(return_value=Mock(bit_rate_bps=2000))
+    monkeypatch.setattr(transnetv2, "index_packets", index_source)
     monkeypatch.setattr(
         transnetv2,
         "decode_source_frames",
@@ -349,7 +349,9 @@ def test_cheap_gate_rejection_skips_indexing_and_decoding(
     video_path: Path, downloaded_source: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A source failing a cheap metadata gate stops before packet indexing and decoding."""
-    monkeypatch.setattr(transnetv2, "filter_index", Mock(side_effect=AssertionError("cheap rejection stays unindexed")))
+    monkeypatch.setattr(
+        transnetv2, "index_packets", Mock(side_effect=AssertionError("cheap rejection stays unindexed"))
+    )
     monkeypatch.setattr(
         transnetv2, "decode_source_frames", Mock(side_effect=AssertionError("rejected sources stay undecoded"))
     )
@@ -372,8 +374,8 @@ def test_indexed_bit_rate_rejection_skips_decoding(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(transnetv2, "probe_video_path", Mock(return_value=metadata))
     monkeypatch.setattr(
         transnetv2,
-        "filter_index",
-        Mock(return_value=(Mock(), 999)),
+        "index_packets",
+        Mock(return_value=Mock(bit_rate_bps=999)),
     )
     monkeypatch.setattr(
         transnetv2, "decode_source_frames", Mock(side_effect=AssertionError("rate rejection stays undecoded"))
@@ -400,7 +402,7 @@ def test_bit_rate_gate_precedes_filter_collector_extent_refusal(monkeypatch: pyt
     """Keep the configured bit-rate gate ahead of collector extent validation."""
     metadata = VideoMetadata(1_000_000_000, 64, 48, 30.0, 30, "h264")
     monkeypatch.setattr(transnetv2, "probe_video_path", Mock(return_value=metadata))
-    monkeypatch.setattr(transnetv2, "filter_index", Mock(return_value=(Mock(), 999)))
+    monkeypatch.setattr(transnetv2, "index_packets", Mock(return_value=Mock(bit_rate_bps=999)))
     collector_constructor = Mock(side_effect=InvalidMediaError("Source frames extend past the probed duration"))
     monkeypatch.setattr(transnetv2, "FilterFrameCollector", collector_constructor)
     monkeypatch.setattr(
@@ -754,7 +756,7 @@ def test_source_decode_applies_declared_decoder_settings(
 ) -> None:
     """A threaded source decode exports the side data a filter declares, and only then."""
     duration_ns = probe_video_path(blocky_video_path).duration_ns
-    index, _ = transnetv2.filter_index(blocky_video_path, duration_ns)
+    index = transnetv2.index_packets(blocky_video_path, duration_ns)
     probe = SideDataProbe(config_type(name="probe", sample_fps=25.0))
     collector = FilterFrameCollector([probe], index, duration_ns)
     transnetv2.decode_source_frames(blocky_video_path, threads=2, collector=collector)

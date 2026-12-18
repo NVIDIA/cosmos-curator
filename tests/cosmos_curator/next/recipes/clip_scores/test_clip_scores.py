@@ -193,7 +193,7 @@ def test_clip_decode_applies_declared_decoder_settings(
 ) -> None:
     """A clip decode exports the side data a scorer declares, and only then."""
     probe = SideDataProbe(config_type(name="probe", sample_fps=4.0))
-    index, _ = processing.filter_index(encoded_clip, 1_000_000_000)
+    index = processing.index_packets(encoded_clip, 1_000_000_000)
     processing.decode_clip(encoded_clip, processing.FilterFrameCollector([probe], index, 1_000_000_000))
     assert len(probe.seen) == 4
     assert any(probe.seen) is exported
@@ -591,7 +591,7 @@ def test_unexpected_index_error_does_not_create_terminal_scores(
     def fail_index(*_args: object) -> None:
         raise error
 
-    monkeypatch.setattr(processing, "filter_index", fail_index)
+    monkeypatch.setattr(processing, "index_packets", fail_index)
     with pytest.raises(IndexError, match="fixture indexing defect") as exc:
         score_clip_batch()
     assert exc.value is error

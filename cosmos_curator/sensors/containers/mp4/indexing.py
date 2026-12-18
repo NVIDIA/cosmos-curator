@@ -16,7 +16,7 @@ from cosmos_curator.sensors.containers.mp4.box_primitives import (
     read_box_header,
     require_ftyp_size,
 )
-from cosmos_curator.sensors.containers.mp4.box_probe import index_from_boxes
+from cosmos_curator.sensors.containers.mp4.box_probe import BoxIndex, index_from_boxes
 from cosmos_curator.sensors.containers.mp4.fragment_table import parse_fragment_table
 from cosmos_curator.sensors.containers.mp4.index import IndexedVideo, Mp4FrameIndex, Mp4Metadata
 from cosmos_curator.sensors.containers.mp4.moov import parse_video_track
@@ -44,6 +44,9 @@ def _read_whole_box(stream: BinaryIO, box_type: str, position: int, box_size: in
 
 def _read_boxes(stream: BinaryIO) -> tuple[int, bytes | None, bytes, list[tuple[int, bytes]]]:
     """Read the first ftyp ahead of moov, then moov and moof boxes, seeking past media payloads."""
+    if not stream.readable() or not stream.seekable():
+        msg = "MP4 source must be readable and seekable"
+        raise ValueError(msg)
     file_size = stream.seek(0, os.SEEK_END)
     ftyp: bytes | None = None
     moov: bytes | None = None
@@ -105,9 +108,6 @@ def index_video(source: BinaryIO, *, indexer: Mp4Indexer = Mp4Indexer.PYAV, stre
     if not isinstance(indexer_value, Mp4Indexer):
         msg = f"Unknown MP4 indexer: {indexer!r}"
         raise TypeError(msg)
-    if not source.readable() or not source.seekable():
-        msg = "MP4 source must be readable and seekable"
-        raise ValueError(msg)
     file_size, ftyp, moov, moofs = _read_boxes(source)
     if indexer is Mp4Indexer.PYAV:
         result = index_from_boxes(file_size, moov, moofs, ftyp_bytes=ftyp, stream_idx=stream_idx)
@@ -122,4 +122,24 @@ def index_video(source: BinaryIO, *, indexer: Mp4Indexer = Mp4Indexer.PYAV, stre
     check_frame_byte_ranges(track.offset, track.size, file_size)
     return IndexedVideo(
         Mp4FrameIndex.from_video_track(track), Mp4Metadata.from_video_track(track, ftyp_bytes=ftyp), moov
+    )
+
+
+def read_box_index(source: BinaryIO, *, stream_idx: int = 0, apply_edit_list: bool = False) -> BoxIndex:
+    """Index one video stream of a borrowed readable, seekable MP4 stream from its boxes.
+
+    Reads only the ``ftyp``, ``moov``, and ``moof`` boxes, seeking past media payloads, and returns
+    :func:`~cosmos_curator.sensors.containers.mp4.box_probe.index_from_boxes`'s index of the video
+    stream at position *stream_idx*. With *apply_edit_list*, libav applies the edit list and may omit
+    stored samples; see that function.
+
+    Raises:
+        ValueError: The source is not readable and seekable.
+        UnindexableVideoError: The source is not an MP4 whose boxes can be read, or libav cannot
+            index them; see :func:`~cosmos_curator.sensors.containers.mp4.box_probe.index_from_boxes`.
+
+    """
+    file_size, ftyp, moov, moofs = _read_boxes(source)
+    return index_from_boxes(
+        file_size, moov, moofs, ftyp_bytes=ftyp, stream_idx=stream_idx, apply_edit_list=apply_edit_list
     )

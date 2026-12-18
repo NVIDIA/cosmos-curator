@@ -3,7 +3,7 @@
 
 """Presentation timeline helpers relative to a source's first decoded video frame.
 
-Changes to the index method, ``holds_frame``, or the probe's media-error classification
+Changes to the packet index, ``holds_frame``, or the probe's media-error classification
 require reviewing affected callers' contract versions.
 """
 
@@ -17,20 +17,15 @@ import av
 from av.codec.codec import Codec
 
 from cosmos_curator.next.media.failures import InvalidMediaError, ProbeError
+from cosmos_curator.next.media.packet_index import index_packets
 from cosmos_curator.next.media.spans import Span, SpanTimeline, round_pts_to_ns
-from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
-from cosmos_curator.sensors.containers.video import make_index_and_metadata
-from cosmos_curator.sensors.contracts import VideoIndexCreationMethod
 
-# FULL_DEMUX lists every demuxed video packet that carries a presentation timestamp and byte position,
-# with exact presentation times. That makes holds_frame exact for the packets the index can represent.
-# The packet-index source bit rate divides those packets' bytes by the time from the first to the last
-# packet start plus the last start-to-start spacing, so time a final frame is held beyond that spacing
-# is not counted. AUTO can refuse a short MOV/MP4 header or select FROM_HEADER
-# when composition offsets start after its bounded probe. Header timestamps are decode-order times:
-# using them as display times can misclassify a span as frameless and distort the measured packet rate.
-# Keep full demux as a module invariant: it reads the staged file once without another download or pixel decode.
-TIMELINE_INDEX_METHOD = VideoIndexCreationMethod.FULL_DEMUX
+# The shared packet index lists every video packet from the MP4 boxes, with exact presentation times. That makes
+# holds_frame exact for the packets the index can represent. Its source bit rate divides those packets'
+# bytes by the time from the first to the last packet start plus the last start-to-start spacing, so time
+# a final frame is held beyond that spacing is not counted. A header-only index would supply decode-order
+# times: using them as display times can misclassify a span as frameless and distort the measured packet
+# rate. Indexing reads only the staged file's boxes, without another download or pixel decode.
 
 
 @attrs.define(frozen=True)
@@ -39,8 +34,8 @@ class IndexedSpanTimeline(SpanTimeline):
 
     Attributes:
         display_pts_stream: Exact presentation-ordered stream ticks for every
-            demuxed, non-discarded video packet that carries a presentation
-            timestamp and byte position. Keeping them allows span membership
+            video sample a decode presents after libav applies the edit list,
+            as the packet index lists them. Keeping them allows span membership
             checks without decoding. The repr leaves this packet-scale array out,
             but equality still compares it. The timeline
             covers only packets present in the indexed file and assumes each listed
@@ -84,7 +79,7 @@ def probe_video(path: Path) -> ProbedVideo:
     """Return the indexed timeline anchored at the first decoded frame and the source video metadata.
 
     Keyframe ticks, display PTS, video bit rate, and canonical codec come from the
-    stream's full-demux packet index, read without decoding.
+    stream's shared packet index, read without decoding.
 
     Raises:
         InvalidMediaError: When the source has no video stream, no decodable frame, or invalid data, or
@@ -93,7 +88,7 @@ def probe_video(path: Path) -> ProbedVideo:
 
     """
     # The zero is decoded because SpanTimeline counts spans from the first decoded frame; the
-    # packet index is a second read because make_index_and_metadata takes its own binary stream.
+    # packet index is a second read because it opens its own container.
     start_ns, time_base = _first_frame_time(path)
     keyframe_ticks, video_bit_rate, video_codec, display_pts_stream = _index_timeline(path)
     timeline = IndexedSpanTimeline(
@@ -138,23 +133,15 @@ def _first_frame_time(path: Path) -> tuple[int, Fraction]:
 
 def _index_timeline(path: Path) -> tuple[tuple[int, ...], int | None, str, tuple[int, ...]]:
     """Return keyframe ticks, measured bit rate, codec, and display PTS from the first video stream."""
-    with path.open("rb") as stream:
-        try:
-            index, metadata = make_index_and_metadata(stream, index_method=TIMELINE_INDEX_METHOD)
-        except (UnindexableVideoError, av.error.InvalidDataError) as exc:
-            # Typed sensor refusals and PyAV invalid-data errors describe bad media;
-            # plain ValueError (caller or code faults) propagates to stop the run.
-            msg = f"Source cannot be indexed: {exc}"
-            raise InvalidMediaError(msg) from exc
-    video_codec = Codec(metadata.codec_name, "r").canonical_name
+    index = index_packets(path)
+    video_codec = Codec(index.codec_name, "r").canonical_name
     # Keep the packet-index rate beside its codec identity. The codec is canonical
     # (av1), never the decoder name (libdav1d) that opened the stream.
-    video_bit_rate = metadata.bit_rate_bps or None
+    video_bit_rate = index.bit_rate_bps or None
     # Keyframes use the same stream time base as display PTS and decoded frames.
-    keyframe_ticks = tuple(int(pts) for pts in index.kf_pts_stream)
-    # Full demux supplies each packet carrying a PTS and byte position, and VideoIndex validates
-    # those PTS values as strictly increasing, which holds_frame relies on for binary search. The
-    # display view excludes discarded packets: decoders may consume them as references, but no
-    # rendered clip contains them.
-    display_pts_stream = tuple(int(pts) for pts in index.display_pts_stream)
+    keyframe_ticks = tuple(index.keyframe_ticks.tolist())
+    # The packet index refuses repeated PTS, so display PTS strictly increase, which holds_frame
+    # relies on for binary search. They exclude discarded packets: decoders may consume them as
+    # references, but no rendered clip contains them.
+    display_pts_stream = tuple(index.display_pts_stream.tolist())
     return keyframe_ticks, video_bit_rate, video_codec, display_pts_stream

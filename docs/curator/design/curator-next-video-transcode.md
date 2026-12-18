@@ -110,21 +110,19 @@ Video-cut span intervals are zero-relative to the first decoded video frame of t
 container time zero. A clip holds exactly its span's source frames: round each decoded presentation time to nanoseconds,
 then subtract the first frame's rounded time and test `[start_ns, end_ns)`. A span with no frame start in that interval
 follows the [`no_frames` failure policy](#failure-policy-and-validation). Transcoding probes the first frame's
-time, the stream's time base, and its packet index once per downloaded source. The
-[`probe_video`](../../../cosmos_curator/next/media/video_timeline.py) policy pins `FULL_DEMUX` for exact
-presentation times. It lists every demuxed video packet that carries a presentation timestamp and a byte position,
-with exact presentation times, so frame membership is exact over that representable packet set. The packet-index
-source bit rate uses the same packets over the duration that `source_relative_bitrate` below defines. `AUTO` can
-refuse a short MOV/MP4 header index, including one that ends before later fragments. It can also select
-`FROM_HEADER` when composition offsets start after its bounded probe. Using that path's decode-order
-timestamps as display times can turn a valid span into a terminal `no_frames` row and distort the measured bit rate.
-For these reasons full demux is a module constant rather than a recipe setting. It adds one packet demux pass over
-the staged local file, with no extra download or frame decoding for that pass.
+time, the stream's time base, and its packet index once per downloaded source.
+[`probe_video`](../../../cosmos_curator/next/media/video_timeline.py) reads the
+[shared packet index](../../../cosmos_curator/next/media/packet_index.py), which video-cut also uses. It reads
+only the staged file's MP4 boxes. libav lists the video packets a decode reads from them, applying the edit list as a
+decode does, so its presentation times are the decoder's and frame membership is exact over the frames a sequential
+decode presents. Keyframes come from libav's header index of the same boxes. A source that is not MP4 is refused as
+invalid media. The packet-index source bit rate uses every listed packet over the duration that
+`source_relative_bitrate` below defines. Indexing seeks past the media, with no extra download or frame decoding.
 
-When an MP4 declares sample byte ranges extending past EOF, `open_video_container` refuses the file during indexing
-(`InvalidFrameByteRangeError`, published as `invalid_source`). Missing undeclared trailing data
-(such as a fragmented MP4 cut cleanly at a fragment boundary) is not generally detectable from the staged file and
-indexes only to EOF. Frame membership also assumes that each listed displayable packet decodes to one frame. The same
+When an MP4 declares sample byte ranges or boxes extending past EOF, indexing refuses the file
+(`InvalidFrameByteRangeError` or `MalformedBoxHeaderError`, published as `invalid_source`). Missing undeclared
+trailing data (such as a fragmented MP4 cut cleanly at a fragment boundary) is not generally detectable from the
+staged file and indexes only to EOF. Frame membership also assumes that each listed displayable packet decodes to one frame. The same
 index supplies keyframes and the canonical source codec; see
 [video-cut](curator-next-video-cut.md) for the zero. Frame times are whole time-base ticks, so each span bound moves to
 the first tick whose rounded nanosecond label reaches `zero + bound`, which holds the same frames

@@ -522,8 +522,7 @@ def test_make_ts_grid_raises_when_grid_leaves_int64() -> None:
     """A grid that would run past int64 must raise rather than wrap silently.
 
     GridResolutionError, a ValueError subclass, not OverflowError: every other
-    make_ts_grid rejection is a ValueError, and VideoIndex.with_timestamp_offset
-    raises ValueError for the same condition.
+    make_ts_grid rejection is a ValueError.
     """
     start_ns = 2**63 - 1 - 10
 

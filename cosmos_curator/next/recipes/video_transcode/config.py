@@ -227,7 +227,7 @@ class TranscodeConfig(ConfigSection):
     def contract_id(self) -> str:
         """Identify compatible clip bytes and metadata."""
         # behavior_version names what the code does with these same settings. Bump it whenever a
-        # change alters the clips or which spans publish terminal rows. TIMELINE_INDEX_METHOD
+        # change alters the clips or which spans publish terminal rows. next.media.packet_index
         # controls packet indexing, including the measured video bit rate and the display timeline used
         # for no_frames and unsupported_frame_rate decisions. IndexedSpanTimeline.holds_frame
         # decides no_frames rows, and source-probe InvalidMediaError classification decides invalid_source rows.
