@@ -6,8 +6,13 @@ import attrs
 import numpy as np
 import numpy.typing as npt
 
+from cosmos_curator.sensors.containers.mp4.errors import UnindexableVideoError
 from cosmos_curator.sensors.containers.mp4.index import Mp4FrameIndex
 from cosmos_curator.sensors.data._validation import require_1d
+
+
+class NoPrecedingKeyframeError(UnindexableVideoError):
+    """No keyframe precedes every selected frame in both decode and presentation order."""
 
 
 @attrs.define(frozen=True)
@@ -23,9 +28,9 @@ class StreamingDecodePlan:
     twice, then frame 103 once.
 
     Attributes:
-        preceding_keyframe_idx: Decode-order row in ``Mp4FrameIndex`` of a
-            keyframe at or before the first selected frame. ``None`` for
-            an empty plan.
+        preceding_keyframe_idx: Latest keyframe in decode order at or before
+            every selected frame in both decode and presentation order.
+            ``None`` for an empty plan.
         frame_indices: Strictly increasing frame positions in presentation order.
         counts: Number of outputs for each entry in ``frame_indices``.
 
@@ -55,11 +60,13 @@ def make_streaming_decode_plan(index: Mp4FrameIndex, frame_indices: npt.NDArray[
     positions.flags.writeable = counts.flags.writeable = False
     if not len(positions):
         return StreamingDecodePlan(None, positions, counts)
-    first_frame_idx = int(index.pts_sort_order[positions[0]])
-    first_pts = _frame_pts_ticks(index, first_frame_idx)
-    candidates = index.keyframe_indices[: np.searchsorted(index.keyframe_indices, first_frame_idx, side="right")]
+    # A frame presented later can need a packet decoded before the first presentation target.
+    decode_rows = index.pts_sort_order[positions]
+    first_pts = _frame_pts_ticks(index, int(decode_rows[0]))
+    first_decode_row = int(decode_rows.min())
+    candidates = index.keyframe_indices[: np.searchsorted(index.keyframe_indices, first_decode_row, side="right")]
     for keyframe_idx in reversed(candidates):
         if _frame_pts_ticks(index, int(keyframe_idx)) <= first_pts:
             return StreamingDecodePlan(int(keyframe_idx), positions, counts)
-    msg = f"no preceding keyframe can decode presentation position {positions[0]}"
-    raise ValueError(msg)
+    msg = f"no preceding keyframe can decode presentation position {positions[0]} and cover all selected packets"
+    raise NoPrecedingKeyframeError(msg)

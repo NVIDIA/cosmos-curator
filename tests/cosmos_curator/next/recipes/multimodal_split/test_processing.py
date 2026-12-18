@@ -308,6 +308,59 @@ def test_invalid_later_ranges_preserve_readable_sibling_episodes(
     assert "sample_and_encode" in capfd.readouterr().err
 
 
+@pytest.mark.parametrize("first_is_keyframe", [True, False])
+def test_missing_shared_keyframe_falls_back_to_individual_episode_reads(
+    tmp_path: Path,
+    make_session: Callable[..., Path],
+    make_config: Callable[..., ResolvedMultimodalSplitConfig],
+    capfd: pytest.CaptureFixture[str],
+    *,
+    first_is_keyframe: bool,
+) -> None:
+    """When reordered presentation times leave no common keyframe for a group, readable episodes still complete."""
+    session = make_session(tmp_path / "input", "session", frames=60, gop_size=1)
+    config = make_config(session.parent, tmp_path / "output")
+    rows = read_index_rows(config.input.mp4_index_uri)
+    frames = rows[0]["frames"]
+    assert all(frame["is_keyframe"] for frame in frames)
+    # Move decode row 0 to presentation position 30 (start of episode 1) while rows 1..30 form episode 0.
+    # Combined planning requires a keyframe at row 0 with PTS <= row 1's PTS, which cannot exist.
+    tick_step = frames[1]["dts_ticks"] - frames[0]["dts_ticks"]
+    eof_by_position = [frame["eof_ns"] for frame in frames]
+    presentation_positions = [30, *range(30), *range(31, 60)]
+    for decode_row, (frame, presentation_pos) in enumerate(zip(frames, presentation_positions, strict=True)):
+        frame["composition_offset_ticks"] = (presentation_pos - decode_row + 1) * tick_step
+        frame["eof_ns"] = eof_by_position[presentation_pos]
+    frames[0]["is_keyframe"] = first_is_keyframe
+    if not first_is_keyframe:
+        rows[0]["metadata"]["keyframe_count"] -= 1
+    write_index_rows(rows, config.input.mp4_index_uri)
+
+    plans = pa.Table.from_pylist(
+        span_planner({"source_session_id": session.name, "session_uri": str(session)}, config=config),
+        schema=PLANNING_RESULT_SCHEMA,
+    )
+    work = group_episode_plans(plans)
+    assert len(work) == 1
+    assert len(work["episode_plans"][0].as_py()) == 2
+
+    outcomes = LocalPipeline(config=config).process(work)
+    camera_rows = [r for r in outcomes.to_pylist() if r["sensor_type"] == "camera"]
+    if first_is_keyframe:
+        assert [r["status"] for r in camera_rows] == ["success", "success"]
+        assert output_index_record(camera_rows[0])["source_frame_ids"] == list(range(1, 31))
+        assert output_index_record(camera_rows[0])["source_timestamps_ns"] == eof_by_position[:30]
+        assert output_index_record(camera_rows[1])["source_frame_ids"] == [0, *range(31, 60)]
+        assert output_index_record(camera_rows[1])["source_timestamps_ns"] == eof_by_position[30:]
+        assert capfd.readouterr().err == ""
+    else:
+        assert [r["status"] for r in camera_rows] == ["success", "failure"]
+        assert output_index_record(camera_rows[0])["source_frame_ids"] == list(range(1, 31))
+        assert output_index_record(camera_rows[0])["source_timestamps_ns"] == eof_by_position[:30]
+        assert "NoPrecedingKeyframeError" in camera_rows[1]["failures_json"]
+        assert "sample_and_encode" in capfd.readouterr().err
+
+
 def test_assembly_accepts_identical_replay_and_rejects_changed_descriptors(
     sensor_work: tuple[ResolvedMultimodalSplitConfig, pa.Table],
 ) -> None:

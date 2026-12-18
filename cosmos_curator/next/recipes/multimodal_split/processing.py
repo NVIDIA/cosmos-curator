@@ -58,7 +58,10 @@ from cosmos_curator.sensors.containers.mcap.index_artifact import McapIndexArtif
 from cosmos_curator.sensors.containers.mcap.index_artifact import write_index_artifact as write_mcap_index
 from cosmos_curator.sensors.containers.mcap.writer import slice_mcap_index, write_mcap_window
 from cosmos_curator.sensors.containers.mp4.container import Mp4Container
-from cosmos_curator.sensors.containers.mp4.decode_plan import make_streaming_decode_plan
+from cosmos_curator.sensors.containers.mp4.decode_plan import (
+    NoPrecedingKeyframeError,
+    make_streaming_decode_plan,
+)
 from cosmos_curator.sensors.containers.mp4.errors import InvalidFrameByteRangeError
 from cosmos_curator.sensors.containers.mp4.index import Mp4Index
 from cosmos_curator.sensors.contracts import TimeAxis
@@ -193,8 +196,11 @@ class EpisodeSplitter:
                             try:
                                 windows = self._camera_windows(source, indexed, remaining, source_spec, size)
                                 stop = position + len(remaining)
-                            except InvalidFrameByteRangeError:
-                                # Invalid later packet claims must not discard a readable prefix.
+                            except (InvalidFrameByteRangeError, NoPrecedingKeyframeError):
+                                if len(remaining) == 1:
+                                    raise
+                                # Invalid later packet claims or missing shared keyframes must not discard readable
+                                # episodes.
                                 windows = self._camera_windows(source, indexed, remaining[:1], source_spec, size)
                                 stop = position + 1
                             streams.callback(windows.close)
